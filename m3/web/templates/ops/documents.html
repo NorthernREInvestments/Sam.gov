@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Documents · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Documents</h1>
+<p class="lead">Phase 1 groundwork. Full document library and secure file uploads arrive in a later phase.</p>
+<div class="panel">
+  <p>For now, track which business documents were <strong>requested</strong> or <strong>supplied</strong> on each supplier’s Credit &amp; business terms section (W-9, resale certificate, EIN, D-U-N-S, sales tax registration).</p>
+  <p class="muted">Actual identifier values are not stored in ordinary supplier records. Secure document storage will reuse the existing package/document conventions.</p>
+  <div class="actions"><a class="btn secondary" href="/ops/suppliers">Open suppliers</a></div>
+</div>
+{% endblock %}

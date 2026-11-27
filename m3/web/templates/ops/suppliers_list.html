@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Suppliers · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Suppliers</h1>
+<p class="lead">
+  Search, filter, and open supplier records.
+  <a href="/ops/suppliers/new">Add supplier</a> ·
+  <a href="/ops/categories">Manage categories</a>
+</p>
+
+<form method="get" class="panel form-grid cols-3">
+  <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}" placeholder="Name, email, phone, website"></label>
+  <label class="field"><span>Status</span>
+    <select name="status">
+      <option value="">Any</option>
+      {% for v in ['lead','contacted','applied','approved','denied','inactive'] %}
+      <option value="{{ v }}" {% if status==v %}selected{% endif %}>{{ v }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field"><span>Category</span>
+    <select name="category">
+      <option value="">Any</option>
+      {% for c in categories %}
+      <option value="{{ c.id }}" {% if category_id==c.id|string %}selected{% endif %}>{{ c.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="form-actions form-span-all">
+    <button type="submit">Search</button>
+    <a class="btn secondary" href="/ops/suppliers/new">Add supplier</a>
+  </div>
+</form>
+
+{% if items %}
+<div class="list">
+  {% for s in items %}
+  <article class="item">
+    <h3><a href="/ops/suppliers/{{ s.id }}">{{ s.name }}</a></h3>
+    <div class="meta">
+      <span class="badge">{{ s.relationship_status }}</span>
+      <span>Credit: {{ s.credit_application_status }}</span>
+      {% if s.personal_guarantee_required == 'yes' %}<span class="badge warn">PG required</span>{% endif %}
+      {% if s.personal_credit_required == 'yes' %}<span class="badge warn">Personal credit</span>{% endif %}
+      <span>Follow-up {{ s.follow_up_on or '—' }}</span>
+      {% if s.general_phone %}<span>{{ s.general_phone }}</span>{% endif %}
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">No suppliers match. <a href="/ops/suppliers/new">Add the first one</a>.</div>
+{% endif %}
+{% endblock %}

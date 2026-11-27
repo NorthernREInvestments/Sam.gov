@@ -30,17 +30,19 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "tasks.assign",
         "settings.manage",
         "research.run",
+        "ops.workspace",
     },
     "supplier_manager": {
-        "opportunities.read",
+        # Sam Operations — supplier/contacts/tasks only. No settings, research spend,
+        # NextBid controls, opportunity write, or owner financial approvals.
         "suppliers.read",
         "suppliers.write",
         "suppliers.search",
-        "catalogs.write",
         "catalogs.read",
         "tasks.read",
         "tasks.write",
-        "research.run",
+        "tasks.assign",
+        "ops.workspace",
     },
     "contract_specialist": {
         "opportunities.read",

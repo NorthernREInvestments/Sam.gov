@@ -30,6 +30,31 @@ def _ensure_columns(engine) -> None:
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS general_phone VARCHAR(64)",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS general_email VARCHAR(255)",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS data_origin VARCHAR(64) DEFAULT 'operator'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS record_status VARCHAR(32) DEFAULT 'active'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS internal_notes TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS net30_available VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS net45_available VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS net60_available VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS willing_to_reconsider VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS denial_reason TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS gov_reseller_pricing VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS blind_shipping VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS freight_arrangements TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS lead_time_notes TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS return_policy TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS restocking_fees TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS gpc_accepted VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS terms_last_verified_on DATE",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS docs_checklist JSONB DEFAULT '{}'::jsonb",
+        "ALTER TABLE supplier_contacts ADD COLUMN IF NOT EXISTS preferred_method VARCHAR(32)",
+        "ALTER TABLE supplier_contacts ADD COLUMN IF NOT EXISTS notes TEXT",
+        "ALTER TABLE supplier_contacts ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()",
+        "ALTER TABLE supplier_contacts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()",
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category VARCHAR(64)",
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS supplier_id UUID",
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS contact_id UUID",
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ",
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_by UUID",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS progress JSONB DEFAULT '{}'::jsonb",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN DEFAULT FALSE",
@@ -42,6 +67,18 @@ def _ensure_columns(engine) -> None:
                 conn.execute(text(s))
             except Exception:
                 pass
+
+
+def _seed_supplier_categories(db) -> None:
+    from m3.ops.constants import DEFAULT_SUPPLIER_CATEGORIES
+    from m3.models import SupplierCategory
+
+    existing = {c.slug for c in db.query(SupplierCategory).all()}
+    for i, (name, slug) in enumerate(DEFAULT_SUPPLIER_CATEGORIES):
+        if slug in existing:
+            continue
+        db.add(SupplierCategory(name=name, slug=slug, sort_order=(i + 1) * 10, is_active=True))
+    db.commit()
 
 
 def _backfill_opportunity_titles(db) -> None:
@@ -71,6 +108,9 @@ def _backfill_opportunity_titles(db) -> None:
 
 
 def init_database() -> None:
+    # Register all models on Base.metadata before create_all (incl. Sam ops tables).
+    import m3.models  # noqa: F401
+
     engine = get_engine()
     Base.metadata.create_all(bind=engine)
     _ensure_columns(engine)
@@ -96,6 +136,10 @@ def init_database() -> None:
                     db.commit()
         try:
             _backfill_opportunity_titles(db)
+        except Exception:
+            pass
+        try:
+            _seed_supplier_categories(db)
         except Exception:
             pass
     finally:

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Applications · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Applications</h1>
+<p class="lead">Track every supplier account application. Denied records stay visible for reconsideration.</p>
+
+<form method="get" class="panel form-grid cols-2">
+  <label class="field"><span>Status filter</span>
+    <select name="status">
+      <option value="">All current</option>
+      {% for v,l in app_statuses %}
+      <option value="{{ v }}" {% if status_filter==v %}selected{% endif %}>{{ l }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="form-actions"><button type="submit">Filter</button></div>
+</form>
+
+{% if apps %}
+<div class="list">
+  {% for a in apps %}
+  <article class="item">
+    <h3><a href="/ops/suppliers/{{ a.supplier_id }}">{{ a.supplier.name if a.supplier else 'Supplier' }}</a></h3>
+    <div class="meta">
+      <span class="badge">{{ a.status }}</span>
+      <span>Submitted {{ a.submitted_on or '—' }}</span>
+      <span>Last response {{ a.last_response_on or '—' }}</span>
+      <span>Follow-up {{ a.follow_up_on or '—' }}</span>
+      {% if a.approved_credit_terms %}<span>Terms: {{ a.approved_credit_terms }}</span>{% endif %}
+      {% if a.approved_limit is not none %}<span>Limit: {{ a.approved_limit }}</span>{% endif %}
+    </div>
+    {% if a.next_action %}<div class="muted">Next: {{ a.next_action }}</div>{% endif %}
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">No applications match this filter.</div>
+{% endif %}
+{% endblock %}

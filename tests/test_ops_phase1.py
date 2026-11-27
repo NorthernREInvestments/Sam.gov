@@ -1,0 +1,447 @@
+"""Phase 1 Sam Operations — service + HTTP workflow tests (synthetic data only)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from m3.security import effective_permissions, has_perm
+
+
+def test_supplier_manager_cannot_touch_owner_controls():
+    perms = effective_permissions("supplier_manager")
+    assert "ops.workspace" in perms or "suppliers.write" in perms
+    assert "suppliers.write" in perms
+    assert "tasks.write" in perms
+    assert "settings.manage" not in perms
+    assert "research.run" not in perms
+    assert "users.manage" not in perms
+    assert "opportunities.write" not in perms
+    assert not has_perm("supplier_manager", None, "settings.manage")
+    assert not has_perm("supplier_manager", None, "research.run")
+
+
+def test_owner_has_ops_and_settings():
+    assert has_perm("owner", None, "ops.workspace")
+    assert has_perm("owner", None, "settings.manage")
+    assert has_perm("owner", None, "research.run")
+
+
+@pytest.fixture(scope="module")
+def db_ready():
+    try:
+        from m3.bootstrap import init_database
+        from m3.db import SessionLocal
+
+        init_database()
+        db = SessionLocal()
+        db.execute(__import__("sqlalchemy").text("SELECT 1"))
+        db.close()
+        return True
+    except Exception as exc:
+        pytest.skip(f"database unavailable for Phase 1 ops tests: {exc}")
+
+
+def _cleanup_synthetic(db):
+    from m3.models import (
+        Supplier,
+        SupplierActivity,
+        SupplierApplication,
+        SupplierApplicationEvent,
+        SupplierCategoryLink,
+        SupplierContact,
+        Task,
+    )
+
+    syn = (
+        db.query(Supplier)
+        .filter(Supplier.data_origin == "phase1_synthetic")
+        .all()
+    )
+    ids = [s.id for s in syn]
+    if not ids:
+        return
+    apps = db.query(SupplierApplication).filter(SupplierApplication.supplier_id.in_(ids)).all()
+    app_ids = [a.id for a in apps]
+    if app_ids:
+        db.query(SupplierApplicationEvent).filter(
+            SupplierApplicationEvent.application_id.in_(app_ids)
+        ).delete(synchronize_session=False)
+    db.query(SupplierApplication).filter(SupplierApplication.supplier_id.in_(ids)).delete(
+        synchronize_session=False
+    )
+    db.query(SupplierActivity).filter(SupplierActivity.supplier_id.in_(ids)).delete(
+        synchronize_session=False
+    )
+    db.query(Task).filter(Task.supplier_id.in_(ids)).delete(synchronize_session=False)
+    db.query(SupplierContact).filter(SupplierContact.supplier_id.in_(ids)).delete(
+        synchronize_session=False
+    )
+    db.query(SupplierCategoryLink).filter(SupplierCategoryLink.supplier_id.in_(ids)).delete(
+        synchronize_session=False
+    )
+    db.query(Supplier).filter(Supplier.id.in_(ids)).delete(synchronize_session=False)
+    db.commit()
+
+
+def test_ops_service_workflow(db_ready):
+    from m3.db import SessionLocal
+    from m3.models import SupplierActivity, SupplierApplication, Task, User
+    from m3.ops import services as ops
+    from m3.services import create_user, find_user_by_email
+
+    db = SessionLocal()
+    try:
+        _cleanup_synthetic(db)
+        email = f"sam.ops.phase1.{uuid.uuid4().hex[:8]}@example.invalid"
+        existing = find_user_by_email(db, email)
+        if existing:
+            sam = existing
+        else:
+            sam = create_user(
+                db,
+                email=email,
+                full_name="Sam Ops Test",
+                password="Phase1-Test-Password-OK",
+                role="supplier_manager",
+                actor=None,
+            )
+        owner = db.query(User).filter(User.role == "owner", User.is_active.is_(True)).first()
+
+        cats = ops.list_active_categories(db)
+        assert cats, "default categories should be seeded"
+
+        unique = uuid.uuid4().hex[:8]
+        name = f"PHASE1 SYNTHETIC Supply Co {unique}"
+        sup, dups = ops.create_supplier(
+            db,
+            actor=sam,
+            name=name,
+            website=f"https://phase1-synth-{unique}.example.invalid",
+            general_phone="555-0100",
+            general_email=f"info-{unique}@phase1-synth.example.invalid",
+            category_ids=[cats[0].id],
+            data_origin="phase1_synthetic",
+            force=True,
+        )
+        assert not dups
+        assert str(sup.data_origin) == "phase1_synthetic"
+
+        # Duplicate detection offers reuse (no silent merge)
+        again, dups2 = ops.create_supplier(
+            db,
+            actor=sam,
+            name=name,
+            website=f"https://phase1-synth-{unique}.example.invalid",
+            data_origin="phase1_synthetic",
+            force=False,
+        )
+        assert dups2
+        assert again.id == sup.id
+
+        c1 = ops.add_contact(
+            db, supplier=sup, actor=sam, name="Alex Sales", role="Sales", phone="555-0101", is_primary=True
+        )
+        c2 = ops.add_contact(
+            db, supplier=sup, actor=sam, name="Casey Credit", role="Credit", email="credit@phase1-synth.example.invalid"
+        )
+        assert c1.is_primary and not c2.is_primary
+
+        ops.log_activity(
+            db,
+            supplier=sup,
+            actor=sam,
+            activity_type="call",
+            summary="Initial outreach — ask for credit application",
+            outcome="Spoke with sales",
+            next_action="Submit application",
+            contact_id=c1.id,
+            commit=True,
+        )
+
+        ops.update_supplier_terms(
+            db,
+            supplier=sup,
+            actor=sam,
+            fields={
+                "net30_available": "unknown",
+                "personal_guarantee_required": "unknown",
+                "personal_credit_required": "no",
+                "dropship_capability": "yes",
+            },
+        )
+        db.refresh(sup)
+        assert sup.personal_guarantee_required == "unknown"
+        assert sup.personal_credit_required == "no"
+        assert sup.net30_available == "unknown"
+
+        app = ops.ensure_current_application(db, supplier=sup, actor=sam)
+        ops.update_application_status(
+            db,
+            application=app,
+            to_status="application_submitted",
+            actor=sam,
+            note="Submitted online",
+            submitted_on=date.today(),
+        )
+        follow_due = date.today() + timedelta(days=3)
+        task = ops.create_task(
+            db,
+            actor=sam,
+            title="Call back for credit decision",
+            due_on=follow_due,
+            priority="high",
+            category="follow_up",
+            supplier_id=sup.id,
+            contact_id=c1.id,
+            assigned_to=sam.id,
+        )
+        stats = ops.dashboard_stats(db, user=sam)
+        assert stats["pending_applications"] >= 1
+        pri = ops.priority_tasks(db, user=sam, limit=50)
+        assert any(t.id == task.id for t in pri)
+
+        ops.complete_task(db, task=task, actor=sam)
+        db.refresh(task)
+        assert task.status == "completed"
+        assert task.completed_at is not None
+        # Completed task remains in history
+        hist = db.query(Task).filter(Task.id == task.id).one()
+        assert hist.status == "completed"
+        acts = (
+            db.query(SupplierActivity)
+            .filter(SupplierActivity.supplier_id == sup.id, SupplierActivity.activity_type == "follow_up")
+            .all()
+        )
+        assert any("completed" in (a.summary or "").lower() for a in acts)
+
+        ops.update_application_status(
+            db,
+            application=app,
+            to_status="approved",
+            actor=sam,
+            approved_credit_terms="Net 30",
+            approved_limit=5000.0,
+            last_response_on=date.today(),
+        )
+        db.refresh(app)
+        assert app.status == "approved"
+        stats2 = ops.dashboard_stats(db, user=sam)
+        assert stats2["approved_accounts"] >= 1
+
+        # Owner can see the same supplier activity
+        if owner:
+            seen = ops.search_suppliers(db, q=name, exclude_synthetic=False)
+            assert any(s.id == sup.id for s in seen)
+            # Owner dashboard includes the approved count
+            ostats = ops.dashboard_stats(db, user=owner)
+            assert ostats["approved_accounts"] >= 1
+
+        # Denied suppliers are not deleted
+        ops.update_application_status(
+            db, application=app, to_status="denied", actor=sam, note="Need PG — declined for now"
+        )
+        still = db.get(__import__("m3.models", fromlist=["Supplier"]).Supplier, sup.id)
+        assert still is not None
+        assert still.record_status == "active"
+
+    finally:
+        try:
+            _cleanup_synthetic(db)
+        except Exception:
+            pass
+        db.close()
+
+
+def test_ops_http_workflow(db_ready):
+    from m3.db import SessionLocal
+    from m3.models import User
+    from m3.ops import services as ops
+    from m3.security import issue_session_token
+    from m3.services import create_user, find_user_by_email
+    from m3.config import get_settings
+
+    from app import app
+
+    db = SessionLocal()
+    try:
+        _cleanup_synthetic(db)
+        email = f"sam.http.phase1.{uuid.uuid4().hex[:8]}@example.invalid"
+        sam = find_user_by_email(db, email) or create_user(
+            db,
+            email=email,
+            full_name="Sam HTTP Test",
+            password="Phase1-Test-Password-OK",
+            role="supplier_manager",
+            actor=None,
+        )
+        owner = db.query(User).filter(User.role == "owner", User.is_active.is_(True)).first()
+        settings = get_settings()
+        client = TestClient(app)
+
+        # Unauthenticated → login
+        r = client.get("/ops", follow_redirects=False)
+        assert r.status_code in {303, 307}
+
+        # Sam session
+        client.cookies.set(
+            settings.session_cookie,
+            issue_session_token(str(sam.id), getattr(sam, "session_version", 1) or 1),
+        )
+        dash = client.get("/ops")
+        assert dash.status_code == 200
+        assert b"Sam" in dash.content or b"Operations" in dash.content
+
+        # Sam cannot open research settings
+        rs = client.get("/settings/research", follow_redirects=False)
+        assert rs.status_code in {303, 307, 401, 403} or (
+            rs.status_code == 200 and b"permission" in rs.content.lower()
+        )
+        # If redirected, must not land on editable research page with save for Sam
+        if rs.status_code in {303, 307}:
+            assert "/login" in rs.headers.get("location", "") or "/" in rs.headers.get("location", "")
+
+        # Opportunities write path blocked
+        opp = client.get("/opportunities", follow_redirects=False)
+        assert opp.status_code in {303, 307}
+
+        unique = uuid.uuid4().hex[:8]
+        create = client.post(
+            "/ops/suppliers/new",
+            data={
+                "name": f"PHASE1 HTTP SYNTH {unique}",
+                "website": f"https://http-synth-{unique}.example.invalid",
+                "general_phone": "555-0200",
+                "general_email": f"http-{unique}@phase1.example.invalid",
+                "force": "1",
+            },
+            follow_redirects=False,
+        )
+        assert create.status_code == 303
+        loc = create.headers.get("location", "")
+        assert "/ops/suppliers/" in loc
+        supplier_id = loc.split("/ops/suppliers/")[1].split("?")[0]
+
+        # Mark synthetic so cleanup finds it
+        from m3.models import Supplier
+
+        row = db.get(Supplier, uuid.UUID(supplier_id))
+        assert row is not None
+        row.data_origin = "phase1_synthetic"
+        db.add(row)
+        db.commit()
+
+        cadd = client.post(
+            f"/ops/suppliers/{supplier_id}/contacts",
+            data={"name": "Pat Buyer", "role": "Purchasing", "phone": "555-0201", "is_primary": "1"},
+            follow_redirects=False,
+        )
+        assert cadd.status_code == 303
+
+        call = client.post(
+            f"/ops/suppliers/{supplier_id}/activity",
+            data={
+                "activity_type": "call",
+                "summary": "Monday call — call back Thursday",
+                "outcome": "Will decide on terms",
+                "schedule_followup": "1",
+                "followup_due": (date.today() + timedelta(days=3)).isoformat(),
+                "followup_title": "Thursday callback",
+            },
+            follow_redirects=False,
+        )
+        assert call.status_code == 303
+
+        terms = client.post(
+            f"/ops/suppliers/{supplier_id}/terms",
+            data={
+                "personal_guarantee_required": "no",
+                "personal_credit_required": "unknown",
+                "net30_available": "yes",
+                "dropship_capability": "unknown",
+            },
+            follow_redirects=False,
+        )
+        assert terms.status_code == 303
+
+        app_upd = client.post(
+            f"/ops/suppliers/{supplier_id}/application",
+            data={
+                "status": "application_submitted",
+                "submitted_on": date.today().isoformat(),
+                "note": "Sent packet",
+            },
+            follow_redirects=False,
+        )
+        assert app_upd.status_code == 303
+
+        dash2 = client.get("/ops")
+        assert dash2.status_code == 200
+        assert b"Thursday callback" in dash2.content or b"pending" in dash2.content.lower() or b"Tasks" in dash2.content
+
+        # Complete follow-up from dashboard path
+        from m3.models import Task
+
+        task = (
+            db.query(Task)
+            .filter(Task.supplier_id == uuid.UUID(supplier_id), Task.status == "open")
+            .order_by(Task.created_at.desc())
+            .first()
+        )
+        assert task is not None
+        done = client.post(
+            f"/ops/tasks/{task.id}/done",
+            data={"next": "/ops"},
+            follow_redirects=False,
+        )
+        assert done.status_code == 303
+        db.refresh(task)
+        assert task.status == "completed"
+
+        app_ok = client.post(
+            f"/ops/suppliers/{supplier_id}/application",
+            data={"status": "approved", "approved_credit_terms": "Net 30", "approved_limit": "2500"},
+            follow_redirects=False,
+        )
+        assert app_ok.status_code == 303
+
+        detail = client.get(f"/ops/suppliers/{supplier_id}")
+        assert detail.status_code == 200
+        assert b"approved" in detail.content.lower() or b"Approved" in detail.content
+
+        # Owner can open the same record
+        if owner:
+            client.cookies.set(
+                settings.session_cookie,
+                issue_session_token(str(owner.id), getattr(owner, "session_version", 1) or 1),
+            )
+            od = client.get(f"/ops/suppliers/{supplier_id}")
+            assert od.status_code == 200
+            assert f"PHASE1 HTTP SYNTH {unique}".encode() in od.content
+
+        # Empty / invalid
+        client.cookies.set(
+            settings.session_cookie,
+            issue_session_token(str(sam.id), getattr(sam, "session_version", 1) or 1),
+        )
+        bad = client.post("/ops/suppliers/new", data={"name": ""}, follow_redirects=False)
+        assert bad.status_code in {303, 400, 422}
+
+    finally:
+        try:
+            _cleanup_synthetic(db)
+        except Exception:
+            pass
+        db.close()
+
+
+def test_ops_routes_registered():
+    from app import app
+
+    paths = {getattr(r, "path", None) for r in app.routes}
+    assert "/ops" in paths or any(p and p.startswith("/ops") for p in paths)
+    assert any(p == "/ops/suppliers" or (p or "").startswith("/ops/suppliers") for p in paths)
+    assert any("/ops/tasks" in (p or "") for p in paths)

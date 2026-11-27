@@ -1,0 +1,798 @@
+"""Sam Operations business logic — durable supplier / task / application writes."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import date, datetime, timezone
+from typing import Any
+from urllib.parse import urlparse
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, joinedload
+
+from m3.audit import record_audit
+from m3.models import (
+    Supplier,
+    SupplierActivity,
+    SupplierApplication,
+    SupplierApplicationEvent,
+    SupplierCategory,
+    SupplierCategoryLink,
+    SupplierContact,
+    Task,
+    User,
+)
+from m3.ops.constants import APPLICATION_STATUSES
+from m3.services import normalize_supplier_key
+
+_APP_STATUS_SET = {s for s, _ in APPLICATION_STATUSES}
+
+
+def _slugify(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
+    return s[:120] or "category"
+
+
+def _domain(website: str | None) -> str | None:
+    if not website:
+        return None
+    raw = website.strip()
+    if not raw.startswith("http"):
+        raw = "https://" + raw
+    try:
+        host = (urlparse(raw).hostname or "").lower()
+    except Exception:
+        return None
+    if host.startswith("www."):
+        host = host[4:]
+    return host or None
+
+
+def find_supplier_duplicates(
+    db: Session,
+    *,
+    name: str,
+    website: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    exclude_id: uuid.UUID | None = None,
+) -> list[Supplier]:
+    """Likely duplicates — never auto-merge."""
+    hits: dict[uuid.UUID, Supplier] = {}
+    key = normalize_supplier_key(name, website)
+    q = db.query(Supplier).filter(Supplier.normalized_key == key)
+    if exclude_id:
+        q = q.filter(Supplier.id != exclude_id)
+    for s in q.limit(5).all():
+        hits[s.id] = s
+    dom = _domain(website)
+    if dom:
+        like = f"%{dom}%"
+        q2 = db.query(Supplier).filter(Supplier.website.ilike(like))
+        if exclude_id:
+            q2 = q2.filter(Supplier.id != exclude_id)
+        for s in q2.limit(5).all():
+            hits[s.id] = s
+    if email:
+        q3 = db.query(Supplier).filter(
+            or_(Supplier.general_email.ilike(email.strip()), SupplierContact.email.ilike(email.strip()))
+        ).join(SupplierContact, SupplierContact.supplier_id == Supplier.id, isouter=True)
+        if exclude_id:
+            q3 = q3.filter(Supplier.id != exclude_id)
+        for s in q3.limit(5).all():
+            hits[s.id] = s
+    if phone:
+        digits = re.sub(r"\D+", "", phone)
+        if len(digits) >= 7:
+            like = f"%{digits[-7:]}%"
+            q4 = db.query(Supplier).filter(
+                or_(Supplier.general_phone.ilike(like), SupplierContact.phone.ilike(like))
+            ).join(SupplierContact, SupplierContact.supplier_id == Supplier.id, isouter=True)
+            if exclude_id:
+                q4 = q4.filter(Supplier.id != exclude_id)
+            for s in q4.limit(5).all():
+                hits[s.id] = s
+    return list(hits.values())[:8]
+
+
+def list_active_categories(db: Session) -> list[SupplierCategory]:
+    return (
+        db.query(SupplierCategory)
+        .filter(SupplierCategory.is_active.is_(True))
+        .order_by(SupplierCategory.sort_order.asc(), SupplierCategory.name.asc())
+        .all()
+    )
+
+
+def add_category(db: Session, *, name: str, actor: User | None = None) -> SupplierCategory:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("category_name_required")
+    slug = _slugify(name)
+    existing = db.query(SupplierCategory).filter(
+        or_(SupplierCategory.slug == slug, SupplierCategory.name.ilike(name))
+    ).one_or_none()
+    if existing:
+        if not existing.is_active:
+            existing.is_active = True
+            db.add(existing)
+            db.commit()
+            db.refresh(existing)
+        return existing
+    cat = SupplierCategory(name=name, slug=slug, is_active=True, sort_order=500)
+    db.add(cat)
+    db.flush()
+    record_audit(
+        db,
+        action="ops.category_create",
+        entity_type="supplier_category",
+        entity_id=str(cat.id),
+        actor_user_id=actor.id if actor else None,
+        actor_label=actor.email if actor else "system",
+        after={"name": name, "slug": slug},
+    )
+    db.commit()
+    db.refresh(cat)
+    return cat
+
+
+def set_supplier_categories(db: Session, supplier: Supplier, category_ids: list[uuid.UUID]) -> None:
+    existing = {link.category_id: link for link in supplier.category_links}
+    wanted = set(category_ids)
+    for cid, link in list(existing.items()):
+        if cid not in wanted:
+            db.delete(link)
+    for cid in wanted:
+        if cid not in existing:
+            db.add(SupplierCategoryLink(supplier_id=supplier.id, category_id=cid))
+    # Mirror names into legacy JSONB for older UI/search
+    names = [
+        c.name
+        for c in db.query(SupplierCategory).filter(SupplierCategory.id.in_(list(wanted) or [uuid.uuid4()])).all()
+    ]
+    supplier.product_categories = names
+
+
+def create_supplier(
+    db: Session,
+    *,
+    actor: User,
+    name: str,
+    website: str | None = None,
+    general_phone: str | None = None,
+    general_email: str | None = None,
+    business_address: str | None = None,
+    geo_coverage: str | None = None,
+    brands: list[str] | None = None,
+    internal_notes: str | None = None,
+    category_ids: list[uuid.UUID] | None = None,
+    data_origin: str = "operator",
+    force: bool = False,
+) -> tuple[Supplier, list[Supplier]]:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("name_required")
+    dups = find_supplier_duplicates(db, name=name, website=website, email=general_email, phone=general_phone)
+    if dups and not force:
+        return dups[0], dups
+    key = normalize_supplier_key(name, website)
+    clash = db.query(Supplier).filter_by(normalized_key=key).one_or_none()
+    if clash and not force:
+        return clash, [clash]
+    if clash and force:
+        key = f"{key}-{uuid.uuid4().hex[:8]}"
+    sup = Supplier(
+        name=name,
+        website=(website or None) or None,
+        general_phone=(general_phone or None) or None,
+        general_email=(general_email or None) or None,
+        business_address=(business_address or None) or None,
+        geo_coverage=(geo_coverage or None) or None,
+        brands=brands or [],
+        internal_notes=(internal_notes or None) or None,
+        normalized_key=key,
+        created_by=actor.id,
+        assigned_to=actor.id,
+        data_origin=data_origin,
+        record_status="active",
+        relationship_status="lead",
+        credit_application_status="not_started",
+    )
+    db.add(sup)
+    db.flush()
+    if category_ids:
+        set_supplier_categories(db, sup, category_ids)
+    # Ensure a current application row exists
+    ensure_current_application(db, supplier=sup, actor=actor, status="not_contacted")
+    log_activity(
+        db,
+        supplier=sup,
+        actor=actor,
+        activity_type="note",
+        summary=f"Supplier record created: {name}",
+        outcome="created",
+    )
+    record_audit(
+        db,
+        action="supplier.create",
+        entity_type="supplier",
+        entity_id=str(sup.id),
+        actor_user_id=actor.id,
+        actor_label=actor.email,
+        after={"name": name, "origin": data_origin},
+    )
+    db.commit()
+    db.refresh(sup)
+    return sup, []
+
+
+def ensure_current_application(
+    db: Session,
+    *,
+    supplier: Supplier,
+    actor: User | None = None,
+    status: str = "not_contacted",
+) -> SupplierApplication:
+    app = (
+        db.query(SupplierApplication)
+        .filter(SupplierApplication.supplier_id == supplier.id, SupplierApplication.is_current.is_(True))
+        .order_by(SupplierApplication.created_at.desc())
+        .first()
+    )
+    if app:
+        return app
+    app = SupplierApplication(
+        supplier_id=supplier.id,
+        status=status if status in _APP_STATUS_SET else "not_contacted",
+        is_current=True,
+        created_by=actor.id if actor else None,
+        updated_by=actor.id if actor else None,
+    )
+    db.add(app)
+    db.flush()
+    db.add(
+        SupplierApplicationEvent(
+            application_id=app.id,
+            from_status=None,
+            to_status=app.status,
+            note="Application tracking opened",
+            actor_user_id=actor.id if actor else None,
+        )
+    )
+    return app
+
+
+def update_application_status(
+    db: Session,
+    *,
+    application: SupplierApplication,
+    to_status: str,
+    actor: User,
+    note: str | None = None,
+    submitted_on: date | None = None,
+    last_response_on: date | None = None,
+    approved_credit_terms: str | None = None,
+    approved_limit: float | None = None,
+    next_action: str | None = None,
+    follow_up_on: date | None = None,
+) -> SupplierApplication:
+    if to_status not in _APP_STATUS_SET:
+        raise ValueError("invalid_application_status")
+    from_status = application.status
+    application.status = to_status
+    application.updated_by = actor.id
+    if submitted_on is not None:
+        application.submitted_on = submitted_on
+    if last_response_on is not None:
+        application.last_response_on = last_response_on
+    if approved_credit_terms is not None:
+        application.approved_credit_terms = approved_credit_terms or None
+    if approved_limit is not None:
+        application.approved_limit = approved_limit
+    if next_action is not None:
+        application.next_action = next_action or None
+    if follow_up_on is not None:
+        application.follow_up_on = follow_up_on
+    if note is not None:
+        application.notes = note
+    # Mirror onto supplier legacy fields for dashboard compatibility
+    supplier = application.supplier
+    if to_status == "approved":
+        supplier.credit_application_status = "approved"
+        supplier.account_approval_status = "approved"
+        if approved_credit_terms:
+            supplier.payment_terms = approved_credit_terms
+        if approved_limit is not None:
+            supplier.approved_credit_limit = approved_limit
+    elif to_status == "denied":
+        supplier.credit_application_status = "denied"
+        supplier.account_approval_status = "denied"
+    elif to_status in {"application_submitted", "awaiting_response", "additional_info_required"}:
+        supplier.credit_application_status = "submitted"
+    elif to_status in {"application_started", "application_requested", "contacted"}:
+        supplier.credit_application_status = "in_progress"
+    if follow_up_on:
+        supplier.follow_up_on = follow_up_on
+    db.add(application)
+    db.add(supplier)
+    db.add(
+        SupplierApplicationEvent(
+            application_id=application.id,
+            from_status=from_status,
+            to_status=to_status,
+            note=note,
+            actor_user_id=actor.id,
+        )
+    )
+    log_activity(
+        db,
+        supplier=supplier,
+        actor=actor,
+        activity_type="application",
+        summary=f"Application status: {from_status} → {to_status}",
+        outcome=to_status,
+        next_action=next_action,
+    )
+    db.commit()
+    db.refresh(application)
+    return application
+
+
+def log_activity(
+    db: Session,
+    *,
+    supplier: Supplier,
+    actor: User | None,
+    activity_type: str,
+    summary: str,
+    outcome: str | None = None,
+    next_action: str | None = None,
+    contact_id: uuid.UUID | None = None,
+    occurred_at: datetime | None = None,
+    meta: dict[str, Any] | None = None,
+    commit: bool = False,
+) -> SupplierActivity:
+    act = SupplierActivity(
+        supplier_id=supplier.id,
+        contact_id=contact_id,
+        activity_type=activity_type,
+        summary=(summary or "").strip() or "(no summary)",
+        outcome=outcome,
+        next_action=next_action,
+        occurred_at=occurred_at or datetime.now(timezone.utc),
+        recorded_by=actor.id if actor else None,
+        meta=meta or {},
+    )
+    db.add(act)
+    if commit:
+        db.commit()
+        db.refresh(act)
+    return act
+
+
+def create_task(
+    db: Session,
+    *,
+    actor: User,
+    title: str,
+    body: str = "",
+    due_on: date | None = None,
+    priority: str = "normal",
+    category: str | None = None,
+    assigned_to: uuid.UUID | None = None,
+    supplier_id: uuid.UUID | None = None,
+    contact_id: uuid.UUID | None = None,
+) -> Task:
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("title_required")
+    task = Task(
+        title=title,
+        body=body or "",
+        due_on=due_on,
+        priority=priority if priority in {"low", "normal", "high"} else "normal",
+        category=category,
+        assigned_to=assigned_to or actor.id,
+        created_by=actor.id,
+        supplier_id=supplier_id,
+        contact_id=contact_id,
+        entity_type="supplier" if supplier_id else None,
+        entity_id=str(supplier_id) if supplier_id else None,
+        status="open",
+    )
+    db.add(task)
+    db.flush()
+    if supplier_id:
+        sup = db.get(Supplier, supplier_id)
+        if sup:
+            if due_on:
+                sup.follow_up_on = due_on
+            log_activity(
+                db,
+                supplier=sup,
+                actor=actor,
+                activity_type="follow_up",
+                summary=f"Follow-up scheduled: {title}",
+                next_action=title,
+                contact_id=contact_id,
+                meta={"task_id": str(task.id), "due_on": due_on.isoformat() if due_on else None},
+            )
+    record_audit(
+        db,
+        action="task.create",
+        entity_type="task",
+        entity_id=str(task.id),
+        actor_user_id=actor.id,
+        actor_label=actor.email,
+        after={"title": title, "supplier_id": str(supplier_id) if supplier_id else None},
+    )
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def complete_task(db: Session, *, task: Task, actor: User) -> Task:
+    if task.status == "completed":
+        return task
+    task.status = "completed"
+    task.completed_at = datetime.now(timezone.utc)
+    task.completed_by = actor.id
+    db.add(task)
+    if task.supplier_id:
+        sup = db.get(Supplier, task.supplier_id)
+        if sup:
+            log_activity(
+                db,
+                supplier=sup,
+                actor=actor,
+                activity_type="follow_up",
+                summary=f"Follow-up completed: {task.title}",
+                outcome="completed",
+                contact_id=task.contact_id,
+                meta={"task_id": str(task.id)},
+            )
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def reschedule_task(db: Session, *, task: Task, actor: User, due_on: date) -> Task:
+    task.due_on = due_on
+    if task.status == "completed":
+        task.status = "open"
+        task.completed_at = None
+        task.completed_by = None
+    db.add(task)
+    if task.supplier_id:
+        sup = db.get(Supplier, task.supplier_id)
+        if sup:
+            sup.follow_up_on = due_on
+            log_activity(
+                db,
+                supplier=sup,
+                actor=actor,
+                activity_type="follow_up",
+                summary=f"Follow-up rescheduled to {due_on.isoformat()}: {task.title}",
+                next_action=task.title,
+                contact_id=task.contact_id,
+                meta={"task_id": str(task.id)},
+            )
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
+    today = date.today()
+    open_q = db.query(Task).filter(Task.status == "open")
+    # Sam sees her tasks; owner sees all open ops tasks
+    if user.role != "owner" and not getattr(user, "is_primary_owner", False):
+        open_q = open_q.filter(Task.assigned_to == user.id)
+    due_today = open_q.filter(Task.due_on == today).count()
+    overdue = open_q.filter(Task.due_on != None, Task.due_on < today).count()  # noqa: E711
+    awaiting = (
+        db.query(SupplierApplication)
+        .filter(
+            SupplierApplication.is_current.is_(True),
+            SupplierApplication.status.in_(
+                ["application_submitted", "awaiting_response", "additional_info_required"]
+            ),
+        )
+        .count()
+    )
+    pending_apps = (
+        db.query(SupplierApplication)
+        .filter(
+            SupplierApplication.is_current.is_(True),
+            SupplierApplication.status.in_(
+                [
+                    "contacted",
+                    "application_requested",
+                    "application_started",
+                    "application_submitted",
+                    "awaiting_response",
+                    "additional_info_required",
+                    "reconsideration_requested",
+                ]
+            ),
+        )
+        .count()
+    )
+    approved = (
+        db.query(SupplierApplication)
+        .filter(SupplierApplication.is_current.is_(True), SupplierApplication.status == "approved")
+        .count()
+    )
+    week_ago = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    from datetime import timedelta
+
+    week_ago = week_ago - timedelta(days=7)
+    recent_contacted = (
+        db.query(SupplierActivity.supplier_id)
+        .filter(
+            SupplierActivity.activity_type.in_(["call", "email", "response"]),
+            SupplierActivity.occurred_at >= week_ago,
+        )
+        .distinct()
+        .count()
+    )
+    return {
+        "due_today": due_today,
+        "overdue": overdue,
+        "awaiting_response": awaiting,
+        "pending_applications": pending_apps,
+        "approved_accounts": approved,
+        "recently_contacted": recent_contacted,
+    }
+
+
+def priority_tasks(db: Session, *, user: User, limit: int = 40) -> list[Task]:
+    today = date.today()
+    q = db.query(Task).filter(Task.status == "open")
+    if user.role != "owner" and not getattr(user, "is_primary_owner", False):
+        q = q.filter(Task.assigned_to == user.id)
+    tasks = q.limit(200).all()
+
+    def sort_key(t: Task):
+        overdue = 0 if (t.due_on and t.due_on < today) else 1
+        due_today = 0 if (t.due_on and t.due_on == today) else 1
+        pri = {"high": 0, "normal": 1, "low": 2}.get(t.priority or "normal", 1)
+        due = t.due_on.toordinal() if t.due_on else 10**9
+        return (overdue, due_today, pri, due)
+
+    tasks.sort(key=sort_key)
+    return tasks[:limit]
+
+
+def recent_activities(db: Session, *, limit: int = 25) -> list[SupplierActivity]:
+    return (
+        db.query(SupplierActivity)
+        .options(joinedload(SupplierActivity.supplier))
+        .order_by(SupplierActivity.occurred_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def update_supplier_profile(
+    db: Session,
+    *,
+    supplier: Supplier,
+    actor: User,
+    name: str | None = None,
+    website: str | None = None,
+    general_phone: str | None = None,
+    general_email: str | None = None,
+    business_address: str | None = None,
+    geo_coverage: str | None = None,
+    brands: list[str] | None = None,
+    internal_notes: str | None = None,
+    relationship_status: str | None = None,
+    category_ids: list[uuid.UUID] | None = None,
+) -> Supplier:
+    if name is not None and name.strip():
+        supplier.name = name.strip()
+    if website is not None:
+        supplier.website = website.strip() or None
+    if general_phone is not None:
+        supplier.general_phone = general_phone.strip() or None
+    if general_email is not None:
+        supplier.general_email = general_email.strip() or None
+    if business_address is not None:
+        supplier.business_address = business_address.strip() or None
+    if geo_coverage is not None:
+        supplier.geo_coverage = geo_coverage.strip() or None
+    if brands is not None:
+        supplier.brands = brands
+    if internal_notes is not None:
+        supplier.internal_notes = internal_notes.strip() or None
+    if relationship_status is not None and relationship_status.strip():
+        supplier.relationship_status = relationship_status.strip()
+    if category_ids is not None:
+        set_supplier_categories(db, supplier, category_ids)
+    db.add(supplier)
+    log_activity(
+        db,
+        supplier=supplier,
+        actor=actor,
+        activity_type="note",
+        summary="Supplier profile updated",
+        outcome="updated",
+    )
+    db.commit()
+    db.refresh(supplier)
+    return supplier
+
+
+def update_supplier_terms(
+    db: Session,
+    *,
+    supplier: Supplier,
+    actor: User,
+    fields: dict[str, Any],
+) -> Supplier:
+    """Update credit/shipping terms. Unknown stays unknown — never coerce blank to no."""
+    str_fields = {
+        "net30_available",
+        "net45_available",
+        "net60_available",
+        "willing_to_reconsider",
+        "gov_reseller_pricing",
+        "blind_shipping",
+        "dropship_capability",
+        "gpc_accepted",
+        "personal_guarantee_required",
+        "personal_credit_required",
+        "payment_terms",
+        "minimum_order",
+        "freight_arrangements",
+        "lead_time_notes",
+        "return_policy",
+        "restocking_fees",
+        "denial_reason",
+        "shipping_policy",
+    }
+    for key in str_fields:
+        if key not in fields:
+            continue
+        val = fields[key]
+        if key.endswith("_available") or key in {
+            "willing_to_reconsider",
+            "gov_reseller_pricing",
+            "blind_shipping",
+            "dropship_capability",
+            "gpc_accepted",
+            "personal_guarantee_required",
+            "personal_credit_required",
+        }:
+            v = (str(val) if val is not None else "unknown").strip().lower()
+            setattr(supplier, key, v if v in {"yes", "no", "unknown"} else "unknown")
+        else:
+            setattr(supplier, key, (str(val).strip() or None) if val is not None else None)
+    if "approved_credit_limit" in fields:
+        raw = fields["approved_credit_limit"]
+        if raw is None or str(raw).strip() == "":
+            supplier.approved_credit_limit = None
+        else:
+            try:
+                supplier.approved_credit_limit = float(raw)
+            except (TypeError, ValueError):
+                pass
+    if "terms_last_verified_on" in fields:
+        supplier.terms_last_verified_on = fields["terms_last_verified_on"]
+    if "docs_checklist" in fields and isinstance(fields["docs_checklist"], dict):
+        supplier.docs_checklist = fields["docs_checklist"]
+    db.add(supplier)
+    log_activity(
+        db,
+        supplier=supplier,
+        actor=actor,
+        activity_type="account",
+        summary="Credit / shipping terms updated",
+        outcome="terms_saved",
+        meta={
+            "personal_guarantee_required": supplier.personal_guarantee_required,
+            "personal_credit_required": supplier.personal_credit_required,
+        },
+    )
+    db.commit()
+    db.refresh(supplier)
+    return supplier
+
+
+def add_contact(
+    db: Session,
+    *,
+    supplier: Supplier,
+    actor: User,
+    name: str,
+    role: str | None = None,
+    phone: str | None = None,
+    email: str | None = None,
+    preferred_method: str | None = None,
+    notes: str | None = None,
+    is_primary: bool = False,
+) -> SupplierContact:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("contact_name_required")
+    if is_primary:
+        for c in supplier.contacts:
+            c.is_primary = False
+            db.add(c)
+    contact = SupplierContact(
+        supplier_id=supplier.id,
+        name=name,
+        role=(role or None) or None,
+        phone=(phone or None) or None,
+        email=(email or None) or None,
+        preferred_method=(preferred_method or None) or None,
+        notes=(notes or None) or None,
+        is_primary=bool(is_primary),
+    )
+    db.add(contact)
+    db.flush()
+    log_activity(
+        db,
+        supplier=supplier,
+        actor=actor,
+        activity_type="note",
+        summary=f"Contact added: {name}" + (f" ({role})" if role else ""),
+        outcome="contact_added",
+        contact_id=contact.id,
+    )
+    db.commit()
+    db.refresh(contact)
+    return contact
+
+
+def archive_supplier(db: Session, *, supplier: Supplier, actor: User) -> Supplier:
+    supplier.record_status = "archived"
+    db.add(supplier)
+    log_activity(
+        db,
+        supplier=supplier,
+        actor=actor,
+        activity_type="note",
+        summary="Supplier archived (not deleted)",
+        outcome="archived",
+    )
+    db.commit()
+    db.refresh(supplier)
+    return supplier
+
+
+def search_suppliers(
+    db: Session,
+    *,
+    q: str = "",
+    status: str | None = None,
+    category_id: uuid.UUID | None = None,
+    include_archived: bool = False,
+    exclude_synthetic: bool = True,
+    limit: int = 100,
+) -> list[Supplier]:
+    query = db.query(Supplier)
+    if exclude_synthetic:
+        query = query.filter(
+            or_(Supplier.data_origin.is_(None), ~Supplier.data_origin.in_(["phase1_synthetic", "acceptance_harness"]))
+        )
+    if not include_archived:
+        query = query.filter(or_(Supplier.record_status.is_(None), Supplier.record_status == "active"))
+    if status:
+        query = query.filter(Supplier.relationship_status == status)
+    if category_id:
+        query = query.join(SupplierCategoryLink).filter(SupplierCategoryLink.category_id == category_id)
+    q = (q or "").strip()
+    if q:
+        like = f"%{q}%"
+        query = query.filter(
+            or_(
+                Supplier.name.ilike(like),
+                Supplier.general_email.ilike(like),
+                Supplier.general_phone.ilike(like),
+                Supplier.website.ilike(like),
+            )
+        )
+    return query.order_by(Supplier.name.asc()).limit(limit).all()

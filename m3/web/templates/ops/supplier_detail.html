@@ -1,0 +1,284 @@
+{% extends "base.html" %}
+{% block title %}{{ supplier.name }} · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="lead"><a href="/ops/suppliers">← Suppliers</a></p>
+<h1>{{ supplier.name }}</h1>
+<div class="meta" style="margin-bottom:.75rem">
+  <span class="badge">{{ supplier.relationship_status }}</span>
+  <span>App: {{ application.status if application else '—' }}</span>
+  {% if supplier.personal_guarantee_required == 'yes' %}<span class="badge warn">Personal guarantee: YES</span>
+  {% elif supplier.personal_guarantee_required == 'no' %}<span class="badge ok">Personal guarantee: NO</span>
+  {% else %}<span class="badge">Personal guarantee: UNKNOWN</span>{% endif %}
+  {% if supplier.personal_credit_required == 'yes' %}<span class="badge warn">Personal credit check: YES</span>
+  {% elif supplier.personal_credit_required == 'no' %}<span class="badge ok">Personal credit check: NO</span>
+  {% else %}<span class="badge">Personal credit check: UNKNOWN</span>{% endif %}
+</div>
+
+{% if can_write %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Quick: log call &amp; schedule follow-up</h2>
+  <form method="post" action="/ops/suppliers/{{ supplier.id }}/activity" class="form-grid cols-2">
+    <input type="hidden" name="activity_type" value="call">
+    <label class="field form-span-all"><span>Call summary *</span><textarea name="summary" rows="2" required placeholder="What was discussed"></textarea></label>
+    <label class="field"><span>Contact</span>
+      <select name="contact_id">
+        <option value="">—</option>
+        {% for c in supplier.contacts %}
+        <option value="{{ c.id }}">{{ c.name }}{% if c.role %} ({{ c.role }}){% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field"><span>Outcome</span><input type="text" name="outcome" placeholder="Left voicemail, will call back…"></label>
+    <label class="field form-span-all"><span>Next action</span><input type="text" name="next_action"></label>
+    <label class="field"><span><input type="checkbox" name="schedule_followup" value="1" checked> Schedule follow-up</span></label>
+    <label class="field"><span>Follow-up date</span><input type="date" name="followup_due" value="{{ today }}"></label>
+    <label class="field form-span-all"><span>Follow-up title</span><input type="text" name="followup_title" placeholder="Call back Thursday"></label>
+    <div class="form-actions form-span-all"><button type="submit">Save call</button></div>
+  </form>
+</section>
+{% endif %}
+
+{% if can_write %}
+<form method="post" action="/ops/suppliers/{{ supplier.id }}/profile" class="panel form-grid cols-2" style="margin-bottom:1rem">
+  <h2 class="form-span-all" style="margin:0">Company profile</h2>
+  <label class="field form-span-all"><span>Company name *</span><input type="text" name="name" required value="{{ supplier.name }}"></label>
+  <label class="field"><span>Website</span><input type="url" name="website" value="{{ supplier.website or '' }}"></label>
+  <label class="field"><span>Main telephone</span><input type="tel" name="general_phone" value="{{ supplier.general_phone or '' }}"></label>
+  <label class="field"><span>General email</span><input type="email" name="general_email" value="{{ supplier.general_email or '' }}"></label>
+  <label class="field"><span>Geographic area</span><input type="text" name="geo_coverage" value="{{ supplier.geo_coverage or '' }}"></label>
+  <label class="field"><span>Relationship status</span>
+    <select name="relationship_status">
+      {% for v in ['lead','contacted','applied','approved','denied','inactive'] %}
+      <option value="{{ v }}" {% if supplier.relationship_status==v %}selected{% endif %}>{{ v }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field form-span-all"><span>Address</span><textarea name="business_address" rows="2">{{ supplier.business_address or '' }}</textarea></label>
+  <label class="field form-span-all"><span>Products / brands</span><input type="text" name="brands" value="{{ supplier.brands|join(', ') if supplier.brands else '' }}"></label>
+  <fieldset class="form-span-all">
+    <legend>Categories</legend>
+    <div class="chip-grid">
+      {% for c in categories %}
+      <label class="chip"><input type="checkbox" name="category_ids" value="{{ c.id }}" {% if c.id in linked_category_ids %}checked{% endif %}> {{ c.name }}</label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  <label class="field form-span-all"><span>Internal notes</span><textarea name="internal_notes" rows="3">{{ supplier.internal_notes or '' }}</textarea></label>
+  <div class="form-actions form-span-all"><button type="submit">Save profile</button></div>
+</form>
+{% endif %}
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Contacts</h2>
+  {% if supplier.contacts %}
+  <div class="list">
+    {% for c in supplier.contacts %}
+    <article class="item">
+      <strong>{{ c.name }}</strong>{% if c.is_primary %} <span class="badge">Primary</span>{% endif %}
+      <div class="meta">
+        {% if c.role %}{{ c.role }} · {% endif %}
+        {% if c.phone %}<a href="tel:{{ c.phone }}">{{ c.phone }}</a> · {% endif %}
+        {% if c.email %}<a href="mailto:{{ c.email }}">{{ c.email }}</a> · {% endif %}
+        {{ c.preferred_method or '—' }}
+      </div>
+      {% if c.notes %}<div class="muted">{{ c.notes }}</div>{% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty">No contacts yet.</div>
+  {% endif %}
+  {% if can_write %}
+  <form method="post" action="/ops/suppliers/{{ supplier.id }}/contacts" class="form-grid cols-2" style="margin-top:.75rem">
+    <h3 class="form-span-all" style="margin:0">Add contact</h3>
+    <label class="field"><span>Name *</span><input type="text" name="name" required></label>
+    <label class="field"><span>Job title</span><input type="text" name="role" placeholder="Sales, Credit, Purchasing…"></label>
+    <label class="field"><span>Telephone</span><input type="tel" name="phone"></label>
+    <label class="field"><span>Email</span><input type="email" name="email"></label>
+    <label class="field"><span>Preferred method</span>
+      <select name="preferred_method">
+        <option value="">—</option>
+        <option value="phone">Phone</option>
+        <option value="email">Email</option>
+        <option value="either">Either</option>
+      </select>
+    </label>
+    <label class="field"><span><input type="checkbox" name="is_primary" value="1"> Primary contact</span></label>
+    <label class="field form-span-all"><span>Notes</span><textarea name="notes" rows="2"></textarea></label>
+    <div class="form-actions form-span-all"><button type="submit">Add contact</button></div>
+  </form>
+  {% endif %}
+</section>
+
+{% if can_write %}
+<form method="post" action="/ops/suppliers/{{ supplier.id }}/terms" class="panel form-grid cols-3" style="margin-bottom:1rem">
+  <h2 class="form-span-all" style="margin:0">Credit &amp; business terms</h2>
+  <p class="lead form-span-all" style="margin:0">Unknown means unknown — never assume “no.” Personal guarantee and personal credit must stay visible.</p>
+  <label class="field"><span>Personal guarantee required</span>
+    <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.personal_guarantee_required==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Personal credit check required</span>
+    <select name="personal_credit_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.personal_credit_required==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Willing to reconsider</span>
+    <select name="willing_to_reconsider">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.willing_to_reconsider==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Net-30</span>
+    <select name="net30_available">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.net30_available==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Net-45</span>
+    <select name="net45_available">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.net45_available==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Net-60</span>
+    <select name="net60_available">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.net60_available==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Approved credit terms</span><input type="text" name="payment_terms" value="{{ supplier.payment_terms or '' }}"></label>
+  <label class="field"><span>Credit limit</span><input type="number" step="0.01" name="approved_credit_limit" value="{{ supplier.approved_credit_limit if supplier.approved_credit_limit is not none else '' }}"></label>
+  <label class="field"><span>Minimum order</span><input type="text" name="minimum_order" value="{{ supplier.minimum_order or '' }}"></label>
+  <label class="field"><span>Gov / reseller pricing</span>
+    <select name="gov_reseller_pricing">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.gov_reseller_pricing==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Drop-ship</span>
+    <select name="dropship_capability">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.dropship_capability==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Blind / unmarked ship</span>
+    <select name="blind_shipping">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.blind_shipping==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>GPC / credit card</span>
+    <select name="gpc_accepted">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.gpc_accepted==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Last verified</span><input type="date" name="terms_last_verified_on" value="{{ supplier.terms_last_verified_on or '' }}"></label>
+  <label class="field form-span-all"><span>Freight arrangements</span><textarea name="freight_arrangements" rows="2">{{ supplier.freight_arrangements or '' }}</textarea></label>
+  <label class="field form-span-all"><span>Lead times</span><textarea name="lead_time_notes" rows="2">{{ supplier.lead_time_notes or '' }}</textarea></label>
+  <label class="field form-span-all"><span>Return policy</span><textarea name="return_policy" rows="2">{{ supplier.return_policy or '' }}</textarea></label>
+  <label class="field form-span-all"><span>Restocking fees</span><textarea name="restocking_fees" rows="2">{{ supplier.restocking_fees or '' }}</textarea></label>
+  <label class="field form-span-all"><span>Denial reason (if denied)</span><textarea name="denial_reason" rows="2">{{ supplier.denial_reason or '' }}</textarea></label>
+  <fieldset class="form-span-all">
+    <legend>Business documents requested / supplied (flags only — no identifiers stored here)</legend>
+    <div class="chip-grid">
+      {% for key, label in doc_keys %}
+      <label class="chip"><input type="checkbox" name="docs_checked" value="{{ key }}" {% if (supplier.docs_checklist or {}).get(key) %}checked{% endif %}> {{ label }}</label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  <div class="form-actions form-span-all"><button type="submit">Save terms</button></div>
+</form>
+{% endif %}
+
+{% if can_write and application %}
+<form method="post" action="/ops/suppliers/{{ supplier.id }}/application" class="panel form-grid cols-2" style="margin-bottom:1rem">
+  <h2 class="form-span-all" style="margin:0">Application tracking</h2>
+  <label class="field"><span>Current status</span>
+    <select name="status">
+      {% for v,l in app_statuses %}
+      <option value="{{ v }}" {% if application.status==v %}selected{% endif %}>{{ l }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field"><span>Submitted on</span><input type="date" name="submitted_on" value="{{ application.submitted_on or '' }}"></label>
+  <label class="field"><span>Last response</span><input type="date" name="last_response_on" value="{{ application.last_response_on or '' }}"></label>
+  <label class="field"><span>Follow-up date</span><input type="date" name="follow_up_on" value="{{ application.follow_up_on or '' }}"></label>
+  <label class="field"><span>Approved credit terms</span><input type="text" name="approved_credit_terms" value="{{ application.approved_credit_terms or '' }}"></label>
+  <label class="field"><span>Approved limit</span><input type="number" step="0.01" name="approved_limit" value="{{ application.approved_limit if application.approved_limit is not none else '' }}"></label>
+  <label class="field form-span-all"><span>Next action</span><input type="text" name="next_action" value="{{ application.next_action or '' }}"></label>
+  <label class="field form-span-all"><span>Notes</span><textarea name="note" rows="2">{{ application.notes or '' }}</textarea></label>
+  <div class="form-actions form-span-all"><button type="submit">Update application</button></div>
+</form>
+{% if app_events %}
+<div class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Application history</h2>
+  {% for e in app_events %}
+  <div class="dash-row">
+    <div>
+      <span class="badge">{{ e.from_status or '—' }} → {{ e.to_status }}</span>
+      {% if e.note %}{{ e.note }}{% endif %}
+      <div class="meta">{{ e.created_at }}</div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endif %}
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Tasks &amp; follow-ups</h2>
+  {% for t in tasks %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ t.title }}</strong>
+      <div class="meta">{{ t.status }} · due {{ t.due_on or '—' }} · {{ t.priority }}{% if t.category %} · {{ t.category }}{% endif %}</div>
+    </div>
+    {% if can_write and t.status == 'open' %}
+    <form method="post" action="/ops/tasks/{{ t.id }}/done">
+      <input type="hidden" name="next" value="/ops/suppliers/{{ supplier.id }}">
+      <button type="submit" class="btn secondary small">Complete</button>
+    </form>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="empty">No tasks for this supplier yet.</div>
+  {% endfor %}
+  {% if can_write %}
+  <form method="post" action="/ops/suppliers/{{ supplier.id }}/tasks" class="form-grid cols-2" style="margin-top:.75rem">
+    <h3 class="form-span-all" style="margin:0">New follow-up</h3>
+    <label class="field form-span-all"><span>Title *</span><input type="text" name="title" required></label>
+    <label class="field"><span>Due date</span><input type="date" name="due_on"></label>
+    <label class="field"><span>Priority</span>
+      <select name="priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select>
+    </label>
+    <label class="field"><span>Category</span>
+      <select name="category">{% for v,l in task_categories %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Contact</span>
+      <select name="contact_id"><option value="">—</option>{% for c in supplier.contacts %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Assign to</span>
+      <select name="assigned_to">
+        {% for u in users %}<option value="{{ u.id }}" {% if u.id==user.id %}selected{% endif %}>{{ u.full_name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="field form-span-all"><span>Notes</span><textarea name="body" rows="2"></textarea></label>
+    <div class="form-actions form-span-all"><button type="submit">Create follow-up</button></div>
+  </form>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Activity timeline</h2>
+  {% for a in activities %}
+  <div class="dash-row">
+    <div>
+      <span class="badge">{{ a.activity_type }}</span> {{ a.summary }}
+      <div class="meta">{{ a.occurred_at }}{% if a.outcome %} · {{ a.outcome }}{% endif %}{% if a.next_action %} · next: {{ a.next_action }}{% endif %}</div>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No activity recorded yet.</div>
+  {% endfor %}
+  {% if can_write %}
+  <form method="post" action="/ops/suppliers/{{ supplier.id }}/activity" class="form-grid cols-2" style="margin-top:.75rem">
+    <h3 class="form-span-all" style="margin:0">Add note / activity</h3>
+    <label class="field"><span>Type</span>
+      <select name="activity_type">{% for v,l in activity_types %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Contact</span>
+      <select name="contact_id"><option value="">—</option>{% for c in supplier.contacts %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select>
+    </label>
+    <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+    <label class="field"><span>Outcome</span><input type="text" name="outcome"></label>
+    <label class="field"><span>Next action</span><input type="text" name="next_action"></label>
+    <div class="form-actions form-span-all"><button type="submit">Add to timeline</button></div>
+  </form>
+  {% endif %}
+</section>
+
+{% if can_write %}
+<form method="post" action="/ops/suppliers/{{ supplier.id }}/archive" class="panel" onsubmit="return confirm('Archive this supplier? The record is kept, not deleted.');">
+  <h2 style="margin-top:0">Archive supplier</h2>
+  <p class="muted">Archives hide the supplier from normal lists. History is preserved.</p>
+  <input type="hidden" name="confirm" value="archive">
+  <button type="submit" class="btn secondary">Archive supplier</button>
+</form>
+{% endif %}
+{% endblock %}

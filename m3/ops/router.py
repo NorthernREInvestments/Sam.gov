@@ -1,0 +1,970 @@
+"""Sam Operations FastAPI routes — /ops/* workspace."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date
+from pathlib import Path
+from typing import Annotated
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Form, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy.orm import Session, joinedload
+
+from m3 import BUILD_ID
+from m3.db import get_db
+from m3.models import (
+    Supplier,
+    SupplierActivity,
+    SupplierApplication,
+    SupplierCategory,
+    SupplierCategoryLink,
+    SupplierContact,
+    Task,
+    User,
+)
+from m3.ops import constants as C
+from m3.ops import services as ops
+from m3.security import has_perm
+from m3.web.deps import current_user
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+TEMPLATES = Jinja2Templates(directory=str(BASE_DIR / "m3" / "web" / "templates"))
+
+router = APIRouter(prefix="/ops", tags=["sam-operations"])
+
+
+def _login_redirect() -> RedirectResponse:
+    return RedirectResponse("/login", status_code=303)
+
+
+def _redir(path: str, message: str | None = None, kind: str = "ok") -> RedirectResponse:
+    if message:
+        sep = "&" if "?" in path else "?"
+        path = f"{path}{sep}flash={quote(message)}&flash_kind={kind}"
+    return RedirectResponse(path, status_code=303)
+
+
+def _can_ops(user: User | None) -> bool:
+    if not user:
+        return False
+    if user.role in {"owner", "supplier_manager"} or getattr(user, "is_primary_owner", False):
+        return True
+    return has_perm(user.role, user.extra_permissions, "ops.workspace") or has_perm(
+        user.role, user.extra_permissions, "suppliers.write"
+    )
+
+
+def _can_read_ops(user: User | None) -> bool:
+    if not user:
+        return False
+    if _can_ops(user):
+        return True
+    return has_perm(user.role, user.extra_permissions, "suppliers.read")
+
+
+def _flash_from_query(request: Request) -> dict | None:
+    msg = (request.query_params.get("flash") or "").strip()
+    if not msg:
+        return None
+    kind = (request.query_params.get("flash_kind") or "ok").strip() or "ok"
+    return {"message": msg, "kind": kind}
+
+
+def _ctx(request: Request, user: User | None, ops_nav: str = "", **extra):
+    flash = _flash_from_query(request) or getattr(request, "session_flash", None)
+    return {
+        "request": request,
+        "user": user,
+        "nav": "ops",
+        "ops_nav": ops_nav,
+        "flash": flash,
+        "build": BUILD_ID,
+        "app_statuses": C.APPLICATION_STATUSES,
+        "task_categories": C.TASK_CATEGORIES,
+        "activity_types": C.ACTIVITY_TYPES,
+        "yn_options": C.YN_UNKNOWN,
+        "doc_keys": C.DOC_CHECKLIST_KEYS,
+        **extra,
+    }
+
+
+def _parse_date(raw: str | None) -> date | None:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _parse_uuid_list(values: list[str] | None) -> list[uuid.UUID]:
+    out: list[uuid.UUID] = []
+    for r in values or []:
+        try:
+            out.append(uuid.UUID(str(r)))
+        except Exception:
+            continue
+    return out
+
+
+def _yn(raw: str | None) -> str:
+    v = (raw or "unknown").strip().lower()
+    return v if v in {"yes", "no", "unknown"} else "unknown"
+
+
+def _get_supplier(db: Session, supplier_id: uuid.UUID) -> Supplier | None:
+    return (
+        db.query(Supplier)
+        .options(
+            joinedload(Supplier.contacts),
+            joinedload(Supplier.category_links).joinedload(SupplierCategoryLink.category),
+            joinedload(Supplier.applications),
+            joinedload(Supplier.activities),
+        )
+        .filter(Supplier.id == supplier_id)
+        .one_or_none()
+    )
+
+
+# ── Dashboard ──────────────────────────────────────────────────────────────
+
+
+@router.get("", response_class=HTMLResponse)
+@router.get("/", response_class=HTMLResponse)
+def ops_dashboard(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    stats = ops.dashboard_stats(db, user=user)
+    tasks = ops.priority_tasks(db, user=user, limit=30)
+    activities = ops.recent_activities(db, limit=20)
+    sup_ids = [t.supplier_id for t in tasks if t.supplier_id]
+    suppliers = {}
+    if sup_ids:
+        suppliers = {s.id: s for s in db.query(Supplier).filter(Supplier.id.in_(sup_ids)).all()}
+    return TEMPLATES.TemplateResponse(
+        "ops/dashboard.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="dashboard",
+            stats=stats,
+            tasks=tasks,
+            activities=activities,
+            suppliers=suppliers,
+            today=date.today(),
+        ),
+    )
+
+
+# ── Suppliers ──────────────────────────────────────────────────────────────
+
+
+@router.get("/suppliers", response_class=HTMLResponse)
+def ops_suppliers_list(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    q = (request.query_params.get("q") or "").strip()
+    status = (request.query_params.get("status") or "").strip() or None
+    cat_raw = (request.query_params.get("category") or "").strip()
+    category_id = None
+    if cat_raw:
+        try:
+            category_id = uuid.UUID(cat_raw)
+        except Exception:
+            category_id = None
+    items = ops.search_suppliers(db, q=q, status=status, category_id=category_id)
+    return TEMPLATES.TemplateResponse(
+        "ops/suppliers_list.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="suppliers",
+            items=items,
+            q=q,
+            status=status or "",
+            category_id=str(category_id) if category_id else "",
+            categories=ops.list_active_categories(db),
+        ),
+    )
+
+
+@router.get("/suppliers/new", response_class=HTMLResponse)
+def ops_supplier_new_form(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops", "You do not have permission to add suppliers.", "err")
+    return TEMPLATES.TemplateResponse(
+        "ops/supplier_form.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="suppliers",
+            categories=ops.list_active_categories(db),
+            duplicates=[],
+            form={},
+            mode="new",
+        ),
+    )
+
+
+@router.post("/suppliers/new")
+def ops_supplier_create(
+    request: Request,
+    name: str = Form(...),
+    website: str = Form(""),
+    general_phone: str = Form(""),
+    general_email: str = Form(""),
+    business_address: str = Form(""),
+    geo_coverage: str = Form(""),
+    brands: str = Form(""),
+    internal_notes: str = Form(""),
+    force: str = Form(""),
+    category_ids: Annotated[list[str] | None, Form()] = None,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    brand_list = [b.strip() for b in brands.split(",") if b.strip()]
+    cats = _parse_uuid_list(category_ids or [])
+    form_data = {
+        "name": name,
+        "website": website,
+        "general_phone": general_phone,
+        "general_email": general_email,
+        "business_address": business_address,
+        "geo_coverage": geo_coverage,
+        "brands": brands,
+        "internal_notes": internal_notes,
+    }
+    try:
+        sup, dups = ops.create_supplier(
+            db,
+            actor=user,
+            name=name,
+            website=website or None,
+            general_phone=general_phone or None,
+            general_email=general_email or None,
+            business_address=business_address or None,
+            geo_coverage=geo_coverage or None,
+            brands=brand_list,
+            internal_notes=internal_notes or None,
+            category_ids=cats or None,
+            force=force == "1",
+        )
+    except ValueError as exc:
+        return TEMPLATES.TemplateResponse(
+            "ops/supplier_form.html",
+            _ctx(
+                request,
+                user,
+                ops_nav="suppliers",
+                categories=ops.list_active_categories(db),
+                duplicates=[],
+                form=form_data,
+                mode="new",
+                flash={"message": f"Could not create supplier: {exc}", "kind": "err"},
+            ),
+            status_code=400,
+        )
+    if dups and force != "1":
+        return TEMPLATES.TemplateResponse(
+            "ops/supplier_form.html",
+            _ctx(
+                request,
+                user,
+                ops_nav="suppliers",
+                categories=ops.list_active_categories(db),
+                duplicates=dups,
+                form=form_data,
+                mode="new",
+                flash={
+                    "message": "Possible duplicate found. Open an existing supplier, or confirm Create Anyway.",
+                    "kind": "err",
+                },
+            ),
+        )
+    return _redir(f"/ops/suppliers/{sup.id}", f"Supplier “{sup.name}” saved.")
+
+
+@router.get("/suppliers/{supplier_id}", response_class=HTMLResponse)
+def ops_supplier_detail(
+    supplier_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    supplier = _get_supplier(db, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    app = ops.ensure_current_application(db, supplier=supplier, actor=user)
+    db.commit()
+    activities = (
+        db.query(SupplierActivity)
+        .filter_by(supplier_id=supplier.id)
+        .order_by(SupplierActivity.occurred_at.desc())
+        .limit(50)
+        .all()
+    )
+    tasks = (
+        db.query(Task)
+        .filter(Task.supplier_id == supplier.id)
+        .order_by(Task.created_at.desc())
+        .limit(40)
+        .all()
+    )
+    events = sorted(app.events, key=lambda e: e.created_at or date.min, reverse=True) if app else []
+    linked_cats = [link.category_id for link in supplier.category_links]
+    users = db.query(User).filter(User.is_active.is_(True)).order_by(User.full_name.asc()).all()
+    return TEMPLATES.TemplateResponse(
+        "ops/supplier_detail.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="suppliers",
+            supplier=supplier,
+            application=app,
+            activities=activities,
+            tasks=tasks,
+            app_events=events,
+            categories=ops.list_active_categories(db),
+            linked_category_ids=linked_cats,
+            users=users,
+            today=date.today(),
+            can_write=_can_ops(user),
+        ),
+    )
+
+
+@router.post("/suppliers/{supplier_id}/profile")
+def ops_supplier_update_profile(
+    supplier_id: uuid.UUID,
+    name: str = Form(...),
+    website: str = Form(""),
+    general_phone: str = Form(""),
+    general_email: str = Form(""),
+    business_address: str = Form(""),
+    geo_coverage: str = Form(""),
+    brands: str = Form(""),
+    internal_notes: str = Form(""),
+    relationship_status: str = Form("lead"),
+    category_ids: Annotated[list[str] | None, Form()] = None,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    brand_list = [b.strip() for b in brands.split(",") if b.strip()]
+    ops.update_supplier_profile(
+        db,
+        supplier=supplier,
+        actor=user,
+        name=name,
+        website=website,
+        general_phone=general_phone,
+        general_email=general_email,
+        business_address=business_address,
+        geo_coverage=geo_coverage,
+        brands=brand_list,
+        internal_notes=internal_notes,
+        relationship_status=relationship_status,
+        category_ids=_parse_uuid_list(category_ids or []),
+    )
+    return _redir(f"/ops/suppliers/{supplier_id}", "Supplier profile saved.")
+
+
+@router.post("/suppliers/{supplier_id}/terms")
+def ops_supplier_update_terms(
+    supplier_id: uuid.UUID,
+    net30_available: str = Form("unknown"),
+    net45_available: str = Form("unknown"),
+    net60_available: str = Form("unknown"),
+    willing_to_reconsider: str = Form("unknown"),
+    gov_reseller_pricing: str = Form("unknown"),
+    dropship_capability: str = Form("unknown"),
+    blind_shipping: str = Form("unknown"),
+    gpc_accepted: str = Form("unknown"),
+    personal_guarantee_required: str = Form("unknown"),
+    personal_credit_required: str = Form("unknown"),
+    payment_terms: str = Form(""),
+    approved_credit_limit: str = Form(""),
+    minimum_order: str = Form(""),
+    freight_arrangements: str = Form(""),
+    lead_time_notes: str = Form(""),
+    return_policy: str = Form(""),
+    restocking_fees: str = Form(""),
+    denial_reason: str = Form(""),
+    terms_last_verified_on: str = Form(""),
+    docs_checked: Annotated[list[str] | None, Form()] = None,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    checked = set(docs_checked or [])
+    checklist = {key: (key in checked) for key, _ in C.DOC_CHECKLIST_KEYS}
+
+    ops.update_supplier_terms(
+        db,
+        supplier=supplier,
+        actor=user,
+        fields={
+            "net30_available": _yn(net30_available),
+            "net45_available": _yn(net45_available),
+            "net60_available": _yn(net60_available),
+            "willing_to_reconsider": _yn(willing_to_reconsider),
+            "gov_reseller_pricing": _yn(gov_reseller_pricing),
+            "dropship_capability": _yn(dropship_capability),
+            "blind_shipping": _yn(blind_shipping),
+            "gpc_accepted": _yn(gpc_accepted),
+            "personal_guarantee_required": _yn(personal_guarantee_required),
+            "personal_credit_required": _yn(personal_credit_required),
+            "payment_terms": payment_terms,
+            "approved_credit_limit": approved_credit_limit,
+            "minimum_order": minimum_order,
+            "freight_arrangements": freight_arrangements,
+            "lead_time_notes": lead_time_notes,
+            "return_policy": return_policy,
+            "restocking_fees": restocking_fees,
+            "denial_reason": denial_reason,
+            "terms_last_verified_on": _parse_date(terms_last_verified_on),
+            "docs_checklist": checklist,
+        },
+    )
+    return _redir(f"/ops/suppliers/{supplier_id}", "Credit and shipping terms saved.")
+
+
+@router.post("/suppliers/{supplier_id}/contacts")
+def ops_add_contact(
+    supplier_id: uuid.UUID,
+    name: str = Form(...),
+    role: str = Form(""),
+    phone: str = Form(""),
+    email: str = Form(""),
+    preferred_method: str = Form(""),
+    notes: str = Form(""),
+    is_primary: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    try:
+        ops.add_contact(
+            db,
+            supplier=supplier,
+            actor=user,
+            name=name,
+            role=role or None,
+            phone=phone or None,
+            email=email or None,
+            preferred_method=preferred_method or None,
+            notes=notes or None,
+            is_primary=is_primary in {"1", "on", "true", "yes"},
+        )
+    except ValueError as exc:
+        return _redir(f"/ops/suppliers/{supplier_id}", f"Contact not saved: {exc}", "err")
+    return _redir(f"/ops/suppliers/{supplier_id}", f"Contact “{name.strip()}” added.")
+
+
+@router.post("/suppliers/{supplier_id}/activity")
+def ops_log_activity(
+    supplier_id: uuid.UUID,
+    activity_type: str = Form("call"),
+    summary: str = Form(...),
+    outcome: str = Form(""),
+    next_action: str = Form(""),
+    contact_id: str = Form(""),
+    schedule_followup: str = Form(""),
+    followup_due: str = Form(""),
+    followup_title: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    cid = None
+    if contact_id.strip():
+        try:
+            cid = uuid.UUID(contact_id.strip())
+        except Exception:
+            cid = None
+    atype = activity_type if activity_type in {k for k, _ in C.ACTIVITY_TYPES} else "note"
+    ops.log_activity(
+        db,
+        supplier=supplier,
+        actor=user,
+        activity_type=atype,
+        summary=summary,
+        outcome=outcome or None,
+        next_action=next_action or None,
+        contact_id=cid,
+        commit=True,
+    )
+    if schedule_followup in {"1", "on", "true", "yes"}:
+        due = _parse_date(followup_due) or date.today()
+        title = (followup_title or "").strip() or f"Follow-up: {supplier.name}"
+        ops.create_task(
+            db,
+            actor=user,
+            title=title,
+            body=next_action or summary,
+            due_on=due,
+            priority="normal",
+            category="follow_up",
+            assigned_to=user.id,
+            supplier_id=supplier.id,
+            contact_id=cid,
+        )
+        return _redir(f"/ops/suppliers/{supplier_id}", "Activity logged and follow-up scheduled.")
+    return _redir(f"/ops/suppliers/{supplier_id}", "Activity logged.")
+
+
+@router.post("/suppliers/{supplier_id}/application")
+def ops_update_application(
+    supplier_id: uuid.UUID,
+    status: str = Form(...),
+    note: str = Form(""),
+    submitted_on: str = Form(""),
+    last_response_on: str = Form(""),
+    approved_credit_terms: str = Form(""),
+    approved_limit: str = Form(""),
+    next_action: str = Form(""),
+    follow_up_on: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    app = ops.ensure_current_application(db, supplier=supplier, actor=user)
+    limit_val = None
+    if approved_limit.strip():
+        try:
+            limit_val = float(approved_limit.strip())
+        except ValueError:
+            limit_val = None
+    try:
+        ops.update_application_status(
+            db,
+            application=app,
+            to_status=status,
+            actor=user,
+            note=note or None,
+            submitted_on=_parse_date(submitted_on),
+            last_response_on=_parse_date(last_response_on),
+            approved_credit_terms=approved_credit_terms or None,
+            approved_limit=limit_val,
+            next_action=next_action or None,
+            follow_up_on=_parse_date(follow_up_on),
+        )
+    except ValueError:
+        return _redir(f"/ops/suppliers/{supplier_id}", "Invalid application status.", "err")
+    return _redir(f"/ops/suppliers/{supplier_id}", "Application status updated.")
+
+
+@router.post("/suppliers/{supplier_id}/tasks")
+def ops_create_supplier_task(
+    supplier_id: uuid.UUID,
+    title: str = Form(...),
+    body: str = Form(""),
+    due_on: str = Form(""),
+    priority: str = Form("normal"),
+    category: str = Form("follow_up"),
+    contact_id: str = Form(""),
+    assigned_to: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    cid = None
+    if contact_id.strip():
+        try:
+            cid = uuid.UUID(contact_id.strip())
+        except Exception:
+            cid = None
+    assignee = user.id
+    if assigned_to.strip() and has_perm(user.role, user.extra_permissions, "tasks.assign"):
+        try:
+            assignee = uuid.UUID(assigned_to.strip())
+        except Exception:
+            assignee = user.id
+    ops.create_task(
+        db,
+        actor=user,
+        title=title,
+        body=body,
+        due_on=_parse_date(due_on),
+        priority=priority,
+        category=category or None,
+        assigned_to=assignee,
+        supplier_id=supplier.id,
+        contact_id=cid,
+    )
+    return _redir(f"/ops/suppliers/{supplier_id}", "Follow-up task created.")
+
+
+@router.post("/suppliers/{supplier_id}/archive")
+def ops_archive_supplier(
+    supplier_id: uuid.UUID,
+    confirm: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir(f"/ops/suppliers/{supplier_id}", "Permission denied.", "err")
+    if confirm != "archive":
+        return _redir(f"/ops/suppliers/{supplier_id}", "Archive cancelled — confirmation required.", "err")
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return _redir("/ops/suppliers", "Supplier not found.", "err")
+    ops.archive_supplier(db, supplier=supplier, actor=user)
+    return _redir("/ops/suppliers", f"“{supplier.name}” archived (not deleted).")
+
+
+# ── Tasks ──────────────────────────────────────────────────────────────────
+
+
+@router.get("/tasks", response_class=HTMLResponse)
+def ops_tasks(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    view = (request.query_params.get("view") or "open").strip()
+    q = db.query(Task)
+    if user.role != "owner" and not getattr(user, "is_primary_owner", False):
+        q = q.filter(Task.assigned_to == user.id)
+    today = date.today()
+    if view == "overdue":
+        q = q.filter(Task.status == "open", Task.due_on != None, Task.due_on < today)  # noqa: E711
+    elif view == "today":
+        q = q.filter(Task.status == "open", Task.due_on == today)
+    elif view == "upcoming":
+        q = q.filter(Task.status == "open", Task.due_on != None, Task.due_on > today)  # noqa: E711
+    elif view == "completed":
+        q = q.filter(Task.status == "completed")
+    else:
+        q = q.filter(Task.status == "open")
+        view = "open"
+    tasks = q.order_by(Task.due_on.asc(), Task.created_at.desc()).limit(150).all()
+    sup_ids = [t.supplier_id for t in tasks if t.supplier_id]
+    suppliers = {}
+    if sup_ids:
+        suppliers = {s.id: s for s in db.query(Supplier).filter(Supplier.id.in_(sup_ids)).all()}
+    users = db.query(User).filter(User.is_active.is_(True)).order_by(User.full_name.asc()).all()
+    all_suppliers = ops.search_suppliers(db, limit=300)
+    return TEMPLATES.TemplateResponse(
+        "ops/tasks.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="tasks",
+            tasks=tasks,
+            view=view,
+            suppliers=suppliers,
+            users=users,
+            all_suppliers=all_suppliers,
+            today=today,
+            can_write=_can_ops(user),
+        ),
+    )
+
+
+@router.post("/tasks")
+def ops_tasks_create(
+    title: str = Form(...),
+    body: str = Form(""),
+    due_on: str = Form(""),
+    priority: str = Form("normal"),
+    category: str = Form("other"),
+    supplier_id: str = Form(""),
+    assigned_to: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/tasks", "Permission denied.", "err")
+    sid = None
+    if supplier_id.strip():
+        try:
+            sid = uuid.UUID(supplier_id.strip())
+        except Exception:
+            sid = None
+    assignee = user.id
+    if assigned_to.strip() and has_perm(user.role, user.extra_permissions, "tasks.assign"):
+        try:
+            assignee = uuid.UUID(assigned_to.strip())
+        except Exception:
+            assignee = user.id
+    ops.create_task(
+        db,
+        actor=user,
+        title=title,
+        body=body,
+        due_on=_parse_date(due_on),
+        priority=priority,
+        category=category or None,
+        assigned_to=assignee,
+        supplier_id=sid,
+    )
+    return _redir("/ops/tasks", "Task created.")
+
+
+@router.post("/tasks/{task_id}/done")
+def ops_task_done(
+    task_id: uuid.UUID,
+    next: str = Form("/ops"),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    task = db.get(Task, task_id)
+    if not task:
+        return _redir(next or "/ops", "Task not found.", "err")
+    ops.complete_task(db, task=task, actor=user)
+    dest = next if next.startswith("/") else "/ops"
+    return _redir(dest, "Task completed (history kept).")
+
+
+@router.post("/tasks/{task_id}/reschedule")
+def ops_task_reschedule(
+    task_id: uuid.UUID,
+    due_on: str = Form(...),
+    next: str = Form("/ops/tasks"),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/tasks", "Permission denied.", "err")
+    task = db.get(Task, task_id)
+    due = _parse_date(due_on)
+    if not task or not due:
+        return _redir(next or "/ops/tasks", "Could not reschedule.", "err")
+    ops.reschedule_task(db, task=task, actor=user, due_on=due)
+    dest = next if next.startswith("/") else "/ops/tasks"
+    return _redir(dest, f"Task rescheduled to {due.isoformat()}.")
+
+
+# ── Applications overview ───────────────────────────────────────────────────
+
+
+@router.get("/applications", response_class=HTMLResponse)
+def ops_applications(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    status = (request.query_params.get("status") or "").strip()
+    q = db.query(SupplierApplication).options(joinedload(SupplierApplication.supplier)).filter(
+        SupplierApplication.is_current.is_(True)
+    )
+    if status:
+        q = q.filter(SupplierApplication.status == status)
+    apps = q.order_by(SupplierApplication.updated_at.desc()).limit(200).all()
+    # Hide synthetic test suppliers
+    apps = [
+        a
+        for a in apps
+        if a.supplier
+        and (a.supplier.data_origin or "") not in {"phase1_synthetic", "acceptance_harness"}
+        and (a.supplier.record_status or "active") == "active"
+    ]
+    return TEMPLATES.TemplateResponse(
+        "ops/applications.html",
+        _ctx(request, user, ops_nav="applications", apps=apps, status_filter=status),
+    )
+
+
+# ── Categories ──────────────────────────────────────────────────────────────
+
+
+@router.get("/categories", response_class=HTMLResponse)
+def ops_categories(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    cats = db.query(SupplierCategory).order_by(SupplierCategory.sort_order.asc(), SupplierCategory.name.asc()).all()
+    return TEMPLATES.TemplateResponse(
+        "ops/categories.html",
+        _ctx(request, user, ops_nav="suppliers", categories=cats, can_write=_can_ops(user)),
+    )
+
+
+@router.post("/categories")
+def ops_category_add(
+    name: str = Form(...),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/categories", "Permission denied.", "err")
+    try:
+        cat = ops.add_category(db, name=name, actor=user)
+    except ValueError as exc:
+        return _redir("/ops/categories", f"Could not add category: {exc}", "err")
+    return _redir("/ops/categories", f"Category “{cat.name}” ready to use.")
+
+
+# ── Documents groundwork ────────────────────────────────────────────────────
+
+
+@router.get("/documents", response_class=HTMLResponse)
+def ops_documents(request: Request, user: User | None = Depends(current_user)):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    return TEMPLATES.TemplateResponse(
+        "ops/documents.html",
+        _ctx(request, user, ops_nav="documents"),
+    )
+
+
+# ── Quick-add modal pages (full-page simple forms) ──────────────────────────
+
+
+@router.get("/quick/log-call", response_class=HTMLResponse)
+def ops_quick_log_call(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+    supplier_id: str | None = Query(None),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    suppliers = ops.search_suppliers(db, limit=300)
+    preselect = supplier_id or ""
+    contacts: list[SupplierContact] = []
+    if preselect:
+        try:
+            sid = uuid.UUID(preselect)
+            contacts = db.query(SupplierContact).filter_by(supplier_id=sid).all()
+        except Exception:
+            pass
+    return TEMPLATES.TemplateResponse(
+        "ops/quick_log_call.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="dashboard",
+            suppliers=suppliers,
+            contacts=contacts,
+            preselect=preselect,
+        ),
+    )
+
+
+@router.post("/quick/log-call")
+def ops_quick_log_call_post(
+    supplier_id: str = Form(...),
+    summary: str = Form(...),
+    outcome: str = Form(""),
+    next_action: str = Form(""),
+    contact_id: str = Form(""),
+    schedule_followup: str = Form(""),
+    followup_due: str = Form(""),
+    followup_title: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    try:
+        sid = uuid.UUID(supplier_id)
+    except Exception:
+        return _redir("/ops/quick/log-call", "Select a supplier.", "err")
+    return ops_log_activity(
+        supplier_id=sid,
+        activity_type="call",
+        summary=summary,
+        outcome=outcome,
+        next_action=next_action,
+        contact_id=contact_id,
+        schedule_followup=schedule_followup,
+        followup_due=followup_due,
+        followup_title=followup_title,
+        db=db,
+        user=user,
+    )

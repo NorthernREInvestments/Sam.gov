@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Tasks · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Tasks &amp; Follow-ups</h1>
+<nav class="subnav" aria-label="Task views">
+  <a href="/ops/tasks?view=open" class="{% if view=='open' %}active{% endif %}">Open</a>
+  <a href="/ops/tasks?view=overdue" class="{% if view=='overdue' %}active{% endif %}">Overdue</a>
+  <a href="/ops/tasks?view=today" class="{% if view=='today' %}active{% endif %}">Due today</a>
+  <a href="/ops/tasks?view=upcoming" class="{% if view=='upcoming' %}active{% endif %}">Upcoming</a>
+  <a href="/ops/tasks?view=completed" class="{% if view=='completed' %}active{% endif %}">Completed</a>
+</nav>
+
+{% if can_write %}
+<form method="post" action="/ops/tasks" class="panel form-grid cols-2" style="margin-bottom:1rem">
+  <h2 class="form-span-all" style="margin:0">Add task</h2>
+  <label class="field form-span-all"><span>Title *</span><input type="text" name="title" required></label>
+  <label class="field"><span>Due date</span><input type="date" name="due_on"></label>
+  <label class="field"><span>Priority</span>
+    <select name="priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select>
+  </label>
+  <label class="field"><span>Category</span>
+    <select name="category">{% for v,l in task_categories %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Supplier</span>
+    <select name="supplier_id">
+      <option value="">—</option>
+      {% for s in all_suppliers %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}
+    </select>
+  </label>
+  <label class="field"><span>Assign to</span>
+    <select name="assigned_to">
+      {% for u in users %}<option value="{{ u.id }}" {% if u.id==user.id %}selected{% endif %}>{{ u.full_name }}</option>{% endfor %}
+    </select>
+  </label>
+  <label class="field form-span-all"><span>Notes</span><textarea name="body" rows="2"></textarea></label>
+  <div class="form-actions form-span-all"><button type="submit">Save task</button></div>
+</form>
+{% endif %}
+
+{% for t in tasks %}
+<div class="dash-row panel" style="margin-bottom:.5rem">
+  <div>
+    <strong>{{ t.title }}</strong>
+    <div class="meta">
+      {% if t.due_on and t.status=='open' and t.due_on < today %}<span class="badge warn">Overdue</span>{% endif %}
+      Due {{ t.due_on or '—' }} · {{ t.priority }} · {{ t.status }}
+      {% if t.supplier_id and suppliers.get(t.supplier_id) %}
+        · <a href="/ops/suppliers/{{ t.supplier_id }}">{{ suppliers[t.supplier_id].name }}</a>
+      {% endif %}
+    </div>
+    {% if t.body %}<div class="muted">{{ t.body }}</div>{% endif %}
+  </div>
+  {% if can_write and t.status == 'open' %}
+  <div class="actions">
+    <form method="post" action="/ops/tasks/{{ t.id }}/done">
+      <input type="hidden" name="next" value="/ops/tasks?view={{ view }}">
+      <button type="submit" class="btn secondary small">Complete</button>
+    </form>
+    <form method="post" action="/ops/tasks/{{ t.id }}/reschedule" class="inline-form">
+      <input type="hidden" name="next" value="/ops/tasks?view={{ view }}">
+      <input type="date" name="due_on" required>
+      <button type="submit" class="btn secondary small">Reschedule</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+{% else %}
+<div class="empty">No tasks in this view.</div>
+{% endfor %}
+{% endblock %}

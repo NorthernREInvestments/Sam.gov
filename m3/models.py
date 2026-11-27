@@ -220,6 +220,23 @@ class Supplier(Base):
     next_action: Mapped[str | None] = mapped_column(Text, nullable=True)
     assigned_to: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     follow_up_on: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    # Phase 1 Sam ops — additive credit / shipping / account fields (unknown ≠ no)
+    record_status: Mapped[str] = mapped_column(String(32), default="active", index=True)  # active|archived
+    internal_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    net30_available: Mapped[str] = mapped_column(String(32), default="unknown")
+    net45_available: Mapped[str] = mapped_column(String(32), default="unknown")
+    net60_available: Mapped[str] = mapped_column(String(32), default="unknown")
+    willing_to_reconsider: Mapped[str] = mapped_column(String(32), default="unknown")
+    denial_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gov_reseller_pricing: Mapped[str] = mapped_column(String(32), default="unknown")
+    blind_shipping: Mapped[str] = mapped_column(String(32), default="unknown")
+    freight_arrangements: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lead_time_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    return_policy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    restocking_fees: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpc_accepted: Mapped[str] = mapped_column(String(32), default="unknown")
+    terms_last_verified_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    docs_checklist: Mapped[dict] = mapped_column(JSONB, default=dict)  # requested/supplied flags only
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -228,6 +245,15 @@ class Supplier(Base):
 
     contacts: Mapped[list[SupplierContact]] = relationship(back_populates="supplier", cascade="all, delete-orphan")
     notes: Mapped[list[SupplierNote]] = relationship(back_populates="supplier", cascade="all, delete-orphan")
+    applications: Mapped[list["SupplierApplication"]] = relationship(
+        back_populates="supplier", cascade="all, delete-orphan"
+    )
+    activities: Mapped[list["SupplierActivity"]] = relationship(
+        back_populates="supplier", cascade="all, delete-orphan"
+    )
+    category_links: Mapped[list["SupplierCategoryLink"]] = relationship(
+        back_populates="supplier", cascade="all, delete-orphan"
+    )
 
 
 class SupplierContact(Base):
@@ -236,10 +262,16 @@ class SupplierContact(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     supplier_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    role: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    role: Mapped[str | None] = mapped_column(String(128), nullable=True)  # job title
     email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
+    preferred_method: Mapped[str | None] = mapped_column(String(32), nullable=True)  # phone|email|either
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
     supplier: Mapped[Supplier] = relationship(back_populates="contacts")
 
@@ -327,17 +359,123 @@ class Task(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     title: Mapped[str] = mapped_column(String(512))
     body: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(32), default="open", index=True)
-    priority: Mapped[str] = mapped_column(String(16), default="normal")
+    status: Mapped[str] = mapped_column(String(32), default="open", index=True)  # open|completed|cancelled
+    priority: Mapped[str] = mapped_column(String(16), default="normal")  # low|normal|high
+    category: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     due_on: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
     assigned_to: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     entity_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     entity_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    supplier_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("suppliers.id"), nullable=True, index=True
+    )
+    contact_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_contacts.id"), nullable=True, index=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class SupplierCategory(Base):
+    """Configurable supplier product categories (UI-managed, no code changes)."""
+
+    __tablename__ = "supplier_categories"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=100)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SupplierCategoryLink(Base):
+    __tablename__ = "supplier_category_links"
+    __table_args__ = (UniqueConstraint("supplier_id", "category_id", name="uq_supplier_category"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    supplier_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
+    category_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_categories.id"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    supplier: Mapped[Supplier] = relationship(back_populates="category_links")
+    category: Mapped[SupplierCategory] = relationship()
+
+
+class SupplierApplication(Base):
+    """Credit / account application tracking for a supplier (history preserved)."""
+
+    __tablename__ = "supplier_applications"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    supplier_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
+    status: Mapped[str] = mapped_column(String(64), default="not_contacted", index=True)
+    submitted_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    last_response_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    approved_credit_terms: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approved_limit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    next_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+    follow_up_on: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    supplier: Mapped[Supplier] = relationship(back_populates="applications")
+    events: Mapped[list["SupplierApplicationEvent"]] = relationship(
+        back_populates="application", cascade="all, delete-orphan", order_by="SupplierApplicationEvent.created_at"
+    )
+
+
+class SupplierApplicationEvent(Base):
+    """Immutable status-change history for supplier applications."""
+
+    __tablename__ = "supplier_application_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    application_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_applications.id"), index=True
+    )
+    from_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    to_status: Mapped[str] = mapped_column(String(64))
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    application: Mapped[SupplierApplication] = relationship(back_populates="events")
+
+
+class SupplierActivity(Base):
+    """Permanent supplier activity timeline (calls, emails, notes, status changes)."""
+
+    __tablename__ = "supplier_activities"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    supplier_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
+    contact_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_contacts.id"), nullable=True, index=True
+    )
+    activity_type: Mapped[str] = mapped_column(String(64), index=True)
+    summary: Mapped[str] = mapped_column(Text)
+    outcome: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    recorded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    meta: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    supplier: Mapped[Supplier] = relationship(back_populates="activities")
 
 
 class ResearchBudgetPolicy(Base):

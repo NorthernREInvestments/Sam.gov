@@ -186,6 +186,11 @@ a.stat:hover { border-color: var(--accent); text-decoration: none; }
 }
 .badge.saved { background: #d7eee1; color: #184b34; }
 .badge.warn { background: #ffe6c7; color: var(--warn); }
+.badge.ok { background: #d7eee1; color: #184b34; }
+.chip-grid { display: flex; flex-wrap: wrap; gap: .35rem .65rem; }
+.chip { display: inline-flex; gap: .35rem; align-items: center; min-height: 36px; font-size: .9rem; color: var(--ink); }
+.inline-form { display: inline-flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
+.inline-form input[type=date] { min-height: 36px; width: auto; }
 .detail-sections { display: grid; gap: .75rem; }
 .detail-sections section {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: .85rem 1rem;

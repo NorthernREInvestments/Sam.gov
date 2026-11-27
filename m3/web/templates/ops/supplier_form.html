@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Add supplier · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Add supplier</h1>
+<p class="lead">Only company name is required. Everything else can be filled in later.</p>
+
+{% if duplicates %}
+<div class="flash err">
+  Possible existing suppliers:
+  <ul>
+    {% for d in duplicates %}
+    <li><a href="/ops/suppliers/{{ d.id }}">{{ d.name }}</a>{% if d.website %} — {{ d.website }}{% endif %}</li>
+    {% endfor %}
+  </ul>
+  Open one above, or confirm Create Anyway below. Records are never silently merged.
+</div>
+{% endif %}
+
+<form method="post" action="/ops/suppliers/new" class="panel form-grid cols-2">
+  <label class="field form-span-all"><span>Company name *</span><input type="text" name="name" required value="{{ form.name or '' }}" autofocus></label>
+  <label class="field"><span>Website</span><input type="url" name="website" value="{{ form.website or '' }}" placeholder="https://"></label>
+  <label class="field"><span>Main telephone</span><input type="tel" name="general_phone" value="{{ form.general_phone or '' }}"></label>
+  <label class="field"><span>General email</span><input type="email" name="general_email" value="{{ form.general_email or '' }}"></label>
+  <label class="field"><span>Geographic service area</span><input type="text" name="geo_coverage" value="{{ form.geo_coverage or '' }}"></label>
+  <label class="field form-span-all"><span>Address</span><textarea name="business_address" rows="2">{{ form.business_address or '' }}</textarea></label>
+  <label class="field form-span-all"><span>Products / brands carried</span><input type="text" name="brands" value="{{ form.brands or '' }}" placeholder="Comma-separated"></label>
+  <fieldset class="form-span-all">
+    <legend>Categories (select all that apply)</legend>
+    <div class="chip-grid">
+      {% for c in categories %}
+      <label class="chip"><input type="checkbox" name="category_ids" value="{{ c.id }}"> {{ c.name }}</label>
+      {% endfor %}
+    </div>
+    <p class="muted" style="margin:.4rem 0 0"><a href="/ops/categories">Add a new category</a></p>
+  </fieldset>
+  <label class="field form-span-all"><span>Internal notes</span><textarea name="internal_notes" rows="3">{{ form.internal_notes or '' }}</textarea></label>
+  {% if duplicates %}
+  <input type="hidden" name="force" value="1">
+  {% endif %}
+  <div class="form-actions form-span-all">
+    <button type="submit">{% if duplicates %}Create anyway{% else %}Save supplier{% endif %}</button>
+    <a class="btn secondary" href="/ops/suppliers">Cancel</a>
+  </div>
+</form>
+{% endblock %}

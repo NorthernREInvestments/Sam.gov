@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Categories · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Supplier categories</h1>
+<p class="lead">Add categories here anytime — no code changes required.</p>
+
+{% if can_write %}
+<form method="post" action="/ops/categories" class="panel form-grid cols-2">
+  <label class="field"><span>New category name</span><input type="text" name="name" required placeholder="e.g. Kitchen equipment"></label>
+  <div class="form-actions"><button type="submit">Add category</button></div>
+</form>
+{% endif %}
+
+<div class="list" style="margin-top:1rem">
+  {% for c in categories %}
+  <article class="item">
+    <strong>{{ c.name }}</strong>
+    <div class="meta">
+      <span class="badge">{% if c.is_active %}active{% else %}inactive{% endif %}</span>
+      <span>{{ c.slug }}</span>
+    </div>
+  </article>
+  {% else %}
+  <div class="empty">No categories yet.</div>
+  {% endfor %}
+</div>
+{% endblock %}

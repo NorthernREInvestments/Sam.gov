@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Sam Operations · M3{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Sam — Operations</h1>
+<p class="lead">Today’s supplier work: calls, applications, and follow-ups.</p>
+
+<div class="stat-strip">
+  <a class="stat" href="/ops/tasks?view=today"><div class="n">{{ stats.due_today }}</div><div class="l">Tasks due today</div></a>
+  <a class="stat" href="/ops/tasks?view=overdue"><div class="n">{{ stats.overdue }}</div><div class="l">Overdue follow-ups</div></a>
+  <a class="stat" href="/ops/applications?status=awaiting_response"><div class="n">{{ stats.awaiting_response }}</div><div class="l">Awaiting response</div></a>
+  <a class="stat" href="/ops/applications"><div class="n">{{ stats.pending_applications }}</div><div class="l">Pending applications</div></a>
+  <a class="stat" href="/ops/applications?status=approved"><div class="n">{{ stats.approved_accounts }}</div><div class="l">Approved accounts</div></a>
+  <a class="stat" href="/ops/suppliers"><div class="n">{{ stats.recently_contacted }}</div><div class="l">Recently contacted</div></a>
+</div>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Quick actions</h2>
+  <div class="actions">
+    <a class="btn" href="/ops/suppliers/new">Add Supplier</a>
+    <a class="btn secondary" href="/ops/suppliers">Add Contact</a>
+    <a class="btn secondary" href="/ops/quick/log-call">Log Call</a>
+    <a class="btn secondary" href="/ops/tasks">Create Follow-up</a>
+    <a class="btn secondary" href="/ops/applications">Update Application</a>
+  </div>
+</section>
+
+<section class="dash-section dash-wide">
+  <h2>Today’s priorities</h2>
+  {% for t in tasks %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ t.title }}</strong>
+      <div class="meta">
+        {% if t.due_on and t.due_on < today %}<span class="badge warn">Overdue {{ t.due_on }}</span>
+        {% elif t.due_on == today %}<span class="badge">Due today</span>
+        {% elif t.due_on %}<span>Due {{ t.due_on }}</span>{% else %}<span>No due date</span>{% endif %}
+        · {{ t.priority }}{% if t.category %} · {{ t.category }}{% endif %}
+        {% if t.supplier_id and suppliers.get(t.supplier_id) %}
+          · <a href="/ops/suppliers/{{ t.supplier_id }}">{{ suppliers[t.supplier_id].name }}</a>
+        {% endif %}
+      </div>
+    </div>
+    <form method="post" action="/ops/tasks/{{ t.id }}/done" class="inline">
+      <input type="hidden" name="next" value="/ops">
+      <button type="submit" class="btn secondary small">Complete</button>
+    </form>
+  </div>
+  {% else %}
+  <div class="empty">No open tasks. Add a follow-up from a supplier page or Tasks.</div>
+  {% endfor %}
+</section>
+
+<section class="dash-section dash-wide">
+  <h2>Recent activity</h2>
+  {% for a in activities %}
+  <div class="dash-row">
+    <div>
+      <span class="badge">{{ a.activity_type }}</span>
+      {% if a.supplier %}<a href="/ops/suppliers/{{ a.supplier_id }}">{{ a.supplier.name }}</a> — {% endif %}
+      {{ a.summary }}
+      <div class="meta">{{ a.occurred_at }}{% if a.outcome %} · {{ a.outcome }}{% endif %}</div>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No activity yet.</div>
+  {% endfor %}
+</section>
+{% endblock %}

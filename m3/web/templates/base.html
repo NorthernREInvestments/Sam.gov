@@ -12,11 +12,19 @@
       <a class="brand" href="/">M3 Supply</a>
       {% if user %}
       <nav class="navlinks" aria-label="Primary">
+        {% if user.role == 'supplier_manager' %}
+        <a href="/ops" class="{% if nav=='ops' %}active{% endif %}">Operations</a>
+        <a href="/ops/suppliers" class="{% if (ops_nav is defined and ops_nav=='suppliers') or nav=='suppliers' %}active{% endif %}">Suppliers</a>
+        <a href="/ops/tasks" class="{% if ops_nav is defined and ops_nav=='tasks' %}active{% endif %}">Tasks</a>
+        <a href="/settings" class="{% if nav=='settings' %}active{% endif %}">Settings</a>
+        {% else %}
         <a href="/" class="{% if nav=='home' %}active{% endif %}">Home</a>
         <a href="/opportunities" class="{% if nav=='opportunities' %}active{% endif %}">Opportunities</a>
+        <a href="/ops" class="{% if nav=='ops' %}active{% endif %}">Operations</a>
         <a href="/suppliers" class="{% if nav=='suppliers' %}active{% endif %}">Suppliers</a>
         <a href="/tasks" class="{% if nav=='tasks' %}active{% endif %}">Tasks</a>
         <a href="/settings" class="{% if nav=='settings' %}active{% endif %}">Settings</a>
+        {% endif %}
       </nav>
       <div class="userchip">{{ user.full_name }} · {{ user.role }} · <a href="/logout">Sign out</a></div>
       {% endif %}

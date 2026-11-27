@@ -66,6 +66,7 @@ from m3.services import (
     save_opportunity,
     save_supplier_from_discovery,
 )
+from m3.ops.router import router as ops_router
 from m3.web.deps import current_user, require_user
 from m3.web.display import enrich_discovery_item, unknown
 from m3.web.labels import label
@@ -73,6 +74,10 @@ from m3.web.titles import build_display_title
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES = Jinja2Templates(directory=str(BASE_DIR / "m3" / "web" / "templates"))
+
+app = FastAPI(title="M3 Supply", version="2.0.0")
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "m3" / "web" / "static")), name="static")
+app.include_router(ops_router)
 
 
 def _b64json(value: object) -> str:
@@ -99,9 +104,6 @@ def _opp_heading(o: Opportunity) -> str:
 
 
 TEMPLATES.env.filters["opp_heading"] = _opp_heading
-
-app = FastAPI(title="M3 Supply", version="2.0.0")
-app.mount("/static", StaticFiles(directory=str(BASE_DIR / "m3" / "web" / "static")), name="static")
 
 
 def _active_opps(db: Session):
@@ -420,7 +422,9 @@ def login_submit(
             _ctx(request, None, flash={"message": "Invalid email or password", "kind": "err"}),
             status_code=401,
         )
-    resp = RedirectResponse("/", status_code=303)
+    # Sam (supplier_manager) lands in Operations workspace
+    landing = "/ops" if user.role == "supplier_manager" else "/"
+    resp = RedirectResponse(landing, status_code=303)
     settings = get_settings()
     # Secure cookies on Railway HTTPS; allow local http for development
     host = (request.headers.get("host") or "").lower()
@@ -519,6 +523,9 @@ def signup_submit(
 def home(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):
     if not user:
         return _login_redirect()
+    # Supplier managers use Sam Operations as their primary home
+    if user.role == "supplier_manager" and not (request.query_params.get("tab") or "").strip():
+        return RedirectResponse("/ops", status_code=303)
     tab = (request.query_params.get("tab") or "overview").lower()
     allowed = {"overview", "deadlines", "tasks", "followups", "applications", "activity"}
     if tab not in allowed:

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Log call · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Log call</h1>
+<p class="lead">Record a phone call quickly. Optionally schedule the follow-up in the same step.</p>
+
+<form method="post" action="/ops/quick/log-call" class="panel form-grid cols-2">
+  <label class="field form-span-all"><span>Supplier *</span>
+    <select name="supplier_id" required>
+      <option value="">Select…</option>
+      {% for s in suppliers %}
+      <option value="{{ s.id }}" {% if preselect==s.id|string %}selected{% endif %}>{{ s.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field form-span-all"><span>Call summary *</span><textarea name="summary" rows="3" required></textarea></label>
+  <label class="field"><span>Outcome</span><input type="text" name="outcome"></label>
+  <label class="field"><span>Next action</span><input type="text" name="next_action"></label>
+  <label class="field"><span><input type="checkbox" name="schedule_followup" value="1" checked> Schedule follow-up</span></label>
+  <label class="field"><span>Follow-up date</span><input type="date" name="followup_due"></label>
+  <label class="field form-span-all"><span>Follow-up title</span><input type="text" name="followup_title" placeholder="Call back Thursday"></label>
+  <div class="form-actions form-span-all">
+    <button type="submit">Save</button>
+    <a class="btn secondary" href="/ops">Cancel</a>
+  </div>
+</form>
+{% endblock %}
