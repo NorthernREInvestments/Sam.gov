@@ -1,12 +1,16 @@
 {% extends "base.html" %}
-{% block title %}Sam Operations · M3{% endblock %}
+{% block title %}Overview · Sam Operations{% endblock %}
 {% block content %}
 {% include "ops/_subnav.html" %}
-<h1>Sam — Operations</h1>
-<p class="lead">Today’s supplier work: calls, applications, and follow-ups.</p>
+<h1>Operations overview</h1>
+<p class="lead">
+  Capture supplier and financing intelligence so M3 can evaluate how to profitably fulfill
+  government contracts — without owner cash, personal guarantees, or personal credit.
+</p>
+<p class="ops-guide">Start here after time away: check follow-ups, pending applications, then open the company or opportunity you left unfinished.</p>
 
 <div class="stat-strip">
-  <a class="stat" href="/ops/tasks?view=today"><div class="n">{{ stats.due_today }}</div><div class="l">Tasks due today</div></a>
+  <a class="stat" href="/ops/tasks?view=today"><div class="n">{{ stats.due_today }}</div><div class="l">Follow-ups due today</div></a>
   <a class="stat" href="/ops/tasks?view=overdue"><div class="n">{{ stats.overdue }}</div><div class="l">Overdue follow-ups</div></a>
   <a class="stat" href="/ops/applications?status=awaiting_response"><div class="n">{{ stats.awaiting_response }}</div><div class="l">Awaiting response</div></a>
   <a class="stat" href="/ops/applications"><div class="n">{{ stats.pending_applications }}</div><div class="l">Pending applications</div></a>
@@ -15,16 +19,33 @@
 </div>
 
 <section class="panel" style="margin-bottom:1rem">
-  <h2 style="margin-top:0">Quick actions</h2>
+  <h2 style="margin-top:0">Where do you want to work?</h2>
   <div class="actions">
-    <a class="btn" href="/ops/suppliers/new">Add Supplier</a>
-    <a class="btn" href="/ops/financing/new">Add Financing Co.</a>
-    <a class="btn secondary" href="/ops/quick/log-call">Log Call</a>
-    <a class="btn secondary" href="/ops/financing">Financing</a>
-    <a class="btn secondary" href="/ops/arrangements/new">Arrangement / calculator</a>
-    <a class="btn secondary" href="/ops/tasks">Follow-ups</a>
+    <a class="btn" href="/ops/suppliers">Suppliers</a>
+    <a class="btn" href="/ops/financing">Financing</a>
+    <a class="btn" href="/ops/fulfillment">Opportunities / Explore fulfillment</a>
     <a class="btn secondary" href="/ops/applications">Applications</a>
+    <a class="btn secondary" href="/ops/tasks">Follow-ups</a>
+    <a class="btn secondary" href="/ops/quick/log-call">Quick log call</a>
+    <a class="btn secondary" href="/ops/arrangements">Arrangements</a>
+    <a class="btn secondary" href="/ops/company-profile">Company profile</a>
   </div>
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Explore fulfillment</h2>
+  <p class="muted" style="margin-top:0">
+    Find an opportunity → suppliers → financing, or start from a supplier/lender and open fulfillment.
+  </p>
+  <form method="get" action="/ops/fulfillment" class="actions" style="flex-wrap:wrap;gap:.5rem;align-items:end">
+    <label style="flex:1;min-width:12rem">Search opportunities
+      <input name="q" placeholder="Title, solicitation, buyer">
+    </label>
+    <button type="submit" class="btn">Open explorer</button>
+    <a class="btn secondary" href="/ops/fulfillment?filter=awaiting_quotes">Awaiting quotes</a>
+    <a class="btn secondary" href="/ops/fulfillment?filter=outstanding">Outstanding financing</a>
+    <a class="btn secondary" href="/ops/fulfillment?filter=resume">Resume analyses</a>
+  </form>
 </section>
 
 <section class="dash-section dash-wide">
@@ -49,7 +70,7 @@
     </form>
   </div>
   {% else %}
-  <div class="empty">No open tasks. Add a follow-up from a supplier page or Tasks.</div>
+  <div class="empty">No open follow-ups. Add one from a supplier or financing company page when useful — no daily quota.</div>
   {% endfor %}
 </section>
 
@@ -65,7 +86,7 @@
     </div>
   </div>
   {% else %}
-  <div class="empty">No activity yet.</div>
+  <div class="empty">No activity yet. After a call, open the company and use Notes &amp; activity.</div>
   {% endfor %}
 </section>
 {% endblock %}

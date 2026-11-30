@@ -34,6 +34,9 @@
   {% endif %}
   {% endif %}
   {% if official_url %}<a class="btn secondary" href="{{ official_url }}" target="_blank" rel="noopener">Official Solicitation</a>{% endif %}
+  {% if saved_id %}
+  <a class="btn secondary" href="/ops/opportunities/{{ saved_id }}/fulfillment">Explore fulfillment options</a>
+  {% endif %}
 </div>
 
 <div class="detail-sections">

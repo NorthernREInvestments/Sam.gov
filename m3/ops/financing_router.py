@@ -40,6 +40,14 @@ def _redir(path: str, message: str | None = None, kind: str = "ok") -> RedirectR
     return RedirectResponse(path, status_code=303)
 
 
+def _with_tab(path: str, return_tab: str | None) -> str:
+    tab = (return_tab or "").strip()
+    if not tab:
+        return path
+    sep = "&" if "?" in path else "?"
+    return f"{path}{sep}tab={quote(tab)}"
+
+
 def _can_ops(user: User | None) -> bool:
     if not user:
         return False
@@ -54,6 +62,14 @@ def _can_approve(user: User | None) -> bool:
     if is_primary_owner(user) or user.role == "owner":
         return True
     return has_perm(user.role, user.extra_permissions, "financing.approve")
+
+
+def _can_write_company_finance(user: User | None) -> bool:
+    if not user:
+        return False
+    if is_primary_owner(user) or user.role == "owner":
+        return True
+    return has_perm(user.role, user.extra_permissions, "company_finance.write")
 
 
 def _flash(request: Request):
@@ -79,6 +95,7 @@ def _ctx(request: Request, user: User | None, ops_nav: str = "", **extra):
         "supplier_questions": C.SUPPLIER_QUESTIONS,
         "owner_decisions": C.ARRANGEMENT_OWNER_DECISIONS,
         "can_approve": _can_approve(user),
+        "can_write_company_finance": _can_write_company_finance(user),
         **extra,
     }
 
@@ -195,7 +212,12 @@ def financing_detail(
         return _login()
     if not _can_ops(user):
         return RedirectResponse("/", status_code=303)
-    org = db.get(Supplier, org_id)
+    org = (
+        db.query(Supplier)
+        .options(joinedload(Supplier.contacts), joinedload(Supplier.activities))
+        .filter(Supplier.id == org_id)
+        .one_or_none()
+    )
     if not org:
         return _redir("/ops/financing", "Not found.", "err")
     programs = (
@@ -204,11 +226,18 @@ def financing_detail(
         .order_by(FinancingProgram.created_at.desc())
         .all()
     )
+    from m3.ops.company_profile import m3_profile
+
+    profile = m3_profile(db)
     program_evals = []
     for p in programs:
         terms = dict(p.terms or {})
         terms["financing_type"] = p.financing_type
-        ev = fin.evaluate_program_for_m3(terms)
+        ev = fin.evaluate_program_for_m3(
+            terms,
+            m3_months_in_business=profile.get("months_in_business"),
+            m3_annual_revenue=profile.get("annual_revenue"),
+        )
         program_evals.append({"program": p, "eval": ev, "blurb": fin.recommendation_blurb(ev, name=p.name)})
     activities = sorted(org.activities or [], key=lambda a: a.occurred_at or date.min, reverse=True)[:40]
     from m3.models import OpsChecklistAnswer
@@ -238,6 +267,7 @@ def financing_add_program(
     name: str = Form(...),
     financing_type: str = Form("other"),
     description: str = Form(""),
+    return_tab: str = Form("programs"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -247,7 +277,7 @@ def financing_add_program(
     if not org:
         return _redir("/ops/financing", "Not found.", "err")
     fsvc.add_program(db, provider=org, actor=user, name=name, financing_type=financing_type, description=description or None)
-    return _redir(f"/ops/financing/{org_id}", "Program added.")
+    return _redir(_with_tab(f"/ops/financing/{org_id}", return_tab or "programs"), "Program added.")
 
 
 @router.post("/financing/{org_id}/programs/{program_id}/terms")
@@ -269,6 +299,7 @@ def financing_update_program_terms(
     m3_application_approved: str = Form("unknown"),
     financing_type: str = Form("other"),
     description: str = Form(""),
+    return_tab: str = Form("requirements"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -299,7 +330,10 @@ def financing_update_program_terms(
             "m3_application_approved": _yn(m3_application_approved),
         },
     )
-    return _redir(f"/ops/financing/{org_id}", "Program terms saved (unknown left unknown).")
+    return _redir(
+        _with_tab(f"/ops/financing/{org_id}", return_tab or "requirements"),
+        "Program terms saved (unknown left unknown).",
+    )
 
 
 @router.post("/financing/{org_id}/checklist")
@@ -310,6 +344,7 @@ def financing_checklist(
     answer_text: str = Form(""),
     yn_value: str = Form("unknown"),
     verification_status: str = Form("unverified"),
+    return_tab: str = Form("requirements"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -325,7 +360,10 @@ def financing_checklist(
         yn_value=_yn(yn_value),
         verification_status=verification_status,
     )
-    return _redir(f"/ops/financing/{org_id}", "Checklist answer saved.")
+    return _redir(
+        _with_tab(f"/ops/financing/{org_id}", return_tab or "requirements"),
+        "Checklist answer saved.",
+    )
 
 
 @router.post("/financing/{org_id}/activity")
@@ -340,6 +378,7 @@ def financing_log_activity(
     follow_up_on: str = Form(""),
     schedule_followup: str = Form(""),
     followup_title: str = Form(""),
+    return_tab: str = Form("notes"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -381,7 +420,7 @@ def financing_log_activity(
         )
     elif schedule_followup in {"1", "on", "true", "yes"} and not due:
         pass
-    return _redir(f"/ops/financing/{org_id}", "Conversation logged.")
+    return _redir(_with_tab(f"/ops/financing/{org_id}", return_tab or "notes"), "Conversation logged.")
 
 
 @router.get("/arrangements", response_class=HTMLResponse)
@@ -580,6 +619,257 @@ def arrangement_calculate(
                 "financing_amount": financing_amount,
                 "assumption_label": assumption_label,
             },
+        ),
+    )
+
+
+@router.get("/fulfillment", response_class=HTMLResponse)
+def fulfillment_explorer(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Ops dashboard entry: search opportunities and open the same fulfillment analysis."""
+    if not user:
+        return _login()
+    if not _can_ops(user):
+        return RedirectResponse("/", status_code=303)
+    from m3.ops.fulfillment import fulfillment_workspace
+
+    q = (request.query_params.get("q") or "").strip()
+    filter_key = (request.query_params.get("filter") or "").strip()
+    workspace = fulfillment_workspace(db, q=q, filter_key=filter_key)
+    return TEMPLATES.TemplateResponse(
+        "ops/fulfillment_explorer.html",
+        _ctx(request, user, ops_nav="fulfillment", workspace=workspace),
+    )
+
+
+@router.get("/company-profile", response_class=HTMLResponse)
+def company_profile_page(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login()
+    if not _can_ops(user) and not has_perm(user.role, user.extra_permissions, "company_finance.read"):
+        return RedirectResponse("/", status_code=303)
+    from m3.ops import company_profile as cprof
+
+    profile = cprof.m3_profile(db)
+    audits = cprof.recent_finance_audits(db, limit=15)
+    return TEMPLATES.TemplateResponse(
+        "ops/company_profile.html",
+        _ctx(request, user, ops_nav="company", profile=profile, audits=audits),
+    )
+
+
+@router.post("/company-profile")
+def company_profile_save(
+    request: Request,
+    formation_date: str = Form(""),
+    trailing_12_month_revenue: str = Form(""),
+    calendar_year_revenue: str = Form(""),
+    calendar_year: str = Form(""),
+    revenue_notes: str = Form(""),
+    legal_name: str = Form("M3 Supply LLC"),
+    state: str = Form("NE"),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login()
+    if not _can_write_company_finance(user):
+        return _redir("/ops/company-profile", "Only the owner can edit official financial data.", "err")
+    from datetime import date as date_cls
+
+    from m3.ops import company_profile as cprof
+
+    def _parse_date(raw: str):
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        try:
+            return date_cls.fromisoformat(raw[:10])
+        except ValueError:
+            return None
+
+    def _parse_year(raw: str):
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    cprof.update_profile(
+        db,
+        actor=user,
+        formation_date=_parse_date(formation_date),
+        trailing_12_month_revenue=_f(trailing_12_month_revenue),
+        calendar_year_revenue=_f(calendar_year_revenue),
+        calendar_year=_parse_year(calendar_year),
+        revenue_notes=revenue_notes,
+        legal_name=legal_name,
+        state=state,
+    )
+    return _redir("/ops/company-profile", "Company financial profile updated.")
+
+
+@router.get("/opportunities/{opportunity_id}/fulfillment", response_class=HTMLResponse)
+def opportunity_fulfillment(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Opportunity → suppliers + financing options (two-way strategy view)."""
+    if not user:
+        return _login()
+    if not _can_ops(user) and not has_perm(user.role, user.extra_permissions, "opportunities.read"):
+        return RedirectResponse("/", status_code=303)
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/fulfillment", "Opportunity not found.", "err")
+    from m3.ops.fulfillment import build_fulfillment_brief
+
+    brief = build_fulfillment_brief(db, opp)
+    suppliers = (
+        db.query(Supplier)
+        .filter(Supplier.organization_kind.in_(["supplier", "both"]), Supplier.record_status == "active")
+        .order_by(Supplier.name)
+        .limit(80)
+        .all()
+    )
+    return TEMPLATES.TemplateResponse(
+        "ops/opportunity_fulfillment.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="fulfillment",
+            brief=brief,
+            opportunity=opp,
+            cost_suppliers=suppliers,
+        ),
+    )
+
+
+@router.post("/opportunities/{opportunity_id}/cost-estimate")
+def opportunity_cost_estimate_save(
+    opportunity_id: uuid.UUID,
+    classification: str = Form("draft_estimate"),
+    unit_cost: str = Form(""),
+    quantity: str = Form(""),
+    product_cost: str = Form(""),
+    freight_cost: str = Form(""),
+    other_costs: str = Form(""),
+    supplier_org_id: str = Form(""),
+    quote_date: str = Form(""),
+    quote_valid_until: str = Form(""),
+    source_notes: str = Form(""),
+    documentation_ref: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login()
+    if not _can_ops(user):
+        return _redir(f"/ops/opportunities/{opportunity_id}/fulfillment", "Permission denied.", "err")
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/fulfillment", "Opportunity not found.", "err")
+    from datetime import date as date_cls
+
+    from m3.ops import cost_estimates as cest
+
+    def _d(raw: str):
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        try:
+            return date_cls.fromisoformat(raw[:10])
+        except ValueError:
+            return None
+
+    sid = None
+    if (supplier_org_id or "").strip():
+        try:
+            sid = uuid.UUID(supplier_org_id.strip())
+        except Exception:
+            sid = None
+
+    cest.save_estimate(
+        db,
+        opportunity_id=opportunity_id,
+        actor=user,
+        classification=classification,
+        unit_cost=_f(unit_cost),
+        quantity=_f(quantity),
+        product_cost=_f(product_cost),
+        freight_cost=_f(freight_cost),
+        other_costs=_f(other_costs),
+        supplier_org_id=sid,
+        quote_date=_d(quote_date),
+        quote_valid_until=_d(quote_valid_until),
+        source_notes=source_notes,
+        documentation_ref=documentation_ref,
+    )
+    label = "Draft estimate saved (UNCONFIRMED)."
+    if classification == "supplier_quoted":
+        label = "Supplier quote recorded (not yet confirmed cost)."
+    elif classification == "confirmed_cost":
+        label = "Confirmed cost saved."
+    return _redir(f"/ops/opportunities/{opportunity_id}/fulfillment", label)
+
+
+@router.get("/financing/{org_id}/match", response_class=HTMLResponse)
+def financing_match_opportunities(
+    org_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Lender/supplier relationship → which open opportunities may now be approachable."""
+    if not user:
+        return _login()
+    if not _can_ops(user):
+        return RedirectResponse("/", status_code=303)
+    org = (
+        db.query(Supplier)
+        .options(joinedload(Supplier.category_links))
+        .filter(Supplier.id == org_id)
+        .one_or_none()
+    )
+    if not org:
+        return _redir("/ops/financing", "Not found.", "err")
+    # Reuse matcher; financing orgs often match via description keywords / linked categories
+    matches = match.match_opportunities_for_supplier(db, org)
+    programs = db.query(FinancingProgram).filter_by(provider_id=org.id, record_status="active").all()
+    from m3.ops.company_profile import m3_profile
+    from m3.ops import financing as finmod
+
+    profile = m3_profile(db)
+    program_cards = []
+    for p in programs:
+        terms = dict(p.terms or {})
+        terms["financing_type"] = p.financing_type
+        ev = finmod.evaluate_program_for_m3(
+            terms,
+            m3_months_in_business=profile.get("months_in_business"),
+            m3_annual_revenue=profile.get("annual_revenue"),
+        )
+        program_cards.append({"program": p, "eval": ev, "blurb": finmod.recommendation_blurb(ev, name=p.name)})
+    return TEMPLATES.TemplateResponse(
+        "ops/financing_matches.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="financing",
+            org=org,
+            matches=matches,
+            program_cards=program_cards,
         ),
     )
 

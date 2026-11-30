@@ -155,3 +155,103 @@ def test_sam_can_propose_not_approve():
     assert has_perm("supplier_manager", None, "financing.propose")
     assert not has_perm("supplier_manager", None, "financing.approve")
     assert has_perm("owner", None, "financing.approve")
+
+
+def test_cash_flow_stages_flag_factoring_alone():
+    from m3.ops.financing import cash_flow_stages
+
+    stages = cash_flow_stages(
+        supplier_terms_days=30,
+        days_to_invoice_eligible=60,
+        uses_factoring=True,
+        uses_po_financing=False,
+        uses_supplier_credit=False,
+    )
+    assert stages[0]["key"] == "order"
+    flags = stages[1]["shortfall_flags"]
+    assert any("factoring" in f.lower() or "Bridge" in f for f in flags)
+
+
+def test_option_card_is_not_commitment():
+    from m3.ops.financing import build_option_card, calculate_scenario
+
+    card = build_option_card(
+        title="Test",
+        structure="PO financing",
+        scenario=calculate_scenario(contract_revenue=100_000, product_cost=85_000, financing_cost=5_000),
+        evaluation={"classification": "more_information_needed", "reasons": ["need quote"], "missing": [], "m3_approved": False},
+    )
+    assert card["not_a_commitment"] is True
+    assert "Not a supplier quote" in card["disclaimer"]
+    assert card["estimated_profit"] == 10_000
+
+
+def test_unknown_revenue_does_not_assume_eligibility():
+    ev = evaluate_program_for_m3(
+        {
+            "minimum_annual_revenue": 500_000,
+            "personal_guarantee_required": "no",
+            "startup_companies_accepted": "yes",
+        },
+        m3_annual_revenue=None,
+    )
+    assert any("UNKNOWN" in m for m in ev["missing"])
+    assert ev["classification"] != CLASS_FUTURE  # unknown ≠ fail; stays informational
+
+
+def test_months_from_formation_date():
+    from datetime import date
+
+    from m3.ops.company_profile import months_since, profile_snapshot
+    from m3.models import CompanyFinancialProfile
+
+    assert months_since(date(2025, 1, 15), as_of=date(2026, 1, 15)) == 12
+    assert months_since(None) is None
+    snap = profile_snapshot(
+        CompanyFinancialProfile(
+            legal_name="M3 Supply LLC",
+            state="NE",
+            formation_date=None,
+            trailing_12_month_revenue=None,
+        )
+    )
+    assert snap["months_in_business_display"] == "UNKNOWN"
+    assert snap["trailing_12_month_revenue_display"] == "UNKNOWN"
+    assert snap["annual_revenue"] is None
+
+
+def test_draft_cost_not_executable():
+    from m3.ops.cost_estimates import COST_DRAFT, COST_CONFIRMED, serialize_estimate
+    from m3.models import OpportunityCostEstimate
+    import uuid
+
+    draft = OpportunityCostEstimate(
+        id=uuid.uuid4(),
+        opportunity_id=uuid.uuid4(),
+        classification=COST_DRAFT,
+        is_current=True,
+        version=1,
+        product_cost=10_000,
+        total_fulfillment_cost=10_000,
+    )
+    ser = serialize_estimate(draft)
+    assert ser["is_unconfirmed"] is True
+    assert ser["can_support_executable"] is False
+    assert "PRELIMINARY" in ser["assumption_label"]
+
+    conf = OpportunityCostEstimate(
+        id=uuid.uuid4(),
+        opportunity_id=uuid.uuid4(),
+        classification=COST_CONFIRMED,
+        is_current=True,
+        version=2,
+        product_cost=10_000,
+        total_fulfillment_cost=10_000,
+    )
+    assert serialize_estimate(conf)["can_support_executable"] is True
+
+
+def test_sam_cannot_write_company_finance():
+    assert has_perm("supplier_manager", None, "company_finance.read")
+    assert not has_perm("supplier_manager", None, "company_finance.write")
+    assert has_perm("owner", None, "company_finance.write")

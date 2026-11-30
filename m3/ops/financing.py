@@ -159,6 +159,8 @@ def evaluate_program_for_m3(
         future_reasons.append(f"Requires ${min_rev:,.0f}+ annual revenue.")
         if classification != CLASS_BLOCKED:
             classification = CLASS_FUTURE
+    elif min_rev is not None and m3_annual_revenue is None:
+        missing.append("M3 trailing-12-month revenue vs program minimum (currently UNKNOWN)")
 
     # Amount / margin gates
     amt = _num(contract_amount)
@@ -291,6 +293,106 @@ def timing_gap_flags(
             f"invoiceable (~{days_until_invoiceable} days). Bridge financing may be required."
         )
     return flags
+
+
+def cash_flow_stages(
+    *,
+    supplier_terms_days: int | None = None,
+    days_to_ship: int | None = None,
+    days_to_acceptance: int | None = None,
+    days_to_invoice_eligible: int | None = None,
+    days_to_government_pay: int | None = None,
+    uses_po_financing: bool = False,
+    uses_factoring: bool = False,
+    uses_supplier_credit: bool = False,
+) -> list[dict[str, Any]]:
+    """Ordered cash-flow checkpoints. Unknown timings stay unknown (not assumed OK)."""
+    stages = [
+        {"key": "order", "label": "Products ordered", "day": 0, "funding": "none", "status": "planned"},
+        {
+            "key": "supplier_pay",
+            "label": "Supplier payment due",
+            "day": supplier_terms_days,
+            "funding": "supplier_credit" if uses_supplier_credit else ("po_lender" if uses_po_financing else "unknown"),
+            "status": "unknown" if supplier_terms_days is None else "planned",
+        },
+        {
+            "key": "ship",
+            "label": "Goods ship / deliver",
+            "day": days_to_ship,
+            "funding": "freight_may_apply",
+            "status": "unknown" if days_to_ship is None else "planned",
+        },
+        {
+            "key": "accept",
+            "label": "Government acceptance",
+            "day": days_to_acceptance,
+            "funding": "none",
+            "status": "unknown" if days_to_acceptance is None else "planned",
+        },
+        {
+            "key": "invoice",
+            "label": "Invoice eligible (factoring gate)",
+            "day": days_to_invoice_eligible,
+            "funding": "factoring_advance" if uses_factoring else "none",
+            "status": "unknown" if days_to_invoice_eligible is None else "planned",
+        },
+        {
+            "key": "gov_pay",
+            "label": "Government payment expected",
+            "day": days_to_government_pay,
+            "funding": "settlement",
+            "status": "unknown" if days_to_government_pay is None else "planned",
+        },
+    ]
+    # Flag shortfall risk: supplier due before invoice/factoring available
+    flags = timing_gap_flags(
+        supplier_terms_days=supplier_terms_days,
+        days_until_invoiceable=days_to_invoice_eligible,
+    )
+    if uses_factoring and not uses_po_financing and not uses_supplier_credit:
+        flags.append(
+            "Invoice factoring alone does not fund the initial supplier purchase before an eligible invoice exists."
+        )
+    if not uses_po_financing and not uses_supplier_credit:
+        flags.append("No verified pre-delivery funding path yet — do not treat this as executable.")
+    for s in stages:
+        s["shortfall_flags"] = flags if s["key"] == "supplier_pay" else []
+    return stages
+
+
+def build_option_card(
+    *,
+    title: str,
+    structure: str,
+    scenario: dict[str, Any],
+    evaluation: dict[str, Any],
+    missing: list[str] | None = None,
+) -> dict[str, Any]:
+    """One financing option for owner review — clearly potential, not committed."""
+    return {
+        "title": title,
+        "structure": structure,
+        "status": evaluation.get("classification"),
+        "hard_blocked": evaluation.get("hard_blocked", False),
+        "future_option": evaluation.get("future_option", False),
+        "m3_approved": evaluation.get("m3_approved", False),
+        "estimated_profit": scenario.get("estimated_profit_after_financing"),
+        "financing_cost": scenario.get("financing_cost"),
+        "gross_profit": scenario.get("gross_profit"),
+        "assumption_label": scenario.get("assumption_label", "estimated"),
+        "reasons": evaluation.get("reasons") or [],
+        "missing": missing or evaluation.get("missing") or [],
+        "recommendation": recommendation_blurb(evaluation, name=title),
+        "not_a_commitment": True,
+        "disclaimer": (
+            "Illustrative / potential only. Not a supplier quote, lender approval, or bid authorization "
+            "unless separately verified and owner-approved."
+        ),
+        "preliminary": (scenario.get("assumption_label") or "").upper().startswith("PRELIMINARY")
+        or "draft" in (scenario.get("assumption_label") or "").lower()
+        or "illustrative" in (scenario.get("assumption_label") or "").lower(),
+    }
 
 
 def recommendation_blurb(evaluation: dict[str, Any], *, name: str) -> str:

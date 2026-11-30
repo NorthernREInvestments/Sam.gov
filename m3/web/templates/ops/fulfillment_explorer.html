@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Explore fulfillment · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Explore fulfillment</h1>
+<p class="lead">
+  Search opportunities, open the same supplier/financing analysis used from opportunity detail,
+  and resume work already started. This is not a separate engine — one set of models and rules.
+</p>
+
+<section class="panel" style="margin-bottom:1rem">
+  <form method="get" action="/ops/fulfillment" class="actions" style="flex-wrap:wrap;gap:.5rem;align-items:end">
+    <label style="flex:1;min-width:12rem">Search
+      <input name="q" value="{{ workspace.q }}" placeholder="Title, solicitation, buyer">
+    </label>
+    <label>Filter
+      <select name="filter">
+        <option value="" {% if not workspace.filter_key %}selected{% endif %}>All open</option>
+        <option value="awaiting_quotes" {% if workspace.filter_key=='awaiting_quotes' %}selected{% endif %}>Awaiting supplier quotes</option>
+        <option value="potential_financing" {% if workspace.filter_key=='potential_financing' %}selected{% endif %}>Potential financing options</option>
+        <option value="outstanding" {% if workspace.filter_key=='outstanding' %}selected{% endif %}>Outstanding financing requirements</option>
+        <option value="resume" {% if workspace.filter_key=='resume' %}selected{% endif %}>Resume started analyses</option>
+      </select>
+    </label>
+    <button type="submit" class="btn">Search</button>
+  </form>
+  <div class="meta" style="margin-top:.5rem">
+    Listed {{ workspace.counts.listed }} · awaiting quotes {{ workspace.counts.awaiting_quotes }} ·
+    with arrangements {{ workspace.counts.with_arrangements }} · outstanding {{ workspace.counts.outstanding }}
+  </div>
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Opportunities</h2>
+  {% for item in workspace.items %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ item.title }}</strong>
+      <div class="meta">
+        {{ item.status }}
+        · cost: {{ item.cost_label }}
+        {% if item.awaiting_quote %}<span class="badge warn">Awaiting quote</span>{% endif %}
+        {% if item.outstanding_requirements %}<span class="badge warn">Outstanding financing reqs</span>{% endif %}
+        {% if item.arrangement_count %}<span class="badge">{{ item.arrangement_count }} arrangement(s)</span>{% endif %}
+        {% if item.contract_value is not none %}· est. ${{ '%.0f'|format(item.contract_value) }}{% endif %}
+      </div>
+    </div>
+    <a class="btn small" href="/ops/opportunities/{{ item.opportunity_id }}/fulfillment">Explore fulfillment</a>
+  </div>
+  {% else %}
+  <div class="empty">No matching opportunities. Save or pursue opportunities first, then open fulfillment here.</div>
+  {% endfor %}
+</section>
+
+{% if workspace.awaiting_quotes and not workspace.filter_key %}
+<section class="panel">
+  <h2 style="margin-top:0">Awaiting supplier quotes</h2>
+  {% for a in workspace.awaiting_quotes[:8] %}
+  <div class="dash-row">
+    <div>{{ a.title }} <span class="badge">{{ a.cost_status }}</span></div>
+    <a class="btn secondary small" href="/ops/opportunities/{{ a.opportunity_id }}/fulfillment">Open</a>
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+{% endblock %}

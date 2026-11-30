@@ -164,6 +164,12 @@ def init_database() -> None:
             _seed_financing_orgs(db)
         except Exception:
             pass
+        try:
+            from m3.ops.company_profile import ensure_profile
+
+            ensure_profile(db)
+        except Exception:
+            pass
     finally:
         db.close()
 

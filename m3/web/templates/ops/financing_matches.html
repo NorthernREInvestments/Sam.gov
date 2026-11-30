@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Contracts unlocked? · {{ org.name }}{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="lead"><a href="/ops/financing/{{ org.id }}">← {{ org.name }}</a></p>
+<h1>Relationship → opportunities</h1>
+<p class="lead">
+  Which open contracts might become approachable because of this financing relationship?
+  Matches are heuristics — not approvals or commitments.
+</p>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Program standing with M3</h2>
+  {% for pc in program_cards %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ pc.program.name }}</strong>
+      <span class="badge">{{ pc.eval.classification }}</span>
+      <div class="muted">{{ pc.blurb }}</div>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No programs on this company yet.</div>
+  {% endfor %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Possible matching opportunities</h2>
+  {% if matches %}
+  <div class="list">
+    {% for m in matches %}
+    <article class="item">
+      <h3>{{ m.title }}</h3>
+      <div class="meta">
+        <span class="badge">score {{ m.score }}</span>
+        <span>{{ m.product_category or '—' }}</span>
+        <span>Due {{ m.deadline_at or '—' }}</span>
+      </div>
+      <div class="actions">
+        <a class="btn secondary small" href="/ops/opportunities/{{ m.opportunity_id }}/fulfillment">Explore fulfillment</a>
+        {% if m.official_url %}<a class="btn secondary small" href="{{ m.official_url }}" target="_blank" rel="noopener">Official</a>{% endif %}
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="empty">
+    No keyword matches yet. As Sam records industries, contract types, and program limits,
+    this list gets more useful. You can still open Active opportunities and use Explore fulfillment.
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

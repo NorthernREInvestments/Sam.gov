@@ -1,44 +1,129 @@
 {% extends "base.html" %}
-{% block title %}{{ org.name }} · Financing{% endblock %}
+{% block title %}{{ org.name }} · Financing · Sam Operations{% endblock %}
 {% block content %}
 {% include "ops/_subnav.html" %}
-<p class="lead"><a href="/ops/financing">← Financing</a></p>
+<nav class="ops-crumbs" aria-label="Breadcrumb">
+  <a href="/ops">Overview</a><span class="sep">/</span>
+  <a href="/ops/financing">Financing</a><span class="sep">/</span>
+  <span>{{ org.name }}</span>
+</nav>
+
 <h1>{{ org.name }}</h1>
-<div class="meta">
+<p class="ops-guide">Record calls under <strong>Notes &amp; activity</strong>. Update program requirements only when the lender confirmed them. Possible eligibility is <strong>not</strong> lender approval.</p>
+
+<div class="ops-status-row">
   <span class="badge">{{ org.organization_kind }}</span>
-  {% if org.website %}<a href="{{ org.website }}" target="_blank" rel="noopener">{{ org.website }}</a>{% endif %}
+  <span class="badge">Relationship: {{ org.relationship_status }}</span>
+  {% if org.website %}<a href="{{ org.website }}" target="_blank" rel="noopener">Website</a>{% endif %}
 </div>
 {% if org.company_description %}<p>{{ org.company_description }}</p>{% endif %}
-<p class="muted">Published program maximums are <strong>not</strong> M3 available credit.</p>
 
-<section class="panel" style="margin-bottom:1rem">
-  <h2 style="margin-top:0">Quick log call / note</h2>
-  <form method="post" action="/ops/financing/{{ org.id }}/activity" class="form-grid cols-2">
-    <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
-    <label class="field"><span>Subject</span><input name="subject"></label>
-    <label class="field"><span>Type</span>
-      <select name="activity_type"><option value="financing">Financing discussion</option><option value="call">Call</option><option value="email">Email</option><option value="note">Note</option></select>
-    </label>
-    <label class="field"><span>Verification</span>
-      <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
-    </label>
-    <label class="field"><span>Outcome</span><input name="outcome"></label>
-    <label class="field"><span>Next action</span><input name="next_action"></label>
-    <label class="field"><span><input type="checkbox" name="schedule_followup" value="1"> Optional follow-up</span></label>
-    <label class="field"><span>Follow-up date</span><input type="date" name="follow_up_on"></label>
-    <label class="field form-span-all"><span>Follow-up title</span><input name="followup_title"></label>
-    <div class="form-actions form-span-all"><button type="submit">Save note</button></div>
-  </form>
-</section>
+<div class="actions" style="margin-bottom:.75rem">
+  <a class="btn secondary" href="/ops/financing/{{ org.id }}?tab=notes">Log a call</a>
+  <a class="btn secondary" href="/ops/financing/{{ org.id }}/match">Matching opportunities</a>
+  <a class="btn secondary" href="/ops/arrangements/new">Propose arrangement</a>
+</div>
 
-<section class="panel" style="margin-bottom:1rem">
-  <h2 style="margin-top:0">Programs</h2>
-  {% for pe in program_evals %}
-  {% set p = pe.program %}
-  <article class="item" style="margin-bottom:.75rem">
-    <h3>{{ p.name }} <span class="badge">{{ p.financing_type }}</span> <span class="badge">{{ pe.eval.classification }}</span></h3>
-    <p class="muted">{{ pe.blurb }}</p>
-    <form method="post" action="/ops/financing/{{ org.id }}/programs/{{ p.id }}/terms" class="form-grid cols-3">
+<div data-ops-tabset data-default-tab="overview">
+  <div class="ops-tabs" role="tablist" aria-label="Financing company sections">
+    <button type="button" role="tab" data-ops-tab="overview">Overview</button>
+    <button type="button" role="tab" data-ops-tab="programs">Financing programs</button>
+    <button type="button" role="tab" data-ops-tab="requirements">Requirements &amp; costs</button>
+    <button type="button" role="tab" data-ops-tab="contacts">Contacts</button>
+    <button type="button" role="tab" data-ops-tab="notes">Notes &amp; activity</button>
+    <button type="button" role="tab" data-ops-tab="applications">Applications &amp; docs</button>
+    <button type="button" role="tab" data-ops-tab="connections">Financing connections</button>
+  </div>
+
+  <section class="ops-panel" data-ops-panel="overview" role="tabpanel">
+    <div class="panel" style="margin-bottom:1rem">
+      <h2 style="margin-top:0">At a glance</h2>
+      <dl class="kv">
+        <dt>Phone</dt><dd>{{ org.general_phone or 'UNKNOWN' }}</dd>
+        <dt>Email</dt><dd>{{ org.general_email or 'UNKNOWN' }}</dd>
+        <dt>Programs</dt><dd>{{ program_evals|length }} on file</dd>
+        <dt>Startup fit</dt>
+        <dd>
+          {% set startups = [] %}
+          {% for pe in program_evals %}
+            {% if (pe.program.terms.startup_companies_accepted or 'unknown') == 'yes' %}{% set _ = startups.append(1) %}{% endif %}
+          {% endfor %}
+          {% if program_evals %}See Programs / Requirements — each program may differ{% else %}No programs yet{% endif %}
+        </dd>
+      </dl>
+      <p class="muted">Published program maximums are <strong>not</strong> M3 available credit.</p>
+    </div>
+    <section class="panel" style="margin-bottom:1rem">
+      <h2 style="margin-top:0">Quick log call / note</h2>
+      <form method="post" action="/ops/financing/{{ org.id }}/activity" class="form-grid cols-2" data-warn-unsaved>
+        <input type="hidden" name="return_tab" value="notes">
+        <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+        <label class="field"><span>Subject</span><input name="subject"></label>
+        <label class="field"><span>Type</span>
+          <select name="activity_type"><option value="financing">Financing discussion</option><option value="call">Call</option><option value="email">Email</option><option value="note">Note</option></select>
+        </label>
+        <label class="field"><span>Verification</span>
+          <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+        </label>
+        <label class="field"><span>Outcome</span><input name="outcome"></label>
+        <label class="field"><span>Next action</span><input name="next_action"></label>
+        <label class="field"><span><input type="checkbox" name="schedule_followup" value="1"> Optional follow-up</span></label>
+        <label class="field"><span>Follow-up date</span><input type="date" name="follow_up_on"></label>
+        <label class="field form-span-all"><span>Follow-up title</span><input name="followup_title"></label>
+        <div class="form-actions form-span-all"><button type="submit">Save note</button></div>
+      </form>
+    </section>
+    <section class="panel">
+      <h2 style="margin-top:0">Program status snapshot</h2>
+      {% for pe in program_evals %}
+      <div class="dash-row">
+        <div>
+          <strong>{{ pe.program.name }}</strong>
+          <span class="badge">{{ pe.program.financing_type }}</span>
+          <span class="badge">{{ pe.eval.classification }}</span>
+          <div class="muted">{{ pe.blurb }}</div>
+        </div>
+      </div>
+      {% else %}
+      <div class="empty">No programs yet — add one under Financing programs.</div>
+      {% endfor %}
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="programs" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Financing programs</h2>
+      <p class="muted">PO financing, factoring, receivables, government contract financing — keep each program separate.</p>
+      {% for pe in program_evals %}
+      {% set p = pe.program %}
+      <article class="item" style="margin-bottom:.75rem">
+        <h3>{{ p.name }} <span class="badge">{{ p.financing_type }}</span> <span class="badge">{{ pe.eval.classification }}</span></h3>
+        <p class="muted">{{ pe.blurb }}</p>
+        <p>{{ p.description or '' }}</p>
+      </article>
+      {% else %}
+      <div class="empty">No programs yet.</div>
+      {% endfor %}
+      <form method="post" action="/ops/financing/{{ org.id }}/programs" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
+        <h3 class="form-span-all" style="margin:0">Add program</h3>
+        <input type="hidden" name="return_tab" value="programs">
+        <label class="field"><span>Name *</span><input name="name" required></label>
+        <label class="field"><span>Type</span>
+          <select name="financing_type">{% for v,l in financing_types %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+        </label>
+        <label class="field form-span-all"><span>Description</span><textarea name="description" rows="2"></textarea></label>
+        <div class="form-actions form-span-all"><button type="submit">Add program</button></div>
+      </form>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="requirements" role="tabpanel" hidden>
+    <div class="flash warn">Requirements below are captured facts — not M3 approvals. Unknown stays unknown.</div>
+    {% for pe in program_evals %}
+    {% set p = pe.program %}
+    <form method="post" action="/ops/financing/{{ org.id }}/programs/{{ p.id }}/terms" class="panel form-grid cols-3" style="margin-bottom:1rem" data-warn-unsaved>
+      <h2 class="form-span-all" style="margin:0">{{ p.name }} — requirements &amp; costs</h2>
+      <input type="hidden" name="return_tab" value="requirements">
       <label class="field"><span>Personal guarantee</span>
         <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.personal_guarantee_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
       </label>
@@ -74,61 +159,133 @@
       <label class="field form-span-all"><span>Description</span><textarea name="description" rows="2">{{ p.description or '' }}</textarea></label>
       <div class="form-actions form-span-all"><button type="submit">Save program terms</button></div>
     </form>
-  </article>
-  {% else %}
-  <div class="empty">No programs yet.</div>
-  {% endfor %}
-  <form method="post" action="/ops/financing/{{ org.id }}/programs" class="form-grid cols-2" style="margin-top:.75rem">
-    <h3 class="form-span-all" style="margin:0">Add program</h3>
-    <label class="field"><span>Name *</span><input name="name" required></label>
-    <label class="field"><span>Type</span>
-      <select name="financing_type">{% for v,l in financing_types %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
-    </label>
-    <label class="field form-span-all"><span>Description</span><textarea name="description" rows="2"></textarea></label>
-    <div class="form-actions form-span-all"><button type="submit">Add program</button></div>
-  </form>
-</section>
+    {% else %}
+    <div class="panel empty">Add a program first, then capture requirements here.</div>
+    {% endfor %}
 
-<section class="panel" style="margin-bottom:1rem">
-  <h2 style="margin-top:0">What to ask</h2>
-  <p class="muted">Skip any question; return later.</p>
-  {% for key, label in financing_questions %}
-  {% set a = answers.get(key) %}
-  <form method="post" action="/ops/financing/{{ org.id }}/checklist" class="form-grid cols-3" style="margin-bottom:.5rem;border-top:1px solid var(--line);padding-top:.5rem">
-    <input type="hidden" name="question_key" value="{{ key }}">
-    <div class="form-span-all"><strong>{{ label }}</strong>{% if a %} <span class="badge">{{ a.status }}</span>{% endif %}</div>
-    <label class="field"><span>Status</span>
-      <select name="status">
-        <option value="unanswered">Unanswered</option>
-        <option value="answered" {% if a and a.status=='answered' %}selected{% endif %}>Answered</option>
-        <option value="na" {% if a and a.status=='na' %}selected{% endif %}>N/A</option>
-        <option value="needs_verification" {% if a and a.status=='needs_verification' %}selected{% endif %}>Needs verification</option>
-      </select>
-    </label>
-    <label class="field"><span>Yes/No/Unknown</span>
-      <select name="yn_value">{% for v,l in yn_options %}<option value="{{ v }}" {% if a and a.yn_value==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
-    </label>
-    <label class="field"><span>Verification</span>
-      <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}" {% if a and a.verification_status==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
-    </label>
-    <label class="field form-span-all"><span>Answer notes</span><input name="answer_text" value="{{ a.answer_text if a else '' }}"></label>
-    <div class="form-actions form-span-all"><button type="submit" class="btn secondary small">Save</button></div>
-  </form>
-  {% endfor %}
-</section>
+    <section class="panel">
+      <h2 style="margin-top:0">What to ask</h2>
+      <p class="muted">Skip any question; return later.</p>
+      {% for key, label in financing_questions %}
+      {% set a = answers.get(key) %}
+      <form method="post" action="/ops/financing/{{ org.id }}/checklist" class="form-grid cols-3" style="margin-bottom:.5rem;border-top:1px solid var(--line);padding-top:.5rem" data-warn-unsaved>
+        <input type="hidden" name="question_key" value="{{ key }}">
+        <input type="hidden" name="return_tab" value="requirements">
+        <div class="form-span-all"><strong>{{ label }}</strong>{% if a %} <span class="badge">{{ a.status }}</span>{% endif %}</div>
+        <label class="field"><span>Status</span>
+          <select name="status">
+            <option value="unanswered">Unanswered</option>
+            <option value="answered" {% if a and a.status=='answered' %}selected{% endif %}>Answered</option>
+            <option value="na" {% if a and a.status=='na' %}selected{% endif %}>N/A</option>
+            <option value="needs_verification" {% if a and a.status=='needs_verification' %}selected{% endif %}>Needs verification</option>
+          </select>
+        </label>
+        <label class="field"><span>Yes/No/Unknown</span>
+          <select name="yn_value">{% for v,l in yn_options %}<option value="{{ v }}" {% if a and a.yn_value==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+        </label>
+        <label class="field"><span>Verification</span>
+          <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}" {% if a and a.verification_status==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+        </label>
+        <label class="field form-span-all"><span>Answer notes</span><input name="answer_text" value="{{ a.answer_text if a else '' }}"></label>
+        <div class="form-actions form-span-all"><button type="submit" class="btn secondary small">Save</button></div>
+      </form>
+      {% endfor %}
+    </section>
+  </section>
 
-<section class="panel">
-  <h2 style="margin-top:0">Activity</h2>
-  {% for a in activities %}
-  <div class="dash-row">
-    <div>
-      <span class="badge">{{ a.activity_type }}</span>
-      {% if a.subject %}<strong>{{ a.subject }}</strong> — {% endif %}{{ a.summary }}
-      <div class="meta">{{ a.occurred_at }} · {{ a.verification_status or 'unverified' }}{% if a.outcome %} · {{ a.outcome }}{% endif %}</div>
+  <section class="ops-panel" data-ops-panel="contacts" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Contacts</h2>
+      {% if org.contacts %}
+      <div class="list">
+        {% for c in org.contacts %}
+        <article class="item">
+          <strong>{{ c.name }}</strong>{% if c.is_primary %} <span class="badge">Primary</span>{% endif %}
+          <div class="meta">
+            {% if c.role %}{{ c.role }} · {% endif %}
+            {% if c.phone %}<a href="tel:{{ c.phone }}">{{ c.phone }}</a> · {% endif %}
+            {% if c.email %}<a href="mailto:{{ c.email }}">{{ c.email }}</a>{% endif %}
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty">No lending contacts yet.</div>
+      {% endif %}
+      <form method="post" action="/ops/suppliers/{{ org.id }}/contacts" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
+        <h3 class="form-span-all" style="margin:0">Add contact</h3>
+        <input type="hidden" name="return_tab" value="contacts">
+        <label class="field"><span>Name *</span><input type="text" name="name" required></label>
+        <label class="field"><span>Job title</span><input type="text" name="role" placeholder="Lending officer…"></label>
+        <label class="field"><span>Telephone</span><input type="tel" name="phone"></label>
+        <label class="field"><span>Email</span><input type="email" name="email"></label>
+        <label class="field"><span>Preferred method</span>
+          <select name="preferred_method"><option value="">—</option><option value="phone">Phone</option><option value="email">Email</option><option value="either">Either</option></select>
+        </label>
+        <label class="field"><span><input type="checkbox" name="is_primary" value="1"> Primary contact</span></label>
+        <label class="field form-span-all"><span>Notes</span><textarea name="notes" rows="2"></textarea></label>
+        <div class="form-actions form-span-all"><button type="submit">Add contact</button></div>
+      </form>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="notes" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Notes &amp; activity</h2>
+      {% for a in activities %}
+      <div class="dash-row">
+        <div>
+          <span class="badge">{{ a.activity_type }}</span>
+          {% if a.subject %}<strong>{{ a.subject }}</strong> — {% endif %}{{ a.summary }}
+          <div class="meta">{{ a.occurred_at }} · {{ a.verification_status or 'unverified' }}{% if a.outcome %} · {{ a.outcome }}{% endif %}</div>
+        </div>
+      </div>
+      {% else %}
+      <div class="empty">No notes yet. After a lender call, save a short summary.</div>
+      {% endfor %}
+      <form method="post" action="/ops/financing/{{ org.id }}/activity" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
+        <input type="hidden" name="return_tab" value="notes">
+        <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+        <label class="field"><span>Subject</span><input name="subject"></label>
+        <label class="field"><span>Type</span>
+          <select name="activity_type"><option value="financing">Financing discussion</option><option value="call">Call</option><option value="email">Email</option><option value="note">Note</option></select>
+        </label>
+        <label class="field"><span>Verification</span>
+          <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+        </label>
+        <label class="field"><span>Outcome</span><input name="outcome"></label>
+        <label class="field"><span>Next action</span><input name="next_action"></label>
+        <label class="field"><span><input type="checkbox" name="schedule_followup" value="1"> Optional follow-up</span></label>
+        <label class="field"><span>Follow-up date</span><input type="date" name="follow_up_on"></label>
+        <label class="field form-span-all"><span>Follow-up title</span><input name="followup_title"></label>
+        <div class="form-actions form-span-all"><button type="submit">Save note</button></div>
+      </form>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="applications" role="tabpanel" hidden>
+    <div class="panel">
+      <h2 style="margin-top:0">Applications &amp; documents</h2>
+      <p class="muted">Track lender applications and document requests here via notes and checklist answers. Written financing terms and transaction approvals should be labeled clearly — submitted ≠ approved.</p>
+      <div class="actions">
+        <a class="btn secondary" href="/ops/applications">All applications list</a>
+        <a class="btn secondary" href="/ops/documents">Documents workspace</a>
+        <a class="btn secondary" href="/ops/financing/{{ org.id }}?tab=requirements">Requirements checklist</a>
+      </div>
     </div>
-  </div>
-  {% else %}
-  <div class="empty">No notes yet.</div>
-  {% endfor %}
-</section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="connections" role="tabpanel" hidden>
+    <div class="panel">
+      <h2 style="margin-top:0">Financing connections</h2>
+      <p class="muted">Possible eligibility is not committed funding. Open matches to link opportunities, then Explore Fulfillment.</p>
+      <div class="actions">
+        <a class="btn" href="/ops/financing/{{ org.id }}/match">Matching opportunities</a>
+        <a class="btn secondary" href="/ops/arrangements">Saved arrangements</a>
+        <a class="btn secondary" href="/ops/fulfillment">Opportunities explorer</a>
+        <a class="btn secondary" href="/ops/company-profile">M3 company profile (eligibility facts)</a>
+      </div>
+    </div>
+  </section>
+</div>
 {% endblock %}

@@ -635,6 +635,65 @@ class OpportunityOrgLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class CompanyFinancialProfile(Base):
+    """Authoritative M3 company financial facts for financing eligibility (single active row)."""
+
+    __tablename__ = "company_financial_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    legal_name: Mapped[str] = mapped_column(String(255), default="M3 Supply LLC")
+    state: Mapped[str] = mapped_column(String(8), default="NE")
+    formation_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # Actual completed business revenue only — never bid values or financing proceeds
+    trailing_12_month_revenue: Mapped[float | None] = mapped_column(Float, nullable=True)
+    calendar_year_revenue: Mapped[float | None] = mapped_column(Float, nullable=True)
+    calendar_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revenue_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class OpportunityCostEstimate(Base):
+    """Fulfillment cost snapshot for an opportunity — draft vs quoted vs confirmed.
+
+    History is append-only: superseding creates a new row and clears is_current on the prior.
+    Draft estimates never imply confirmed profitability or executable financing.
+    """
+
+    __tablename__ = "opportunity_cost_estimates"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    opportunity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id"), index=True
+    )
+    # draft_estimate | supplier_quoted | confirmed_cost
+    classification: Mapped[str] = mapped_column(String(32), index=True)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    supersedes_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunity_cost_estimates.id"), nullable=True
+    )
+    unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    product_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    freight_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    other_costs: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_fulfillment_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    supplier_org_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("suppliers.id"), nullable=True, index=True
+    )
+    quote_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    quote_valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    source_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    documentation_ref: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    entered_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ResearchBudgetPolicy(Base):
     """Owner-configurable OpenAI research spending ceilings (single active row)."""
 

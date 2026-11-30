@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Company financial profile · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Owner business profile</h1>
+<p class="lead">
+  Official M3 financial facts for financing eligibility. Months in business are calculated from the formation date.
+  Revenue must be <strong>actual completed business revenue</strong> — never projected awards, bid values, or financing proceeds.
+  Missing values display as UNKNOWN and do not invent eligibility.
+</p>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Current values</h2>
+  <dl class="kv">
+    <dt>Legal name</dt><dd>{{ profile.legal_name }}</dd>
+    <dt>State</dt><dd>{{ profile.state }}</dd>
+    <dt>Formation date</dt><dd>{{ profile.formation_date or "UNKNOWN" }}</dd>
+    <dt>Months in business</dt><dd>{{ profile.months_in_business_display }}</dd>
+    <dt>Trailing 12-month revenue</dt><dd>{{ profile.trailing_12_month_revenue_display }}</dd>
+    <dt>Calendar-year revenue</dt>
+    <dd>
+      {{ profile.calendar_year_revenue_display }}
+      {% if profile.calendar_year %} ({{ profile.calendar_year }}){% endif %}
+    </dd>
+    <dt>Source</dt><dd>{{ profile.source }}</dd>
+  </dl>
+  {% if profile.revenue_notes %}<p class="muted">{{ profile.revenue_notes }}</p>{% endif %}
+</section>
+
+{% if can_write_company_finance %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Update (owner only)</h2>
+  <form method="post" action="/ops/company-profile" class="stack">
+    <label>Legal name <input name="legal_name" value="{{ profile.legal_name }}"></label>
+    <label>State <input name="state" value="{{ profile.state }}" maxlength="8"></label>
+    <label>Formation date <input type="date" name="formation_date" value="{{ profile.formation_date or '' }}"></label>
+    <label>Trailing 12-month revenue (actual)
+      <input name="trailing_12_month_revenue" value="{% if profile.trailing_12_month_revenue is not none %}{{ profile.trailing_12_month_revenue }}{% endif %}" placeholder="Leave blank = UNKNOWN">
+    </label>
+    <label>Calendar-year revenue (actual)
+      <input name="calendar_year_revenue" value="{% if profile.calendar_year_revenue is not none %}{{ profile.calendar_year_revenue }}{% endif %}" placeholder="Leave blank = UNKNOWN">
+    </label>
+    <label>Calendar year (e.g. 2026)
+      <input name="calendar_year" value="{{ profile.calendar_year or '' }}">
+    </label>
+    <label>Notes
+      <textarea name="revenue_notes" rows="3">{{ profile.revenue_notes or '' }}</textarea>
+    </label>
+    <p class="muted">Lender eligibility uses trailing-12-month revenue. Do not enter projected contract revenue.</p>
+    <button type="submit" class="btn">Save official profile</button>
+  </form>
+</section>
+{% else %}
+<div class="flash warn">Sam can view these values. Only the owner can change official financial information.</div>
+{% endif %}
+
+<section class="panel">
+  <h2 style="margin-top:0">Audit trail</h2>
+  {% for a in audits %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ a.action }}</strong> · {{ a.actor_label }} · {{ a.at }}
+      <div class="meta muted">
+        {% if a.after %}T12: {{ a.after.get('trailing_12_month_revenue') }} · months: {{ a.after.get('months_in_business') }}{% endif %}
+      </div>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No financial-profile changes recorded yet.</div>
+  {% endfor %}
+</section>
+{% endblock %}

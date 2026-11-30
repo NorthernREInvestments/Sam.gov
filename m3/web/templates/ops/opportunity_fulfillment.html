@@ -1,0 +1,238 @@
+{% extends "base.html" %}
+{% block title %}Fulfillment · {{ brief.title }} · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<nav class="ops-crumbs" aria-label="Breadcrumb">
+  <a href="/ops">Overview</a><span class="sep">/</span>
+  <a href="/ops/fulfillment">Opportunities</a><span class="sep">/</span>
+  <span>Explore fulfillment</span>
+</nav>
+
+<h1>Explore fulfillment</h1>
+<p class="lead">{{ brief.title }}</p>
+<p class="ops-guide">Same analysis from opportunity detail or the Opportunities explorer. Draft costs stay UNCONFIRMED. Possible financing is not committed funding.</p>
+
+<div class="flash {% if brief.has_verified_funding %}ok{% else %}warn{% endif %}">{{ brief.banner }}</div>
+
+<div data-ops-tabset data-default-tab="overview">
+  <div class="ops-tabs" role="tablist" aria-label="Fulfillment sections">
+    <button type="button" role="tab" data-ops-tab="overview">Overview</button>
+    <button type="button" role="tab" data-ops-tab="suppliers">Suppliers &amp; quotes</button>
+    <button type="button" role="tab" data-ops-tab="financing">Financing options</button>
+    <button type="button" role="tab" data-ops-tab="profit">Profit analysis</button>
+    <button type="button" role="tab" data-ops-tab="requirements">Requirements &amp; next steps</button>
+    <button type="button" role="tab" data-ops-tab="notes">Notes &amp; history</button>
+  </div>
+
+  <section class="ops-panel" data-ops-panel="overview" role="tabpanel">
+    <section class="panel">
+      <h2 style="margin-top:0">Government opportunity</h2>
+      <dl class="kv">
+        <dt>Estimated value</dt>
+        <dd>{% if brief.contract_value is not none %}${{ '%.0f'|format(brief.contract_value) }}{% else %}UNKNOWN{% endif %}
+          <div class="muted">{{ brief.contract_value_note }}</div>
+        </dd>
+        <dt>M3 months in business</dt>
+        <dd>{{ brief.company_profile.months_in_business_display }}</dd>
+        <dt>M3 trailing-12 revenue</dt>
+        <dd>{{ brief.company_profile.trailing_12_month_revenue_display }}
+          <div class="muted"><a href="/ops/company-profile">Company profile</a></div>
+        </dd>
+        <dt>Cost status</dt>
+        <dd>{% if brief.cost_estimate %}{{ brief.cost_estimate.classification_label }}{% else %}No estimate yet{% endif %}</dd>
+      </dl>
+      <p class="muted">{{ brief.strategy }}</p>
+      <div class="actions">
+        <a class="btn secondary" href="/ops/arrangements/new">Build arrangement / calculator</a>
+        {% if user.role == 'owner' or user.is_primary_owner %}
+        <a class="btn secondary" href="/opportunities/{{ brief.opportunity_id }}">Full opportunity record</a>
+        {% endif %}
+      </div>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="suppliers" role="tabpanel" hidden>
+    <section class="panel" style="margin-bottom:1rem">
+      <h2 style="margin-top:0">Matching suppliers <span class="muted">(not approved accounts)</span></h2>
+      {% for s in brief.supplier_matches %}
+      <div class="dash-row">
+        <div>
+          <a href="/ops/suppliers/{{ s.org_id }}">{{ s.name }}</a>
+          <div class="meta">match {{ s.score }} · PG {{ s.personal_guarantee_required }} · lender pay {{ s.accepts_lender_direct_pay }}</div>
+        </div>
+        <a class="btn secondary small" href="/ops/suppliers/{{ s.org_id }}/match">Supplier → contracts</a>
+      </div>
+      {% else %}
+      <div class="empty">No supplier matches yet. Capture categories and brands on supplier profiles.</div>
+      {% endfor %}
+    </section>
+
+    <section class="panel">
+      <h2 style="margin-top:0">Cost estimate / quote</h2>
+      {% if brief.cost_estimate %}
+      <div class="flash {% if brief.cost_estimate.is_unconfirmed %}warn{% else %}ok{% endif %}">
+        Current: <strong>{{ brief.cost_estimate.classification_label }}</strong>
+        · v{{ brief.cost_estimate.version }}
+        {% if brief.cost_estimate.total_fulfillment_cost is not none %}
+        · total ${{ '%.0f'|format(brief.cost_estimate.total_fulfillment_cost) }}
+        {% endif %}
+        {% if brief.cost_estimate.is_unconfirmed %}· UNCONFIRMED{% endif %}
+      </div>
+      {% else %}
+      <p class="muted">No cost estimate yet. Draft estimates help decide outreach; quotes decide whether to bid.</p>
+      {% endif %}
+      <form method="post" action="/ops/opportunities/{{ brief.opportunity_id }}/cost-estimate" class="stack" data-warn-unsaved>
+        <label>Classification
+          <select name="classification" required>
+            {% for key, label in brief.cost_classifications %}
+            <option value="{{ key }}" {% if brief.cost_estimate and brief.cost_estimate.classification==key %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <div class="actions" style="flex-wrap:wrap;gap:.75rem">
+          <label>Unit cost <input name="unit_cost"></label>
+          <label>Quantity <input name="quantity"></label>
+          <label>Product cost <input name="product_cost" value="{% if brief.cost_estimate and brief.cost_estimate.product_cost is not none %}{{ brief.cost_estimate.product_cost }}{% endif %}"></label>
+          <label>Freight <input name="freight_cost" value="{% if brief.cost_estimate and brief.cost_estimate.freight_cost is not none %}{{ brief.cost_estimate.freight_cost }}{% endif %}"></label>
+          <label>Other <input name="other_costs" value="{% if brief.cost_estimate and brief.cost_estimate.other_costs is not none %}{{ brief.cost_estimate.other_costs }}{% endif %}"></label>
+        </div>
+        <label>Supplier
+          <select name="supplier_org_id">
+            <option value="">— optional —</option>
+            {% for s in cost_suppliers %}
+            <option value="{{ s.id }}" {% if brief.cost_estimate and brief.cost_estimate.supplier_org_id==s.id|string %}selected{% endif %}>{{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <div class="actions" style="flex-wrap:wrap;gap:.75rem">
+          <label>Quote date <input type="date" name="quote_date" value="{{ brief.cost_estimate.quote_date if brief.cost_estimate and brief.cost_estimate.quote_date else '' }}"></label>
+          <label>Valid until <input type="date" name="quote_valid_until" value="{{ brief.cost_estimate.quote_valid_until if brief.cost_estimate and brief.cost_estimate.quote_valid_until else '' }}"></label>
+          <label>Documentation ref <input name="documentation_ref" value="{{ brief.cost_estimate.documentation_ref if brief.cost_estimate else '' }}"></label>
+        </div>
+        <label>Source / reasoning
+          <textarea name="source_notes" rows="2">{{ brief.cost_estimate.source_notes if brief.cost_estimate else '' }}</textarea>
+        </label>
+        <button type="submit" class="btn">Save cost estimate</button>
+      </form>
+      {% if brief.cost_history and brief.cost_history|length > 1 %}
+      <h3>Cost history</h3>
+      {% for h in brief.cost_history %}
+      <div class="meta">v{{ h.version }} · {{ h.classification_label }}{% if h.total_fulfillment_cost is not none %} · ${{ '%.0f'|format(h.total_fulfillment_cost) }}{% endif %} · {{ h.created_at }}{% if h.is_current %} <span class="badge">current</span>{% endif %}</div>
+      {% endfor %}
+      {% endif %}
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="financing" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Potential financing options <span class="muted">(not committed funding)</span></h2>
+      {% for o in brief.options %}
+      <article class="item" style="margin-bottom:.65rem">
+        <h3>{{ o.title }} <span class="badge">{{ o.status }}</span>{% if o.preliminary %} <span class="badge warn">PRELIMINARY</span>{% endif %}</h3>
+        <div class="meta">{{ o.structure }} · figures: {{ o.assumption_label }}</div>
+        <p class="muted">{{ o.disclaimer }}</p>
+        <ul>
+          {% if o.estimated_profit is not none %}<li>Est. profit after financing: ${{ '%.0f'|format(o.estimated_profit) }}</li>{% endif %}
+          {% if o.financing_cost is not none %}<li>Est. financing cost: ${{ '%.0f'|format(o.financing_cost) }}</li>{% endif %}
+          {% for r in o.reasons[:4] %}<li>{{ r }}</li>{% endfor %}
+        </ul>
+        <p><strong>{{ o.recommendation }}</strong></p>
+      </article>
+      {% else %}
+      <div class="empty">No options yet — capture supplier terms and lender requirements in Operations.</div>
+      {% endfor %}
+      <div class="actions" style="margin-top:.75rem">
+        <a class="btn secondary" href="/ops/financing">Browse financing companies</a>
+        <a class="btn secondary" href="/ops/arrangements">Saved arrangements</a>
+      </div>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="profit" role="tabpanel" hidden>
+    <section class="panel" style="margin-bottom:1rem">
+      <h2 style="margin-top:0">Profit &amp; funding snapshot</h2>
+      {% if brief.draft_only %}
+      <div class="flash warn">Figures below are PRELIMINARY when based on draft estimates. They are not confirmed profitability.</div>
+      {% endif %}
+      <dl class="kv">
+        <dt>Contract revenue</dt><dd>{% if brief.contract_value is not none %}${{ '%.0f'|format(brief.contract_value) }}{% else %}UNKNOWN{% endif %}</dd>
+        <dt>Product / freight costs</dt>
+        <dd>
+          {% if brief.cost_estimate and brief.cost_estimate.total_fulfillment_cost is not none %}
+          ${{ '%.0f'|format(brief.cost_estimate.total_fulfillment_cost) }} ({{ brief.cost_estimate.classification_label }})
+          {% else %}UNKNOWN{% endif %}
+        </dd>
+      </dl>
+      {% for o in brief.options[:5] %}
+      <div class="dash-row">
+        <div>
+          <strong>{{ o.title }}</strong>
+          <div class="meta">
+            {% if o.gross_profit is not none %}gross ${{ '%.0f'|format(o.gross_profit) }} · {% endif %}
+            {% if o.estimated_profit is not none %}remaining ${{ '%.0f'|format(o.estimated_profit) }} · {% endif %}
+            {{ o.assumption_label }}
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+      <div class="actions"><a class="btn" href="/ops/arrangements/new">Open calculator / save arrangement</a></div>
+    </section>
+    <section class="panel">
+      <h2 style="margin-top:0">Cash-flow checkpoints</h2>
+      <ol>
+        {% for s in brief.cash_flow_stages %}
+        <li>
+          <strong>{{ s.label }}</strong>
+          {% if s.day is not none %}(day {{ s.day }}){% else %}(timing unknown){% endif %}
+          · funding: {{ s.funding }}
+          {% for f in s.shortfall_flags %}<div class="muted">{{ f }}</div>{% endfor %}
+        </li>
+        {% endfor %}
+      </ol>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="requirements" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Missing information &amp; next steps</h2>
+      <ul>
+        {% if brief.draft_only %}<li>Replace draft estimate with a supplier quote before treating profit as real.</li>{% endif %}
+        {% if not brief.cost_estimate %}<li>Enter a draft cost or request a supplier quote.</li>{% endif %}
+        {% for o in brief.options %}
+          {% for m in o.missing[:2] %}<li>{{ o.title }}: {{ m }}</li>{% endfor %}
+        {% endfor %}
+      </ul>
+      {% if brief.saved_arrangements %}
+      <h3>Saved arrangements</h3>
+      {% for a in brief.saved_arrangements %}
+      <div class="dash-row">
+        <div><a href="/ops/arrangements/{{ a.id }}">{{ a.name }}</a>
+          <div class="meta">{{ a.classification }} · owner: {{ a.owner_decision }} · {{ a.assumption_label }}</div>
+        </div>
+      </div>
+      {% endfor %}
+      {% else %}
+      <div class="empty">No saved arrangements for this opportunity yet.</div>
+      {% endif %}
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="notes" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Related work</h2>
+      <p class="muted">Conversation notes live on supplier and financing company profiles. Open a match, log the call there, then return here.</p>
+      <div class="actions">
+        <a class="btn secondary" href="/ops/fulfillment?filter=resume">Resume other analyses</a>
+        <a class="btn secondary" href="/ops/tasks">Follow-ups</a>
+        <a class="btn secondary" href="/ops/arrangements">Arrangements</a>
+      </div>
+      {% if brief.saved_arrangements %}
+      <h3>Owner decisions on file</h3>
+      {% for a in brief.saved_arrangements %}
+      <div class="meta"><a href="/ops/arrangements/{{ a.id }}">{{ a.name }}</a> · {{ a.owner_decision }}</div>
+      {% endfor %}
+      {% endif %}
+    </section>
+  </section>
+</div>
+{% endblock %}

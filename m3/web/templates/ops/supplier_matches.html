@@ -20,6 +20,7 @@
       <input type="hidden" name="opportunity_id" value="{{ m.opportunity_id }}">
       <input type="text" name="notes" placeholder="Link note (optional)" style="min-width:12rem">
       <button type="submit" class="btn secondary small">Link to supplier</button>
+      <a class="btn secondary small" href="/ops/opportunities/{{ m.opportunity_id }}/fulfillment">Explore fulfillment</a>
       {% if m.official_url %}<a class="btn secondary small" href="{{ m.official_url }}" target="_blank" rel="noopener">Official</a>{% endif %}
     </form>
   </article>

@@ -47,6 +47,14 @@ def _redir(path: str, message: str | None = None, kind: str = "ok") -> RedirectR
     return RedirectResponse(path, status_code=303)
 
 
+def _with_tab(path: str, return_tab: str | None) -> str:
+    tab = (return_tab or "").strip()
+    if not tab:
+        return path
+    sep = "&" if "?" in path else "?"
+    return f"{path}{sep}tab={quote(tab)}"
+
+
 def _can_ops(user: User | None) -> bool:
     if not user:
         return False
@@ -372,6 +380,7 @@ def ops_supplier_update_profile(
     internal_notes: str = Form(""),
     relationship_status: str = Form("lead"),
     category_ids: Annotated[list[str] | None, Form()] = None,
+    return_tab: str = Form(""),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -398,7 +407,10 @@ def ops_supplier_update_profile(
         relationship_status=relationship_status,
         category_ids=_parse_uuid_list(category_ids or []),
     )
-    return _redir(f"/ops/suppliers/{supplier_id}", "Supplier profile saved.")
+    return _redir(
+        _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "overview"),
+        "Supplier profile saved.",
+    )
 
 
 @router.post("/suppliers/{supplier_id}/terms")
@@ -427,6 +439,7 @@ def ops_supplier_update_terms(
     denial_reason: str = Form(""),
     terms_last_verified_on: str = Form(""),
     docs_checked: Annotated[list[str] | None, Form()] = None,
+    return_tab: str = Form("credit"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -470,7 +483,10 @@ def ops_supplier_update_terms(
             "docs_checklist": checklist,
         },
     )
-    return _redir(f"/ops/suppliers/{supplier_id}", "Credit and shipping terms saved.")
+    return _redir(
+        _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "credit"),
+        "Credit and shipping terms saved.",
+    )
 
 
 @router.post("/suppliers/{supplier_id}/contacts")
@@ -483,6 +499,7 @@ def ops_add_contact(
     preferred_method: str = Form(""),
     notes: str = Form(""),
     is_primary: str = Form(""),
+    return_tab: str = Form("contacts"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -493,6 +510,13 @@ def ops_add_contact(
     supplier = db.get(Supplier, supplier_id)
     if not supplier:
         return _redir("/ops/suppliers", "Supplier not found.", "err")
+    kind = getattr(supplier, "organization_kind", "supplier") or "supplier"
+    base = (
+        f"/ops/financing/{supplier_id}"
+        if kind in {"financing", "both"}
+        else f"/ops/suppliers/{supplier_id}"
+    )
+    dest = _with_tab(base, return_tab or "contacts")
     try:
         ops.add_contact(
             db,
@@ -507,8 +531,8 @@ def ops_add_contact(
             is_primary=is_primary in {"1", "on", "true", "yes"},
         )
     except ValueError as exc:
-        return _redir(f"/ops/suppliers/{supplier_id}", f"Contact not saved: {exc}", "err")
-    return _redir(f"/ops/suppliers/{supplier_id}", f"Contact “{name.strip()}” added.")
+        return _redir(dest, f"Contact not saved: {exc}", "err")
+    return _redir(dest, f"Contact “{name.strip()}” added.")
 
 
 @router.post("/suppliers/{supplier_id}/activity")
@@ -522,6 +546,7 @@ def ops_log_activity(
     schedule_followup: str = Form(""),
     followup_due: str = Form(""),
     followup_title: str = Form(""),
+    return_tab: str = Form("notes"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -550,6 +575,7 @@ def ops_log_activity(
         contact_id=cid,
         commit=True,
     )
+    dest = _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "notes")
     if schedule_followup in {"1", "on", "true", "yes"}:
         due = _parse_date(followup_due) or date.today()
         title = (followup_title or "").strip() or f"Follow-up: {supplier.name}"
@@ -565,8 +591,8 @@ def ops_log_activity(
             supplier_id=supplier.id,
             contact_id=cid,
         )
-        return _redir(f"/ops/suppliers/{supplier_id}", "Activity logged and follow-up scheduled.")
-    return _redir(f"/ops/suppliers/{supplier_id}", "Activity logged.")
+        return _redir(dest, "Activity logged and follow-up scheduled.")
+    return _redir(dest, "Activity logged.")
 
 
 @router.post("/suppliers/{supplier_id}/application")
@@ -580,6 +606,7 @@ def ops_update_application(
     approved_limit: str = Form(""),
     next_action: str = Form(""),
     follow_up_on: str = Form(""),
+    return_tab: str = Form("applications"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -612,8 +639,15 @@ def ops_update_application(
             follow_up_on=_parse_date(follow_up_on),
         )
     except ValueError:
-        return _redir(f"/ops/suppliers/{supplier_id}", "Invalid application status.", "err")
-    return _redir(f"/ops/suppliers/{supplier_id}", "Application status updated.")
+        return _redir(
+            _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "applications"),
+            "Invalid application status.",
+            "err",
+        )
+    return _redir(
+        _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "applications"),
+        "Application status updated.",
+    )
 
 
 @router.post("/suppliers/{supplier_id}/tasks")
@@ -626,6 +660,7 @@ def ops_create_supplier_task(
     category: str = Form("follow_up"),
     contact_id: str = Form(""),
     assigned_to: str = Form(""),
+    return_tab: str = Form("notes"),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -660,7 +695,10 @@ def ops_create_supplier_task(
         supplier_id=supplier.id,
         contact_id=cid,
     )
-    return _redir(f"/ops/suppliers/{supplier_id}", "Follow-up task created.")
+    return _redir(
+        _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "notes"),
+        "Follow-up task created.",
+    )
 
 
 @router.post("/suppliers/{supplier_id}/archive")

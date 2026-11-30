@@ -13,9 +13,11 @@
       {% if user %}
       <nav class="navlinks" aria-label="Primary">
         {% if user.role == 'supplier_manager' %}
-        <a href="/ops" class="{% if nav=='ops' %}active{% endif %}">Operations</a>
-        <a href="/ops/suppliers" class="{% if (ops_nav is defined and ops_nav=='suppliers') or nav=='suppliers' %}active{% endif %}">Suppliers</a>
-        <a href="/ops/tasks" class="{% if ops_nav is defined and ops_nav=='tasks' %}active{% endif %}">Tasks</a>
+        <a href="/ops" class="{% if nav=='ops' and (not ops_nav is defined or ops_nav=='dashboard') %}active{% endif %}">Operations</a>
+        <a href="/ops/suppliers" class="{% if ops_nav is defined and ops_nav=='suppliers' %}active{% endif %}">Suppliers</a>
+        <a href="/ops/financing" class="{% if ops_nav is defined and ops_nav=='financing' %}active{% endif %}">Financing</a>
+        <a href="/ops/fulfillment" class="{% if ops_nav is defined and ops_nav=='fulfillment' %}active{% endif %}">Opportunities</a>
+        <a href="/ops/tasks" class="{% if ops_nav is defined and ops_nav=='tasks' %}active{% endif %}">Follow-ups</a>
         <a href="/settings" class="{% if nav=='settings' %}active{% endif %}">Settings</a>
         {% else %}
         <a href="/" class="{% if nav=='home' %}active{% endif %}">Home</a>
@@ -37,5 +39,6 @@
     {% block content %}{% endblock %}
     <p class="footer">M3 2.0 Build {{ build }} · Free public sources only · SAM/paid APIs disabled</p>
   </main>
+  <script src="/static/ops.js" defer></script>
 </body>
 </html>

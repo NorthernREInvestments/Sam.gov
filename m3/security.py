@@ -33,6 +33,8 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "ops.workspace",
         "financing.propose",
         "financing.approve",
+        "company_finance.read",
+        "company_finance.write",
     },
     "supplier_manager": {
         # Sam Operations — suppliers, financing outreach, tasks. No settings, research spend,
@@ -46,6 +48,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "tasks.assign",
         "ops.workspace",
         "financing.propose",
+        "company_finance.read",  # view only — no company_finance.write
     },
     "contract_specialist": {
         "opportunities.read",
