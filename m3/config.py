@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     nextbid_daily_call_limit: int = 100
     nextbid_job_call_limit: int = 50
     nextbid_max_concurrency: int = 4
+    # Free-portal weekday auto-pulls (NextBid still gated separately)
+    scheduler_enabled: bool = False
+    free_refresh_times: str = "08:00,15:00"
+    paid_refresh_time: str = "08:00"
+    scheduler_timezone: str = "America/Denver"
 
     def resolved_secret(self) -> str:
         key = (self.secret_key or os.getenv("SECRET_KEY") or "").strip()

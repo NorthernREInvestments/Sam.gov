@@ -252,6 +252,12 @@ def _free_status_path() -> Path:
 def _free_scheduler_enabled() -> bool:
     import os
 
+    # Prefer Settings (.env via pydantic); fall back to process env.
+    try:
+        if bool(get_settings().scheduler_enabled):
+            return True
+    except Exception:
+        pass
     return (os.getenv("SCHEDULER_ENABLED") or "").strip().lower() in {"1", "true", "yes"}
 
 

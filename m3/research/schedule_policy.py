@@ -54,6 +54,14 @@ def parse_time_list(raw: str | None, *, default: tuple[str, ...]) -> list[tuple[
 
 
 def schedule_timezone() -> str:
+    try:
+        from m3.config import get_settings
+
+        tz = (get_settings().scheduler_timezone or "").strip()
+        if tz:
+            return tz
+    except Exception:
+        pass
     return (os.getenv("SCHEDULER_TIMEZONE") or DEFAULT_TZ).strip() or DEFAULT_TZ
 
 
@@ -61,6 +69,13 @@ def free_refresh_slots() -> list[tuple[int, int]]:
     """Local clock times for free-portal pulls (default 8am + 3pm)."""
     # Prefer FREE_REFRESH_TIMES; fall back to legacy single DAILY_REFRESH_* + 15:00
     raw = (os.getenv("FREE_REFRESH_TIMES") or "").strip()
+    if not raw:
+        try:
+            from m3.config import get_settings
+
+            raw = (get_settings().free_refresh_times or "").strip()
+        except Exception:
+            raw = ""
     if raw:
         return parse_time_list(raw, default=DEFAULT_FREE_TIMES)
     hour = int(os.getenv("DAILY_REFRESH_HOUR") or "8")
@@ -74,7 +89,15 @@ def free_refresh_slots() -> list[tuple[int, int]]:
 
 def paid_refresh_slot() -> tuple[int, int]:
     """Local clock time for paid/NextBid daily pull (default 8am)."""
-    raw = (os.getenv("PAID_REFRESH_TIME") or os.getenv("NEXTBID_REFRESH_TIME") or DEFAULT_PAID_TIME).strip()
+    raw = (os.getenv("PAID_REFRESH_TIME") or os.getenv("NEXTBID_REFRESH_TIME") or "").strip()
+    if not raw:
+        try:
+            from m3.config import get_settings
+
+            raw = (get_settings().paid_refresh_time or "").strip()
+        except Exception:
+            raw = ""
+    raw = raw or DEFAULT_PAID_TIME
     parsed = _parse_hhmm(raw)
     if parsed:
         return parsed
@@ -150,6 +173,16 @@ def schedule_summary() -> dict[str, Any]:
         "paid_refresh_time": f"{paid_h:02d}:{paid_m:02d}",
         "free_note": "Weekdays only: full free-portal board + change-watch each slot",
         "paid_note": "Weekdays only: NextBid once daily at paid time, subject to API limits + emergency lock",
-        "scheduler_enabled_env": (os.getenv("SCHEDULER_ENABLED") or "").strip().lower()
-        in {"1", "true", "yes"},
+        "scheduler_enabled_env": _scheduler_enabled_flag(),
     }
+
+
+def _scheduler_enabled_flag() -> bool:
+    try:
+        from m3.config import get_settings
+
+        if bool(get_settings().scheduler_enabled):
+            return True
+    except Exception:
+        pass
+    return (os.getenv("SCHEDULER_ENABLED") or "").strip().lower() in {"1", "true", "yes"}
