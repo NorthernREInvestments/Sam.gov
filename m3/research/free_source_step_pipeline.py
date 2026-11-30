@@ -516,6 +516,73 @@ def past_deadline_scrap_reason(item: dict[str, Any]) -> str | None:
     return None
 
 
+def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
+    """Hide saved/pursuing rows whose stored deadline has passed (Active list)."""
+    from datetime import datetime, timezone
+
+    from m3.audit import record_audit
+    from m3.db import SessionLocal
+    from m3.models import Opportunity
+    from m3.provenance import ACTIVE_OPP_STATUSES
+
+    now = datetime.now(timezone.utc)
+    db = SessionLocal()
+    archived: list[dict[str, Any]] = []
+    try:
+        rows = (
+            db.query(Opportunity)
+            .filter(
+                Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)),
+                Opportunity.deadline_at.isnot(None),
+                Opportunity.deadline_at < now,
+            )
+            .order_by(Opportunity.deadline_at.asc())
+            .limit(limit)
+            .all()
+        )
+        for o in rows:
+            prev = o.status
+            o.status = "archived"
+            ev = dict(o.raw_evidence or {})
+            hist = list(ev.get("status_history") or [])
+            hist.append(
+                {
+                    "at": now.isoformat(),
+                    "from": prev,
+                    "to": "archived",
+                    "reason": "past_deadline_hide",
+                }
+            )
+            ev["status_history"] = hist[-30:]
+            ev["archived_reason"] = "past_deadline_hide"
+            o.raw_evidence = ev
+            db.add(o)
+            record_audit(
+                db,
+                action="opportunity.archive_past_deadline",
+                entity_type="opportunity",
+                entity_id=str(o.id),
+                actor_label="system:past_deadline_hide",
+                before={"status": prev, "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None},
+                after={"status": "archived"},
+            )
+            archived.append(
+                {
+                    "id": str(o.id),
+                    "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None,
+                    "title": (o.display_title or o.title or "")[:120],
+                }
+            )
+        if archived:
+            db.commit()
+        return {"ok": True, "archived_count": len(archived), "archived": archived}
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:240], "archived_count": 0}
+    finally:
+        db.close()
+
+
 def doc_read_not_product_reason(item: dict[str, Any]) -> str | None:
     """After DOC_READ: demote false PRODUCT keeps when docs prove services/PBM/food."""
     from m3.research.opportunity_checklist_triage import (

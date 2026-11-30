@@ -300,6 +300,7 @@ def pause_free_source_scheduler(*, reason: str = "owner_pause") -> dict[str, Any
 def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
     """Pull every wired free portal for each due weekday slot (08:00 and 15:00 by default)."""
     global _free_last_result, _free_ran_slots
+    from m3.research.free_source_step_pipeline import archive_past_deadline_actives
     from m3.research.schedule_policy import is_acquisition_weekday
 
     now_local = local_now()
@@ -307,11 +308,15 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
     # Drop yesterday's slot keys
     _free_ran_slots = {k for k in _free_ran_slots if k.startswith(day)}
 
+    # Always hide past-due Active rows (including weekends) so the list stays clean.
+    past_hide = archive_past_deadline_actives()
+
     if not force and not is_acquisition_weekday(now_local):
         return {
             "ok": True,
             "skipped": "weekend",
             "day": day,
+            "past_deadline_hide": past_hide,
             "ran_slots_today": sorted(_free_ran_slots),
             "schedule": schedule_summary(),
         }
@@ -331,6 +336,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 "ok": True,
                 "skipped": "no_free_slot_due",
                 "day": day,
+                "past_deadline_hide": past_hide,
                 "ran_slots_today": sorted(_free_ran_slots),
                 "schedule": schedule_summary(),
             }
@@ -385,6 +391,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
         "day": day,
         "slots_run": [s["slot"] for s in slot_results],
         "slot_results": slot_results,
+        "past_deadline_hide": past_hide,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     payload = {
