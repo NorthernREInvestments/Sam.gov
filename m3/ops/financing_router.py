@@ -332,7 +332,7 @@ def financing_update_program_terms(
     )
     return _redir(
         _with_tab(f"/ops/financing/{org_id}", return_tab or "requirements"),
-        "Program terms saved (unknown left unknown).",
+        "Saved. Incomplete answers stay UNKNOWN — update anytime.",
     )
 
 
@@ -362,14 +362,14 @@ def financing_checklist(
     )
     return _redir(
         _with_tab(f"/ops/financing/{org_id}", return_tab or "requirements"),
-        "Checklist answer saved.",
+        "Saved. Skip anything you don't know yet.",
     )
 
 
 @router.post("/financing/{org_id}/activity")
 def financing_log_activity(
     org_id: uuid.UUID,
-    summary: str = Form(...),
+    summary: str = Form(""),
     activity_type: str = Form("financing"),
     subject: str = Form(""),
     outcome: str = Form(""),
@@ -420,7 +420,10 @@ def financing_log_activity(
         )
     elif schedule_followup in {"1", "on", "true", "yes"} and not due:
         pass
-    return _redir(_with_tab(f"/ops/financing/{org_id}", return_tab or "notes"), "Conversation logged.")
+    return _redir(
+        _with_tab(f"/ops/financing/{org_id}", return_tab or "notes"),
+        "Saved. You can add more details anytime.",
+    )
 
 
 @router.get("/arrangements", response_class=HTMLResponse)

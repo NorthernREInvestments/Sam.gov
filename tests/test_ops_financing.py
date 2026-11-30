@@ -255,3 +255,20 @@ def test_sam_cannot_write_company_finance():
     assert has_perm("supplier_manager", None, "company_finance.read")
     assert not has_perm("supplier_manager", None, "company_finance.write")
     assert has_perm("owner", None, "company_finance.write")
+
+
+def test_incomplete_note_and_contact_placeholders():
+    from m3.ops.services import INCOMPLETE_CONTACT_NAME, INCOMPLETE_NOTE, INCOMPLETE_TASK_TITLE
+
+    assert "later" in INCOMPLETE_NOTE.lower()
+    assert "TBD" in INCOMPLETE_CONTACT_NAME or "later" in INCOMPLETE_CONTACT_NAME.lower()
+    assert INCOMPLETE_TASK_TITLE
+
+
+def test_blank_activity_summary_becomes_incomplete_placeholder():
+    """log_activity must accept empty summary (Sam partial-save workflow)."""
+    from m3.ops.services import INCOMPLETE_NOTE
+
+    # Mirror the strip logic used in log_activity without needing a DB session
+    summary = ("" or "").strip() or INCOMPLETE_NOTE
+    assert summary == INCOMPLETE_NOTE

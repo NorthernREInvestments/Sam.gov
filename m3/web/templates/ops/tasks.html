@@ -14,7 +14,8 @@
 {% if can_write %}
 <form method="post" action="/ops/tasks" class="panel form-grid cols-2" style="margin-bottom:1rem">
   <h2 class="form-span-all" style="margin:0">Add task</h2>
-  <label class="field form-span-all"><span>Title *</span><input type="text" name="title" required></label>
+  <p class="muted form-span-all">Title optional — a placeholder is used if blank. Update anytime.</p>
+  <label class="field form-span-all"><span>Title</span><input type="text" name="title" placeholder="Optional for now"></label>
   <label class="field"><span>Due date</span><input type="date" name="due_on"></label>
   <label class="field"><span>Priority</span>
     <select name="priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select>

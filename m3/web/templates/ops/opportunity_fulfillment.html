@@ -10,7 +10,7 @@
 
 <h1>Explore fulfillment</h1>
 <p class="lead">{{ brief.title }}</p>
-<p class="ops-guide">Same analysis from opportunity detail or the Opportunities explorer. Draft costs stay UNCONFIRMED. Possible financing is not committed funding.</p>
+<p class="ops-guide">Same analysis from opportunity detail or the Opportunities explorer. Save draft costs with whatever you know — they stay UNCONFIRMED until you upgrade them. Possible financing is not committed funding.</p>
 
 <div class="flash {% if brief.has_verified_funding %}ok{% else %}warn{% endif %}">{{ brief.banner }}</div>
 
@@ -81,11 +81,12 @@
       {% else %}
       <p class="muted">No cost estimate yet. Draft estimates help decide outreach; quotes decide whether to bid.</p>
       {% endif %}
+      {% include "ops/_partial_save_hint.html" %}
       <form method="post" action="/ops/opportunities/{{ brief.opportunity_id }}/cost-estimate" class="stack" data-warn-unsaved>
         <label>Classification
-          <select name="classification" required>
+          <select name="classification">
             {% for key, label in brief.cost_classifications %}
-            <option value="{{ key }}" {% if brief.cost_estimate and brief.cost_estimate.classification==key %}selected{% endif %}>{{ label }}</option>
+            <option value="{{ key }}" {% if brief.cost_estimate and brief.cost_estimate.classification==key %}selected{% elif not brief.cost_estimate and key=='draft_estimate' %}selected{% endif %}>{{ label }}</option>
             {% endfor %}
           </select>
         </label>

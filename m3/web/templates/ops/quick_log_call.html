@@ -3,7 +3,8 @@
 {% block content %}
 {% include "ops/_subnav.html" %}
 <h1>Log call</h1>
-<p class="lead">Record a phone call quickly. Optionally schedule the follow-up in the same step.</p>
+<p class="lead">Record a phone call quickly. Save what you know now — summary can be unfinished.</p>
+{% include "ops/_partial_save_hint.html" %}
 
 <form method="post" action="/ops/quick/log-call" class="panel form-grid cols-2">
   <label class="field form-span-all"><span>Supplier *</span>
@@ -14,7 +15,7 @@
       {% endfor %}
     </select>
   </label>
-  <label class="field form-span-all"><span>Call summary *</span><textarea name="summary" rows="3" required></textarea></label>
+  <label class="field form-span-all"><span>Call summary</span><textarea name="summary" rows="3" placeholder="Optional for now — add details later"></textarea></label>
   <label class="field"><span>Outcome</span><input type="text" name="outcome"></label>
   <label class="field"><span>Next action</span><input type="text" name="next_action"></label>
   <label class="field"><span><input type="checkbox" name="schedule_followup" value="1" checked> Schedule follow-up</span></label>

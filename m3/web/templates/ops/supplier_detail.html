@@ -9,7 +9,7 @@
 </nav>
 
 <h1>{{ supplier.name }}</h1>
-<p class="ops-guide">Talked to them? Use <strong>Notes &amp; activity</strong> for a quick call log. Update terms only when you learned something new.</p>
+<p class="ops-guide">Talked to them? Use <strong>Notes &amp; activity</strong> for a quick call log. Save what you know now — leave gaps blank or Unknown and finish later.</p>
 
 <div class="ops-status-row">
   <span class="badge">Relationship: {{ supplier.relationship_status }}</span>
@@ -70,10 +70,11 @@
     {% if can_write %}
     <section class="panel" style="margin-bottom:1rem">
       <h2 style="margin-top:0">Quick: log call &amp; optional follow-up</h2>
+      {% include "ops/_partial_save_hint.html" %}
       <form method="post" action="/ops/suppliers/{{ supplier.id }}/activity" class="form-grid cols-2" data-warn-unsaved>
         <input type="hidden" name="activity_type" value="call">
         <input type="hidden" name="return_tab" value="notes">
-        <label class="field form-span-all"><span>Call summary *</span><textarea name="summary" rows="2" required placeholder="What was discussed"></textarea></label>
+        <label class="field form-span-all"><span>Call summary</span><textarea name="summary" rows="2" placeholder="What you know so far (OK to leave blank and finish later)"></textarea></label>
         <label class="field"><span>Contact</span>
           <select name="contact_id"><option value="">—</option>{% for c in supplier.contacts %}<option value="{{ c.id }}">{{ c.name }}{% if c.role %} ({{ c.role }}){% endif %}</option>{% endfor %}</select>
         </label>
@@ -152,8 +153,9 @@
       {% if can_write %}
       <form method="post" action="/ops/suppliers/{{ supplier.id }}/contacts" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
         <h3 class="form-span-all" style="margin:0">Add contact</h3>
+        <p class="muted form-span-all">Name optional if you have a phone or email — you can name them later.</p>
         <input type="hidden" name="return_tab" value="contacts">
-        <label class="field"><span>Name *</span><input type="text" name="name" required></label>
+        <label class="field"><span>Name</span><input type="text" name="name" placeholder="Optional for now"></label>
         <label class="field"><span>Job title</span><input type="text" name="role" placeholder="Sales, Credit, Purchasing…"></label>
         <label class="field"><span>Telephone</span><input type="tel" name="phone"></label>
         <label class="field"><span>Email</span><input type="email" name="email"></label>
@@ -212,7 +214,7 @@
     {% if can_write %}
     <form method="post" action="/ops/suppliers/{{ supplier.id }}/terms" class="panel form-grid cols-3" data-warn-unsaved>
       <h2 class="form-span-all" style="margin:0">Credit &amp; payment terms</h2>
-      <p class="lead form-span-all" style="margin:0">Unknown means unknown — never assume “no.” Personal guarantee and personal credit must stay visible.</p>
+      <p class="lead form-span-all" style="margin:0">Save anytime. Unknown means unknown — never assume “no.” Come back when you learn more.</p>
       <input type="hidden" name="return_tab" value="credit">
       <label class="field"><span>Personal guarantee required</span>
         <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.personal_guarantee_required==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
@@ -294,6 +296,7 @@
       {% if can_write %}
       <form method="post" action="/ops/suppliers/{{ supplier.id }}/activity" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
         <h3 class="form-span-all" style="margin:0">Add note / activity</h3>
+        <p class="muted form-span-all">Partial notes are fine — save now, flesh out later.</p>
         <input type="hidden" name="return_tab" value="notes">
         <label class="field"><span>Type</span>
           <select name="activity_type">{% for v,l in activity_types %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
@@ -301,7 +304,7 @@
         <label class="field"><span>Contact</span>
           <select name="contact_id"><option value="">—</option>{% for c in supplier.contacts %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select>
         </label>
-        <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+        <label class="field form-span-all"><span>Summary</span><textarea name="summary" rows="2" placeholder="Optional for now"></textarea></label>
         <label class="field"><span>Outcome</span><input type="text" name="outcome"></label>
         <label class="field"><span>Next action</span><input type="text" name="next_action"></label>
         <label class="field"><span><input type="checkbox" name="schedule_followup" value="1"> Optional follow-up</span></label>
@@ -333,8 +336,9 @@
       {% if can_write %}
       <form method="post" action="/ops/suppliers/{{ supplier.id }}/tasks" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
         <h3 class="form-span-all" style="margin:0">New follow-up</h3>
+        <p class="muted form-span-all">Title optional — a placeholder is used if blank.</p>
         <input type="hidden" name="return_tab" value="notes">
-        <label class="field form-span-all"><span>Title *</span><input type="text" name="title" required></label>
+        <label class="field form-span-all"><span>Title</span><input type="text" name="title" placeholder="Optional for now"></label>
         <label class="field"><span>Due date</span><input type="date" name="due_on"></label>
         <label class="field"><span>Priority</span>
           <select name="priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select>

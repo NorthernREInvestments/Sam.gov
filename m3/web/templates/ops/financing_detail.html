@@ -9,7 +9,7 @@
 </nav>
 
 <h1>{{ org.name }}</h1>
-<p class="ops-guide">Record calls under <strong>Notes &amp; activity</strong>. Update program requirements only when the lender confirmed them. Possible eligibility is <strong>not</strong> lender approval.</p>
+<p class="ops-guide">Record calls under <strong>Notes &amp; activity</strong>. Save what you know now — leave the rest Unknown and finish later. Possible eligibility is <strong>not</strong> lender approval.</p>
 
 <div class="ops-status-row">
   <span class="badge">{{ org.organization_kind }}</span>
@@ -55,9 +55,10 @@
     </div>
     <section class="panel" style="margin-bottom:1rem">
       <h2 style="margin-top:0">Quick log call / note</h2>
+      {% include "ops/_partial_save_hint.html" %}
       <form method="post" action="/ops/financing/{{ org.id }}/activity" class="form-grid cols-2" data-warn-unsaved>
         <input type="hidden" name="return_tab" value="notes">
-        <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+        <label class="field form-span-all"><span>Summary</span><textarea name="summary" rows="2" placeholder="What you know so far (OK if incomplete)"></textarea></label>
         <label class="field"><span>Subject</span><input name="subject"></label>
         <label class="field"><span>Type</span>
           <select name="activity_type"><option value="financing">Financing discussion</option><option value="call">Call</option><option value="email">Email</option><option value="note">Note</option></select>
@@ -123,6 +124,7 @@
     {% set p = pe.program %}
     <form method="post" action="/ops/financing/{{ org.id }}/programs/{{ p.id }}/terms" class="panel form-grid cols-3" style="margin-bottom:1rem" data-warn-unsaved>
       <h2 class="form-span-all" style="margin:0">{{ p.name }} — requirements &amp; costs</h2>
+      <p class="muted form-span-all">Fill only what you learned. Leave the rest Unknown and save.</p>
       <input type="hidden" name="return_tab" value="requirements">
       <label class="field"><span>Personal guarantee</span>
         <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.personal_guarantee_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
@@ -165,7 +167,7 @@
 
     <section class="panel">
       <h2 style="margin-top:0">What to ask</h2>
-      <p class="muted">Skip any question; return later.</p>
+      <p class="muted">Skip any question. Save one answer at a time and return later.</p>
       {% for key, label in financing_questions %}
       {% set a = answers.get(key) %}
       <form method="post" action="/ops/financing/{{ org.id }}/checklist" class="form-grid cols-3" style="margin-bottom:.5rem;border-top:1px solid var(--line);padding-top:.5rem" data-warn-unsaved>
@@ -214,8 +216,9 @@
       {% endif %}
       <form method="post" action="/ops/suppliers/{{ org.id }}/contacts" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
         <h3 class="form-span-all" style="margin:0">Add contact</h3>
+        <p class="muted form-span-all">Name optional if you have a phone or email.</p>
         <input type="hidden" name="return_tab" value="contacts">
-        <label class="field"><span>Name *</span><input type="text" name="name" required></label>
+        <label class="field"><span>Name</span><input type="text" name="name" placeholder="Optional for now"></label>
         <label class="field"><span>Job title</span><input type="text" name="role" placeholder="Lending officer…"></label>
         <label class="field"><span>Telephone</span><input type="tel" name="phone"></label>
         <label class="field"><span>Email</span><input type="email" name="email"></label>
@@ -245,7 +248,7 @@
       {% endfor %}
       <form method="post" action="/ops/financing/{{ org.id }}/activity" class="form-grid cols-2" style="margin-top:.75rem" data-warn-unsaved>
         <input type="hidden" name="return_tab" value="notes">
-        <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+        <label class="field form-span-all"><span>Summary</span><textarea name="summary" rows="2" placeholder="Optional for now"></textarea></label>
         <label class="field"><span>Subject</span><input name="subject"></label>
         <label class="field"><span>Type</span>
           <select name="activity_type"><option value="financing">Financing discussion</option><option value="call">Call</option><option value="email">Email</option><option value="note">Note</option></select>

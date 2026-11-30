@@ -339,6 +339,11 @@ def update_application_status(
     return application
 
 
+INCOMPLETE_NOTE = "(Saved incomplete — add details later)"
+INCOMPLETE_CONTACT_NAME = "Contact (name TBD)"
+INCOMPLETE_TASK_TITLE = "Follow-up (details later)"
+
+
 def log_activity(
     db: Session,
     *,
@@ -357,7 +362,7 @@ def log_activity(
         supplier_id=supplier.id,
         contact_id=contact_id,
         activity_type=activity_type,
-        summary=(summary or "").strip() or "(no summary)",
+        summary=(summary or "").strip() or INCOMPLETE_NOTE,
         outcome=outcome,
         next_action=next_action,
         occurred_at=occurred_at or datetime.now(timezone.utc),
@@ -384,9 +389,7 @@ def create_task(
     supplier_id: uuid.UUID | None = None,
     contact_id: uuid.UUID | None = None,
 ) -> Task:
-    title = (title or "").strip()
-    if not title:
-        raise ValueError("title_required")
+    title = (title or "").strip() or INCOMPLETE_TASK_TITLE
     task = Task(
         title=title,
         body=body or "",
@@ -727,7 +730,8 @@ def add_contact(
 ) -> SupplierContact:
     name = (name or "").strip()
     if not name:
-        raise ValueError("contact_name_required")
+        # Allow phone/email-only saves; Sam can fill the name later.
+        name = INCOMPLETE_CONTACT_NAME
     if is_primary:
         for c in supplier.contacts:
             c.is_primary = False

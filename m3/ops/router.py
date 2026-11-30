@@ -409,7 +409,7 @@ def ops_supplier_update_profile(
     )
     return _redir(
         _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "overview"),
-        "Supplier profile saved.",
+        "Saved. Incomplete fields can be updated later.",
     )
 
 
@@ -485,14 +485,14 @@ def ops_supplier_update_terms(
     )
     return _redir(
         _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "credit"),
-        "Credit and shipping terms saved.",
+        "Saved. Unknowns stay unknown — update anytime.",
     )
 
 
 @router.post("/suppliers/{supplier_id}/contacts")
 def ops_add_contact(
     supplier_id: uuid.UUID,
-    name: str = Form(...),
+    name: str = Form(""),
     role: str = Form(""),
     phone: str = Form(""),
     email: str = Form(""),
@@ -517,8 +517,19 @@ def ops_add_contact(
         else f"/ops/suppliers/{supplier_id}"
     )
     dest = _with_tab(base, return_tab or "contacts")
+    # Need at least one scrap of info so we don't create empty rows by accident
+    if not any(
+        [
+            (name or "").strip(),
+            (phone or "").strip(),
+            (email or "").strip(),
+            (notes or "").strip(),
+            (role or "").strip(),
+        ]
+    ):
+        return _redir(dest, "Add a name, phone, email, or note — even a partial one — then save.", "err")
     try:
-        ops.add_contact(
+        contact = ops.add_contact(
             db,
             supplier=supplier,
             actor=user,
@@ -532,14 +543,14 @@ def ops_add_contact(
         )
     except ValueError as exc:
         return _redir(dest, f"Contact not saved: {exc}", "err")
-    return _redir(dest, f"Contact “{name.strip()}” added.")
+    return _redir(dest, f"Contact “{contact.name}” saved. You can update details later.")
 
 
 @router.post("/suppliers/{supplier_id}/activity")
 def ops_log_activity(
     supplier_id: uuid.UUID,
     activity_type: str = Form("call"),
-    summary: str = Form(...),
+    summary: str = Form(""),
     outcome: str = Form(""),
     next_action: str = Form(""),
     contact_id: str = Form(""),
@@ -591,8 +602,8 @@ def ops_log_activity(
             supplier_id=supplier.id,
             contact_id=cid,
         )
-        return _redir(dest, "Activity logged and follow-up scheduled.")
-    return _redir(dest, "Activity logged.")
+        return _redir(dest, "Saved. You can add more details anytime.")
+    return _redir(dest, "Saved. You can add more details anytime.")
 
 
 @router.post("/suppliers/{supplier_id}/application")
@@ -646,14 +657,14 @@ def ops_update_application(
         )
     return _redir(
         _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "applications"),
-        "Application status updated.",
+        "Application updated. You can refine details later.",
     )
 
 
 @router.post("/suppliers/{supplier_id}/tasks")
 def ops_create_supplier_task(
     supplier_id: uuid.UUID,
-    title: str = Form(...),
+    title: str = Form(""),
     body: str = Form(""),
     due_on: str = Form(""),
     priority: str = Form("normal"),
@@ -697,7 +708,7 @@ def ops_create_supplier_task(
     )
     return _redir(
         _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "notes"),
-        "Follow-up task created.",
+        "Follow-up saved. You can edit details later.",
     )
 
 
@@ -776,7 +787,7 @@ def ops_tasks(
 
 @router.post("/tasks")
 def ops_tasks_create(
-    title: str = Form(...),
+    title: str = Form(""),
     body: str = Form(""),
     due_on: str = Form(""),
     priority: str = Form("normal"),
@@ -981,7 +992,7 @@ def ops_quick_log_call(
 @router.post("/quick/log-call")
 def ops_quick_log_call_post(
     supplier_id: str = Form(...),
-    summary: str = Form(...),
+    summary: str = Form(""),
     outcome: str = Form(""),
     next_action: str = Form(""),
     contact_id: str = Form(""),
