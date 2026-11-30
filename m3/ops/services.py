@@ -644,6 +644,11 @@ def update_supplier_terms(
         "gpc_accepted",
         "personal_guarantee_required",
         "personal_credit_required",
+        "accepts_lender_direct_pay",
+        "accepts_factoring_remit",
+        "accepts_loc_or_assurance",
+        "ship_after_lender_pay",
+        "deposit_required",
         "payment_terms",
         "minimum_order",
         "freight_arrangements",
@@ -652,6 +657,7 @@ def update_supplier_terms(
         "restocking_fees",
         "denial_reason",
         "shipping_policy",
+        "deposit_percentage",
     }
     for key in str_fields:
         if key not in fields:
@@ -665,6 +671,11 @@ def update_supplier_terms(
             "gpc_accepted",
             "personal_guarantee_required",
             "personal_credit_required",
+            "accepts_lender_direct_pay",
+            "accepts_factoring_remit",
+            "accepts_loc_or_assurance",
+            "ship_after_lender_pay",
+            "deposit_required",
         }:
             v = (str(val) if val is not None else "unknown").strip().lower()
             setattr(supplier, key, v if v in {"yes", "no", "unknown"} else "unknown")
@@ -774,6 +785,13 @@ def search_suppliers(
     limit: int = 100,
 ) -> list[Supplier]:
     query = db.query(Supplier)
+    # Default supplier directory: product suppliers + both (financing-only lives under /ops/financing)
+    query = query.filter(
+        or_(
+            Supplier.organization_kind.is_(None),
+            Supplier.organization_kind.in_(["supplier", "both"]),
+        )
+    )
     if exclude_synthetic:
         query = query.filter(
             or_(Supplier.data_origin.is_(None), ~Supplier.data_origin.in_(["phase1_synthetic", "acceptance_harness"]))

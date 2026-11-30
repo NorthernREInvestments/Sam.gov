@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}{{ arr.name }} · Arrangement{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="lead"><a href="/ops/arrangements">← Arrangements</a></p>
+<h1>{{ arr.name }}</h1>
+<div class="meta">
+  <span class="badge">{{ arr.classification }}</span>
+  <span class="badge">{{ arr.owner_decision }}</span>
+  <span>{{ arr.assumption_label }}</span>
+  <span>{{ arr.approval_status }}</span>
+</div>
+{% if arr.owner_decision != 'approved_for_use' %}
+<p class="flash warn">Not approved for execution. No automatic applications or bids from this record.</p>
+{% endif %}
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Scenario</h2>
+  {% set c = arr.scenario or {} %}
+  <div class="stat-strip">
+    <div class="stat"><div class="n">${{ '%.0f'|format(c.contract_revenue or 0) }}</div><div class="l">Revenue</div></div>
+    <div class="stat"><div class="n">${{ '%.0f'|format(c.fulfillment_cost or 0) }}</div><div class="l">Fulfillment</div></div>
+    <div class="stat"><div class="n">${{ '%.0f'|format(c.financing_cost or 0) }}</div><div class="l">Financing cost</div></div>
+    <div class="stat"><div class="n">${{ '%.0f'|format(c.estimated_profit_after_financing or 0) }}</div><div class="l">Est. profit</div></div>
+  </div>
+  {% if c.estimated_advance_not_revenue is not none %}
+  <p class="muted">Estimated advance (not revenue): ${{ '%.0f'|format(c.estimated_advance_not_revenue) }}</p>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Classification reasons</h2>
+  <ul>{% for r in arr.classification_reasons or [] %}<li>{{ r }}</li>{% else %}<li class="muted">None recorded</li>{% endfor %}</ul>
+  {% if arr.notes %}<p>{{ arr.notes }}</p>{% endif %}
+  {% if arr.outstanding_requirements %}<p><strong>Outstanding:</strong> {{ arr.outstanding_requirements }}</p>{% endif %}
+</section>
+
+{% if can_approve %}
+<form method="post" action="/ops/arrangements/{{ arr.id }}/decide" class="panel form-grid cols-2">
+  <h2 class="form-span-all" style="margin:0">Owner decision</h2>
+  <label class="field"><span>Decision</span>
+    <select name="decision">{% for v,l in owner_decisions %}<option value="{{ v }}" {% if arr.owner_decision==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <div class="form-actions"><button type="submit">Record decision</button></div>
+</form>
+{% else %}
+<p class="muted">Sam can propose arrangements. Only the owner can mark them approved for use.</p>
+{% endif %}
+{% endblock %}

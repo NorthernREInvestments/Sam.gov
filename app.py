@@ -66,6 +66,7 @@ from m3.services import (
     save_opportunity,
     save_supplier_from_discovery,
 )
+from m3.ops.financing_router import router as ops_financing_router
 from m3.ops.router import router as ops_router
 from m3.web.deps import current_user, require_user
 from m3.web.display import enrich_discovery_item, unknown
@@ -78,6 +79,7 @@ TEMPLATES = Jinja2Templates(directory=str(BASE_DIR / "m3" / "web" / "templates")
 app = FastAPI(title="M3 Supply", version="2.0.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "m3" / "web" / "static")), name="static")
 app.include_router(ops_router)
+app.include_router(ops_financing_router)
 
 
 def _b64json(value: object) -> str:

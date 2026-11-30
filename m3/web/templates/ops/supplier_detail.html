@@ -15,6 +15,11 @@
   {% else %}<span class="badge">Personal credit check: UNKNOWN</span>{% endif %}
 </div>
 
+<div class="actions" style="margin-bottom:.75rem">
+  <a class="btn secondary" href="/ops/suppliers/{{ supplier.id }}/match">Find matching opportunities</a>
+  <a class="btn secondary" href="/ops/arrangements/new">Propose financing arrangement</a>
+</div>
+
 {% if can_write %}
 <section class="panel" style="margin-bottom:1rem">
   <h2 style="margin-top:0">Quick: log call &amp; schedule follow-up</h2>
@@ -147,6 +152,15 @@
   </label>
   <label class="field"><span>GPC / credit card</span>
     <select name="gpc_accepted">{% for v,l in yn_options %}<option value="{{ v }}" {% if supplier.gpc_accepted==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Accepts lender direct pay</span>
+    <select name="accepts_lender_direct_pay">{% for v,l in yn_options %}<option value="{{ v }}" {% if (supplier.accepts_lender_direct_pay or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Accepts factoring remit</span>
+    <select name="accepts_factoring_remit">{% for v,l in yn_options %}<option value="{{ v }}" {% if (supplier.accepts_factoring_remit or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+  </label>
+  <label class="field"><span>Ship after lender pay</span>
+    <select name="ship_after_lender_pay">{% for v,l in yn_options %}<option value="{{ v }}" {% if (supplier.ship_after_lender_pay or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
   </label>
   <label class="field"><span>Last verified</span><input type="date" name="terms_last_verified_on" value="{{ supplier.terms_last_verified_on or '' }}"></label>
   <label class="field form-span-all"><span>Freight arrangements</span><textarea name="freight_arrangements" rows="2">{{ supplier.freight_arrangements or '' }}</textarea></label>

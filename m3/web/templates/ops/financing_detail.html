@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}{{ org.name }} · Financing{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="lead"><a href="/ops/financing">← Financing</a></p>
+<h1>{{ org.name }}</h1>
+<div class="meta">
+  <span class="badge">{{ org.organization_kind }}</span>
+  {% if org.website %}<a href="{{ org.website }}" target="_blank" rel="noopener">{{ org.website }}</a>{% endif %}
+</div>
+{% if org.company_description %}<p>{{ org.company_description }}</p>{% endif %}
+<p class="muted">Published program maximums are <strong>not</strong> M3 available credit.</p>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Quick log call / note</h2>
+  <form method="post" action="/ops/financing/{{ org.id }}/activity" class="form-grid cols-2">
+    <label class="field form-span-all"><span>Summary *</span><textarea name="summary" rows="2" required></textarea></label>
+    <label class="field"><span>Subject</span><input name="subject"></label>
+    <label class="field"><span>Type</span>
+      <select name="activity_type"><option value="financing">Financing discussion</option><option value="call">Call</option><option value="email">Email</option><option value="note">Note</option></select>
+    </label>
+    <label class="field"><span>Verification</span>
+      <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Outcome</span><input name="outcome"></label>
+    <label class="field"><span>Next action</span><input name="next_action"></label>
+    <label class="field"><span><input type="checkbox" name="schedule_followup" value="1"> Optional follow-up</span></label>
+    <label class="field"><span>Follow-up date</span><input type="date" name="follow_up_on"></label>
+    <label class="field form-span-all"><span>Follow-up title</span><input name="followup_title"></label>
+    <div class="form-actions form-span-all"><button type="submit">Save note</button></div>
+  </form>
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Programs</h2>
+  {% for pe in program_evals %}
+  {% set p = pe.program %}
+  <article class="item" style="margin-bottom:.75rem">
+    <h3>{{ p.name }} <span class="badge">{{ p.financing_type }}</span> <span class="badge">{{ pe.eval.classification }}</span></h3>
+    <p class="muted">{{ pe.blurb }}</p>
+    <form method="post" action="/ops/financing/{{ org.id }}/programs/{{ p.id }}/terms" class="form-grid cols-3">
+      <label class="field"><span>Personal guarantee</span>
+        <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.personal_guarantee_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Personal credit check</span>
+        <select name="personal_credit_check_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.personal_credit_check_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Personal indemnity</span>
+        <select name="personal_indemnity_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.personal_indemnity_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Owner cash upfront</span>
+        <select name="upfront_owner_cash_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.upfront_owner_cash_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Owner cash collateral</span>
+        <select name="owner_cash_collateral_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.owner_cash_collateral_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Startups accepted</span>
+        <select name="startup_companies_accepted">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.startup_companies_accepted or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Direct supplier pay</span>
+        <select name="direct_supplier_payment_supported">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.direct_supplier_payment_supported or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>M3 approved? (not program max)</span>
+        <select name="m3_application_approved">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.m3_application_approved or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Type</span>
+        <select name="financing_type">{% for v,l in financing_types %}<option value="{{ v }}" {% if p.financing_type==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Min financing $</span><input name="minimum_financing_amount" value="{{ p.terms.minimum_financing_amount or '' }}"></label>
+      <label class="field"><span>Max financing $</span><input name="maximum_financing_amount" value="{{ p.terms.maximum_financing_amount or '' }}"></label>
+      <label class="field"><span>Min gross margin %</span><input name="minimum_gross_margin_pct" value="{{ p.terms.minimum_gross_margin_pct or '' }}"></label>
+      <label class="field"><span>Min months in business</span><input name="minimum_months_in_business" value="{{ p.terms.minimum_months_in_business or '' }}"></label>
+      <label class="field"><span>Min annual revenue $</span><input name="minimum_annual_revenue" value="{{ p.terms.minimum_annual_revenue or '' }}"></label>
+      <label class="field form-span-all"><span>Description</span><textarea name="description" rows="2">{{ p.description or '' }}</textarea></label>
+      <div class="form-actions form-span-all"><button type="submit">Save program terms</button></div>
+    </form>
+  </article>
+  {% else %}
+  <div class="empty">No programs yet.</div>
+  {% endfor %}
+  <form method="post" action="/ops/financing/{{ org.id }}/programs" class="form-grid cols-2" style="margin-top:.75rem">
+    <h3 class="form-span-all" style="margin:0">Add program</h3>
+    <label class="field"><span>Name *</span><input name="name" required></label>
+    <label class="field"><span>Type</span>
+      <select name="financing_type">{% for v,l in financing_types %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field form-span-all"><span>Description</span><textarea name="description" rows="2"></textarea></label>
+    <div class="form-actions form-span-all"><button type="submit">Add program</button></div>
+  </form>
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">What to ask</h2>
+  <p class="muted">Skip any question; return later.</p>
+  {% for key, label in financing_questions %}
+  {% set a = answers.get(key) %}
+  <form method="post" action="/ops/financing/{{ org.id }}/checklist" class="form-grid cols-3" style="margin-bottom:.5rem;border-top:1px solid var(--line);padding-top:.5rem">
+    <input type="hidden" name="question_key" value="{{ key }}">
+    <div class="form-span-all"><strong>{{ label }}</strong>{% if a %} <span class="badge">{{ a.status }}</span>{% endif %}</div>
+    <label class="field"><span>Status</span>
+      <select name="status">
+        <option value="unanswered">Unanswered</option>
+        <option value="answered" {% if a and a.status=='answered' %}selected{% endif %}>Answered</option>
+        <option value="na" {% if a and a.status=='na' %}selected{% endif %}>N/A</option>
+        <option value="needs_verification" {% if a and a.status=='needs_verification' %}selected{% endif %}>Needs verification</option>
+      </select>
+    </label>
+    <label class="field"><span>Yes/No/Unknown</span>
+      <select name="yn_value">{% for v,l in yn_options %}<option value="{{ v }}" {% if a and a.yn_value==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Verification</span>
+      <select name="verification_status">{% for v,l in verification_statuses %}<option value="{{ v }}" {% if a and a.verification_status==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field form-span-all"><span>Answer notes</span><input name="answer_text" value="{{ a.answer_text if a else '' }}"></label>
+    <div class="form-actions form-span-all"><button type="submit" class="btn secondary small">Save</button></div>
+  </form>
+  {% endfor %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Activity</h2>
+  {% for a in activities %}
+  <div class="dash-row">
+    <div>
+      <span class="badge">{{ a.activity_type }}</span>
+      {% if a.subject %}<strong>{{ a.subject }}</strong> — {% endif %}{{ a.summary }}
+      <div class="meta">{{ a.occurred_at }} · {{ a.verification_status or 'unverified' }}{% if a.outcome %} · {{ a.outcome }}{% endif %}</div>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No notes yet.</div>
+  {% endfor %}
+</section>
+{% endblock %}

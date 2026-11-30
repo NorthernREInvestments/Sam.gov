@@ -185,6 +185,10 @@ class Supplier(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     name: Mapped[str] = mapped_column(String(255), index=True)
+    trading_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # supplier | financing | both
+    organization_kind: Mapped[str] = mapped_column(String(32), default="supplier", index=True)
+    company_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     website: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     # Company-level contact (separate from individual sales contacts)
     business_address: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -237,6 +241,14 @@ class Supplier(Base):
     gpc_accepted: Mapped[str] = mapped_column(String(32), default="unknown")
     terms_last_verified_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     docs_checklist: Mapped[dict] = mapped_column(JSONB, default=dict)  # requested/supplied flags only
+    # Third-party financing acceptance + extended fulfillment (unknown ≠ no)
+    accepts_lender_direct_pay: Mapped[str] = mapped_column(String(32), default="unknown")
+    accepts_factoring_remit: Mapped[str] = mapped_column(String(32), default="unknown")
+    accepts_loc_or_assurance: Mapped[str] = mapped_column(String(32), default="unknown")
+    ship_after_lender_pay: Mapped[str] = mapped_column(String(32), default="unknown")
+    deposit_required: Mapped[str] = mapped_column(String(32), default="unknown")
+    deposit_percentage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fulfillment_profile: Mapped[dict] = mapped_column(JSONB, default=dict)
     created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -253,6 +265,9 @@ class Supplier(Base):
     )
     category_links: Mapped[list["SupplierCategoryLink"]] = relationship(
         back_populates="supplier", cascade="all, delete-orphan"
+    )
+    financing_programs: Mapped[list["FinancingProgram"]] = relationship(
+        back_populates="provider", cascade="all, delete-orphan"
     )
 
 
@@ -468,14 +483,156 @@ class SupplierActivity(Base):
     )
     activity_type: Mapped[str] = mapped_column(String(64), index=True)
     summary: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str | None] = mapped_column(String(512), nullable=True)
     outcome: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_status: Mapped[str] = mapped_column(String(64), default="unverified")
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    # Soft links (no hard FK order dependency on financing_programs create)
+    financing_program_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    opportunity_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    follow_up_on: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     recorded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    meta: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    supplier: Mapped[Supplier] = relationship(back_populates="activities")
+
+
+class FinancingProgram(Base):
+    """A distinct financing product offered by a financing provider (or both-type org)."""
+
+    __tablename__ = "financing_programs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    provider_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    financing_type: Mapped[str] = mapped_column(String(128), default="unknown", index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    program_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    application_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_verified_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    evidence_source: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Eligibility / liability / costs / ops — unknown stays unknown
+    terms: Mapped[dict] = mapped_column(JSONB, default=dict)
+    relationship_meta: Mapped[dict] = mapped_column(JSONB, default=dict)
+    record_status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    provider: Mapped[Supplier] = relationship(back_populates="financing_programs")
+
+
+class OpsChecklistAnswer(Base):
+    """Contextual question answers for suppliers or financing programs."""
+
+    __tablename__ = "ops_checklist_answers"
+    __table_args__ = (
+        UniqueConstraint("org_id", "program_id", "question_key", name="uq_ops_checklist_answer"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
+    program_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("financing_programs.id"), nullable=True, index=True
+    )
+    question_key: Mapped[str] = mapped_column(String(128), index=True)
+    status: Mapped[str] = mapped_column(String(32), default="unanswered")  # answered|unanswered|na|needs_verification
+    answer_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    yn_value: Mapped[str] = mapped_column(String(32), default="unknown")
+    verification_status: Mapped[str] = mapped_column(String(64), default="unverified")
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FinancingArrangement(Base):
+    """Proposed/approved multi-party financing path for an opportunity or firm PO."""
+
+    __tablename__ = "financing_arrangements"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(255))
+    opportunity_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id"), nullable=True, index=True
+    )
+    government_customer: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    firm_po_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    contract_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    product_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    freight_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    other_costs: Mapped[float | None] = mapped_column(Float, nullable=True)
+    financing_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    financing_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    scenario: Mapped[dict] = mapped_column(JSONB, default=dict)
+    stages: Mapped[dict] = mapped_column(JSONB, default=dict)
+    classification: Mapped[str] = mapped_column(String(64), default="more_information_needed", index=True)
+    classification_reasons: Mapped[list] = mapped_column(JSONB, default=list)
+    assumption_label: Mapped[str] = mapped_column(String(64), default="estimated")
+    owner_decision: Mapped[str] = mapped_column(String(64), default="pending", index=True)
+    # pending | proposed | approved_for_use | rejected | withdrawn
+    approval_status: Mapped[str] = mapped_column(String(64), default="draft", index=True)
+    outstanding_requirements: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    parties: Mapped[list["FinancingArrangementParty"]] = relationship(
+        back_populates="arrangement", cascade="all, delete-orphan"
+    )
+
+
+class FinancingArrangementParty(Base):
+    __tablename__ = "financing_arrangement_parties"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    arrangement_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("financing_arrangements.id"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(64))  # supplier | lender_program
+    org_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("suppliers.id"), nullable=True, index=True
+    )
+    program_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("financing_programs.id"), nullable=True, index=True
+    )
     meta: Mapped[dict] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    supplier: Mapped[Supplier] = relationship(back_populates="activities")
+    arrangement: Mapped[FinancingArrangement] = relationship(back_populates="parties")
+
+
+class OpportunityOrgLink(Base):
+    """Manual / suggested link between an opportunity and a supplier or financing org."""
+
+    __tablename__ = "opportunity_org_links"
+    __table_args__ = (UniqueConstraint("opportunity_id", "org_id", "link_role", name="uq_opp_org_link"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    opportunity_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("opportunities.id"), index=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("suppliers.id"), index=True)
+    link_role: Mapped[str] = mapped_column(String(64), default="supplier")  # supplier | financing | both
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ResearchBudgetPolicy(Base):

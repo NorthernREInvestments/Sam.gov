@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Add financing company · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Add financing company</h1>
+{% if duplicates %}
+<div class="flash err">Possible duplicates:
+  <ul>{% for d in duplicates %}<li><a href="/ops/financing/{{ d.id }}">{{ d.name }}</a></li>{% endfor %}</ul>
+</div>
+{% endif %}
+<form method="post" action="/ops/financing/new" class="panel form-grid cols-2">
+  <label class="field form-span-all"><span>Company name *</span><input name="name" required value="{{ form.name or '' }}"></label>
+  <label class="field"><span>Website</span><input name="website" value="{{ form.website or '' }}"></label>
+  <label class="field"><span>Type</span>
+    <select name="organization_kind">
+      {% for v,l in org_kinds %}<option value="{{ v }}" {% if (form.organization_kind or 'financing')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}
+    </select>
+  </label>
+  <label class="field"><span>Phone</span><input name="general_phone" value="{{ form.general_phone or '' }}"></label>
+  <label class="field"><span>Email</span><input name="general_email" value="{{ form.general_email or '' }}"></label>
+  <label class="field form-span-all"><span>Description</span><textarea name="company_description" rows="3">{{ form.company_description or '' }}</textarea></label>
+  {% if duplicates %}<input type="hidden" name="force" value="1">{% endif %}
+  <div class="form-actions form-span-all">
+    <button type="submit">{% if duplicates %}Create anyway{% else %}Save{% endif %}</button>
+    <a class="btn secondary" href="/ops/financing">Cancel</a>
+  </div>
+</form>
+{% endblock %}

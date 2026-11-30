@@ -1,0 +1,308 @@
+"""Deterministic financing eligibility + profit scenarios (no AI, no invented approvals)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+YN = frozenset({"yes", "no", "unknown"})
+
+CLASS_POTENTIALLY = "potentially_compatible"
+CLASS_MORE_INFO = "more_information_needed"
+CLASS_CONDITIONAL = "conditionally_qualified"
+CLASS_CONFIRMED = "financing_confirmed_for_transaction"
+CLASS_BLOCKED = "blocked"
+CLASS_FUTURE = "future_financing_option"
+
+OWNER_HARD_BLOCKS = (
+    "owner_cash_required",
+    "personal_guarantee_required",
+    "personal_credit_required",
+    "personal_indemnity_required",
+    "owner_cash_collateral_required",
+)
+
+
+def _yn(val: Any) -> str:
+    v = (str(val) if val is not None else "unknown").strip().lower()
+    return v if v in YN else "unknown"
+
+
+def _num(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pct(part: float | None, whole: float | None) -> float | None:
+    if part is None or whole is None or whole == 0:
+        return None
+    return (part / whole) * 100.0
+
+
+def calculate_scenario(
+    *,
+    contract_revenue: float | None,
+    product_cost: float | None = None,
+    freight: float | None = None,
+    other_costs: float | None = None,
+    financing_cost: float | None = None,
+    financing_amount: float | None = None,
+    factoring_reserve: float | None = None,
+    assumption_label: str = "estimated",
+) -> dict[str, Any]:
+    """Profit/financing math. Advances/reserves are not revenue."""
+    rev = _num(contract_revenue) or 0.0
+    prod = _num(product_cost) or 0.0
+    fr = _num(freight) or 0.0
+    other = _num(other_costs) or 0.0
+    fin = _num(financing_cost) or 0.0
+    fin_amt = _num(financing_amount)
+    reserve = _num(factoring_reserve) or 0.0
+    fulfillment = prod + fr + other
+    gross = rev - fulfillment
+    gross_margin = _pct(gross, rev)
+    net = gross - fin
+    net_margin = _pct(net, rev)
+    # Cash proceeds estimate: revenue - reserve holdback - financing fees - costs
+    # Factoring advance is borrowed cash, not profit.
+    advance = None
+    if fin_amt is not None:
+        advance = max(fin_amt - reserve, 0.0)
+    funding_gap = None
+    if fulfillment > 0 and advance is not None:
+        funding_gap = max(fulfillment - advance, 0.0)
+    elif fulfillment > 0 and fin_amt is None:
+        funding_gap = fulfillment  # unknown financing coverage
+    return {
+        "assumption_label": assumption_label,
+        "contract_revenue": rev,
+        "product_cost": prod,
+        "freight": fr,
+        "other_costs": other,
+        "fulfillment_cost": fulfillment,
+        "gross_profit": gross,
+        "gross_margin_pct": gross_margin,
+        "financing_amount": fin_amt,
+        "financing_cost": fin,
+        "factoring_reserve": reserve,
+        "estimated_advance_not_revenue": advance,
+        "estimated_profit_after_financing": net,
+        "profit_margin_after_financing_pct": net_margin,
+        "funding_gap": funding_gap,
+        "notes": [
+            "Financing advances are not additional revenue.",
+            "Results are before overhead/taxes unless those costs were included.",
+            f"Figures marked as: {assumption_label}",
+        ],
+    }
+
+
+def max_affordable_financing_cost(
+    *,
+    contract_revenue: float,
+    fulfillment_cost: float,
+    minimum_remaining_profit: float = 0.0,
+) -> float:
+    """Largest financing fee that still leaves the desired remaining profit."""
+    return float(contract_revenue) - float(fulfillment_cost) - float(minimum_remaining_profit)
+
+
+def evaluate_program_for_m3(
+    program: dict[str, Any],
+    *,
+    contract_amount: float | None = None,
+    gross_margin_pct: float | None = None,
+    supplier_accepts_lender_pay: str = "unknown",
+    needs_pre_delivery_funding: bool = False,
+    m3_months_in_business: int | None = None,
+    m3_annual_revenue: float | None = None,
+) -> dict[str, Any]:
+    """Classify a financing program vs M3 hard gates + known program terms."""
+    reasons: list[str] = []
+    future_reasons: list[str] = []
+    missing: list[str] = []
+    classification = CLASS_POTENTIALLY
+
+    # --- Owner non-negotiables ---
+    for field, label in (
+        ("personal_guarantee_required", "Personal guarantee required"),
+        ("personal_credit_check_required", "Personal credit inquiry required"),
+        ("personal_indemnity_required", "Personal indemnity required"),
+        ("upfront_owner_cash_required", "Owner cash required upfront"),
+        ("owner_cash_collateral_required", "Owner cash collateral required"),
+    ):
+        if _yn(program.get(field)) == "yes":
+            reasons.append(f"BLOCKED: {label} (M3 hard gate).")
+            classification = CLASS_BLOCKED
+
+    if _yn(program.get("startup_companies_accepted")) == "no":
+        future_reasons.append("Provider does not accept startups — store as future option.")
+        if classification != CLASS_BLOCKED:
+            classification = CLASS_FUTURE
+
+    min_tib = _num(program.get("minimum_months_in_business"))
+    if min_tib is not None and m3_months_in_business is not None and m3_months_in_business < min_tib:
+        future_reasons.append(
+            f"Requires {int(min_tib)}+ months in business; M3 has {m3_months_in_business}."
+        )
+        if classification not in {CLASS_BLOCKED}:
+            classification = CLASS_FUTURE
+    elif min_tib is not None and m3_months_in_business is None:
+        missing.append("M3 time-in-business vs program minimum")
+
+    min_rev = _num(program.get("minimum_annual_revenue"))
+    if min_rev is not None and m3_annual_revenue is not None and m3_annual_revenue < min_rev:
+        future_reasons.append(f"Requires ${min_rev:,.0f}+ annual revenue.")
+        if classification != CLASS_BLOCKED:
+            classification = CLASS_FUTURE
+
+    # Amount / margin gates
+    amt = _num(contract_amount)
+    min_fin = _num(program.get("minimum_financing_amount"))
+    max_fin = _num(program.get("maximum_financing_amount"))
+    if amt is not None and min_fin is not None and amt < min_fin:
+        reasons.append(f"Contract ${amt:,.0f} below program minimum financing ${min_fin:,.0f}.")
+        if classification == CLASS_POTENTIALLY:
+            classification = CLASS_MORE_INFO
+    if amt is not None and max_fin is not None and amt > max_fin:
+        reasons.append(f"Contract ${amt:,.0f} above published program maximum ${max_fin:,.0f}.")
+        if classification == CLASS_POTENTIALLY:
+            classification = CLASS_MORE_INFO
+
+    min_margin = _num(program.get("minimum_gross_margin_pct"))
+    if min_margin is not None and gross_margin_pct is not None and gross_margin_pct < min_margin:
+        reasons.append(
+            f"Gross margin {gross_margin_pct:.1f}% below program minimum {min_margin:.1f}%."
+        )
+        if classification not in {CLASS_BLOCKED, CLASS_FUTURE}:
+            classification = CLASS_MORE_INFO
+    elif min_margin is not None and gross_margin_pct is None:
+        missing.append("Gross margin vs program minimum")
+
+    ftype = (program.get("financing_type") or "").strip().lower()
+    if needs_pre_delivery_funding and "factor" in ftype:
+        reasons.append(
+            "Invoice factoring alone cannot fund pre-delivery supplier costs; "
+            "eligible invoice does not exist yet."
+        )
+        if classification not in {CLASS_BLOCKED, CLASS_FUTURE}:
+            classification = CLASS_MORE_INFO
+
+    if _yn(program.get("direct_supplier_payment_supported")) == "no" and needs_pre_delivery_funding:
+        reasons.append("Program does not support direct supplier payment for pre-delivery funding.")
+        if classification not in {CLASS_BLOCKED, CLASS_FUTURE}:
+            classification = CLASS_MORE_INFO
+
+    if needs_pre_delivery_funding and _yn(supplier_accepts_lender_pay) == "no":
+        reasons.append("Supplier will not accept direct payment from a PO lender.")
+        classification = CLASS_BLOCKED
+    elif needs_pre_delivery_funding and _yn(supplier_accepts_lender_pay) == "unknown":
+        missing.append("Whether supplier accepts direct lender payment")
+
+    # Unknown critical fields
+    for field, label in (
+        ("personal_guarantee_required", "Personal guarantee requirement"),
+        ("personal_credit_check_required", "Personal credit check requirement"),
+        ("startup_companies_accepted", "Startup eligibility"),
+    ):
+        if _yn(program.get(field)) == "unknown":
+            missing.append(label)
+
+    m3_approved = _yn(program.get("m3_application_approved"))
+    if m3_approved == "yes" and classification == CLASS_POTENTIALLY and not missing:
+        classification = CLASS_CONFIRMED
+        reasons.append("M3-specific approval recorded for this program (not just published max).")
+    elif m3_approved != "yes":
+        reasons.append(
+            "Published program terms are not M3 approval. Do not treat program maximum as available credit."
+        )
+        if classification == CLASS_POTENTIALLY and missing:
+            classification = CLASS_MORE_INFO
+        elif classification == CLASS_POTENTIALLY:
+            classification = CLASS_CONDITIONAL
+
+    if future_reasons and classification not in {CLASS_BLOCKED}:
+        classification = CLASS_FUTURE
+        reasons.extend(future_reasons)
+    elif missing and classification == CLASS_POTENTIALLY:
+        classification = CLASS_MORE_INFO
+
+    if missing:
+        reasons.append("More information needed: " + "; ".join(missing))
+
+    return {
+        "classification": classification,
+        "reasons": reasons,
+        "missing": missing,
+        "is_current_use_eligible": classification
+        in {CLASS_POTENTIALLY, CLASS_CONDITIONAL, CLASS_CONFIRMED, CLASS_MORE_INFO}
+        and classification != CLASS_BLOCKED
+        and classification != CLASS_FUTURE,
+        "hard_blocked": classification == CLASS_BLOCKED,
+        "future_option": classification == CLASS_FUTURE,
+        "m3_approved": m3_approved == "yes",
+    }
+
+
+def evaluate_supplier_credit_path(supplier: dict[str, Any]) -> dict[str, Any]:
+    """Supplier Net-terms path under M3 hard gates."""
+    reasons: list[str] = []
+    classification = CLASS_POTENTIALLY
+    if _yn(supplier.get("personal_guarantee_required")) == "yes":
+        reasons.append("BLOCKED for supplier credit: personal guarantee required.")
+        classification = CLASS_BLOCKED
+    if _yn(supplier.get("personal_credit_required")) == "yes":
+        reasons.append("BLOCKED for supplier credit: personal credit check required.")
+        classification = CLASS_BLOCKED
+    lender_ok = _yn(supplier.get("accepts_lender_direct_pay"))
+    if classification == CLASS_BLOCKED and lender_ok == "yes":
+        reasons.append(
+            "Supplier credit is blocked, but supplier accepts direct lender payment — "
+            "evaluate a PO-financing arrangement instead."
+        )
+    elif classification == CLASS_BLOCKED and lender_ok == "unknown":
+        reasons.append("Ask whether supplier will accept direct payment from a PO lender (no PG).")
+    for term in ("net30_available", "net45_available", "net60_available"):
+        if _yn(supplier.get(term)) == "unknown":
+            reasons.append(f"{term} still UNKNOWN.")
+    return {
+        "classification": classification,
+        "reasons": reasons,
+        "lender_pay_alternative": lender_ok,
+    }
+
+
+def timing_gap_flags(
+    *,
+    supplier_terms_days: int | None,
+    days_until_invoiceable: int | None,
+) -> list[str]:
+    flags: list[str] = []
+    if supplier_terms_days is None or days_until_invoiceable is None:
+        flags.append("Supplier due-date vs invoice eligibility timing is unverified.")
+        return flags
+    if days_until_invoiceable > supplier_terms_days:
+        flags.append(
+            f"Supplier payment may be due at Net-{supplier_terms_days} before goods are "
+            f"invoiceable (~{days_until_invoiceable} days). Bridge financing may be required."
+        )
+    return flags
+
+
+def recommendation_blurb(evaluation: dict[str, Any], *, name: str) -> str:
+    cls = evaluation.get("classification")
+    reasons = evaluation.get("reasons") or []
+    head = {
+        CLASS_BLOCKED: f"{name}: blocked for current M3 use.",
+        CLASS_FUTURE: f"{name}: future financing option (not current-use).",
+        CLASS_MORE_INFO: f"{name}: more information needed.",
+        CLASS_CONDITIONAL: f"{name}: conditionally qualified — not M3-approved credit.",
+        CLASS_CONFIRMED: f"{name}: financing confirmed for transaction (documented M3 approval).",
+        CLASS_POTENTIALLY: f"{name}: potentially compatible based on captured facts.",
+    }.get(cls, f"{name}: review required.")
+    detail = " ".join(reasons[:3])
+    return f"{head} {detail}".strip()

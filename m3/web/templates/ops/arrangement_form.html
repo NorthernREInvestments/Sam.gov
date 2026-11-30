@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Arrangement / calculator · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Financing arrangement &amp; calculator</h1>
+<p class="lead">Illustrative until confirmed. Advances are not revenue. Owner approval required for use.</p>
+
+{% if calc %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Scenario ({{ calc.assumption_label }})</h2>
+  <div class="stat-strip">
+    <div class="stat"><div class="n">${{ '%.0f'|format(calc.contract_revenue) }}</div><div class="l">Revenue</div></div>
+    <div class="stat"><div class="n">${{ '%.0f'|format(calc.fulfillment_cost) }}</div><div class="l">Fulfillment</div></div>
+    <div class="stat"><div class="n">{% if calc.gross_margin_pct is not none %}{{ '%.1f'|format(calc.gross_margin_pct) }}%{% else %}—{% endif %}</div><div class="l">Gross margin</div></div>
+    <div class="stat"><div class="n">${{ '%.0f'|format(calc.financing_cost) }}</div><div class="l">Financing cost</div></div>
+    <div class="stat"><div class="n">${{ '%.0f'|format(calc.estimated_profit_after_financing) }}</div><div class="l">Est. profit</div></div>
+  </div>
+  <ul class="muted">{% for n in calc.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+<form method="post" action="/ops/arrangements/calculate" class="panel form-grid cols-3" style="margin-bottom:1rem">
+  <h2 class="form-span-all" style="margin:0">Quick calculator</h2>
+  <label class="field"><span>Contract $</span><input name="contract_value" value="{{ (form.contract_value if form else '') }}"></label>
+  <label class="field"><span>Product cost $</span><input name="product_cost" value="{{ (form.product_cost if form else '') }}"></label>
+  <label class="field"><span>Freight $</span><input name="freight_cost" value="{{ (form.freight_cost if form else '') }}"></label>
+  <label class="field"><span>Other costs $</span><input name="other_costs" value="{{ (form.other_costs if form else '') }}"></label>
+  <label class="field"><span>Financing cost $</span><input name="financing_cost" value="{{ (form.financing_cost if form else '') }}"></label>
+  <label class="field"><span>Financing amount $</span><input name="financing_amount" value="{{ (form.financing_amount if form else '') }}"></label>
+  <label class="field"><span>Assumption</span>
+    <select name="assumption_label">
+      {% for v in ['estimated','quoted','confirmed','illustrative','actual'] %}
+      <option value="{{ v }}" {% if (form.assumption_label if form else 'illustrative')==v %}selected{% endif %}>{{ v }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="form-actions form-span-all"><button type="submit">Calculate</button></div>
+</form>
+
+<form method="post" action="/ops/arrangements/new" class="panel form-grid cols-2">
+  <h2 class="form-span-all" style="margin:0">Save as arrangement draft</h2>
+  <label class="field form-span-all"><span>Name *</span><input name="name" required placeholder="e.g. $100k — PO finance + supplier ship"></label>
+  <label class="field"><span>Opportunity</span>
+    <select name="opportunity_id">
+      <option value="">—</option>
+      {% for o in opportunities %}
+      <option value="{{ o.id }}">{{ (o.display_title or o.title)[:80] }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field"><span>Assumption</span>
+    <select name="assumption_label"><option value="estimated">estimated</option><option value="illustrative">illustrative</option><option value="quoted">quoted</option></select>
+  </label>
+  <label class="field"><span>Contract $</span><input name="contract_value" value="{{ (form.contract_value if form else '') }}"></label>
+  <label class="field"><span>Product cost $</span><input name="product_cost" value="{{ (form.product_cost if form else '') }}"></label>
+  <label class="field"><span>Freight $</span><input name="freight_cost" value="{{ (form.freight_cost if form else '') }}"></label>
+  <label class="field"><span>Other $</span><input name="other_costs" value="{{ (form.other_costs if form else '') }}"></label>
+  <label class="field"><span>Financing cost $</span><input name="financing_cost" value="{{ (form.financing_cost if form else '') }}"></label>
+  <label class="field"><span>Financing amount $</span><input name="financing_amount" value="{{ (form.financing_amount if form else '') }}"></label>
+  <fieldset class="form-span-all">
+    <legend>Suppliers</legend>
+    <div class="chip-grid">{% for s in suppliers %}<label class="chip"><input type="checkbox" name="supplier_ids" value="{{ s.id }}"> {{ s.name }}</label>{% endfor %}</div>
+  </fieldset>
+  <fieldset class="form-span-all">
+    <legend>Financing programs</legend>
+    <div class="chip-grid">{% for p in programs %}<label class="chip"><input type="checkbox" name="program_ids" value="{{ p.id }}"> {{ p.name }}</label>{% endfor %}</div>
+  </fieldset>
+  <label class="field form-span-all"><span>Notes</span><textarea name="notes" rows="3"></textarea></label>
+  <div class="form-actions form-span-all">
+    <button type="submit">Save draft arrangement</button>
+    <a class="btn secondary" href="/ops/arrangements">Cancel</a>
+  </div>
+</form>
+{% endblock %}

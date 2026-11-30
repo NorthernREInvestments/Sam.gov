@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Financing · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Financing providers</h1>
+<p class="lead">Starter records and outreach — <strong>not</strong> approved credit. Unknown stays unknown.</p>
+<form method="get" class="panel form-grid cols-2">
+  <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}"></label>
+  <div class="form-actions">
+    <button type="submit">Search</button>
+    <a class="btn" href="/ops/financing/new">Add financing company</a>
+    <a class="btn secondary" href="/ops/arrangements">Arrangements</a>
+  </div>
+</form>
+{% if rows %}
+<div class="list">
+  {% for row in rows %}
+  <article class="item">
+    <h3><a href="/ops/financing/{{ row.org.id }}">{{ row.org.name }}</a></h3>
+    <div class="meta">
+      <span class="badge">{{ row.org.organization_kind }}</span>
+      <span>{{ row.programs|length }} program(s)</span>
+      {% if row.org.website %}<a href="{{ row.org.website }}" target="_blank" rel="noopener">Website</a>{% endif %}
+    </div>
+    {% for pe in row.evals[:2] %}
+    <div class="muted">{{ pe.classification }}</div>
+    {% endfor %}
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">No financing companies yet. <a href="/ops/financing/new">Add one</a>.</div>
+{% endif %}
+{% endblock %}

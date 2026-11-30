@@ -16,12 +16,15 @@ def test_supplier_manager_cannot_touch_owner_controls():
     assert "ops.workspace" in perms or "suppliers.write" in perms
     assert "suppliers.write" in perms
     assert "tasks.write" in perms
+    assert "financing.propose" in perms
+    assert "financing.approve" not in perms
     assert "settings.manage" not in perms
     assert "research.run" not in perms
     assert "users.manage" not in perms
     assert "opportunities.write" not in perms
     assert not has_perm("supplier_manager", None, "settings.manage")
     assert not has_perm("supplier_manager", None, "research.run")
+    assert not has_perm("supplier_manager", None, "financing.approve")
 
 
 def test_owner_has_ops_and_settings():

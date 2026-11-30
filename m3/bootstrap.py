@@ -55,6 +55,24 @@ def _ensure_columns(engine) -> None:
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS contact_id UUID",
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ",
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_by UUID",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS trading_name VARCHAR(255)",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS organization_kind VARCHAR(32) DEFAULT 'supplier'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS company_description TEXT",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS accepts_lender_direct_pay VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS accepts_factoring_remit VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS accepts_loc_or_assurance VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS ship_after_lender_pay VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS deposit_required VARCHAR(32) DEFAULT 'unknown'",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS deposit_percentage VARCHAR(64)",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS fulfillment_profile JSONB DEFAULT '{}'::jsonb",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS subject VARCHAR(512)",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS verification_status VARCHAR(64) DEFAULT 'unverified'",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS pinned BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS financing_program_id UUID",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS opportunity_id UUID",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS follow_up_on DATE",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS updated_by UUID",
+        "ALTER TABLE supplier_activities ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS progress JSONB DEFAULT '{}'::jsonb",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN DEFAULT FALSE",
@@ -142,5 +160,54 @@ def init_database() -> None:
             _seed_supplier_categories(db)
         except Exception:
             pass
+        try:
+            _seed_financing_orgs(db)
+        except Exception:
+            pass
     finally:
         db.close()
+
+
+def _seed_financing_orgs(db) -> None:
+    """Starter financing providers + programs — not approvals. Never overwrite existing."""
+    from m3.ops.constants import SEED_FINANCING_ORGS
+    from m3.models import FinancingProgram, Supplier
+    from m3.services import normalize_supplier_key
+
+    for spec in SEED_FINANCING_ORGS:
+        name = spec["name"]
+        key = normalize_supplier_key(name, spec.get("website"))
+        existing = db.query(Supplier).filter(
+            (Supplier.normalized_key == key) | (Supplier.name.ilike(name))
+        ).first()
+        if existing:
+            if existing.organization_kind == "supplier":
+                existing.organization_kind = "both"
+                db.add(existing)
+            continue
+        org = Supplier(
+            name=name,
+            website=spec.get("website"),
+            organization_kind=spec.get("organization_kind") or "financing",
+            company_description=spec.get("company_description"),
+            normalized_key=key,
+            data_origin="ops_seed",
+            record_status="active",
+            relationship_status="lead",
+            personal_guarantee_required="unknown",
+            personal_credit_required="unknown",
+        )
+        db.add(org)
+        db.flush()
+        for p in spec.get("programs") or []:
+            db.add(
+                FinancingProgram(
+                    provider_id=org.id,
+                    name=p["name"],
+                    financing_type=p.get("financing_type") or "other",
+                    description=p.get("description"),
+                    terms=p.get("terms") or {},
+                    relationship_meta=p.get("relationship") or {"contact_status": "not_contacted"},
+                )
+            )
+    db.commit()

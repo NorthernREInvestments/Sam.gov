@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Financing arrangements · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Financing arrangements</h1>
+<p class="lead">Scenario comparisons for contracts. Draft ≠ approved. Owner must approve before use.</p>
+<div class="actions" style="margin-bottom:1rem">
+  <a class="btn" href="/ops/arrangements/new">New arrangement / calculator</a>
+  <a class="btn secondary" href="/ops/financing">Financing companies</a>
+</div>
+{% if rows %}
+<div class="list">
+  {% for a in rows %}
+  <article class="item">
+    <h3><a href="/ops/arrangements/{{ a.id }}">{{ a.name }}</a></h3>
+    <div class="meta">
+      <span class="badge">{{ a.classification }}</span>
+      <span class="badge">{{ a.owner_decision }}</span>
+      <span>{{ a.assumption_label }}</span>
+      {% if a.contract_value is not none %}<span>Contract ${{ '%.0f'|format(a.contract_value) }}</span>{% endif %}
+      {% if a.scenario and a.scenario.estimated_profit_after_financing is not none %}
+      <span>Est. profit ${{ '%.0f'|format(a.scenario.estimated_profit_after_financing) }}</span>
+      {% endif %}
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">No arrangements yet.</div>
+{% endif %}
+{% endblock %}

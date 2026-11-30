@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Matches · {{ supplier.name }}{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="lead"><a href="/ops/suppliers/{{ supplier.id }}">← {{ supplier.name }}</a></p>
+<h1>Find matching opportunities</h1>
+<p class="lead">Heuristic matches from categories/brands/keywords. Not a claim the supplier can fulfill without a quote.</p>
+{% if matches %}
+<div class="list">
+  {% for m in matches %}
+  <article class="item">
+    <h3>{{ m.title }}</h3>
+    <div class="meta">
+      <span class="badge">score {{ m.score }}</span>
+      <span>{{ m.product_category or '—' }}</span>
+      <span>Due {{ m.deadline_at or '—' }}</span>
+      <span>{{ m.source_key }}</span>
+    </div>
+    <form method="post" action="/ops/suppliers/{{ supplier.id }}/link-opportunity" class="actions">
+      <input type="hidden" name="opportunity_id" value="{{ m.opportunity_id }}">
+      <input type="text" name="notes" placeholder="Link note (optional)" style="min-width:12rem">
+      <button type="submit" class="btn secondary small">Link to supplier</button>
+      {% if m.official_url %}<a class="btn secondary small" href="{{ m.official_url }}" target="_blank" rel="noopener">Official</a>{% endif %}
+    </form>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">No matching active opportunities found from current categories/brands.</div>
+{% endif %}
+{% endblock %}
