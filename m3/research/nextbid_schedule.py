@@ -266,7 +266,7 @@ def free_source_scheduler_status() -> dict[str, Any]:
             **schedule_summary(),
         },
         "note": (
-            "Free portals: twice daily (default 08:00 + 15:00 local); "
+            "Free portals: weekdays only, twice daily (default 08:00 + 15:00 local); "
             "no NextBid credits; independent of NextBid lock"
         ),
     }
@@ -298,17 +298,28 @@ def pause_free_source_scheduler(*, reason: str = "owner_pause") -> dict[str, Any
 
 
 def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
-    """Pull every wired free portal for each due slot (08:00 and 15:00 by default)."""
+    """Pull every wired free portal for each due weekday slot (08:00 and 15:00 by default)."""
     global _free_last_result, _free_ran_slots
+    from m3.research.schedule_policy import is_acquisition_weekday
+
     now_local = local_now()
     day = now_local.date().isoformat()
     # Drop yesterday's slot keys
     _free_ran_slots = {k for k in _free_ran_slots if k.startswith(day)}
 
+    if not force and not is_acquisition_weekday(now_local):
+        return {
+            "ok": True,
+            "skipped": "weekend",
+            "day": day,
+            "ran_slots_today": sorted(_free_ran_slots),
+            "schedule": schedule_summary(),
+        }
+
     if force:
         slots = due_free_slots(now_local=now_local, already_ran=set())
         if not slots:
-            # Force the nearest configured slot label for reporting
+            # Force the nearest configured slot label for reporting (owner override)
             from m3.research.schedule_policy import free_refresh_slots, slot_key
 
             h, m = free_refresh_slots()[0]

@@ -1,7 +1,7 @@
 """Canonical acquisition schedule policy (times + limits).
 
-Free portals: twice daily (default 08:00 and 15:00 local).
-Paid portals (NextBid): once daily at 08:00 local, capped by API call limits.
+Free portals: weekdays only, twice daily (default 08:00 and 15:00 local).
+Paid portals (NextBid): weekdays only, once daily at 08:00 local, capped by API call limits.
 
 Does not enable the scheduler — only defines when runs are due.
 """
@@ -18,6 +18,11 @@ from zoneinfo import ZoneInfo
 DEFAULT_FREE_TIMES = ("08:00", "15:00")
 DEFAULT_PAID_TIME = "08:00"
 DEFAULT_TZ = "America/Denver"
+
+
+def is_acquisition_weekday(now_local: datetime) -> bool:
+    """Mon–Fri only. Saturday/Sunday never auto-pull."""
+    return now_local.weekday() < 5  # 0=Mon … 4=Fri
 
 
 def _parse_hhmm(token: str) -> tuple[int, int] | None:
@@ -87,7 +92,9 @@ def due_free_slots(
     now_local: datetime,
     already_ran: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Which free slots are due now and not yet completed today."""
+    """Which free slots are due now and not yet completed today (weekdays only)."""
+    if not is_acquisition_weekday(now_local):
+        return []
     already = already_ran or set()
     day = now_local.date().isoformat()
     due: list[dict[str, Any]] = []
@@ -109,14 +116,17 @@ def paid_due(
     key = slot_key(day, hour, minute)
     reached = (now_local.hour, now_local.minute) >= (hour, minute)
     already = last_run_day == day
+    weekday_ok = is_acquisition_weekday(now_local)
     return {
         "slot": key,
         "hour": hour,
         "minute": minute,
         "day": day,
-        "due": bool(reached and not already),
+        "due": bool(weekday_ok and reached and not already),
         "already_ran_today": already,
         "reached_clock": reached,
+        "weekday_ok": weekday_ok,
+        "skipped_weekend": not weekday_ok,
     }
 
 
@@ -134,10 +144,12 @@ def schedule_summary() -> dict[str, Any]:
     paid_h, paid_m = paid_refresh_slot()
     return {
         "timezone": schedule_timezone(),
+        "weekdays_only": True,
+        "acquisition_days": "Mon-Fri",
         "free_refresh_times": [f"{h:02d}:{m:02d}" for h, m in free],
         "paid_refresh_time": f"{paid_h:02d}:{paid_m:02d}",
-        "free_note": "Full free-portal board + change-watch fingerprint pass each slot",
-        "paid_note": "NextBid once daily at paid time, subject to API call limits + emergency lock",
+        "free_note": "Weekdays only: full free-portal board + change-watch each slot",
+        "paid_note": "Weekdays only: NextBid once daily at paid time, subject to API limits + emergency lock",
         "scheduler_enabled_env": (os.getenv("SCHEDULER_ENABLED") or "").strip().lower()
         in {"1", "true", "yes"},
     }

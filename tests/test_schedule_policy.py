@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from m3.research.schedule_policy import (
     due_free_slots,
+    is_acquisition_weekday,
     paid_due,
     parse_time_list,
     schedule_summary,
@@ -79,3 +80,26 @@ def test_scheduler_blocked_still(monkeypatch):
 
     res = run_scheduled_acquisition(force=True)
     assert res.get("ok") is False
+
+
+def test_weekdays_only_skips_saturday_sunday():
+    # 2026-11-28 Saturday, 2026-11-29 Sunday
+    sat = datetime(2026, 11, 28, 15, 5, tzinfo=ZoneInfo("America/Denver"))
+    sun = datetime(2026, 11, 29, 15, 5, tzinfo=ZoneInfo("America/Denver"))
+    fri = datetime(2026, 11, 27, 15, 5, tzinfo=ZoneInfo("America/Denver"))
+    assert is_acquisition_weekday(fri) is True
+    assert is_acquisition_weekday(sat) is False
+    assert is_acquisition_weekday(sun) is False
+    assert due_free_slots(now_local=sat, already_ran=set()) == []
+    assert due_free_slots(now_local=sun, already_ran=set()) == []
+    assert paid_due(now_local=sat, last_run_day=None)["due"] is False
+    assert paid_due(now_local=sat, last_run_day=None)["skipped_weekend"] is True
+    assert paid_due(now_local=fri, last_run_day=None)["due"] is True
+    assert len(due_free_slots(now_local=fri, already_ran=set())) == 2
+
+
+def test_schedule_summary_weekdays_flag(monkeypatch):
+    monkeypatch.setenv("FREE_REFRESH_TIMES", "08:00,15:00")
+    s = schedule_summary()
+    assert s["weekdays_only"] is True
+    assert s["acquisition_days"] == "Mon-Fri"
