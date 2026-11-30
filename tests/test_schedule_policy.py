@@ -68,6 +68,14 @@ def test_parse_time_list_and_summary(monkeypatch):
     monkeypatch.setenv("FREE_REFRESH_TIMES", "08:00,15:00")
     monkeypatch.setenv("PAID_REFRESH_TIME", "08:00")
     monkeypatch.setenv("SCHEDULER_ENABLED", "false")
+    # Settings may cache .env; override the flag used by schedule_summary.
+    from m3.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setattr(
+        "m3.research.schedule_policy._scheduler_enabled_flag",
+        lambda: False,
+    )
     s = schedule_summary()
     assert s["free_refresh_times"] == ["08:00", "15:00"]
     assert s["paid_refresh_time"] == "08:00"
