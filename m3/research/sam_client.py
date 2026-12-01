@@ -1,0 +1,406 @@
+"""SAM.gov Opportunities API client (M3).
+
+All live search traffic goes through budget gates and durable response storage.
+Never log the API key.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+
+from m3.config import get_settings
+from m3.research import sam_budget as budget
+
+SAM_SEARCH_URL = "https://api.sam.gov/opportunities/v2/search"
+SOURCE_KEY = "sam_gov"
+
+
+class SamConfigError(RuntimeError):
+    pass
+
+
+class SamBudgetExhausted(RuntimeError):
+    pass
+
+
+class SamUnauthorized(RuntimeError):
+    pass
+
+
+def _keep_dir() -> Path:
+    p = get_settings().data_root() / "sam_keep" / "search"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _fingerprint(params: dict[str, Any]) -> str:
+    clean = {k: v for k, v in sorted(params.items()) if k != "api_key" and v is not None}
+    blob = SAM_SEARCH_URL + "?" + urlencode({k: str(v) for k, v in clean.items()}, doseq=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def persist_sam_response(
+    *,
+    params: dict[str, Any],
+    status_code: int,
+    body: Any,
+    raw_text: str | None = None,
+) -> Path:
+    """Durable store BEFORE parse/use — paid/metered keep rule."""
+    fp = _fingerprint(params)
+    path = _keep_dir() / f"{budget.budget_day_key()}_{fp}.json"
+    clean_params = {k: v for k, v in params.items() if k != "api_key"}
+    payload = {
+        "endpoint": SAM_SEARCH_URL,
+        "params": clean_params,
+        "status_code": status_code,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "body": body,
+        "raw_text_chars": len(raw_text or "") if raw_text else None,
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _parse_due(due_raw: Any) -> datetime | None:
+    if not due_raw:
+        return None
+    cleaned = str(due_raw).strip()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(cleaned[:10], fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _place_city_state(place: Any) -> tuple[str | None, str | None]:
+    if not isinstance(place, dict):
+        return None, None
+    st = place.get("state")
+    if isinstance(st, dict):
+        state = st.get("code") or st.get("name")
+    else:
+        state = st
+    ct = place.get("city")
+    if isinstance(ct, dict):
+        city = ct.get("name") or ct.get("code")
+    else:
+        city = ct
+    return (str(city) if city else None), (str(state) if state else None)
+
+
+def _resource_link_urls(raw: dict[str, Any]) -> list[str]:
+    """Pull every attachment URL already present on the search hit (no extra API call)."""
+    urls: list[str] = []
+    links = raw.get("resourceLinks")
+    if isinstance(links, list):
+        for entry in links:
+            if isinstance(entry, str) and entry.strip().startswith("http"):
+                urls.append(entry.strip())
+            elif isinstance(entry, dict):
+                for key in ("url", "href", "downloadUrl", "resourceLink", "link"):
+                    val = entry.get(key)
+                    if isinstance(val, str) and val.strip().startswith("http"):
+                        urls.append(val.strip())
+                        break
+    # Some payloads nest under links[]
+    extra = raw.get("links")
+    if isinstance(extra, list):
+        for entry in extra:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("rel") or entry.get("relType") or "").lower()
+            href = entry.get("href") or entry.get("url")
+            if isinstance(href, str) and href.startswith("http") and (
+                "resource" in rel or "download" in rel or "file" in rel
+            ):
+                urls.append(href.strip())
+    # Dedupe preserve order
+    return list(dict.fromkeys(urls))
+
+
+def _description_from_raw(raw: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (inline_text, description_url) from the search payload."""
+    desc = raw.get("description")
+    if isinstance(desc, dict):
+        text = desc.get("description") or desc.get("text") or desc.get("body")
+        url = desc.get("url") or desc.get("href")
+        inline = str(text).strip() if text else None
+        link = str(url).strip() if isinstance(url, str) and url.startswith("http") else None
+        return inline or None, link
+    if isinstance(desc, str):
+        s = desc.strip()
+        if s.startswith("http"):
+            return None, s
+        if s:
+            return s, None
+    return None, None
+
+
+def normalize_sam_opportunity(raw: dict[str, Any]) -> dict[str, Any]:
+    """Map a SAM search row into the free-pipeline item shape — keep max fields from the hit."""
+    notice_id = str(raw.get("noticeId") or raw.get("solicitationNumber") or "").strip()
+    due = _parse_due(raw.get("responseDeadLine") or raw.get("reponseDeadLine"))
+    city, state = _place_city_state(raw.get("placeOfPerformance") or raw.get("officeAddress") or {})
+    doc_urls = _resource_link_urls(raw)
+    inline_desc, desc_url = _description_from_raw(raw)
+    posted = raw.get("postedDate")
+    contacts = raw.get("pointOfContact") if isinstance(raw.get("pointOfContact"), list) else []
+    contact_bits = []
+    for c in contacts[:6]:
+        if not isinstance(c, dict):
+            continue
+        contact_bits.append(
+            " / ".join(
+                str(c.get(k) or "").strip()
+                for k in ("fullName", "title", "email", "phone")
+                if c.get(k)
+            )
+        )
+    # Body text available without a second call — used by free-path api_text triage
+    body_parts = [
+        str(raw.get("title") or ""),
+        f"Agency: {raw.get('fullParentPathName') or raw.get('department') or ''}",
+        f"NAICS: {raw.get('naicsCode') or raw.get('naics') or ''}",
+        f"Type: {raw.get('type') or raw.get('baseType') or ''}",
+        f"Set-aside: {raw.get('typeOfSetAsideDescription') or raw.get('typeOfSetAside') or ''}",
+        f"Classification: {raw.get('classificationCode') or ''}",
+        f"Place: {', '.join(p for p in (city, state) if p)}",
+        f"Posted: {posted or ''}",
+        f"Due: {raw.get('responseDeadLine') or raw.get('reponseDeadLine') or ''}",
+        f"Contacts: {'; '.join(x for x in contact_bits if x)}",
+        inline_desc or "",
+    ]
+    body_text = "\n".join(p for p in body_parts if p and str(p).strip())
+    active = str(raw.get("active") or "").strip().lower()
+    listing_status = "active" if active in {"", "yes", "true", "1"} else (active or "active")
+    return {
+        "external_key": f"sam:{notice_id}" if notice_id else None,
+        "notice_id": notice_id or None,
+        "title": raw.get("title") or "Untitled",
+        "solicitation_number": raw.get("solicitationNumber") or notice_id or None,
+        "buyer_name": raw.get("fullParentPathName") or raw.get("department"),
+        "geo_state": (str(state)[:8] if state else None),
+        "geo_location": ", ".join(str(p) for p in (city, state) if p) or None,
+        "deadline_at": due.isoformat() if due else None,
+        "posted_at": str(posted) if posted else None,
+        "official_url": raw.get("uiLink") or raw.get("additionalInfoLink"),
+        "source_key": SOURCE_KEY,
+        "set_aside": raw.get("typeOfSetAsideDescription") or raw.get("typeOfSetAside"),
+        "product_category": raw.get("naicsCode") or raw.get("naics"),
+        "procurement_type": raw.get("type") or raw.get("baseType"),
+        "documents_available": "yes" if doc_urls else "unknown",
+        "document_urls": doc_urls,
+        "description_url": desc_url,
+        "description_text": inline_desc,
+        "body_text": body_text,
+        "summary": (inline_desc or body_text)[:2000] if (inline_desc or body_text) else None,
+        "listing_status": listing_status,
+        "estimated_value_unknown": True,
+        "evidence": {
+            "sam_notice_id": notice_id,
+            "sam_raw_keys": sorted(raw.keys())[:40],
+            "resource_link_count": len(doc_urls),
+            "has_inline_description": bool(inline_desc),
+            "description_url": desc_url,
+            "classification_code": raw.get("classificationCode"),
+            "organization_type": raw.get("organizationType"),
+        },
+    }
+
+
+def fetch_notice_description(notice_id: str, description_url: str | None = None) -> dict[str, Any]:
+    """Fetch notice description text. Costs 1 search credit. Persist before use."""
+    if not budget.sam_live_authorized():
+        raise SamUnauthorized("SAM.gov not authorized for description fetch.")
+    ceiling = budget.search_daily_budget()
+    if not budget.can_spend(budget.KIND_SEARCH, 1, ceiling=ceiling):
+        raise SamBudgetExhausted("SAM search budget exhausted — cannot fetch description.")
+    api_key = budget.sam_api_key()
+    url = (description_url or "").strip()
+    if not url:
+        url = f"https://api.sam.gov/opportunities/v2/opportunities/{notice_id}"
+    # Local reuse — never re-buy
+    cache = _keep_dir().parent / "descriptions" / f"{notice_id}.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    if cache.exists():
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            text = str(cached.get("text") or "").strip()
+            if text:
+                return {"ok": True, "text": text, "reused": True, "store": str(cache)}
+        except Exception:
+            pass
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.get(url, params={"api_key": api_key})
+        budget.record_spend(
+            budget.KIND_SEARCH,
+            1,
+            meta={"endpoint": "description", "notice_id": notice_id, "status": resp.status_code},
+        )
+        raw_text = resp.text
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"raw_text": raw_text[:8000]}
+        try:
+            persist_sam_response(
+                params={"api_key": "***", "notice_id": notice_id, "url": url},
+                status_code=resp.status_code,
+                body=body,
+                raw_text=raw_text,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"SAM description persist failed — hard stop: {exc}") from exc
+        if resp.status_code >= 400:
+            return {"ok": False, "text": "", "status_code": resp.status_code}
+    text = ""
+    if isinstance(body, dict):
+        for key in ("description", "body", "text", "opportunityDescription", "synopsis"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip():
+                text = val.strip()
+                break
+            if isinstance(val, dict):
+                inner = val.get("description") or val.get("text")
+                if isinstance(inner, str) and inner.strip():
+                    text = inner.strip()
+                    break
+        if not text and isinstance(body.get("raw_text"), str):
+            text = body["raw_text"]
+    elif isinstance(body, str):
+        text = body
+    cache.write_text(
+        json.dumps(
+            {
+                "notice_id": notice_id,
+                "url": url.split("api_key")[0],
+                "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                "text": text,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {"ok": bool(text), "text": text, "reused": False, "store": str(cache)}
+
+
+def search_sam_gov_adapter(
+    source: dict[str, Any] | None = None,
+    *,
+    limit: int | None = None,
+    fetch_detail_docs: bool = True,
+) -> dict[str, Any]:
+    """Free-pipeline step1 adapter — max rows from one budgeted search when possible."""
+    _ = source, fetch_detail_docs
+    lim = 1000 if limit is None else max(1, min(int(limit), 1000))
+    result = search_opportunities(limit=lim, offset=0)
+    return {
+        "ok": bool(result.get("ok")),
+        "items": result.get("items") or [],
+        "rows_examined": result.get("raw_count") or result.get("count") or 0,
+        "stats": {
+            "total_records": result.get("total_records"),
+            "store_path": result.get("store_path"),
+            "budget": result.get("budget"),
+        },
+        "errors": [],
+    }
+
+
+def search_opportunities(
+    *,
+    posted_from: date | None = None,
+    posted_to: date | None = None,
+    naics_code: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    title: str | None = None,
+    state: str | None = None,
+) -> dict[str, Any]:
+    """One budgeted Opportunities v2 search. Persists raw body before return."""
+    if not budget.sam_live_authorized():
+        raise SamUnauthorized(
+            "SAM.gov not authorized. Set SAM_FEDERAL_DISCOVERY_ENABLED=1 and SAM_GOV_API_KEY."
+        )
+    ceiling = budget.search_daily_budget()
+    if not budget.can_spend(budget.KIND_SEARCH, 1, ceiling=ceiling):
+        raise SamBudgetExhausted(
+            f"SAM search budget exhausted for {budget.budget_day_key()} "
+            f"({budget.used_today(budget.KIND_SEARCH)}/{ceiling})."
+        )
+
+    api_key = budget.sam_api_key()
+    today = datetime.now(timezone.utc).date()
+    posted_to = posted_to or today
+    posted_from = posted_from or (posted_to - timedelta(days=budget.federal_days_back()))
+    params: dict[str, Any] = {
+        "api_key": api_key,
+        "postedFrom": posted_from.strftime("%m/%d/%Y"),
+        "postedTo": posted_to.strftime("%m/%d/%Y"),
+        "limit": max(1, min(int(limit), 1000)),
+        "offset": max(0, int(offset)),
+        "active": "yes",
+    }
+    if naics_code:
+        params["ncode"] = str(naics_code).strip()
+    if title:
+        params["title"] = str(title).strip()[:100]
+    if state:
+        params["state"] = str(state).strip()[:2].upper()
+
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.get(SAM_SEARCH_URL, params=params)
+        raw_text = resp.text
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"raw_text": raw_text[:5000]}
+        # Count against budget even on errors (do not treat failures as free)
+        budget.record_spend(
+            budget.KIND_SEARCH,
+            1,
+            meta={"status": resp.status_code, "naics": naics_code, "offset": offset},
+        )
+        try:
+            store_path = persist_sam_response(
+                params=params, status_code=resp.status_code, body=body, raw_text=raw_text
+            )
+        except Exception as exc:
+            raise RuntimeError(f"SAM paid response persist failed — hard stop: {exc}") from exc
+        if resp.status_code >= 400:
+            raise SamConfigError(f"SAM.gov HTTP {resp.status_code}")
+
+    rows = body.get("opportunitiesData") if isinstance(body, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    normalized = [normalize_sam_opportunity(r) for r in rows if isinstance(r, dict)]
+    return {
+        "ok": True,
+        "count": len(normalized),
+        "total_records": (body.get("totalRecords") if isinstance(body, dict) else None),
+        "items": normalized,
+        "raw_count": len(rows),
+        "store_path": str(store_path),
+        "budget": budget.search_snapshot(),
+    }
+
+
+def default_naics_codes() -> list[str]:
+    raw = (os.getenv("NAICS_CODES") or "").strip()
+    if not raw:
+        return []
+    return [c.strip() for c in raw.split(",") if c.strip()]

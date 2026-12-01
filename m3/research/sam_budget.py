@@ -1,0 +1,197 @@
+"""SAM.gov daily budgets — search/API calls vs document/PDF downloads.
+
+Owner configures ceilings via Railway/env. No hidden hard cap of 10.
+Search and PDF credits are tracked separately so PDF spend cannot silently
+consume the whole search budget (and vice versa).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from m3.config import get_settings
+
+_LOCK = threading.RLock()
+
+
+def _tz() -> ZoneInfo:
+    name = (os.getenv("SCHEDULER_TIMEZONE") or get_settings().scheduler_timezone or "America/Denver").strip()
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return ZoneInfo("America/Denver")
+
+
+def budget_day_key() -> str:
+    return datetime.now(timezone.utc).astimezone(_tz()).date().isoformat()
+
+
+def _truthy(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def sam_live_authorized() -> bool:
+    """Owner unlock: federal discovery enabled (or SAM_LIVE_ENABLED) + API key."""
+    s = get_settings()
+    discovery_on = s.sam_federal_discovery_enabled or _truthy(
+        os.getenv("SAM_FEDERAL_DISCOVERY_ENABLED")
+    )
+    live_on = s.sam_live_enabled or _truthy(os.getenv("SAM_LIVE_ENABLED"))
+    if not (discovery_on or live_on):
+        return False
+    # Broad discovery still requires the explicit discovery flag
+    if not discovery_on:
+        return False
+    return bool(sam_api_key())
+
+
+def sam_api_key() -> str:
+    s = get_settings()
+    return (s.sam_gov_api_key or os.getenv("SAM_GOV_API_KEY") or "").strip()
+
+
+def _int_env(*names: str, default: int = 0) -> int:
+    s = get_settings()
+    # Settings fields first for known keys
+    settings_map = {
+        "SAM_DAILY_API_BUDGET": s.sam_daily_api_budget,
+        "SAM_API_CALL_LIMIT": s.sam_api_call_limit,
+        "SAM_DAILY_CALL_BUDGET": s.sam_daily_call_budget,
+        "SAM_PDF_DOWNLOAD_BUDGET": s.sam_pdf_download_budget,
+    }
+    for name in names:
+        if name in settings_map and int(settings_map[name] or 0) > 0:
+            return int(settings_map[name])
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            return max(0, int(float(raw)))
+        except ValueError:
+            continue
+    return max(0, int(default))
+
+
+def search_daily_budget() -> int:
+    """Max live Opportunities API search/detail calls per operational day."""
+    return _int_env(
+        "SAM_DAILY_API_BUDGET",
+        "SAM_API_CALL_LIMIT",
+        "SAM_DAILY_CALL_BUDGET",
+        default=0,
+    )
+
+
+def pdf_daily_budget() -> int:
+    """Max document/PDF download credits per operational day (owner: 250)."""
+    return _int_env("SAM_PDF_DOWNLOAD_BUDGET", default=0)
+
+
+def federal_days_back() -> int:
+    s = get_settings()
+    if s.sam_federal_days_back and s.sam_federal_days_back > 0:
+        return int(s.sam_federal_days_back)
+    return _int_env("SAM_FEDERAL_DAYS_BACK", default=30) or 30
+
+
+def _ledger_path(kind: str) -> Path:
+    p = get_settings().data_root() / "sam_ledger" / f"{kind}_daily.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _load(kind: str) -> dict[str, Any]:
+    path = _ledger_path(kind)
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"kind": kind, "days": {}}
+
+
+def _save(kind: str, data: dict[str, Any]) -> None:
+    path = _ledger_path(kind)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    tmp.replace(path)
+
+
+def used_today(kind: str) -> int:
+    day = budget_day_key()
+    with _LOCK:
+        data = _load(kind)
+        return int(((data.get("days") or {}).get(day) or {}).get("used") or 0)
+
+
+def remaining_today(kind: str, *, ceiling: int) -> int:
+    return max(0, int(ceiling) - used_today(kind))
+
+
+def can_spend(kind: str, units: int, *, ceiling: int) -> bool:
+    if units <= 0:
+        return True
+    if ceiling <= 0:
+        return False
+    return used_today(kind) + units <= ceiling
+
+
+def record_spend(kind: str, units: int = 1, *, meta: dict[str, Any] | None = None) -> int:
+    if units <= 0:
+        return used_today(kind)
+    day = budget_day_key()
+    with _LOCK:
+        data = _load(kind)
+        days = data.setdefault("days", {})
+        row = days.setdefault(day, {"used": 0, "entries": []})
+        row["used"] = int(row.get("used") or 0) + int(units)
+        entries = row.setdefault("entries", [])
+        entries.append(
+            {
+                "at": datetime.now(timezone.utc).isoformat(),
+                "units": units,
+                "meta": meta or {},
+            }
+        )
+        # Keep ledger bounded
+        if len(entries) > 500:
+            row["entries"] = entries[-500:]
+        _save(kind, data)
+        return int(row["used"])
+
+
+KIND_SEARCH = "sam_search"
+KIND_PDF = "sam_pdf"
+
+
+def search_snapshot() -> dict[str, Any]:
+    ceiling = search_daily_budget()
+    used = used_today(KIND_SEARCH)
+    return {
+        "kind": KIND_SEARCH,
+        "day": budget_day_key(),
+        "ceiling": ceiling,
+        "used": used,
+        "remaining": max(0, ceiling - used),
+        "authorized": sam_live_authorized(),
+        "has_api_key": bool(sam_api_key()),
+    }
+
+
+def pdf_snapshot() -> dict[str, Any]:
+    ceiling = pdf_daily_budget()
+    used = used_today(KIND_PDF)
+    return {
+        "kind": KIND_PDF,
+        "day": budget_day_key(),
+        "ceiling": ceiling,
+        "used": used,
+        "remaining": max(0, ceiling - used),
+        "authorized": sam_live_authorized(),
+    }

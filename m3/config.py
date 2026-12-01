@@ -26,8 +26,17 @@ class Settings(BaseSettings):
     # Legacy APP_EMAIL/APP_PASSWORD accepted as fallback for owner bootstrap
     app_email: str = ""
     app_password: str = ""
-    # Feature kills — SAM/BidNet/Euna stay parked; OpenAI authorized when enabled
+    # Feature gates — SAM.gov owner-unlocked when sam_live_enabled + discovery flag
     sam_live_enabled: bool = False
+    sam_federal_discovery_enabled: bool = False
+    sam_gov_api_key: str = ""
+    # Search/API daily call budget (no hard 10 cap — owner configures via Railway)
+    sam_daily_api_budget: int = 0
+    sam_api_call_limit: int = 0
+    sam_daily_call_budget: int = 0
+    # Document/PDF download credits (separate from search calls)
+    sam_pdf_download_budget: int = 0
+    sam_federal_days_back: int = 30
     bidnet_enabled: bool = False
     euna_enabled: bool = False
     paid_research_enabled: bool = False

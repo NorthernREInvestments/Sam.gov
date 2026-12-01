@@ -27,6 +27,23 @@ DEFAULT_ALLOWLIST: dict[str, Any] = {
     "openai_source_discovery": False,
     "socrata_catalog_discover": False,
     "sources": {
+        "sam_gov": {
+            "approved": True,
+            "live_acquisition": True,
+            "role": "federal_opportunities_api",
+            "purchasing_authority": "U.S. federal agencies via SAM.gov",
+            "acquisition_url": "https://api.sam.gov/opportunities/v2/search",
+            "acquisition_method": "sam_opportunities_v2_budgeted",
+            "document_access": "sam_resources_download_budgeted",
+            "pagination": "offset_limit_within_daily_budget",
+            "access_cost": "sam_api_credits",
+            "restrictions": (
+                "Requires SAM_FEDERAL_DISCOVERY_ENABLED + SAM_GOV_API_KEY; "
+                "search budget SAM_DAILY_API_BUDGET; PDF budget SAM_PDF_DOWNLOAD_BUDGET"
+            ),
+            "approved_by": "owner_cage_unlock_2026-12-01",
+            "approved_at": "2026-12-01",
+        },
         "nextbid_state_local": {
             "approved": True,
             "live_acquisition": False,
@@ -40,7 +57,7 @@ DEFAULT_ALLOWLIST: dict[str, Any] = {
             "restrictions": "NEXTBID_ENABLED=false; emergency stop; zero metered calls until owner unlock",
             "approved_by": "owner_directive_002q_controlled_reset",
             "approved_at": "2026-11-22",
-        }
+        },
     },
 }
 
@@ -72,6 +89,10 @@ def load_allowlist() -> dict[str, Any]:
     data.setdefault("openai_source_discovery", False)
     data.setdefault("socrata_catalog_discover", False)
     data.setdefault("sources", {})
+    # Merge newly approved defaults (e.g. sam_gov) without wiping owner edits
+    for key, entry in (DEFAULT_ALLOWLIST.get("sources") or {}).items():
+        if key not in data["sources"]:
+            data["sources"][key] = deepcopy(entry)
     return data
 
 
@@ -102,7 +123,14 @@ def can_execute_live_acquisition(source_key: str) -> bool:
     entry = owner_approved_entry(source_key)
     if not entry:
         return False
-    return bool(entry.get("live_acquisition"))
+    if not bool(entry.get("live_acquisition")):
+        return False
+    # SAM still requires runtime env unlock (key + discovery flag)
+    if (source_key or "").strip() == "sam_gov":
+        from m3.research.sam_budget import sam_live_authorized
+
+        return sam_live_authorized()
+    return True
 
 
 def discovery_auto_activation_allowed() -> bool:

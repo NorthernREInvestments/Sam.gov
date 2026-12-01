@@ -10,6 +10,34 @@ from m3.web.labels import label
 from m3.web.titles import build_display_title, build_product_list_title
 
 
+FEDERAL_SOURCE_KEYS = frozenset(
+    {
+        "sam_gov",
+        "dibbs",
+        "dla_dibbs",
+        "dla",
+    }
+)
+
+
+def opportunity_jurisdiction(source_key: Any = None, *, item: dict[str, Any] | None = None) -> str:
+    """Classify listing as federal vs state/local for UI filters."""
+    sk = str(source_key or (item or {}).get("source_key") or "").strip().lower()
+    if sk in FEDERAL_SOURCE_KEYS or sk.startswith("sam") or sk.startswith("dibbs"):
+        return "federal"
+    evidence = (item or {}).get("evidence") if isinstance((item or {}).get("evidence"), dict) else {}
+    if str(evidence.get("sam_notice_id") or "").strip():
+        return "federal"
+    ek = str((item or {}).get("external_key") or "").strip().lower()
+    if ek.startswith("sam:"):
+        return "federal"
+    return "state_local"
+
+
+def jurisdiction_label(code: str | None) -> str:
+    return "Federal" if (code or "").lower() == "federal" else "State & Local"
+
+
 def unknown(val: Any, empty: str = "Unknown") -> str:
     if val is None:
         return empty
@@ -137,6 +165,8 @@ def enrich_discovery_item(item: dict[str, Any], *, saved: bool = False, catalog_
     closes = f"{dl['date']} {dl['time']}".strip()
     if dl.get("timezone") and str(dl["timezone"]).upper() not in {"UTC", "UNKNOWN", ""}:
         closes = f"{closes} {dl['timezone']}"
+    jurisdiction = opportunity_jurisdiction(out.get("source_key"), item=out)
+    out["jurisdiction"] = jurisdiction
     out["display"] = {
         "title": list_title,
         "official_title": titles["official_title"],
@@ -144,6 +174,8 @@ def enrich_discovery_item(item: dict[str, Any], *, saved: bool = False, catalog_
         "buyer": titles["buyer_display"],
         "city": unknown(out.get("geo_city")),
         "state": unknown(out.get("geo_state")),
+        "jurisdiction": jurisdiction_label(jurisdiction),
+        "source": unknown(out.get("source_key")),
         "closing_date": dl["date"],
         "closing_time": dl["time"],
         "timezone": dl["timezone"],

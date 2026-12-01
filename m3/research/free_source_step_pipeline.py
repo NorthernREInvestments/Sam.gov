@@ -287,7 +287,36 @@ FREE_SOURCE_SPECS: dict[str, dict[str, Any]] = {
             "note": "LaPAC category search; front-end keeps open Bid Open Date only.",
         },
     },
+    # Paid federal API — same stepped path after list; excluded from free daily board.
+    "sam_gov": {
+        "list_url": "https://api.sam.gov/opportunities/v2/search",
+        "geo_state": None,
+        "search": None,  # wired lazily — see _wire_sam_gov_spec()
+        "discover_docs": None,
+        "detail_mode": "api_text",
+        "paid_api": True,
+    },
 }
+
+
+def _wire_sam_gov_spec() -> None:
+    """Late-bind SAM adapters to avoid circular imports at module load."""
+    spec = FREE_SOURCE_SPECS.get("sam_gov")
+    if not spec or spec.get("search") is not None:
+        return
+    from m3.research.sam_client import search_sam_gov_adapter
+    from m3.research.sam_documents import discover_sam_gov_documents
+
+    spec["search"] = search_sam_gov_adapter
+    spec["discover_docs"] = discover_sam_gov_documents
+
+
+_wire_sam_gov_spec()
+
+
+def free_only_source_keys() -> list[str]:
+    """Keys for unpaid public portals (excludes SAM / other paid_api specs)."""
+    return [k for k, spec in FREE_SOURCE_SPECS.items() if not spec.get("paid_api")]
 
 # Listing link IS the solicitation document (PDF/DOCX package).
 _PDF_NOTICE_SOURCES = frozenset(
@@ -847,6 +876,47 @@ def step3_body_triage(
 
     def _prep_inner(it: dict[str, Any]) -> dict[str, Any]:
         url = str(it.get("official_url") or "")
+        # SAM / API sources: triage from search payload text (fetch description only if thin).
+        if detail_mode == "api_text":
+            text = str(
+                it.get("description_text")
+                or it.get("body_text")
+                or it.get("summary")
+                or it.get("title")
+                or ""
+            ).strip()
+            desc_url = str(it.get("description_url") or "").strip()
+            notice_id = str(it.get("notice_id") or "").strip()
+            if len(text) < 120 and (desc_url or notice_id) and source_key == "sam_gov":
+                try:
+                    from m3.research.sam_client import fetch_notice_description
+
+                    fetched = fetch_notice_description(notice_id or "unknown", desc_url or None)
+                    if fetched.get("ok") and fetched.get("text"):
+                        text = f"{text}\n\n{fetched['text']}".strip()
+                        it = {**it, "description_text": fetched["text"], "body_text": text}
+                except Exception as exc:  # noqa: BLE001
+                    # Keep going with search-payload text — do not fail the portal.
+                    it = {
+                        **it,
+                        "description_fetch_error": f"{type(exc).__name__}:{exc}"[:200],
+                    }
+            existing = list(it.get("document_urls") or [])
+            try:
+                docs = discover(url or desc_url or "", "", extra_urls=existing)
+                doc_urls = [d["source_url"] for d in docs] if docs else existing
+            except TypeError:
+                doc_urls = existing
+            except Exception:
+                doc_urls = existing
+            it = {
+                **it,
+                "document_urls": list(dict.fromkeys(doc_urls)),
+                "documents_available": "yes" if doc_urls else it.get("documents_available") or "unknown",
+            }
+            opp = detail_text_to_opportunity(it, text, url or desc_url or "")
+            return {"item": it, "opportunity": opp, "detail_url": url or desc_url, "triage": None}
+
         # Notice-file portals (NJ/TN/UW): the listing link IS the solicitation document.
         path_low = url.lower().split("?", 1)[0]
         if detail_mode == "pdf_notice" or path_low.endswith((".pdf", ".doc", ".docx")):
@@ -1092,11 +1162,53 @@ def step4_download_docs(
     source_key: str = "nebraska_spb",
     max_workers: int = 10,
 ) -> dict[str, Any]:
-    """Download every project document for PRODUCT fits only."""
+    """Download project documents only after AI body triage authorizes FETCH_DOCUMENTS.
+
+    Order is fixed: AI decides → then attachments. Never download first.
+    """
     spec = FREE_SOURCE_SPECS.get(source_key) or FREE_SOURCE_SPECS["nebraska_spb"]
     discover = spec["discover_docs"]
 
+    # Defense in depth: drop anything that slipped past without an authorized gate.
+    gated: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    for it in items:
+        gate = it.get("docs_fetch_gate") if isinstance(it.get("docs_fetch_gate"), dict) else {}
+        triage = it.get("triage") if isinstance(it.get("triage"), dict) else {}
+        if gate.get("authorized"):
+            gated.append(it)
+            continue
+        # Re-check from triage if gate missing (should not happen for step3 keepers)
+        if triage:
+            gate = authorize_document_fetch(triage, opportunity=None)
+            if gate.get("authorized"):
+                gated.append({**it, "docs_fetch_gate": gate})
+                continue
+        blocked.append(
+            {
+                **it,
+                "saved_documents": [],
+                "failed_documents": [
+                    {"error": f"ai_gate_blocked:{gate.get('reason') or 'docs_fetch_not_authorized'}"}
+                ],
+                "docs_fetch_blocked": True,
+            }
+        )
+    items = gated
+
     def _one(it: dict[str, Any]) -> dict[str, Any]:
+        if source_key == "sam_gov":
+            from m3.research.sam_documents import download_docs_for_pipeline_item
+
+            try:
+                return download_docs_for_pipeline_item(it)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    **it,
+                    "saved_documents": [],
+                    "failed_documents": [{"error": f"{type(exc).__name__}:{exc}"}],
+                    "keep_dir": "",
+                }
         urls = list(it.get("document_urls") or [])
         detail = str(it.get("detail_url") or it.get("official_url") or "")
         if not urls and detail:
@@ -1185,8 +1297,11 @@ def step4_download_docs(
         "step": 4,
         "name": "DOCS",
         "items": out,
+        "blocked": blocked,
+        "ai_gate_blocked_count": len(blocked),
         "doc_count": sum(len(i.get("saved_documents") or []) for i in out),
-        "failed_count": sum(len(i.get("failed_documents") or []) for i in out),
+        "failed_count": sum(len(i.get("failed_documents") or []) for i in out)
+        + sum(len(b.get("failed_documents") or []) for b in blocked),
     }
 
 
@@ -1666,45 +1781,30 @@ def step6_keep_or_trash(
     }
 
 
-def run_free_source_steps(
-    source_key: str,
+def continue_free_source_steps_after_list(
+    items: list[dict[str, Any]],
     *,
-    limit: int | None = None,
+    source_key: str,
     max_workers: int = 10,
     read_docs: bool = True,
     skip_unchanged_doc_read: bool = True,
+    list_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Full stepped run for a free portal — stop investing when it doesn't fit.
-
-    Free sites have no pull credit limits: pass limit=None to take the entire
-    public board. --limit is smoke-test only.
-    """
+    """Shared steps 2–6 after any list source (free portals or SAM search)."""
     if source_key not in FREE_SOURCE_SPECS:
         raise ValueError(f"unsupported_free_source:{source_key}")
+    _wire_sam_gov_spec()
     os_env_setup()
     summary: dict[str, Any] = {
         "started_at": _utc(),
         "source": source_key,
-        "limit": limit,
-        "full_board": limit is None,
+        "listed": len(items),
         "steps": [],
     }
+    if list_meta:
+        summary["steps"].append({"step": 1, "name": "LIST", **list_meta})
 
-    s1 = step1_list_source(source_key, limit=limit)
-    summary["steps"].append({k: s1[k] for k in s1 if k != "items"})
-    print(
-        json.dumps(
-            {
-                "phase": "LIST",
-                "source": source_key,
-                "rows": s1.get("rows_examined"),
-                "listed": len(s1.get("items") or []),
-            }
-        ),
-        flush=True,
-    )
-
-    s2 = step2_regex_screen(s1.get("items") or [])
+    s2 = step2_regex_screen(items)
     summary["steps"].append({k: s2[k] for k in s2 if k not in {"kept", "trashed"}})
     print(json.dumps({"phase": "REGEX_SCREEN", "kept": s2["kept_count"], "trash": s2["trashed_count"]}), flush=True)
 
@@ -1744,8 +1844,26 @@ def run_free_source_steps(
         return summary
 
     s4 = step4_download_docs(kept, source_key=source_key, max_workers=max_workers)
-    summary["steps"].append({k: s4[k] for k in s4 if k != "items"})
-    print(json.dumps({"phase": "DOCS", "files": s4.get("doc_count"), "failed": s4.get("failed_count")}), flush=True)
+    summary["steps"].append({k: s4[k] for k in s4 if k not in {"items", "blocked"}})
+    print(
+        json.dumps(
+            {
+                "phase": "DOCS",
+                "files": s4.get("doc_count"),
+                "failed": s4.get("failed_count"),
+                "ai_gate_blocked": s4.get("ai_gate_blocked_count") or 0,
+            }
+        ),
+        flush=True,
+    )
+    for blocked in s4.get("blocked") or []:
+        all_trash.append(
+            {
+                **blocked,
+                "trash_reason": "ai_gate_blocked_before_docs",
+                "trash_step": 4,
+            }
+        )
 
     docs_items = s4.get("items") or []
     if read_docs and docs_items:
@@ -1820,6 +1938,52 @@ def run_free_source_steps(
     summary["finished_at"] = _utc()
     _write_summary(summary, source_key=source_key)
     return summary
+
+
+def run_free_source_steps(
+    source_key: str,
+    *,
+    limit: int | None = None,
+    max_workers: int = 10,
+    read_docs: bool = True,
+    skip_unchanged_doc_read: bool = True,
+) -> dict[str, Any]:
+    """Full stepped run for a free portal — stop investing when it doesn't fit.
+
+    Free sites have no pull credit limits: pass limit=None to take the entire
+    public board. --limit is smoke-test only.
+    """
+    if source_key not in FREE_SOURCE_SPECS:
+        raise ValueError(f"unsupported_free_source:{source_key}")
+    _wire_sam_gov_spec()
+    os_env_setup()
+    summary_head: dict[str, Any] = {
+        "limit": limit,
+        "full_board": limit is None,
+    }
+
+    s1 = step1_list_source(source_key, limit=limit)
+    print(
+        json.dumps(
+            {
+                "phase": "LIST",
+                "source": source_key,
+                "rows": s1.get("rows_examined"),
+                "listed": len(s1.get("items") or []),
+            }
+        ),
+        flush=True,
+    )
+    result = continue_free_source_steps_after_list(
+        s1.get("items") or [],
+        source_key=source_key,
+        max_workers=max_workers,
+        read_docs=read_docs,
+        skip_unchanged_doc_read=skip_unchanged_doc_read,
+        list_meta={k: s1[k] for k in s1 if k != "items"},
+    )
+    result.update(summary_head)
+    return result
 
 
 def run_nebraska_spb_steps(
@@ -1924,7 +2088,7 @@ def run_all_free_sources_daily(
             ]
         except Exception:
             sources = None
-    keys = list(sources or FREE_SOURCE_SPECS.keys())
+    keys = list(sources or free_only_source_keys())
     attempts = max(1, int(max_source_attempts))
     summary: dict[str, Any] = {
         "started_at": _utc(),

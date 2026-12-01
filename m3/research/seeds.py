@@ -3,6 +3,32 @@
 from __future__ import annotations
 
 SEED_SOURCES: list[dict] = [
+    # --- Federal SAM.gov (owner-unlocked when SAM_FEDERAL_DISCOVERY_ENABLED=1) ---
+    {
+        "source_key": "sam_gov",
+        "name": "SAM.gov — Federal Contract Opportunities",
+        "base_url": "https://api.sam.gov/opportunities/v2/search",
+        "source_kind": "federal_api",
+        "information_available": (
+            "Active federal contract opportunities via Get Opportunities Public API v2; "
+            "attachments/PDF via resources download (separate PDF credit budget)"
+        ),
+        "adapter": "sam_gov",
+        "access_cost": "sam_api_credits",
+        "config": {
+            "official_listing_url": "https://sam.gov",
+            "capability_level": 4,
+            "operational": True,
+            "dataset_purpose": "individual_solicitation_candidate",
+            "document_access": "sam_resources_api_budgeted",
+            "notes": (
+                "Requires SAM_GOV_API_KEY + SAM_FEDERAL_DISCOVERY_ENABLED. "
+                "Search budget: SAM_DAILY_API_BUDGET / SAM_API_CALL_LIMIT. "
+                "PDF budget: SAM_PDF_DOWNLOAD_BUDGET (owner set 250)."
+            ),
+        },
+        "search_capabilities": {"keyword": True, "naics": True, "date": True, "state": True},
+    },
     # --- Paid baseline (locked until owner unlock) ---
     {
         "source_key": "nextbid_state_local",
@@ -28,7 +54,10 @@ SEED_SOURCES: list[dict] = [
             "capability_level": 4,
             "operational": True,
             "dataset_purpose": "individual_solicitation_candidate",
-            "notes": "Uses NEXTBID_API_KEY. Prefer original government source_url for documents. SAM/DLA remain disabled until CAGE.",
+            "notes": (
+                "Uses NEXTBID_API_KEY. Prefer original government source_url for documents. "
+                "NextBid federal rows stay excluded; federal acquisition uses direct sam_gov."
+            ),
         },
         "search_capabilities": {"keyword": True, "status": True, "date": True},
     },

@@ -1,22 +1,27 @@
-{% extends "base.html" %}
+﻿{% extends "base.html" %}
 {% block title %}Saved opportunities · M3{% endblock %}
 {% block content %}
 {% include "_opp_subnav.html" %}
 <h1>Saved opportunities</h1>
 <p class="lead">Only contracts you explicitly saved. Missing fields show status reasons on the detail page.</p>
 <nav class="subnav" aria-label="Saved status">
-  <a href="/opportunities?status=active" class="{% if status_filter=='active' %}active{% endif %}">Active</a>
-  <a href="/opportunities?status=saved" class="{% if status_filter=='saved' %}active{% endif %}">Saved</a>
-  <a href="/opportunities?status=pursuing" class="{% if status_filter=='pursuing' %}active{% endif %}">Pursuing</a>
-  <a href="/opportunities?status=archived" class="{% if status_filter=='archived' %}active{% endif %}">Archived</a>
-  <a href="/opportunities?status=not_interested" class="{% if status_filter=='not_interested' %}active{% endif %}">Not Interested</a>
+  <a href="/opportunities?status=active&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='active' %}active{% endif %}">Active</a>
+  <a href="/opportunities?status=saved&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='saved' %}active{% endif %}">Saved</a>
+  <a href="/opportunities?status=pursuing&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='pursuing' %}active{% endif %}">Pursuing</a>
+  <a href="/opportunities?status=archived&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='archived' %}active{% endif %}">Archived</a>
+  <a href="/opportunities?status=not_interested&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='not_interested' %}active{% endif %}">Not Interested</a>
+</nav>
+<nav class="subnav" aria-label="Jurisdiction">
+  <a href="/opportunities?status={{ status_filter }}&scope=all" class="{% if scope_filter|default('all')=='all' %}active{% endif %}">All</a>
+  <a href="/opportunities?status={{ status_filter }}&scope=federal" class="{% if scope_filter=='federal' %}active{% endif %}">Federal</a>
+  <a href="/opportunities?status={{ status_filter }}&scope=state_local" class="{% if scope_filter=='state_local' %}active{% endif %}">State &amp; Local</a>
 </nav>
 {% if rows %}
 <div class="table-wrap">
 <table class="result-table">
   <thead>
     <tr>
-      <th>Title</th><th>Solicitation</th><th>Buyer / Location</th><th>Closes</th><th>Value</th><th>Category</th><th>Actions</th>
+      <th>Title</th><th>Solicitation</th><th>Level</th><th>Buyer / Location</th><th>Closes</th><th>Value</th><th>Category</th><th>Actions</th>
     </tr>
   </thead>
   <tbody>
@@ -24,6 +29,7 @@
     <tr>
       <td class="title">{{ row.display.title }}</td>
       <td>{{ row.display.solicitation_number }}</td>
+      <td>{{ row.display.jurisdiction }}</td>
       <td>{{ row.display.buyer }}<br><span class="muted">{{ row.display.city }}, {{ row.display.state }}</span></td>
       <td>{{ row.display.closes }}</td>
       <td>{{ row.display.value }}</td>
@@ -43,6 +49,7 @@
     <h3>{{ row.display.title }}</h3>
     <dl class="kv">
       <dt>Solicitation #</dt><dd>{{ row.display.solicitation_number }}</dd>
+      <dt>Level</dt><dd>{{ row.display.jurisdiction }}</dd>
       <dt>Buyer</dt><dd>{{ row.display.buyer }}</dd>
       <dt>Location</dt><dd>{{ row.display.city }}, {{ row.display.state }}</dd>
       <dt>Closes</dt><dd>{{ row.display.closes }}</dd>

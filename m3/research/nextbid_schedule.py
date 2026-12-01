@@ -352,6 +352,24 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
     slot_results: list[dict[str, Any]] = []
     for slot in slots:
         result = run_all_free_sources_daily(read_docs=True)
+        # Owner-unlocked federal SAM pull (budgeted; skipped when not authorized)
+        try:
+            from m3.db import SessionLocal
+            from m3.research.sam_budget import sam_live_authorized
+            from m3.research.sam_discovery import run_federal_sam_discovery
+
+            if sam_live_authorized():
+                sdb = SessionLocal()
+                try:
+                    result["sam_federal"] = run_federal_sam_discovery(
+                        sdb, max_calls=15, limit_per_call=1000, read_docs=True
+                    )
+                finally:
+                    sdb.close()
+            else:
+                result["sam_federal"] = {"ok": False, "skipped": "sam_not_authorized"}
+        except Exception as exc:  # noqa: BLE001
+            result["sam_federal"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
         # Fingerprint packages for same-day change orders after each free pull
         change_watch = None
         try:

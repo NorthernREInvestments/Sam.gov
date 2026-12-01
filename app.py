@@ -651,6 +651,9 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
     if not has_perm(user.role, user.extra_permissions, "opportunities.read"):
         return RedirectResponse("/", status_code=303)
     status_filter = (request.query_params.get("status") or "active").lower()
+    scope_filter = (request.query_params.get("scope") or "all").lower()
+    if scope_filter not in {"all", "federal", "state_local"}:
+        scope_filter = "all"
     q = db.query(Opportunity)
     if status_filter == "active":
         q = q.filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
@@ -665,11 +668,12 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             Opportunity.updated_at.desc(),
             Opportunity.created_at.desc(),
         )
-        .limit(100)
+        .limit(300)
         .all()
     )
     rows = []
     from m3.research.opportunity_ui_ready import opportunity_ui_ready
+    from m3.web.display import opportunity_jurisdiction
 
     for o in items:
         item = _opp_item_from_model(o)
@@ -677,14 +681,29 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             ready, _reasons = opportunity_ui_ready(item)
             if not ready:
                 continue
+        jurisdiction = opportunity_jurisdiction(o.source_key, item=item)
+        if scope_filter == "federal" and jurisdiction != "federal":
+            continue
+        if scope_filter == "state_local" and jurisdiction != "state_local":
+            continue
         row = enrich_discovery_item(item, saved=True, catalog_matches=_catalog_match_count(db, item))
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
         row["status_label"] = label(o.status)
         rows.append(row)
+        if len(rows) >= 100:
+            break
     return TEMPLATES.TemplateResponse(
         "opportunities_list.html",
-        _ctx(request, user, "opportunities", rows=rows, opp_tab="saved", status_filter=status_filter),
+        _ctx(
+            request,
+            user,
+            "opportunities",
+            rows=rows,
+            opp_tab="saved",
+            status_filter=status_filter,
+            scope_filter=scope_filter,
+        ),
     )
 
 
@@ -1367,6 +1386,52 @@ def api_nextbid_status(
         "resume_requires_owner_authorization": True,
         "do_not_begin_build_003": True,
     }
+
+
+@app.get("/api/m3/sam/status")
+def api_sam_status(user: User | None = Depends(current_user)):
+    """SAM.gov unlock + budget snapshot. Never returns the API key."""
+    if not user:
+        return {"ok": False, "error": "auth_required"}
+    from m3.research import sam_budget as sam_budget
+
+    return {
+        "ok": True,
+        "build": BUILD_ID,
+        "authorized": sam_budget.sam_live_authorized(),
+        "key_configured": bool(sam_budget.sam_api_key()),
+        "search_budget": sam_budget.search_snapshot(),
+        "pdf_budget": sam_budget.pdf_snapshot(),
+        "days_back": sam_budget.federal_days_back(),
+        "note": "PDF/document credits are separate from search/API calls.",
+    }
+
+
+@app.post("/api/m3/sam/discover")
+def api_sam_discover(
+    user: User | None = Depends(current_user),
+    max_calls: int = 20,
+):
+    """Owner-triggered federal SAM discovery (budgeted)."""
+    if not user:
+        return {"ok": False, "error": "auth_required"}
+    if user.role not in {"owner"} and not getattr(user, "is_primary_owner", False):
+        return {"ok": False, "error": "owner_required"}
+    from m3.db import SessionLocal
+    from m3.research.sam_discovery import run_federal_sam_discovery
+
+    db = SessionLocal()
+    try:
+        result = run_federal_sam_discovery(
+            db,
+            actor=user,
+            max_calls=max(1, min(int(max_calls), 100)),
+            limit_per_call=1000,
+            read_docs=True,
+        )
+        return {"ok": bool(result.get("ok")), "result": result}
+    finally:
+        db.close()
 
 
 @app.post("/api/m3/nextbid/run")
