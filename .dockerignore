@@ -1,0 +1,24 @@
+# Keep Railway/Docker build context small — runtime does not need archives or local data.
+.git/
+.github/
+.cursor/
+.vscode/
+.pytest_cache/
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.env.*
+
+data/
+TEMP/
+artifacts/
+*.log
+
+docs/acceptance_archive/
+scripts/archive/
+tests/
+fixtures/
+public/
