@@ -1,7 +1,7 @@
 """Owner-authorized bulk OpenAI solicitation document understanding.
 
 Hard ceilings (enforced here):
-- OpenAI job spend ≤ owner_max_usd (default $5.00)
+- OpenAI job spend ≤ owner_max_usd (caller-supplied; operating default $0.50/job, $1/day)
 - NextBid metered calls: ZERO
 - No new downloads / acquisition / deploy / recurring jobs
 

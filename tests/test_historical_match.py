@@ -122,7 +122,13 @@ def test_usaspending_helper_shapes_context_only(monkeypatch):
         status = 200
 
         def read(self):
-            return b'{"results":[{"Award ID":"X1","Recipient Name":"ACME","Award Amount":1000,"Description":"widgets","Awarding Agency":"GSA","Start Date":"2024-01-01","End Date":"2024-12-31","NAICS Code":null,"PSC Code":null}]}'
+            # Broad narrative description — must stay market-context, not exact MPN extended price.
+            return (
+                b'{"results":[{"Award ID":"X1","Recipient Name":"ACME","Award Amount":1000,'
+                b'"Description":"Miscellaneous industrial widgets and related support services for GSA delivery order",'
+                b'"Awarding Agency":"GSA","Start Date":"2024-01-01","End Date":"2024-12-31",'
+                b'"NAICS Code":null,"PSC Code":null}]}'
+            )
 
         def __enter__(self):
             return self
@@ -136,3 +142,33 @@ def test_usaspending_helper_shapes_context_only(monkeypatch):
     assert result["items"][0]["pricing_type"] == "total_contract_award_amount"
     assert result["items"][0]["unit_price"] is None
     assert "not verified product unit" in result["items"][0]["match_reason"].lower()
+
+
+def test_usaspending_helper_shapes_exact_short_description(monkeypatch):
+    from m3.research import historical_usaspending as hus
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return (
+                b'{"results":[{"Award ID":"SPRMM116CPB37","Recipient Name":"RIX INDUSTRIES",'
+                b'"Award Amount":535680.94,"Description":"COMPRESSOR,MARC350A",'
+                b'"Awarding Agency":"DEPT OF DEFENSE","Start Date":"2016-01-01","End Date":"2016-12-31",'
+                b'"NAICS Code":null,"PSC Code":null,"generated_internal_id":"CONT_AWD_1"}]}'
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(hus.request, "urlopen", lambda *a, **k: _Resp())
+    result = hus.search_awards_by_keyword(["MARC350A", "COMPRESSOR,MARC350A"], limit=1)
+    assert result["ok"]
+    item = result["items"][0]
+    assert item["pricing_type"] == "awarded_extended_price"
+    assert item["unit_price"] is None
+    assert item["total_award_value"] == 535680.94
+    assert "extended" in item["match_reason"].lower()

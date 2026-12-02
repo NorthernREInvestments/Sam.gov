@@ -47,6 +47,25 @@ def reset_acquisition_decision(token: contextvars.Token) -> None:
 def current_acquisition_decision() -> dict[str, Any] | None:
     return _acquisition_decision_ctx.get()
 
+
+def approved_test_acquisition_decision(
+    *,
+    endpoint: str = "search",
+    note: str = "test_harness_approved_decision",
+) -> dict[str, Any]:
+    """Minimal approved SOP decision for offline controller tests (never live production)."""
+    return {
+        "approved": True,
+        "spend": True,
+        "proposed_endpoint": endpoint,
+        "authorization_status": "approved",
+        "verified_cost_credits": 1,
+        "max_additional_calls": 1,
+        "deny_reasons": [],
+        "note": note,
+        "test_harness": True,
+    }
+
 BASE_URL = "https://api.nextbid.us/v1"
 MAX_CONCURRENCY = 4
 OWNER_HARD_DAILY_CEILING = 100  # Owner directive: never more than 100 credits/day system-wide

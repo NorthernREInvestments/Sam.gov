@@ -21,9 +21,12 @@ def test_ready_row_passes():
             "solicitation_number": "127641 OR",
             "official_url": "https://example.com/itb",
             "deadline_at": "2027-01-05T12:00:00+00:00",
+            # Bidable product gate requires an explicit product category
+            "product_category": "water_treatment_supplies",
+            "requirement_class": "product_supply",
         }
     )
-    assert ok is True
+    assert ok is True, reasons
     assert reasons == []
 
 

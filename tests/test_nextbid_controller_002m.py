@@ -20,7 +20,9 @@ def isolated_ledger(tmp_path, monkeypatch):
 
     get_settings.cache_clear()
     (tmp_path / "nextbid_ledger").mkdir(parents=True, exist_ok=True)
+    token = ctrl.set_acquisition_decision(ctrl.approved_test_acquisition_decision())
     yield tmp_path
+    ctrl.reset_acquisition_decision(token)
     ctrl.revoke_owner_authorization()
     get_settings.cache_clear()
 

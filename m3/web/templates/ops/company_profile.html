@@ -22,6 +22,11 @@
       {{ profile.calendar_year_revenue_display }}
       {% if profile.calendar_year %} ({{ profile.calendar_year }}){% endif %}
     </dd>
+    <dt>CAGE</dt><dd>{{ profile.cage_code or "UNKNOWN" }}</dd>
+    <dt>UEI</dt><dd>{{ profile.uei or "UNKNOWN" }}</dd>
+    <dt>SAM.gov status</dt><dd>{{ profile.sam_registration_status or "UNKNOWN" }}</dd>
+    <dt>DIBBS</dt><dd>{{ profile.dibbs_registration_status or "UNKNOWN" }}</dd>
+    <dt>PIEE</dt><dd>{{ profile.piee_registration_status or "UNKNOWN" }}</dd>
     <dt>Source</dt><dd>{{ profile.source }}</dd>
   </dl>
   {% if profile.revenue_notes %}<p class="muted">{{ profile.revenue_notes }}</p>{% endif %}
@@ -43,10 +48,24 @@
     <label>Calendar year (e.g. 2026)
       <input name="calendar_year" value="{{ profile.calendar_year or '' }}">
     </label>
+    <label>CAGE code <input name="cage_code" value="{{ profile.cage_code or '' }}" maxlength="16"></label>
+    <label>UEI <input name="uei" value="{{ profile.uei or '' }}" maxlength="32"></label>
+    <label>SAM.gov registration status
+      <input name="sam_registration_status" value="{{ profile.sam_registration_status or '' }}" placeholder="active">
+    </label>
+    <label>SAM expiration date
+      <input type="date" name="sam_expiration_date" value="{{ profile.sam_expiration_date or '' }}">
+    </label>
+    <label>DIBBS registration status
+      <input name="dibbs_registration_status" value="{{ profile.dibbs_registration_status or '' }}">
+    </label>
+    <label>PIEE registration status
+      <input name="piee_registration_status" value="{{ profile.piee_registration_status or '' }}">
+    </label>
     <label>Notes
       <textarea name="revenue_notes" rows="3">{{ profile.revenue_notes or '' }}</textarea>
     </label>
-    <p class="muted">Lender eligibility uses trailing-12-month revenue. Do not enter projected contract revenue.</p>
+    <p class="muted">Lender eligibility uses trailing-12-month revenue. Do not enter projected contract revenue. DIBBS/PIEE remain pending until you finish those registrations.</p>
     <button type="submit" class="btn">Save official profile</button>
   </form>
 </section>

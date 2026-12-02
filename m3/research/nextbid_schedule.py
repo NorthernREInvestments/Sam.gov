@@ -370,6 +370,19 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 result["sam_federal"] = {"ok": False, "skipped": "sam_not_authorized"}
         except Exception as exc:  # noqa: BLE001
             result["sam_federal"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+        # Public DLA RFQ index — only when owner activates live_acquisition
+        try:
+            from m3.research.dla_discovery import run_dla_public_discovery
+            from m3.research.dla_public import live_acquisition_allowed as dla_live
+
+            if dla_live():
+                result["dla_public"] = run_dla_public_discovery(
+                    days_back=5, read_docs=True
+                )
+            else:
+                result["dla_public"] = {"ok": False, "skipped": "dla_not_activated"}
+        except Exception as exc:  # noqa: BLE001
+            result["dla_public"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
         # Fingerprint packages for same-day change orders after each free pull
         change_watch = None
         try:

@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     openai_capable_model: str = "gpt-5-mini"
     openai_search_context_size: str = "low"
     # Research budget ceilings (owner-overridable in DB policy; not spending targets)
+    # Restored operating defaults after one-time $5 acceptance-test allowance.
     research_daily_budget_usd: float = 1.0
     research_monthly_budget_usd: float = 30.0
     research_per_job_budget_usd: float = 0.50

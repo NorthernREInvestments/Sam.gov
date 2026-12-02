@@ -1843,29 +1843,43 @@ def continue_free_source_steps_after_list(
         _write_summary(summary, source_key=source_key)
         return summary
 
-    s4 = step4_download_docs(kept, source_key=source_key, max_workers=max_workers)
-    summary["steps"].append({k: s4[k] for k in s4 if k not in {"items", "blocked"}})
-    print(
-        json.dumps(
+    if read_docs:
+        s4 = step4_download_docs(kept, source_key=source_key, max_workers=max_workers)
+        summary["steps"].append({k: s4[k] for k in s4 if k not in {"items", "blocked"}})
+        print(
+            json.dumps(
+                {
+                    "phase": "DOCS",
+                    "files": s4.get("doc_count"),
+                    "failed": s4.get("failed_count"),
+                    "ai_gate_blocked": s4.get("ai_gate_blocked_count") or 0,
+                }
+            ),
+            flush=True,
+        )
+        for blocked in s4.get("blocked") or []:
+            all_trash.append(
+                {
+                    **blocked,
+                    "trash_reason": "ai_gate_blocked_before_docs",
+                    "trash_step": 4,
+                }
+            )
+        docs_items = s4.get("items") or []
+    else:
+        # Metadata-only path: keep body-triage winners without spending PDF credits.
+        summary["steps"].append(
             {
-                "phase": "DOCS",
-                "files": s4.get("doc_count"),
-                "failed": s4.get("failed_count"),
-                "ai_gate_blocked": s4.get("ai_gate_blocked_count") or 0,
-            }
-        ),
-        flush=True,
-    )
-    for blocked in s4.get("blocked") or []:
-        all_trash.append(
-            {
-                **blocked,
-                "trash_reason": "ai_gate_blocked_before_docs",
-                "trash_step": 4,
+                "step": 4,
+                "name": "DOCS",
+                "skipped": True,
+                "reason": "read_docs=false",
+                "doc_count": 0,
             }
         )
+        print(json.dumps({"phase": "DOCS", "skipped": True, "reason": "read_docs=false"}), flush=True)
+        docs_items = kept
 
-    docs_items = s4.get("items") or []
     if read_docs and docs_items:
         s5 = step5_doc_read(
             docs_items,

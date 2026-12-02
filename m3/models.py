@@ -159,6 +159,19 @@ class Opportunity(Base):
     # operator | acceptance_harness | ambiguous
     data_origin: Mapped[str] = mapped_column(String(64), default="operator", index=True)
     display_title: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # discovered → … → bid_ready → owner_approved → submitted (see m3.policy.READINESS_STAGES)
+    readiness_stage: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    readiness_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    readiness_blockers: Mapped[dict] = mapped_column(JSONB, default=dict)
+    # Value fields are NOT interchangeable — see m3.policy.VALUE_FIELD_KINDS
+    committed_award_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    proposed_bid_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    financing_lane_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # not_evaluated | preliminary_financing_qualification | financing_application_pending |
+    # financing_approved | funding_available — see m3.policy.financing_workflow
+    financing_checkpoint_status: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True, default="not_evaluated"
+    )
     assigned_to: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     saved_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     notes: Mapped[str] = mapped_column(Text, default="")
@@ -649,12 +662,137 @@ class CompanyFinancialProfile(Base):
     calendar_year_revenue: Mapped[float | None] = mapped_column(Float, nullable=True)
     calendar_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
     revenue_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Federal registration — owner-editable; do not hardcode across modules
+    cage_code: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    uei: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    sam_registration_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sam_expiration_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    naics_codes: Mapped[dict] = mapped_column(JSONB, default=list)
+    dibbs_registration_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    piee_registration_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class SupplierQuote(Base):
+    """Firm or draft supplier quote for an opportunity — never silently replace approved pricing."""
+
+    __tablename__ = "supplier_quotes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    opportunity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id"), index=True
+    )
+    supplier_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("suppliers.id"), nullable=True, index=True
+    )
+    # draft | firm | expired | superseded
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    quote_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    lead_time_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    freight_terms: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    payment_terms: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    total_product_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    freight_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    other_costs: Mapped[float | None] = mapped_column(Float, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    documentation_ref: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    supersedes_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_quotes.id"), nullable=True
+    )
+    entered_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    raw_evidence: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SupplierQuoteLine(Base):
+    __tablename__ = "supplier_quote_lines"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    quote_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_quotes.id"), index=True
+    )
+    line_number: Mapped[int] = mapped_column(Integer, default=1)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    manufacturer: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mpn: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    nsn: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit_of_measure: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    unit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    extended_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    catalog_product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("catalog_products.id"), nullable=True
+    )
+    meta: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class BidPackage(Base):
+    """Outbound bid package metadata — never an auto-submit vehicle."""
+
+    __tablename__ = "bid_packages"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    opportunity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id"), index=True
+    )
+    # draft | ready_for_owner_review | owner_approved | invalidated | withdrawn
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
+    current_version: Mapped[int] = mapped_column(Integer, default=0)
+    label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class BidPackageVersion(Base):
+    """Immutable snapshot of a bid package version. Material changes require a new version."""
+
+    __tablename__ = "bid_package_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    package_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("bid_packages.id"), index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, index=True)
+    # draft | pending_owner_review | owner_approved | invalidated | superseded
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
+    # Completeness label: submission_ready | needs_manual_completion
+    completeness_label: Mapped[str] = mapped_column(String(64), default="needs_manual_completion")
+    proposed_bid_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    supplier_quote_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("supplier_quotes.id"), nullable=True
+    )
+    cost_estimate_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunity_cost_estimates.id"), nullable=True
+    )
+    financing_arrangement_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("financing_arrangements.id"), nullable=True
+    )
+    input_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    snapshot: Mapped[dict] = mapped_column(JSONB, default=dict)
+    checklist: Mapped[dict] = mapped_column(JSONB, default=dict)
+    storage_path: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_invalidation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submission_channel: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    submission_confirmation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class OpportunityCostEstimate(Base):
@@ -958,6 +1096,26 @@ class ProcurementSourceLink(Base):
     first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CommandCenterSession(Base):
+    """Owner AI command-center conversation — temporary criteria stay session-scoped."""
+
+    __tablename__ = "command_center_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(255), default="M3 AI command center")
+    # Session-only search/filter overrides — never written to company policy without explicit approval
+    session_criteria: Mapped[dict] = mapped_column(JSONB, default=dict)
+    messages: Mapped[list] = mapped_column(JSONB, default=list)
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)  # active | archived
+    last_progress: Mapped[dict] = mapped_column(JSONB, default=dict)
+    estimated_spend_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 # Fix forward refs for relationship typing under from __future__ annotations

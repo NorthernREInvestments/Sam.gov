@@ -47,6 +47,7 @@ def search_awards_by_keyword(
         },
         "fields": [
             "Award ID",
+            "generated_internal_id",
             "Recipient Name",
             "Award Amount",
             "Description",
@@ -90,31 +91,35 @@ def search_awards_by_keyword(
     for row in raw.get("results") or []:
         if not isinstance(row, dict):
             continue
-        items.append(
-            {
-                "award_id": row.get("Award ID"),
-                "awardee": row.get("Recipient Name"),
-                "total_award_value": row.get("Award Amount"),
-                "description": row.get("Description"),
-                "buyer": row.get("Awarding Agency"),
-                "award_date": row.get("Start Date"),
-                "end_date": row.get("End Date"),
-                "naics": row.get("NAICS Code"),
-                "psc": row.get("PSC Code"),
-                "pricing_type": "total_contract_award_amount",
-                "unit_price": None,
-                "match_class": "GENERAL_MARKET_CONTEXT_ONLY",
-                "match_reason": (
-                    "USAspending contract-level total only; not verified product unit pricing. "
-                    "Requires original award docs / CLIN schedule before bidding use."
-                ),
-                "relevance": "MARKET_CONTEXT_ONLY",
-                "source_url": USASPENDING_UI,
-                "api_endpoint": USASPENDING_SPENDING_BY_AWARD,
-                "not_guaranteed_future_price": True,
-                "evidence_class": "historical_benchmark",
-            }
-        )
+        items.append(_normalize_spending_row(row, keywords=kws))
+    # Enrich top exact-ish hits with award detail (offers, solicitation id) — free API
+    for item in items[:5]:
+        gid = item.get("generated_internal_id")
+        if not gid:
+            continue
+        detail = fetch_award_detail(str(gid))
+        if not detail.get("ok"):
+            item["detail_error"] = detail.get("error")
+            continue
+        d = detail.get("data") or {}
+        latest = d.get("latest_transaction_contract_data") or {}
+        item["award_detail"] = {
+            "total_obligation": d.get("total_obligation"),
+            "base_and_all_options": d.get("base_and_all_options"),
+            "solicitation_identifier": latest.get("solicitation_identifier"),
+            "number_of_offers_received": latest.get("number_of_offers_received"),
+            "extent_competed_description": latest.get("extent_competed_description"),
+            "type_of_contract_pricing_description": latest.get("type_of_contract_pricing_description"),
+            "naics": latest.get("naics"),
+            "psc": latest.get("product_or_service_code"),
+            "source_url": f"{USASPENDING_UI}award/{gid}",
+        }
+        if latest.get("number_of_offers_received") not in (None, ""):
+            try:
+                item["bidder_count"] = int(str(latest.get("number_of_offers_received")).strip())
+            except Exception:
+                pass
+        item["source_url"] = f"{USASPENDING_UI}award/{gid}"
     return {
         "ok": True,
         "items": items,
@@ -124,8 +129,101 @@ def search_awards_by_keyword(
         "verified_at": _utc(),
         "pricing_note": (
             "Award Amount is a contract/obligation total. Do not divide across products "
-            "to invent unit prices."
+            "to invent unit prices. Exact single-product descriptions may support "
+            "awarded_extended_price evidence with documented limitations."
         ),
         "status": status,
         "rows_returned": len(items),
+    }
+
+
+def fetch_award_detail(generated_internal_id: str, *, timeout: float = 40.0) -> dict[str, Any]:
+    """Free USAspending award detail by generated_internal_id."""
+    gid = (generated_internal_id or "").strip()
+    if not gid:
+        return {"ok": False, "error": "missing_generated_internal_id"}
+    url = f"https://api.usaspending.gov/api/v2/awards/{gid}/"
+    req = request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return {"ok": True, "data": data, "url": url}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "url": url}
+
+
+def _normalize_spending_row(row: dict[str, Any], *, keywords: list[str]) -> dict[str, Any]:
+    desc = str(row.get("Description") or "").strip()
+    amount = row.get("Award Amount")
+    gid = row.get("generated_internal_id")
+    # Exact single-product description vs keyword (e.g. COMPRESSOR,MARC350A)
+    exact = False
+    matched_kw = None
+    desc_norm = "".join(ch for ch in desc.upper() if ch.isalnum())
+    for kw in keywords:
+        kn = "".join(ch for ch in str(kw).upper() if ch.isalnum())
+        if kn and len(kn) >= 5 and kn in desc_norm and desc_norm.startswith(kn[: min(8, len(kn))]):
+            # Strong exactness when description is essentially the product id
+            if desc_norm == kn or desc_norm.replace("COMPRESSOR", "") == kn.replace("COMPRESSOR", ""):
+                exact = True
+                matched_kw = kw
+                break
+            if kn in desc_norm and len(desc) <= max(40, len(kw) + 15):
+                exact = True
+                matched_kw = kw
+                break
+    if exact:
+        return {
+            "award_id": row.get("Award ID"),
+            "generated_internal_id": gid,
+            "awardee": row.get("Recipient Name"),
+            "total_award_value": amount,
+            "description": desc,
+            "buyer": row.get("Awarding Agency"),
+            "award_date": row.get("Start Date"),
+            "end_date": row.get("End Date"),
+            "naics": row.get("NAICS Code"),
+            "psc": row.get("PSC Code"),
+            "mpn": matched_kw,
+            "pricing_type": "awarded_extended_price",
+            # Unit price unknown without verified historical quantity — do not invent
+            "unit_price": None,
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH"
+            if matched_kw and any(c.isalpha() for c in str(matched_kw))
+            else "EXACT_VERIFIED_PRODUCT_IDENTIFIER_MATCH",
+            "match_reason": (
+                f"USAspending description matches product identifier '{matched_kw}' as a short "
+                f"single-line award description. Total ${amount} is awarded extended value; "
+                "unit price requires verified historical quantity."
+            ),
+            "relevance": "VERIFIED_COMPARABLE",
+            "source_url": USASPENDING_UI,
+            "api_endpoint": USASPENDING_SPENDING_BY_AWARD,
+            "not_guaranteed_future_price": True,
+            "evidence_class": "historical_exact_product_extended_price",
+            "limitation": "Extended award total only until historical quantity is verified",
+        }
+    return {
+        "award_id": row.get("Award ID"),
+        "generated_internal_id": gid,
+        "awardee": row.get("Recipient Name"),
+        "total_award_value": amount,
+        "description": desc,
+        "buyer": row.get("Awarding Agency"),
+        "award_date": row.get("Start Date"),
+        "end_date": row.get("End Date"),
+        "naics": row.get("NAICS Code"),
+        "psc": row.get("PSC Code"),
+        "pricing_type": "total_contract_award_amount",
+        "unit_price": None,
+        "match_class": "GENERAL_MARKET_CONTEXT_ONLY",
+        "match_reason": (
+            "USAspending contract-level total only; not verified product unit pricing. "
+            "Requires original award docs / CLIN schedule before bidding use."
+        ),
+        "relevance": "MARKET_CONTEXT_ONLY",
+        "source_url": USASPENDING_UI,
+        "api_endpoint": USASPENDING_SPENDING_BY_AWARD,
+        "not_guaranteed_future_price": True,
+        "evidence_class": "historical_benchmark",
     }

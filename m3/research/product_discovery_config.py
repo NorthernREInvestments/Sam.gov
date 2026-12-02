@@ -1,0 +1,297 @@
+"""Canonical tangible-product discovery configuration for M3 Supply.
+
+M3 is a nationwide tangible-product reseller — not facilities/janitorial services.
+Discovery uses broad product NAICS + local classification; eligibility is separate.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+
+# Broad product NAICS — examples spanning industrial, medical, IT, MRO, furniture, etc.
+# Not an allowlist that excludes unexpected agency NAICS; classification happens after list.
+PRODUCT_NAICS_CODES: tuple[str, ...] = (
+    # Computer / electronics / networking
+    "334111",
+    "334118",
+    "334210",
+    "334220",
+    "334290",
+    "334310",
+    "334419",
+    "334513",
+    "335999",
+    "423430",
+    "423690",
+    # Industrial machinery / pumps / compressors / HVAC / material handling
+    "333120",
+    "333131",
+    "333132",
+    "333241",
+    "333242",
+    "333248",
+    "333318",
+    "333413",
+    "333415",
+    "333914",
+    "333921",
+    "333922",
+    "333923",
+    "333991",
+    "333992",
+    "333993",
+    "333994",
+    "333995",
+    "333996",
+    "333999",
+    "423830",
+    "423840",
+    # Electrical / transformers / utility equipment
+    "335311",
+    "335312",
+    "335313",
+    "335314",
+    "423610",
+    "221122",  # electric power (sometimes used for equipment buys — classify carefully)
+    # Medical equipment / consumables / laboratory
+    "339112",
+    "339113",
+    "339114",
+    "339115",
+    "339116",
+    "423450",
+    "423460",
+    "325412",
+    "325413",
+    "325414",
+    # Tools / MRO / safety
+    "332212",
+    "332216",
+    "332510",
+    "332991",
+    "332999",
+    "339920",
+    "339991",
+    "339999",
+    "423710",
+    "423840",
+    # Furniture / office / school / appliances
+    "337122",
+    "337127",
+    "337211",
+    "337214",
+    "337215",
+    "423210",
+    "423220",
+    "423420",
+    "335210",
+    "335220",
+    # Construction materials (product without installation)
+    "327320",
+    "327390",
+    "331110",
+    "331210",
+    "332312",
+    "332321",
+    "423310",
+    "423320",
+    "423330",
+    "423390",
+    # Vehicles / fleet / agricultural / material handling (where commercially executable)
+    "336111",
+    "336112",
+    "336120",
+    "336211",
+    "336212",
+    "336992",
+    "333111",
+    "423110",
+    "423120",
+    "423820",
+    # Commercial cleaning equipment / bulk consumables
+    "333318",
+    "325611",
+    "325612",
+    "423850",
+    "424130",
+    "424690",
+)
+
+# Product Service Codes commonly used for supply (not exhaustive).
+PRODUCT_PSC_PREFIXES: tuple[str, ...] = (
+    "10",
+    "12",
+    "13",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "41",
+    "42",
+    "43",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "51",
+    "52",
+    "53",
+    "54",
+    "55",
+    "56",
+    "58",
+    "59",
+    "60",
+    "61",
+    "62",
+    "63",
+    "65",
+    "66",
+    "67",
+    "68",
+    "69",
+    "70",
+    "71",
+    "72",
+    "73",
+    "74",
+    "75",
+    "76",
+    "77",
+    "78",
+    "79",
+    "80",
+    "81",
+    "83",
+    "84",
+    "85",
+    "87",
+    "88",
+    "89",
+    "91",
+    "93",
+    "94",
+    "95",
+    "96",
+    "99",
+)
+
+# Service / facilities NAICS that should not be the *default discovery set*
+LEGACY_FACILITIES_SERVICE_NAICS: frozenset[str] = frozenset(
+    {
+        "561720",
+        "561210",
+        "561730",
+        "561710",
+        "562111",
+        "561790",
+        "561740",
+        "562119",
+        "561439",
+        "541930",
+        "811192",
+        "238220",
+        "562910",
+        "484210",
+        "484110",
+        "492110",
+        "711320",
+        "532490",
+        "561422",
+    }
+)
+
+NOTICE_TYPES_BIDDABLE = ("o", "k", "p", "r")  # solicitation / combined / presolicitation / sources sought — filter later
+NOTICE_TYPES_NON_BIDDABLE_FOR_QUOTE = frozenset(
+    {"sources sought", "sources_sought", "rfi", "request for information", "presolicitation", "award notice", "award"}
+)
+
+
+def product_naics_from_env_or_default() -> list[str]:
+    """Runtime NAICS list for SAM discovery / scheduler.
+
+    If NAICS_CODES is unset → product defaults.
+    If NAICS_CODES is exclusively legacy facilities/services → replace with product defaults
+    (operational defect correction). Mixed lists keep non-legacy codes and append products.
+    """
+    raw = (os.getenv("NAICS_CODES") or "").strip()
+    if not raw:
+        return list(PRODUCT_NAICS_CODES)
+    parsed = [c.strip() for c in raw.split(",") if c.strip()]
+    if not parsed:
+        return list(PRODUCT_NAICS_CODES)
+    non_legacy = [c for c in parsed if c not in LEGACY_FACILITIES_SERVICE_NAICS]
+    if not non_legacy:
+        return list(PRODUCT_NAICS_CODES)
+    # Prefer explicit product codes; append remaining non-legacy then fill from defaults
+    seen = set(non_legacy)
+    out = list(non_legacy)
+    for c in PRODUCT_NAICS_CODES:
+        if c not in seen:
+            out.append(c)
+            seen.add(c)
+    return out
+
+
+def discovery_config_snapshot() -> dict[str, Any]:
+    codes = product_naics_from_env_or_default()
+    env_raw = (os.getenv("NAICS_CODES") or "").strip()
+    return {
+        "naics_count": len(codes),
+        "naics_sample": codes[:20],
+        "env_naics_set": bool(env_raw),
+        "env_was_legacy_facilities_only": bool(env_raw)
+        and all(c.strip() in LEGACY_FACILITIES_SERVICE_NAICS for c in env_raw.split(",") if c.strip()),
+        "product_psc_prefix_count": len(PRODUCT_PSC_PREFIXES),
+        "note": "Discovery is broad; product eligibility and technical compliance are separate gates.",
+        "railway_env_required": {
+            "NAICS_CODES": ",".join(PRODUCT_NAICS_CODES[:40]) + ",...(full product list in product_discovery_config)",
+            "RESEARCH_DAILY_BUDGET_USD": "1.0",
+            "RESEARCH_PER_JOB_BUDGET_USD": "0.50",
+            "RESEARCH_PER_USER_DAILY_BUDGET_USD": "1.0",
+        },
+        "do_not_auto_deploy": True,
+    }
+
+
+def looks_like_sources_sought_or_rfi(item: dict[str, Any]) -> bool:
+    title = str(item.get("title") or "").lower()
+    ptype = str(item.get("procurement_type") or item.get("ptype") or "").lower()
+    sol = str(item.get("solicitation_number") or "").lower()
+    blob = f"{title} {ptype} {sol}"
+    if "sources sought" in blob or "source sought" in blob or "sources_sought" in sol:
+        return True
+    if "request for information" in blob or re_rfi(blob):
+        return True
+    if ptype in NOTICE_TYPES_NON_BIDDABLE_FOR_QUOTE:
+        return True
+    return False
+
+
+def re_rfi(blob: str) -> bool:
+    import re
+
+    return bool(re.search(r"\brfi\b", blob))

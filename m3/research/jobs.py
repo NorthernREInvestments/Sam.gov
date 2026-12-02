@@ -3994,6 +3994,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("nextbid-status-reconciliation")
     sub.add_parser("nextbid-complete-discovery")
     sub.add_parser("nextbid-full-inventory-audit")
+    sub.add_parser("nextbid-value-audit")
     sub.add_parser("nextbid-repair-002r")
     sub.add_parser("nextbid-repair-002r1")
     sub.add_parser("nextbid-repair-002r2")
@@ -4193,6 +4194,14 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 flush=True,
             )
+        elif args.cmd == "nextbid-value-audit":
+            from m3.research.nextbid_controller import acquisition_locked
+            from m3.research.nextbid_value_audit import run_offline_value_audit
+
+            assert acquisition_locked(), "value audit requires NextBid emergency lock"
+            result = run_offline_value_audit(db)
+            assert acquisition_locked(), "value audit must not unlock acquisition"
+            print(json.dumps({"ok": True, "nextbid_value_audit": result}, default=str), flush=True)
         elif args.cmd == "nextbid-full-inventory-audit":
             from m3.research.nextbid_full_inventory_audit import run_full_inventory_audit
             from m3.research.nextbid_controller import acquisition_locked

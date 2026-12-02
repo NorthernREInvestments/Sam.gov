@@ -11,12 +11,14 @@
 <h1>Explore fulfillment</h1>
 <p class="lead">{{ brief.title }}</p>
 <p class="ops-guide">Same analysis from opportunity detail or the Opportunities explorer. Save draft costs with whatever you know — they stay UNCONFIRMED until you upgrade them. Possible financing is not committed funding.</p>
+<p><a class="btn secondary" href="/ops/opportunities/{{ brief.opportunity_id }}/bid-package">Open bid package workspace</a></p>
 
 <div class="flash {% if brief.has_verified_funding %}ok{% else %}warn{% endif %}">{{ brief.banner }}</div>
 
 <div data-ops-tabset data-default-tab="overview">
   <div class="ops-tabs" role="tablist" aria-label="Fulfillment sections">
     <button type="button" role="tab" data-ops-tab="overview">Overview</button>
+    <button type="button" role="tab" data-ops-tab="historical">Historical pricing</button>
     <button type="button" role="tab" data-ops-tab="suppliers">Suppliers &amp; quotes</button>
     <button type="button" role="tab" data-ops-tab="financing">Financing options</button>
     <button type="button" role="tab" data-ops-tab="profit">Profit analysis</button>
@@ -41,6 +43,17 @@
         <dt>Cost status</dt>
         <dd>{% if brief.cost_estimate %}{{ brief.cost_estimate.classification_label }}{% else %}No estimate yet{% endif %}</dd>
       </dl>
+      {% if brief.value_research_candidate %}<p class="badge warn">Value research queue — listing omits stated contract value</p>{% endif %}
+      {% if brief.document_coverage %}
+      <dl class="kv">
+        <dt>Document coverage</dt>
+        <dd>{{ brief.document_coverage.pages_analyzed }}/{{ brief.document_coverage.pages_total }} pages AI ·
+          {{ brief.document_coverage.pages_independent_review }} independent ·
+          gate {{ brief.document_coverage.bid_readiness_document_gate }}
+          {% if brief.document_coverage.budget_paused %}<span class="badge warn">Budget paused</span>{% endif %}
+        </dd>
+      </dl>
+      {% endif %}
       <p class="muted">{{ brief.strategy }}</p>
       <div class="actions">
         <a class="btn secondary" href="/ops/arrangements/new">Build arrangement / calculator</a>
@@ -48,6 +61,37 @@
         <a class="btn secondary" href="/opportunities/{{ brief.opportunity_id }}">Full opportunity record</a>
         {% endif %}
       </div>
+    </section>
+  </section>
+
+  <section class="ops-panel" data-ops-panel="historical" role="tabpanel">
+    <section class="panel">
+      <h2 style="margin-top:0">Historical pricing &amp; competition</h2>
+      {% if brief.historical_pricing and brief.historical_pricing.mode == 'offline_skipped' %}
+      <p class="muted">No live historical pull on this page load. Use AI command center → research historical awards (USAspending free) or attach fixture evidence. Missing history is not solicitation noncompliance.</p>
+      {% elif brief.historical_pricing and brief.historical_pricing.pricing_profile %}
+      {% set hp = brief.historical_pricing.pricing_profile %}
+      <dl class="kv">
+        <dt>Supported value range</dt>
+        <dd>{% if hp.supported_contract_value_range %}${{ '%.0f'|format(hp.supported_contract_value_range.low) }}–${{ '%.0f'|format(hp.supported_contract_value_range.high) }}
+          <div class="muted">{{ hp.supported_contract_value_range.basis }} · confirmed awarded: {{ hp.supported_contract_value_range.confirmed_awarded_value }}</div>
+        {% else %}Insufficient exact/comparable unit prices{% endif %}</dd>
+        <dt>Exact / comparable observations</dt>
+        <dd>{{ hp.exact_product_observations }} exact · {{ hp.comparable_product_observations }} comparable · {{ hp.distinct_buyers }} buyers</dd>
+        <dt>Max acceptable landed cost</dt>
+        <dd>{% if hp.maximum_acceptable_landed_cost is not none %}${{ '%.0f'|format(hp.maximum_acceptable_landed_cost) }}{% else %}—{% endif %}</dd>
+        <dt>Est. financing (preliminary)</dt>
+        <dd>{% if hp.estimated_financing and hp.estimated_financing.expense is not none %}${{ '%.0f'|format(hp.estimated_financing.expense) }} ({{ '%.0f'|format((hp.estimated_financing.pct or 0)*100) }}%) · not guaranteed lender pricing{% else %}—{% endif %}</dd>
+        <dt>Potential pre-tax profit @ max landed</dt>
+        <dd>{% if hp.potential_pre_tax_profit_at_max_landed is not none %}${{ '%.0f'|format(hp.potential_pre_tax_profit_at_max_landed) }}{% else %}—{% endif %}</dd>
+      </dl>
+      {% if brief.historical_pricing.sourcing_targets %}
+      <p><strong>Sam sourcing target:</strong> max merchandise ${{ '%.0f'|format(brief.historical_pricing.sourcing_targets.maximum_acceptable_supplier_merchandise_cost) }}
+        (landed cap ${{ '%.0f'|format(brief.historical_pricing.sourcing_targets.maximum_acceptable_landed_cost) }}).</p>
+      {% endif %}
+      {% else %}
+      <p class="muted">Historical profile not available yet.</p>
+      {% endif %}
     </section>
   </section>
 
@@ -125,6 +169,18 @@
   </section>
 
   <section class="ops-panel" data-ops-panel="financing" role="tabpanel" hidden>
+    <section class="panel">
+      <h2 style="margin-top:0">Financing checkpoints</h2>
+      <dl class="kv">
+        <dt>Current status</dt>
+        <dd>{{ brief.financing_checkpoint_label or brief.financing_checkpoint_status or "Not evaluated" }}</dd>
+        <dt>Bid readiness</dt>
+        <dd>Needs pre-award qualification + owner risk review — not final lender approval</dd>
+        <dt>Fulfillment / supplier orders</dt>
+        <dd>Requires post-award financing approved and funding available</dd>
+      </dl>
+      <p class="muted">Preliminary financing qualification is not guaranteed funding.</p>
+    </section>
     <section class="panel">
       <h2 style="margin-top:0">Potential financing options <span class="muted">(not committed funding)</span></h2>
       {% for o in brief.options %}

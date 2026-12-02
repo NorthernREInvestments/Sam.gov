@@ -24,7 +24,10 @@ def _isolate_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("M3_DATA_ROOT", str(tmp_path))
     get_settings.cache_clear()
     engage_emergency_stop(reason="test")
+    # SOP requires an approved acquisition decision before any metered reserve
+    token = ctrl.set_acquisition_decision(ctrl.approved_test_acquisition_decision())
     yield
+    ctrl.reset_acquisition_decision(token)
     get_settings.cache_clear()
 
 

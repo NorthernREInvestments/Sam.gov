@@ -70,7 +70,7 @@ def list_resources(notice_id: str) -> dict[str, Any]:
         )
         if resp.status_code >= 400:
             return {"ok": False, "status_code": resp.status_code, "resources": [], "store": str(path)}
-    resources = []
+    resources: list[Any] = []
     if isinstance(body, dict):
         for key in ("_embedded", "resources", "data", "attachments"):
             val = body.get(key)
@@ -82,10 +82,22 @@ def list_resources(notice_id: str) -> dict[str, Any]:
                     if isinstance(nested, list):
                         resources = nested
                         break
+    # SAM v3 often nests file attachments under each opportunity resource object.
+    flat: list[dict[str, Any]] = []
+    for res in resources if isinstance(resources, list) else []:
+        if not isinstance(res, dict):
+            continue
+        atts = res.get("attachments")
+        if isinstance(atts, list) and atts:
+            for att in atts:
+                if isinstance(att, dict):
+                    flat.append(att)
+        else:
+            flat.append(res)
     return {
         "ok": True,
         "status_code": resp.status_code,
-        "resources": resources if isinstance(resources, list) else [],
+        "resources": flat,
         "store": str(path),
         "budget_search": budget.search_snapshot(),
         "budget_pdf": budget.pdf_snapshot(),

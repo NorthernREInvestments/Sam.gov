@@ -1,11 +1,11 @@
-{% extends "base.html" %}
+﻿{% extends "base.html" %}
 {% block title %}Explore fulfillment · Sam Operations{% endblock %}
 {% block content %}
 {% include "ops/_subnav.html" %}
 <h1>Explore fulfillment</h1>
 <p class="lead">
   Search opportunities, open the same supplier/financing analysis used from opportunity detail,
-  and resume work already started. This is not a separate engine — one set of models and rules.
+  and resume work already started. Temporary filters here never change company-wide policy.
 </p>
 
 <section class="panel" style="margin-bottom:1rem">
@@ -13,9 +13,17 @@
     <label style="flex:1;min-width:12rem">Search
       <input name="q" value="{{ workspace.q }}" placeholder="Title, solicitation, buyer">
     </label>
+    <label>Min value ($)
+      <input name="min_value" type="number" step="1" min="0" value="{{ workspace.min_value if workspace.min_value is not none else '' }}" placeholder="Temp">
+    </label>
+    <label>Max value ($)
+      <input name="max_value" type="number" step="1" min="0" value="{{ workspace.max_value if workspace.max_value is not none else '' }}" placeholder="Temp">
+    </label>
     <label>Filter
       <select name="filter">
         <option value="" {% if not workspace.filter_key %}selected{% endif %}>All open</option>
+        <option value="value_research" {% if workspace.filter_key=='value_research' %}selected{% endif %}>Value research (unstated $)</option>
+        <option value="large_contract" {% if workspace.filter_key=='large_contract' %}selected{% endif %}>Large contract (stated)</option>
         <option value="awaiting_quotes" {% if workspace.filter_key=='awaiting_quotes' %}selected{% endif %}>Awaiting supplier quotes</option>
         <option value="potential_financing" {% if workspace.filter_key=='potential_financing' %}selected{% endif %}>Potential financing options</option>
         <option value="outstanding" {% if workspace.filter_key=='outstanding' %}selected{% endif %}>Outstanding financing requirements</option>
@@ -25,9 +33,11 @@
     <button type="submit" class="btn">Search</button>
   </form>
   <div class="meta" style="margin-top:.5rem">
-    Listed {{ workspace.counts.listed }} · awaiting quotes {{ workspace.counts.awaiting_quotes }} ·
+    Listed {{ workspace.counts.listed }} · value research {{ workspace.counts.value_research }} ·
+    awaiting quotes {{ workspace.counts.awaiting_quotes }} ·
     with arrangements {{ workspace.counts.with_arrangements }} · outstanding {{ workspace.counts.outstanding }}
   </div>
+  <p class="muted" style="margin:.4rem 0 0">Temporary search only — permanent thresholds live under Settings → Company policy (primary owner).</p>
 </section>
 
 <section class="panel" style="margin-bottom:1rem">
@@ -39,10 +49,13 @@
       <div class="meta">
         {{ item.status }}
         · cost: {{ item.cost_label }}
+        {% if item.value_research %}<span class="badge warn">Value research</span>{% endif %}
         {% if item.awaiting_quote %}<span class="badge warn">Awaiting quote</span>{% endif %}
         {% if item.outstanding_requirements %}<span class="badge warn">Outstanding financing reqs</span>{% endif %}
         {% if item.arrangement_count %}<span class="badge">{{ item.arrangement_count }} arrangement(s)</span>{% endif %}
-        {% if item.contract_value is not none %}· est. ${{ '%.0f'|format(item.contract_value) }}{% endif %}
+        {% if item.contract_value is not none %}· stated est. ${{ '%.0f'|format(item.contract_value) }}
+        {% elif item.value_unknown %}· contract value unstated
+        {% endif %}
       </div>
     </div>
     <a class="btn small" href="/ops/opportunities/{{ item.opportunity_id }}/fulfillment">Explore fulfillment</a>

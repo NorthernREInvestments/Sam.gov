@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Bid package · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<nav class="crumb">
+  <a href="/ops/fulfillment">Opportunities</a><span class="sep">/</span>
+  <span>Bid package</span>
+</nav>
+
+<h1>Bid package</h1>
+<p class="lead">
+  {{ opportunity.display_title or opportunity.title }}
+  {% if opportunity.solicitation_number %} · {{ opportunity.solicitation_number }}{% endif %}
+</p>
+<p class="muted">
+  Application never submits bids. Completeness label:
+  <strong>{{ preview.checklist.completeness_label }}</strong>.
+  Final financing approval is post-award only — not required to prepare or manually submit a bid.
+  Preliminary qualification is <strong>not</strong> guaranteed funding.
+</p>
+{% if preview.snapshot.financing_workflow %}
+<section class="panel">
+  <h2 style="margin-top:0">Financing checkpoints</h2>
+  <dl class="kv">
+    <dt>Pre-award qualified</dt>
+    <dd>{{ preview.snapshot.financing_workflow.pre_award_qualified }}</dd>
+    <dt>Checkpoint status</dt>
+    <dd>{{ preview.snapshot.financing_workflow.checkpoint_status or "not_evaluated" }}</dd>
+    <dt>Guaranteed funding</dt>
+    <dd>no</dd>
+  </dl>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2 style="margin-top:0">Company</h2>
+  <dl class="kv">
+    <dt>Legal name</dt><dd>{{ preview.snapshot.company.legal_name or "UNKNOWN" }}</dd>
+    <dt>CAGE</dt><dd>{{ preview.snapshot.company.cage_code or "UNKNOWN" }}</dd>
+    <dt>SAM status</dt><dd>{{ preview.snapshot.company.sam_registration_status or "UNKNOWN" }}</dd>
+  </dl>
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Checklist</h2>
+  <ul>
+    {% for item in preview.checklist.items %}
+    <li>
+      {% if item.ok %}✓{% else %}○{% endif %}
+      {{ item.label }}
+      {% if item.owner_action %}<span class="muted">(owner action)</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% if preview.checklist.missing %}
+  <p class="muted">Missing: {{ preview.checklist.missing|join(", ") }}</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Economics (deterministic)</h2>
+  <pre>{{ preview.economics | tojson(indent=2) }}</pre>
+</section>
+
+<form method="post" action="/ops/opportunities/{{ opportunity.id }}/bid-package" class="stack panel">
+  <label>Proposed bid value
+    <input name="proposed_bid_value" value="{{ opportunity.proposed_bid_value or '' }}">
+  </label>
+  <button type="submit" class="btn">Save new package version</button>
+</form>
+
+{% if versions %}
+<section class="panel">
+  <h2 style="margin-top:0">Versions</h2>
+  <ul>
+    {% for v in versions %}
+    <li>
+      v{{ v.version }} · {{ v.status }} · {{ v.completeness_label }}
+      {% if can_approve and package and v.status == 'draft' %}
+      <form method="post" action="/ops/bid-packages/{{ package.id }}/versions/{{ v.version }}/approve" style="display:inline">
+        <button type="submit" class="btn small secondary">Owner approve (no submit)</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endblock %}

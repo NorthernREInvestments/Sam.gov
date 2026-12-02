@@ -10,17 +10,20 @@
 <p class="ops-guide">Start here after time away: check follow-ups, pending applications, then open the company or opportunity you left unfinished.</p>
 
 <div class="stat-strip">
+  <a class="stat" href="/ops/fulfillment"><div class="n">{{ stats.lifecycle.active_qualified if stats.lifecycle is defined else 0 }}</div><div class="l">Active qualified</div></a>
+  <a class="stat" href="/ops/fulfillment?filter=value_research"><div class="n">{{ stats.lifecycle.value_research if stats.lifecycle is defined else 0 }}</div><div class="l">Value research</div></a>
+  <a class="stat" href="/ops/fulfillment"><div class="n">${{ '%.0f'|format(stats.lifecycle.potential_revenue) if stats.lifecycle is defined else 0 }}</div><div class="l">Potential contract $</div></a>
+  <a class="stat" href="/ops/fulfillment"><div class="n">{{ stats.lifecycle.bids_in_preparation if stats.lifecycle is defined else 0 }}</div><div class="l">Bids in prep</div></a>
   <a class="stat" href="/ops/tasks?view=today"><div class="n">{{ stats.due_today }}</div><div class="l">Follow-ups due today</div></a>
   <a class="stat" href="/ops/tasks?view=overdue"><div class="n">{{ stats.overdue }}</div><div class="l">Overdue follow-ups</div></a>
   <a class="stat" href="/ops/applications?status=awaiting_response"><div class="n">{{ stats.awaiting_response }}</div><div class="l">Awaiting response</div></a>
-  <a class="stat" href="/ops/applications"><div class="n">{{ stats.pending_applications }}</div><div class="l">Pending applications</div></a>
-  <a class="stat" href="/ops/applications?status=approved"><div class="n">{{ stats.approved_accounts }}</div><div class="l">Approved accounts</div></a>
   <a class="stat" href="/ops/suppliers"><div class="n">{{ stats.recently_contacted }}</div><div class="l">Recently contacted</div></a>
 </div>
 
 <section class="panel" style="margin-bottom:1rem">
   <h2 style="margin-top:0">Where do you want to work?</h2>
   <div class="actions">
+    <a class="btn" href="/ops/command-center">AI command center</a>
     <a class="btn" href="/ops/suppliers">Suppliers</a>
     <a class="btn" href="/ops/financing">Financing</a>
     <a class="btn" href="/ops/fulfillment">Opportunities / Explore fulfillment</a>
@@ -42,6 +45,8 @@
       <input name="q" placeholder="Title, solicitation, buyer">
     </label>
     <button type="submit" class="btn">Open explorer</button>
+    <a class="btn secondary" href="/ops/fulfillment?filter=value_research">Value research</a>
+    <a class="btn secondary" href="/ops/fulfillment?filter=large_contract">Large contracts</a>
     <a class="btn secondary" href="/ops/fulfillment?filter=awaiting_quotes">Awaiting quotes</a>
     <a class="btn secondary" href="/ops/fulfillment?filter=outstanding">Outstanding financing</a>
     <a class="btn secondary" href="/ops/fulfillment?filter=resume">Resume analyses</a>

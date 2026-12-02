@@ -59,14 +59,12 @@ def calculate_scenario(
     prod = _num(product_cost) or 0.0
     fr = _num(freight) or 0.0
     other = _num(other_costs) or 0.0
-    fin = _num(financing_cost) or 0.0
+    fin_explicit = _num(financing_cost)
     fin_amt = _num(financing_amount)
     reserve = _num(factoring_reserve) or 0.0
     fulfillment = prod + fr + other
     gross = rev - fulfillment
     gross_margin = _pct(gross, rev)
-    net = gross - fin
-    net_margin = _pct(net, rev)
     # Cash proceeds estimate: revenue - reserve holdback - financing fees - costs
     # Factoring advance is borrowed cash, not profit.
     advance = None
@@ -77,6 +75,25 @@ def calculate_scenario(
         funding_gap = max(fulfillment - advance, 0.0)
     elif fulfillment > 0 and fin_amt is None:
         funding_gap = fulfillment  # unknown financing coverage
+    # Canonical economics — Python pricing engine is authoritative for margin gates
+    from m3.ops.pricing import evaluate_bid_economics
+    from m3.policy.qualification import GROSS_MARGIN_MIN_BEFORE_FINANCING
+
+    canonical = evaluate_bid_economics(
+        proposed_bid_value=contract_revenue,
+        product_cost=product_cost,
+        freight=freight,
+        other_fulfillment=other_costs,
+        financing_fees=financing_cost,
+        owner_cash_required=0,
+    )
+    # Prefer documented fee; otherwise preliminary TradeCap % from owner settings.
+    fin = fin_explicit
+    if fin is None and canonical.get("financing_fees") is not None:
+        fin = float(canonical["financing_fees"])
+    fin_display = fin if fin is not None else 0.0
+    net = gross - fin_display
+    net_margin = _pct(net, rev)
     return {
         "assumption_label": assumption_label,
         "contract_revenue": rev,
@@ -86,17 +103,23 @@ def calculate_scenario(
         "fulfillment_cost": fulfillment,
         "gross_profit": gross,
         "gross_margin_pct": gross_margin,
+        "gross_margin_minimum_required": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
         "financing_amount": fin_amt,
-        "financing_cost": fin,
+        "financing_cost": fin_display,
+        "financing_cost_documented": fin_explicit is not None,
+        "financing_assumption": canonical.get("financing_assumption"),
         "factoring_reserve": reserve,
         "estimated_advance_not_revenue": advance,
         "estimated_profit_after_financing": net,
         "profit_margin_after_financing_pct": net_margin,
         "funding_gap": funding_gap,
+        "canonical_economics": canonical,
         "notes": [
             "Financing advances are not additional revenue.",
             "Results are before overhead/taxes unless those costs were included.",
             f"Figures marked as: {assumption_label}",
+            "canonical_economics from m3.ops.pricing is authoritative for qualification gates.",
+            "Preliminary financing % is not guaranteed lender pricing.",
         ],
     }
 

@@ -641,7 +641,15 @@ def fulfillment_explorer(
 
     q = (request.query_params.get("q") or "").strip()
     filter_key = (request.query_params.get("filter") or "").strip()
-    workspace = fulfillment_workspace(db, q=q, filter_key=filter_key)
+    min_value = (request.query_params.get("min_value") or "").strip()
+    max_value = (request.query_params.get("max_value") or "").strip()
+    workspace = fulfillment_workspace(
+        db,
+        q=q,
+        filter_key=filter_key,
+        min_value=min_value or None,
+        max_value=max_value or None,
+    )
     return TEMPLATES.TemplateResponse(
         "ops/fulfillment_explorer.html",
         _ctx(request, user, ops_nav="fulfillment", workspace=workspace),
@@ -678,6 +686,12 @@ def company_profile_save(
     revenue_notes: str = Form(""),
     legal_name: str = Form("M3 Supply LLC"),
     state: str = Form("NE"),
+    cage_code: str = Form(""),
+    uei: str = Form(""),
+    sam_registration_status: str = Form(""),
+    sam_expiration_date: str = Form(""),
+    dibbs_registration_status: str = Form(""),
+    piee_registration_status: str = Form(""),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -717,6 +731,12 @@ def company_profile_save(
         revenue_notes=revenue_notes,
         legal_name=legal_name,
         state=state,
+        cage_code=cage_code,
+        uei=uei,
+        sam_registration_status=sam_registration_status,
+        sam_expiration_date=_parse_date(sam_expiration_date),
+        dibbs_registration_status=dibbs_registration_status,
+        piee_registration_status=piee_registration_status,
     )
     return _redir("/ops/company-profile", "Company financial profile updated.")
 
@@ -746,6 +766,7 @@ def opportunity_fulfillment(
         .limit(80)
         .all()
     )
+    # Link to bid package workspace from fulfillment analysis
     return TEMPLATES.TemplateResponse(
         "ops/opportunity_fulfillment.html",
         _ctx(
@@ -926,3 +947,105 @@ def supplier_link_opportunity(
         notes=notes or None,
     )
     return _redir(f"/ops/suppliers/{supplier_id}/match", "Opportunity linked.")
+
+
+@router.get("/opportunities/{opportunity_id}/bid-package", response_class=HTMLResponse)
+def bid_package_page(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Assemble / review versioned bid package — never auto-submits."""
+    if not user:
+        return _login()
+    if not _can_ops(user):
+        return RedirectResponse("/", status_code=303)
+    opp = db.query(Opportunity).filter(Opportunity.id == opportunity_id).one_or_none()
+    if not opp:
+        return _redir("/ops/fulfillment", "Opportunity not found.", "err")
+    from m3.models import BidPackage, BidPackageVersion
+    from m3.ops import bid_packages as bp
+
+    pkg = (
+        db.query(BidPackage)
+        .filter(BidPackage.opportunity_id == opp.id)
+        .order_by(BidPackage.created_at.desc())
+        .first()
+    )
+    versions = []
+    if pkg:
+        versions = (
+            db.query(BidPackageVersion)
+            .filter(BidPackageVersion.package_id == pkg.id)
+            .order_by(BidPackageVersion.version.desc())
+            .all()
+        )
+    preview = bp.assemble_snapshot(
+        db,
+        opportunity=opp,
+        proposed_bid_value=opp.proposed_bid_value,
+        solicitation_complete=False,
+        financing_confirmed=False,
+    )
+    return TEMPLATES.TemplateResponse(
+        "ops/bid_package.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="fulfillment",
+            opportunity=opp,
+            package=pkg,
+            versions=versions,
+            preview=preview,
+        ),
+    )
+
+
+@router.post("/opportunities/{opportunity_id}/bid-package")
+def bid_package_create(
+    opportunity_id: uuid.UUID,
+    proposed_bid_value: str = Form(""),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not _can_ops(user):
+        return _login() if not user else _redir("/ops/fulfillment", "Permission denied.", "err")
+    opp = db.query(Opportunity).filter(Opportunity.id == opportunity_id).one_or_none()
+    if not opp:
+        return _redir("/ops/fulfillment", "Opportunity not found.", "err")
+    from m3.ops import bid_packages as bp
+
+    result = bp.create_or_version_package(
+        db,
+        opportunity=opp,
+        actor=user,
+        proposed_bid_value=_f(proposed_bid_value) or opp.proposed_bid_value,
+        solicitation_complete=False,
+        financing_confirmed=False,
+    )
+    label = result.get("completeness_label") or "needs_manual_completion"
+    return _redir(
+        f"/ops/opportunities/{opportunity_id}/bid-package",
+        f"Bid package v{result.get('version')} saved ({label}). Not submitted.",
+    )
+
+
+@router.post("/bid-packages/{package_id}/versions/{version}/approve")
+def bid_package_approve(
+    package_id: uuid.UUID,
+    version: int,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not _can_approve(user):
+        return _login() if not user else _redir("/ops/fulfillment", "Owner approval required.", "err")
+    from m3.ops import bid_packages as bp
+
+    result = bp.mark_owner_approved(db, package_id=package_id, version=version, actor=user)
+    if not result.get("ok"):
+        return _redir("/ops/fulfillment", result.get("error") or "Approve failed.", "err")
+    return _redir(
+        "/ops/fulfillment",
+        "Owner approved package version. You must still sign and submit externally.",
+    )

@@ -2,6 +2,13 @@
 {% block title %}Research spend · M3{% endblock %}
 {% block content %}
 <a class="back-link" href="/settings">← Settings</a>
+<nav class="subnav" aria-label="Team settings">
+  <a href="/settings">Team</a>
+  <a href="/settings/company-policy">Company policy</a>
+  <a href="/settings/research" class="active">Research spend</a>
+  <a href="/settings/cleanup">Data cleanup</a>
+  <a href="/settings/audit">Audit</a>
+</nav>
 <h1>Research spending</h1>
 {% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
 <p class="muted">OpenAI costs shown here are <strong>application estimates</strong> for budget enforcement — not final OpenAI invoice totals. Free direct source retrieval continues when paid budget is exhausted.</p>

@@ -53,6 +53,8 @@ def test_ifb_title_alone_not_submission_pass():
         "title": "IFB 26-0094 - Purchase of One (1) HVAC Split System",
         "solicitation_status": "open",
         "lifecycle_status": "open",
+        # Verified future deadline required for active_solicitation=pass (unknown deadline ≠ open)
+        "deadline_at": "2027-06-15T17:00:00+00:00",
         "requirement_class": "product_supply",
         "record_type": "INDIVIDUAL_SOLICITATION",
         "verified_individual_solicitation": True,

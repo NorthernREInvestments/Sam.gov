@@ -579,6 +579,26 @@ def web_research(
     policy = ensure_budget_policy(db)
     if not policy.paid_research_enabled:
         return {"ok": False, "error": "paid_research_disabled", "paid": False, "items": [], "citations": []}
+    # Paid web_search is a separate owner authorization from general OpenAI analysis.
+    try:
+        from m3.policy.owner_settings import load_owner_settings
+
+        if not bool(load_owner_settings().get("openai_paid_web_search_authorized")):
+            return {
+                "ok": False,
+                "error": "paid_web_search_not_authorized",
+                "paid": False,
+                "items": [],
+                "citations": [],
+            }
+    except Exception:
+        return {
+            "ok": False,
+            "error": "paid_web_search_not_authorized",
+            "paid": False,
+            "items": [],
+            "citations": [],
+        }
 
     model = policy.capable_model if use_capable_model else policy.default_model
     context_size = policy.search_context_size or "low"

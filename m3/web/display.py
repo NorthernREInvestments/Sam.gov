@@ -15,6 +15,7 @@ FEDERAL_SOURCE_KEYS = frozenset(
         "sam_gov",
         "dibbs",
         "dla_dibbs",
+        "dla_dibbs_public_rfq",
         "dla",
     }
 )
@@ -23,7 +24,12 @@ FEDERAL_SOURCE_KEYS = frozenset(
 def opportunity_jurisdiction(source_key: Any = None, *, item: dict[str, Any] | None = None) -> str:
     """Classify listing as federal vs state/local for UI filters."""
     sk = str(source_key or (item or {}).get("source_key") or "").strip().lower()
-    if sk in FEDERAL_SOURCE_KEYS or sk.startswith("sam") or sk.startswith("dibbs"):
+    if (
+        sk in FEDERAL_SOURCE_KEYS
+        or sk.startswith("sam")
+        or sk.startswith("dibbs")
+        or sk.startswith("dla")
+    ):
         return "federal"
     evidence = (item or {}).get("evidence") if isinstance((item or {}).get("evidence"), dict) else {}
     if str(evidence.get("sam_notice_id") or "").strip():

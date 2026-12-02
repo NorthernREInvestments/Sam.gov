@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}AI command center · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>M3 AI command center</h1>
+<p class="lead">
+  Give natural-language instructions for targeted procurement research. The assistant executes
+  authorized M3 tools against live application data — it does not only chat recommendations.
+  Temporary search criteria stay in this conversation and do not change company policy.
+</p>
+<p class="muted">
+  Budgets, financing safeguards, and the ban on automated bid submission remain enforced in code.
+  Live OpenAI planning is off unless you explicitly enable it for a turn (owner only).
+</p>
+
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+<div class="actions" style="margin-bottom:1rem">
+  <form method="post" action="/ops/command-center/sessions" class="actions">
+    <input name="title" placeholder="Session title (optional)" style="min-width:14rem">
+    <button type="submit" class="btn">New session</button>
+  </form>
+</div>
+
+<div style="display:grid;grid-template-columns:minmax(12rem,18rem) 1fr;gap:1rem;align-items:start">
+  <aside class="panel">
+    <h2 style="margin-top:0">Sessions</h2>
+    <ul style="list-style:none;padding:0;margin:0">
+      {% for s in sessions %}
+      <li style="margin-bottom:.4rem">
+        <a href="/ops/command-center?session_id={{ s.id }}" {% if active and s.id==active.id %}style="font-weight:700"{% endif %}>
+          {{ s.title }}
+        </a>
+        <div class="muted" style="font-size:.85rem">{{ s.updated_at }}</div>
+      </li>
+      {% else %}
+      <li class="muted">No sessions yet.</li>
+      {% endfor %}
+    </ul>
+  </aside>
+
+  <section class="panel">
+    {% if active %}
+    <h2 style="margin-top:0">{{ active.title }}</h2>
+    <p class="muted">
+      Session criteria:
+      {% if active.session_criteria %}{{ active.session_criteria | tojson }}{% else %}(none){% endif %}
+      · Est. spend ${{ '%.4f'|format(active.estimated_spend_usd or 0) }}
+    </p>
+    {% if active.last_progress %}
+    <p class="muted">Progress: {{ active.last_progress.status }}{% if active.last_progress.tools_run %} · tools {{ active.last_progress.tools_run }}{% endif %}</p>
+    {% endif %}
+
+    <div class="stack" style="max-height:28rem;overflow:auto;border:1px solid #ddd;padding:.75rem;margin-bottom:1rem;background:#fafafa">
+      {% for m in active.messages %}
+        {% if m.role != 'system' %}
+        <article style="margin-bottom:.75rem">
+          <div class="muted" style="font-size:.8rem">{{ m.role }} · {{ m.at }}</div>
+          <pre style="white-space:pre-wrap;margin:.25rem 0 0;font-family:inherit">{{ m.content }}</pre>
+          {% if m.links %}
+          <ul>
+            {% for link in m.links[:12] %}
+            <li>
+              {% if link.links %}
+                {% if link.title %}{{ link.title }} — {% endif %}
+                {% for k,v in link.links.items() %}<a href="{{ v }}">{{ k }}</a> {% endfor %}
+              {% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+          {% if m.citations %}
+          <div class="muted" style="font-size:.85rem">Citations: {{ m.citations|length }}</div>
+          {% endif %}
+        </article>
+        {% endif %}
+      {% endfor %}
+    </div>
+
+    <form method="post" action="/ops/command-center/sessions/{{ active.id }}/message" class="stack">
+      <label>Instruction
+        <textarea name="message" rows="4" required placeholder="e.g. Search opportunities for compressors over $350,000; evaluate profit if bid $500k and cost $400k; prepare a draft bid package for opportunity …"></textarea>
+      </label>
+      {% if user.role == 'owner' or user.is_primary_owner %}
+      <label class="muted">
+        <input type="checkbox" name="allow_live_openai" value="1">
+        Allow live OpenAI planning for this turn (uses budget; no paid web_search; default offline tool routing)
+      </label>
+      {% endif %}
+      <button type="submit" class="btn">Run with M3 tools</button>
+    </form>
+    {% else %}
+    <p class="muted">Start a new session to begin.</p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

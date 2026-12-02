@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Company policy · M3{% endblock %}
+{% block content %}
+<a class="back-link" href="/settings">← Settings</a>
+<h1>Company-wide policy</h1>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+<p class="muted">Primary owner only. Permanent changes are auditable. Temporary search filters elsewhere must not write these values. OpenAI may recommend changes but cannot authorize them. Sam may use search filters and supplier ops but cannot change these financial policies.</p>
+
+<nav class="subnav" aria-label="Team settings">
+  <a href="/settings">Team</a>
+  <a href="/settings/company-policy" class="active">Company policy</a>
+  <a href="/settings/research">Research spend</a>
+  <a href="/settings/cleanup">Data cleanup</a>
+  <a href="/settings/audit">Audit</a>
+</nav>
+
+<form method="post" action="/settings/company-policy" class="panel stack" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Qualification &amp; financing</h2>
+  <div class="form-grid cols-2">
+    <label class="field"><span>Minimum committed award (USD)</span>
+      <input type="number" step="0.01" min="0" name="min_committed_award_usd" value="{{ policy.min_committed_award_usd }}" required>
+    </label>
+    <label class="checks"><input type="checkbox" name="min_committed_award_exclusive" value="1" {% if policy.min_committed_award_exclusive %}checked{% endif %}> Exclusive (&gt; threshold, not ≥)</label>
+    <label class="field"><span>Maximum committed award (USD, blank = none)</span>
+      <input type="number" step="0.01" min="0" name="max_committed_award_usd" value="{{ policy.max_committed_award_usd if policy.max_committed_award_usd is not none else '' }}">
+    </label>
+    <label class="field"><span>Minimum gross margin (before financing)</span>
+      <input type="number" step="0.01" min="0" max="0.99" name="gross_margin_min_before_financing" value="{{ policy.gross_margin_min_before_financing }}" required>
+    </label>
+    <label class="field"><span>Estimated financing % of revenue</span>
+      <input type="number" step="0.001" min="0" max="0.5" name="estimated_financing_pct_of_revenue" value="{{ policy.estimated_financing_pct_of_revenue }}" required>
+    </label>
+    <label class="field"><span>After-financing profit floor (USD)</span>
+      <input type="number" step="0.01" name="after_financing_profit_floor_usd" value="{{ policy.after_financing_profit_floor_usd }}" required>
+    </label>
+  </div>
+  <p class="muted">6% financing is a preliminary TradeCap planning assumption — not guaranteed lender pricing. Replace with documented terms when available. Separate from the 20% gross margin requirement.</p>
+
+  <h2>OpenAI spending ceilings</h2>
+  <div class="form-grid cols-2">
+    <label class="field"><span>Daily limit (USD)</span>
+      <input type="number" step="0.01" min="0" name="openai_daily_budget_usd" value="{{ policy.openai_daily_budget_usd }}" required>
+    </label>
+    <label class="field"><span>Per-job limit (USD)</span>
+      <input type="number" step="0.01" min="0" name="openai_per_job_budget_usd" value="{{ policy.openai_per_job_budget_usd }}" required>
+    </label>
+    <label class="checks form-span-all"><input type="checkbox" name="openai_paid_web_search_authorized" value="1" {% if policy.openai_paid_web_search_authorized %}checked{% endif %}> Authorize paid OpenAI web_search</label>
+  </div>
+
+  <h2>Source preferences</h2>
+  <div class="form-grid cols-2">
+    <label class="checks"><input type="checkbox" name="source_sam_gov" value="1" {% if policy.source_preferences.sam_gov %}checked{% endif %}> SAM.gov</label>
+    <label class="checks"><input type="checkbox" name="source_dla_public" value="1" {% if policy.source_preferences.dla_public %}checked{% endif %}> DLA public (activation still required separately)</label>
+    <label class="checks"><input type="checkbox" name="source_free_state_local" value="1" {% if policy.source_preferences.free_state_local %}checked{% endif %}> Free state/local</label>
+    <label class="checks"><input type="checkbox" name="source_nextbid" value="1" {% if policy.source_preferences.nextbid %}checked{% endif %}> NextBid (emergency lock — keep off)</label>
+  </div>
+
+  <h2>Default search criteria</h2>
+  <div class="form-grid cols-2">
+    <label class="checks"><input type="checkbox" name="search_product_only" value="1" {% if policy.default_search.product_only %}checked{% endif %}> Product-only</label>
+    <label class="checks"><input type="checkbox" name="search_firm_qty" value="1" {% if policy.default_search.firm_quantities_required %}checked{% endif %}> Firm quantities required</label>
+    <label class="checks"><input type="checkbox" name="search_short_fulfillment" value="1" {% if policy.default_search.prioritize_short_fulfillment %}checked{% endif %}> Prioritize short fulfillment</label>
+    <label class="checks"><input type="checkbox" name="search_low_competition" value="1" {% if policy.default_search.prioritize_low_competition %}checked{% endif %}> Prioritize low competition signals</label>
+  </div>
+
+  <div class="form-actions">
+    <button type="submit">Save permanent company policy</button>
+  </div>
+</form>
+
+<section class="panel">
+  <h2 style="margin-top:0">OpenAI planning estimates (current ceilings)</h2>
+  <dl class="kv">
+    <dt>Complete solicitation analysis (~40 pages)</dt><dd>${{ '%.4f'|format(cost_plan.complete_solicitation_analysis.estimated_usd) }}</dd>
+    <dt>Independent second-pass</dt><dd>${{ '%.4f'|format(cost_plan.independent_second_pass.estimated_usd) }}</dd>
+    <dt>Historical award research</dt><dd>${{ '%.4f'|format(cost_plan.historical_award_research.estimated_usd) }}</dd>
+    <dt>Bid prep + editorial</dt><dd>${{ '%.4f'|format(cost_plan.bid_prep_editorial.estimated_usd) }}</dd>
+    <dt>10 solicitations / day</dt><dd>${{ '%.2f'|format(cost_plan.batch_10.estimated_usd_total) }} · fits ceiling: {{ cost_plan.batch_10.fits_current_daily_ceiling }}</dd>
+    <dt>20 solicitations / day</dt><dd>${{ '%.2f'|format(cost_plan.batch_20.estimated_usd_total) }} · fits ceiling: {{ cost_plan.batch_20.fits_current_daily_ceiling }}</dd>
+    <dt>50 solicitations / day</dt><dd>${{ '%.2f'|format(cost_plan.batch_50.estimated_usd_total) }} · fits ceiling: {{ cost_plan.batch_50.fits_current_daily_ceiling }}</dd>
+  </dl>
+  <p class="muted">At $1/day and ~${{ '%.2f'|format(cost_plan.batch_10.estimated_usd_per_solicitation) }}/solicitation (analysis+verify+history+bid draft), roughly {{ cost_plan.batch_10.approx_solicitations_per_day_at_ceiling }} full packages fit before pause. Raise ceilings before serious bidding volume.</p>
+</section>
+{% endblock %}

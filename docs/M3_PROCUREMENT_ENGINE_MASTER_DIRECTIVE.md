@@ -20,7 +20,9 @@ There is no arbitrary maximum number of opportunities to discover. Never manufac
 - Zero unauthorized API spending.
 - Paid = kept: every metered NextBid (or other paid) response must be durably stored before use; persist failure is a hard stop; never re-buy a kept response; downloaded document bytes must be saved locally.
 - Zero metered NextBid calls while the emergency lock is engaged.
-- SAM.gov is owner-unlocked when `SAM_FEDERAL_DISCOVERY_ENABLED` + `SAM_GOV_API_KEY` are set; search vs PDF budgets are separate (`SAM_DAILY_API_BUDGET` / `SAM_PDF_DOWNLOAD_BUDGET`). DLA/DIBBS remains disabled until explicitly authorized.
+- SAM.gov is owner-unlocked when `SAM_FEDERAL_DISCOVERY_ENABLED` + `SAM_GOV_API_KEY` are set; search vs PDF budgets are separate (`SAM_DAILY_API_BUDGET` / `SAM_PDF_DOWNLOAD_BUDGET`). Authenticated DIBBS/PIEE remain deferred; public DLA sources may be wired pending owner allowlist activation.
+- Qualification policy is canonical in `m3/policy/qualification.py` (initial financing lane: committed award **strictly > $350,000**, ≥20% gross margin before financing, $0 owner cash, no PG / personal credit). Smaller deals stay discoverable but off Sam priority until another lane applies.
+- **No automatic bid submission** — ever. Owner reviews, signs, and submits manually. Material changes invalidate prior package approval.
 - OpenAI daily ceiling $1.00; per-job ceiling $0.50 unless owner authorizes a one-time change.
 - No paid OpenAI web searches unless owner-authorized.
 - No automatic spending-limit increases.
@@ -91,6 +93,23 @@ Production AI path: `m3/research/ai_document_analysis.py` → `analyze_solicitat
 - Fail-closed budgets. **No live OpenAI or NextBid calls without explicit owner authorization.**
 - Mocked/offline validation must never be described as live AI analysis.
 - AI analysis alone never satisfies promotion gates (`supplier_quote_ready` / `currently_open_verified` / `bid_submission_ready`).
+
+## Quote-worthy vs bid-ready (do not conflate)
+
+**Quote-worthy** (eligible for Sam’s sourcing queue when value/lane gates also pass):
+
+- Currently open solicitation
+- Tangible product purchase
+- Verified firm quantities and purchase structure
+- Supported potential individual award **> $350,000** (for initial financing lane / Sam priority)
+- Sufficient solicitation and eligibility evidence to justify sourcing
+- No known disqualifying obligation
+
+A **firm supplier quote is not required** for quote-worthy status or to enter Sam’s sourcing queue.
+
+**Bid-ready** additionally requires firm supplier pricing, verified profitability, complete compliance/documentation, and preliminary (pre-award) financing qualification. Final post-award financing is required before fulfillment, not before manual bid submission.
+
+Unknown mandatory requirements still fail the applicable gate. Incomplete work stays in labeled research queues.
 
 ## Owner-facing queues
 
@@ -186,7 +205,15 @@ Never delete:
 
 Preserve recoverable version history through Git rather than maintaining multiple copies of production code.
 
-Keep build acceptance records in one organized archive. Do not retain redundant copies elsewhere.
+Keep build acceptance records in one organized archive **outside** the active repository when obsolete. Do not retain redundant copies in `docs/`.
+
+### Permanent documentation policy
+
+- Update existing canonical documents under `docs/` rather than creating numbered build reports for every session.
+- Maintain one concise development changelog: `docs/CHANGELOG.md`.
+- Maintain one current owner acceptance report: `docs/acceptance_archive/FINAL_OWNER_ACCEPTANCE_AND_OPPORTUNITY_REPORT.md`.
+- Canonical active set also includes: this master directive, `ARCHITECTURE.md`, `HISTORICAL_PRICING_VALIDATION_RULES.md`, `OPENAI_OPERATING_INSTRUCTIONS.md`, `DEPLOYMENT.md`, source/schedule registries as needed.
+- Preserve necessary technical and audit evidence without accumulating redundant intermediate reports.
 
 ### Acceptance requirements
 

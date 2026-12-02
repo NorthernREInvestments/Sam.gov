@@ -78,6 +78,21 @@ def _ensure_columns(engine) -> None:
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS cancel_requested BOOLEAN DEFAULT FALSE",
         "ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS parent_run_id UUID",
         "ALTER TABLE solicitation_packages ALTER COLUMN solicitation_number TYPE VARCHAR(255)",
+        # Phase 1 — company registration + opportunity readiness (additive)
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS cage_code VARCHAR(16)",
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS uei VARCHAR(32)",
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS sam_registration_status VARCHAR(64)",
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS sam_expiration_date DATE",
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS naics_codes JSONB DEFAULT '[]'::jsonb",
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS dibbs_registration_status VARCHAR(64)",
+        "ALTER TABLE company_financial_profiles ADD COLUMN IF NOT EXISTS piee_registration_status VARCHAR(64)",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS readiness_stage VARCHAR(64)",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS readiness_updated_at TIMESTAMPTZ",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS readiness_blockers JSONB DEFAULT '{}'::jsonb",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS committed_award_value DOUBLE PRECISION",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS proposed_bid_value DOUBLE PRECISION",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS financing_lane_id VARCHAR(64)",
+        "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS financing_checkpoint_status VARCHAR(64)",
     ]
     with engine.begin() as conn:
         for s in stmts:

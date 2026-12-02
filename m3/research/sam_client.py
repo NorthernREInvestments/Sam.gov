@@ -355,6 +355,8 @@ def search_opportunities(
         "limit": max(1, min(int(limit), 1000)),
         "offset": max(0, int(offset)),
         "active": "yes",
+        # Prefer solicitations/RFQs over forecasts/award notices when API accepts ptype
+        "ptype": "o,k,p,r",
     }
     if naics_code:
         params["ncode"] = str(naics_code).strip()
@@ -362,6 +364,29 @@ def search_opportunities(
         params["title"] = str(title).strip()[:100]
     if state:
         params["state"] = str(state).strip()[:2].upper()
+
+    # Re-read durable paid store first — never re-buy the same day+fingerprint
+    fp = _fingerprint(params)
+    reuse_path = _keep_dir() / f"{budget.budget_day_key()}_{fp}.json"
+    if reuse_path.exists():
+        try:
+            cached = json.loads(reuse_path.read_text(encoding="utf-8"))
+            body = cached.get("body")
+            rows = body.get("opportunitiesData") if isinstance(body, dict) else None
+            rows = rows if isinstance(rows, list) else []
+            normalized = [normalize_sam_opportunity(r) for r in rows if isinstance(r, dict)]
+            return {
+                "ok": True,
+                "count": len(normalized),
+                "total_records": (body.get("totalRecords") if isinstance(body, dict) else None),
+                "items": normalized,
+                "raw_count": len(rows),
+                "store_path": str(reuse_path),
+                "reused": True,
+                "budget": budget.search_snapshot(),
+            }
+        except Exception:
+            pass
 
     with httpx.Client(timeout=60.0) as client:
         resp = client.get(SAM_SEARCH_URL, params=params)
@@ -400,7 +425,11 @@ def search_opportunities(
 
 
 def default_naics_codes() -> list[str]:
-    raw = (os.getenv("NAICS_CODES") or "").strip()
-    if not raw:
-        return []
-    return [c.strip() for c in raw.split(",") if c.strip()]
+    """Product-first NAICS for SAM discovery / scheduler.
+
+    Legacy facilities/janitorial-only env lists are replaced by the canonical
+    tangible-product set (`m3.research.product_discovery_config`).
+    """
+    from m3.research.product_discovery_config import product_naics_from_env_or_default
+
+    return product_naics_from_env_or_default()

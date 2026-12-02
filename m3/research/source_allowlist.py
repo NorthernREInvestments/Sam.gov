@@ -58,6 +58,24 @@ DEFAULT_ALLOWLIST: dict[str, Any] = {
             "approved_by": "owner_directive_002q_controlled_reset",
             "approved_at": "2026-11-22",
         },
+        "dla_dibbs_public_rfq": {
+            "approved": True,
+            "live_acquisition": False,
+            "role": "dla_public_rfq_index",
+            "purchasing_authority": "Defense Logistics Agency (public RFQ index files)",
+            "acquisition_url": "https://www.dibbs.bsm.dla.mil/Downloads/RFQ/Archive/",
+            "acquisition_method": "public_fixed_width_daily_index_after_dod_consent",
+            "document_access": "public_rfq_pdf_links",
+            "pagination": "one_file_per_post_date",
+            "access_cost": "free_public",
+            "restrictions": (
+                "DoD consent banner only — no vendor login. "
+                "live_acquisition=false until owner activates. "
+                "No automated bidding. Authenticated DIBBS/PIEE deferred."
+            ),
+            "approved_by": "owner_federal_expansion_2026-12-01",
+            "approved_at": "2026-12-01",
+        },
     },
 }
 

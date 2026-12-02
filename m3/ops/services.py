@@ -540,6 +540,33 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
         .distinct()
         .count()
     )
+    from m3.models import BidPackage, Opportunity
+
+    active_opps = db.query(Opportunity).filter(
+        ~Opportunity.status.in_(["archived", "not_interested", "lost", "cancelled"])
+    )
+    lifecycle = {
+        "active_qualified": active_opps.filter(Opportunity.readiness_stage.in_(["quote_worthy", "commercially_verified", "financeable_candidate", "bid_ready", "owner_approved"])).count(),
+        "bid_ready": active_opps.filter(Opportunity.readiness_stage == "bid_ready").count(),
+        "owner_review": active_opps.filter(Opportunity.readiness_stage == "owner_approved").count(),
+        "submitted": active_opps.filter(Opportunity.readiness_stage == "submitted").count(),
+        "awarded": active_opps.filter(Opportunity.readiness_stage == "awarded").count(),
+        "value_research": active_opps.filter(
+            Opportunity.estimated_value_unknown.is_(True),
+            Opportunity.status.in_(["saved", "pursuing", "open", "active", "researching"]),
+        ).count(),
+        "potential_revenue": 0.0,
+        "projected_profit": None,
+    }
+    rev = 0.0
+    for o in active_opps.filter(Opportunity.committed_award_value != None).limit(500).all():  # noqa: E711
+        if o.committed_award_value:
+            rev += float(o.committed_award_value)
+    lifecycle["potential_revenue"] = rev
+    bid_pkgs = db.query(BidPackage).filter(
+        BidPackage.status.in_(["draft", "ready_for_owner_review", "owner_approved"])
+    ).count()
+    lifecycle["bids_in_preparation"] = bid_pkgs
     return {
         "due_today": due_today,
         "overdue": overdue,
@@ -547,6 +574,7 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
         "pending_applications": pending_apps,
         "approved_accounts": approved,
         "recently_contacted": recent_contacted,
+        "lifecycle": lifecycle,
     }
 
 

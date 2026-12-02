@@ -290,4 +290,23 @@ def update_owner_policy(
     db.add(policy)
     db.commit()
     db.refresh(policy)
+    # Keep canonical company policy file in sync for OpenAI ceilings.
+    try:
+        from m3.policy.owner_settings import save_owner_settings
+
+        sync: dict[str, Any] = {}
+        if "daily_budget_usd" in fields and fields["daily_budget_usd"] is not None:
+            sync["openai_daily_budget_usd"] = float(fields["daily_budget_usd"])
+        if "per_job_budget_usd" in fields and fields["per_job_budget_usd"] is not None:
+            sync["openai_per_job_budget_usd"] = float(fields["per_job_budget_usd"])
+        # paid_research_enabled gates OpenAI analysis spend — NOT paid web_search.
+        # Web search remains a separate owner authorization flag.
+        if sync:
+            save_owner_settings(
+                sync,
+                actor_id=str(actor_id),
+                actor_label="research_budget_policy_sync",
+            )
+    except Exception:
+        pass
     return policy

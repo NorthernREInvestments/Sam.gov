@@ -66,6 +66,7 @@ from m3.services import (
     save_opportunity,
     save_supplier_from_discovery,
 )
+from m3.ops.command_center_router import router as ops_command_center_router
 from m3.ops.financing_router import router as ops_financing_router
 from m3.ops.router import router as ops_router
 from m3.web.deps import current_user, require_user
@@ -80,6 +81,7 @@ app = FastAPI(title="M3 Supply", version="2.0.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "m3" / "web" / "static")), name="static")
 app.include_router(ops_router)
 app.include_router(ops_financing_router)
+app.include_router(ops_command_center_router)
 
 
 def _b64json(value: object) -> str:
@@ -2630,6 +2632,118 @@ def settings_user_remove(
     db.delete(target)
     db.commit()
     return RedirectResponse("/settings?removed=1", status_code=303)
+
+
+@app.get("/settings/company-policy", response_class=HTMLResponse)
+def settings_company_policy(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return RedirectResponse("/settings", status_code=303)
+    from m3.ops.openai_cost_estimates import planning_snapshot
+    from m3.policy.owner_settings import load_owner_settings
+
+    flash = None
+    if request.query_params.get("saved") == "1":
+        flash = {"message": "Company policy updated (audited).", "kind": "ok"}
+    return TEMPLATES.TemplateResponse(
+        "settings_company_policy.html",
+        _ctx(
+            request,
+            user,
+            "settings",
+            settings_tab="company",
+            policy=load_owner_settings(),
+            cost_plan=planning_snapshot(),
+            flash=flash,
+            can_manage_users=True,
+        ),
+    )
+
+
+@app.post("/settings/company-policy")
+def settings_company_policy_update(
+    min_committed_award_usd: str = Form("350000"),
+    min_committed_award_exclusive: str = Form("0"),
+    max_committed_award_usd: str = Form(""),
+    gross_margin_min_before_financing: str = Form("0.20"),
+    estimated_financing_pct_of_revenue: str = Form("0.06"),
+    after_financing_profit_floor_usd: str = Form("0"),
+    openai_daily_budget_usd: str = Form("1"),
+    openai_per_job_budget_usd: str = Form("0.5"),
+    openai_paid_web_search_authorized: str = Form("0"),
+    source_sam_gov: str = Form("0"),
+    source_dla_public: str = Form("0"),
+    source_free_state_local: str = Form("0"),
+    source_nextbid: str = Form("0"),
+    search_product_only: str = Form("0"),
+    search_firm_qty: str = Form("0"),
+    search_short_fulfillment: str = Form("0"),
+    search_low_competition: str = Form("0"),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return RedirectResponse("/settings", status_code=303)
+
+    def _f(v: str, default: float) -> float:
+        try:
+            return float(v)
+        except Exception:
+            return default
+
+    max_raw = (max_committed_award_usd or "").strip()
+    max_val = _f(max_raw, 0.0) if max_raw else None
+    from m3.policy.owner_settings import save_owner_settings
+
+    updated = save_owner_settings(
+        {
+            "min_committed_award_usd": max(0.0, _f(min_committed_award_usd, 350000)),
+            "min_committed_award_exclusive": min_committed_award_exclusive == "1",
+            "max_committed_award_usd": max_val,
+            "gross_margin_min_before_financing": min(0.99, max(0.0, _f(gross_margin_min_before_financing, 0.20))),
+            "estimated_financing_pct_of_revenue": min(0.5, max(0.0, _f(estimated_financing_pct_of_revenue, 0.06))),
+            "after_financing_profit_floor_usd": _f(after_financing_profit_floor_usd, 0.0),
+            "openai_daily_budget_usd": max(0.0, _f(openai_daily_budget_usd, 1.0)),
+            "openai_per_job_budget_usd": max(0.0, _f(openai_per_job_budget_usd, 0.5)),
+            "openai_paid_web_search_authorized": openai_paid_web_search_authorized == "1",
+            "source_preferences": {
+                "sam_gov": source_sam_gov == "1",
+                "dla_public": source_dla_public == "1",
+                "free_state_local": source_free_state_local == "1",
+                "nextbid": source_nextbid == "1",
+            },
+            "default_search": {
+                "product_only": search_product_only == "1",
+                "firm_quantities_required": search_firm_qty == "1",
+                "prioritize_short_fulfillment": search_short_fulfillment == "1",
+                "prioritize_low_competition": search_low_competition == "1",
+            },
+        },
+        actor_id=str(user.id),
+        actor_label=user.email,
+    )
+    # Keep DB research budget policy aligned with OpenAI ceilings.
+    update_owner_policy(
+        db,
+        actor_id=user.id,
+        daily_budget_usd=float(updated["openai_daily_budget_usd"]),
+        per_job_budget_usd=float(updated["openai_per_job_budget_usd"]),
+        paid_research_enabled=bool(updated["openai_paid_web_search_authorized"]),
+    )
+    record_audit(
+        db,
+        action="company_policy.update",
+        entity_type="owner_settings",
+        entity_id="company_policy",
+        actor_user_id=user.id,
+        actor_label=user.email,
+        after=updated,
+    )
+    db.commit()
+    return RedirectResponse("/settings/company-policy?saved=1", status_code=303)
 
 
 @app.get("/settings/research", response_class=HTMLResponse)
