@@ -602,7 +602,7 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
         db.query(Opportunity)
         .filter(~Opportunity.status.in_(["archived", "not_interested", "lost", "cancelled"]))
         .order_by(Opportunity.updated_at.desc())
-        .limit(900)
+        .limit(5000)
         .all()
     )
     out: list[dict[str, Any]] = []
