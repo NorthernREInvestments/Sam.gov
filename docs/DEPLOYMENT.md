@@ -1,13 +1,14 @@
 # Deployment and Rollback
 
-**Current status:** Scheduler separation deploy **ready / in progress** 2026-12-02 (America/Denver schedule).
+**Current status:** Scheduler separation deploy **completed** 2026-12-01 evening (America/Denver).
 
 | Field | Value |
 |---|---|
 | Production URL | https://app.m3supplyllc.com |
-| Prior successful deployment | `ca861824-c904-4725-b3a7-58b658bdcab2` |
-| Prior health build | `20261202-controlled-production-2e81fda` |
-| Target health build | `20261202-scheduler-separation` |
+| Active deployment | `f8e2991a-f4ad-4d6e-90f4-8985b9263edf` |
+| Deployed commit | `f4eeef5` |
+| Health | `/healthz` → `{"ok":true,"build":"20261202-scheduler-separation"}` |
+| Prior rollback target | `ca861824-c904-4725-b3a7-58b658bdcab2` / build `20261202-controlled-production-2e81fda` |
 | Volume | `sam.gov-volume` mounted at `/data` (persists across deploys) |
 | Postgres | Railway Postgres online (separate volume) |
 
