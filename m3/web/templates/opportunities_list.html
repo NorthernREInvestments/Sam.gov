@@ -12,9 +12,10 @@
   <a href="/opportunities?status=not_interested&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='not_interested' %}active{% endif %}">Not Interested</a>
 </nav>
 <nav class="subnav" aria-label="Jurisdiction">
-  <a href="/opportunities?status={{ status_filter }}&scope=all" class="{% if scope_filter|default('all')=='all' %}active{% endif %}">All</a>
-  <a href="/opportunities?status={{ status_filter }}&scope=federal" class="{% if scope_filter=='federal' %}active{% endif %}">Federal</a>
-  <a href="/opportunities?status={{ status_filter }}&scope=state_local" class="{% if scope_filter=='state_local' %}active{% endif %}">State &amp; Local</a>
+  <a href="/opportunities?status={{ status_filter }}&scope=all" class="{% if scope_filter|default('all')=='all' and not priority_filter %}active{% endif %}">All</a>
+  <a href="/opportunities?status={{ status_filter }}&scope=federal" class="{% if scope_filter=='federal' and not priority_filter %}active{% endif %}">Federal</a>
+  <a href="/opportunities?status={{ status_filter }}&scope=state_local" class="{% if scope_filter=='state_local' and not priority_filter %}active{% endif %}">State &amp; Local</a>
+  <a href="/opportunities?status={{ status_filter }}&scope={{ scope_filter|default('all') }}&priority=pursuit" class="{% if priority_filter=='pursuit' %}active{% endif %}">Worth reviewing</a>
 </nav>
 {% if rows %}
 <div class="table-wrap">
@@ -27,7 +28,7 @@
   <tbody>
   {% for row in rows %}
     <tr>
-      <td class="title">{{ row.display.title }}</td>
+      <td class="title">{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</td>
       <td>{{ row.display.solicitation_number }}</td>
       <td>{{ row.display.jurisdiction }}</td>
       <td>{{ row.display.buyer }}<br><span class="muted">{{ row.display.city }}, {{ row.display.state }}</span></td>
@@ -46,7 +47,7 @@
 <div class="result-cards">
   {% for row in rows %}
   <article class="result-card">
-    <h3>{{ row.display.title }}</h3>
+    <h3>{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</h3>
     <dl class="kv">
       <dt>Solicitation #</dt><dd>{{ row.display.solicitation_number }}</dd>
       <dt>Level</dt><dd>{{ row.display.jurisdiction }}</dd>

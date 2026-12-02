@@ -1,0 +1,897 @@
+"""Automatic opportunity research progression — connect existing engines.
+
+After a product Opportunity is UI-ready, this module decides and executes the
+next free/deterministic (then budgeted OpenAI) research step. It does not
+duplicate historical, supplier, package, dual-pass, readiness, or bid systems —
+it calls them.
+
+State lives on Opportunity.raw_evidence["auto_pipeline"] (in-app, not a dump file).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from m3.models import Opportunity, Task, User
+from m3.policy.qualification import (
+    INITIAL_MIN_COMMITTED_AWARD_USD,
+    meets_initial_committed_award_threshold,
+)
+
+# Ordered research actions (dependencies, not a rigid single path).
+ACTION_VALUE = "value_research"
+ACTION_HISTORICAL = "historical_pricing"
+ACTION_COMPETITIVE = "competitive_intel"
+ACTION_SUPPLIER = "supplier_research"
+ACTION_PRELIM_FINANCIAL = "prelim_financial"
+ACTION_WORTH_GATE = "worth_reviewing_gate"
+ACTION_PACKAGE = "package_retrieval"
+ACTION_DUAL_PASS = "dual_pass_review"
+ACTION_QUOTE_WORTHY = "quote_worthy_eval"
+ACTION_SOURCING = "sourcing_queue"
+ACTION_BLOCKED_HUMAN = "human_required"
+ACTION_DONE = "idle"
+
+PIPELINE_KEY = "auto_pipeline"
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _raw(opp: Opportunity) -> dict[str, Any]:
+    return dict(opp.raw_evidence or {}) if isinstance(opp.raw_evidence, dict) else {}
+
+
+def pipeline_state(opp: Opportunity) -> dict[str, Any]:
+    raw = _raw(opp)
+    state = dict(raw.get(PIPELINE_KEY) or {})
+    state.setdefault("completed", [])
+    state.setdefault("outstanding", [])
+    state.setdefault("blocked_reason", None)
+    state.setdefault("next_action", ACTION_VALUE)
+    state.setdefault("enqueued_at", None)
+    state.setdefault("updated_at", None)
+    state.setdefault("last_error", None)
+    return state
+
+
+def save_pipeline_state(opp: Opportunity, state: dict[str, Any]) -> None:
+    raw = _raw(opp)
+    state = dict(state)
+    state["updated_at"] = _utc()
+    raw[PIPELINE_KEY] = state
+    opp.raw_evidence = raw
+
+
+def enqueue_auto_pipeline(opp: Opportunity, *, reason: str = "promoted_ui_ready") -> dict[str, Any]:
+    """Call after a UI-ready product keep. Does not grant Worth Reviewing."""
+    state = pipeline_state(opp)
+    if not state.get("enqueued_at"):
+        state["enqueued_at"] = _utc()
+    state["enqueue_reason"] = reason
+    if not state.get("next_action") or state.get("next_action") == ACTION_DONE:
+        state["next_action"] = ACTION_VALUE
+    state["blocked_reason"] = None
+    # Preserve OpenAI product-fit separately from commercial Worth Reviewing.
+    raw = _raw(opp)
+    if raw.get("openai_kept"):
+        raw["openai_product_fit"] = True
+    # Clear premature Worth Reviewing until commercial gate passes.
+    if raw.get("owner_pursuit_review") and not raw.get("worth_reviewing_commercial"):
+        raw["owner_pursuit_review"] = False
+    opp.raw_evidence = raw
+    save_pipeline_state(opp, state)
+    return state
+
+
+def _parse_qty(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    import re
+
+    s = str(value).replace(",", "")
+    m = re.search(r"(\d+(?:\.\d+)?)", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except Exception:
+        return None
+
+
+def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Classify contract value without inventing numbers."""
+    raw = _raw(opp)
+    committed = opp.committed_award_value
+    if committed is not None:
+        gate = meets_initial_committed_award_threshold(float(committed))
+        return {
+            "class": "verified_current_committed"
+            if gate.get("ok")
+            else ("confirmed_below_threshold" if gate.get("ok") is False else "unknown"),
+            "amount": float(committed),
+            "gate": gate,
+            "source": "opportunity.committed_award_value",
+        }
+
+    qty = _parse_qty(opp.quantity or raw.get("quantity") or raw.get("what_they_want"))
+    unit = None
+    usable = 0
+    if hist:
+        usable = int(hist.get("usable_unit_prices") or 0)
+        profile = hist.get("pricing_profile") or {}
+        unit = profile.get("median_unit_price") or profile.get("representative_unit_price")
+        if unit is None:
+            for a in hist.get("awards") or []:
+                if a.get("unit_price") not in (None, "", "UNKNOWN"):
+                    try:
+                        unit = float(str(a.get("unit_price")).replace(",", "").replace("$", ""))
+                        break
+                    except Exception:
+                        continue
+
+    if qty and unit:
+        est = float(qty) * float(unit)
+        gate = meets_initial_committed_award_threshold(est)
+        return {
+            "class": "supported_preliminary_estimate"
+            if gate.get("ok")
+            else (
+                "confirmed_below_threshold"
+                if est <= float(INITIAL_MIN_COMMITTED_AWARD_USD)
+                else "potentially_above_insufficient"
+            ),
+            "amount": est,
+            "quantity": qty,
+            "unit_price": float(unit),
+            "usable_unit_prices": usable,
+            "gate": gate,
+            "source": "qty_x_historical_or_commercial_unit",
+            "note": "Estimate only — not verified current committed award value.",
+        }
+
+    if qty and not unit:
+        return {
+            "class": "value_unknown",
+            "amount": None,
+            "quantity": qty,
+            "reason": "firm_qty_present_unit_price_missing",
+            "needs": ["historical_unit_price", "document_pricing_schedule"],
+        }
+
+    return {
+        "class": "value_unknown",
+        "amount": None,
+        "reason": "quantity_or_price_missing",
+        "needs": ["firm_quantities", "historical_or_document_pricing"],
+        "usable_unit_prices": usable,
+    }
+
+
+def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
+    """Commercial Worth Reviewing gate — product fit alone is insufficient."""
+    raw = _raw(opp)
+    reasons: list[str] = []
+    blockers: list[str] = []
+
+    value = dict(raw.get("value_research") or {})
+    vclass = str(value.get("class") or "")
+    amount = value.get("amount")
+    hist = dict(raw.get("historical_research") or {})
+    suppliers = dict(raw.get("supplier_research") or {})
+    competitive = dict(raw.get("competitive_intel") or {})
+    usable = int(hist.get("usable_unit_prices") or 0)
+    has_qty = _parse_qty(opp.quantity) is not None
+
+    if raw.get("known_disqualifying_obligation"):
+        blockers.append("known_disqualifying_obligation")
+    if vclass == "confirmed_below_threshold":
+        blockers.append("confirmed_below_financing_threshold")
+
+    threshold_ok = False
+    if vclass in {"verified_current_committed", "supported_preliminary_estimate"}:
+        gate = value.get("gate") or meets_initial_committed_award_threshold(amount)
+        if gate.get("ok"):
+            threshold_ok = True
+            reasons.append(f"value_{vclass}")
+        else:
+            blockers.append("value_not_above_threshold")
+    elif vclass == "potentially_above_insufficient":
+        reasons.append("substantial_purchase_signal_pending_verification")
+
+    if usable > 0 or hist.get("awards"):
+        reasons.append("historical_pricing_evidence")
+    if usable > 0 and has_qty and vclass in {"", "value_unknown"}:
+        reasons.append("qty_plus_historical_unit_awaiting_value_verification")
+    if competitive.get("independent_reseller_signal") or competitive.get("prior_winners"):
+        reasons.append("competitive_intel_present")
+    if (suppliers.get("match_count") or 0) > 0 or suppliers.get("catalog_matches"):
+        reasons.append("supplier_leads_present")
+
+    if blockers:
+        promising = False
+    elif threshold_ok:
+        promising = True
+    elif "substantial_purchase_signal_pending_verification" in reasons and (
+        "historical_pricing_evidence" in reasons or "supplier_leads_present" in reasons
+    ):
+        promising = True
+    elif "qty_plus_historical_unit_awaiting_value_verification" in reasons and (
+        "supplier_leads_present" in reasons or "competitive_intel_present" in reasons
+    ):
+        promising = True
+    else:
+        promising = False
+        if "insufficient_commercial_evidence" not in blockers:
+            blockers.append("insufficient_commercial_evidence")
+
+    return {
+        "worth_reviewing": promising,
+        "reasons": reasons,
+        "blockers": blockers,
+        "value_class": vclass,
+        "value_amount": amount,
+    }
+
+
+def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
+    decision = evaluate_worth_reviewing(opp)
+    raw = _raw(opp)
+    raw["worth_reviewing_commercial"] = bool(decision["worth_reviewing"])
+    raw["worth_reviewing_reasons"] = decision.get("reasons") or []
+    raw["worth_reviewing_blockers"] = decision.get("blockers") or []
+    raw["owner_pursuit_review"] = bool(decision["worth_reviewing"])
+    if decision["worth_reviewing"]:
+        raw["worth_reviewing_at"] = _utc()
+    else:
+        # Keep openai product-fit audit trail; do not leave pursuit queue polluted.
+        raw.pop("worth_reviewing_at", None)
+    opp.raw_evidence = raw
+    return decision
+
+
+def decide_next_action(opp: Opportunity) -> str:
+    state = pipeline_state(opp)
+    done = set(state.get("completed") or [])
+    raw = _raw(opp)
+    if state.get("blocked_reason"):
+        return ACTION_BLOCKED_HUMAN
+
+    if ACTION_VALUE not in done:
+        return ACTION_VALUE
+    if ACTION_HISTORICAL not in done:
+        return ACTION_HISTORICAL
+    if ACTION_COMPETITIVE not in done:
+        return ACTION_COMPETITIVE
+    if ACTION_SUPPLIER not in done:
+        return ACTION_SUPPLIER
+    if ACTION_PRELIM_FINANCIAL not in done:
+        return ACTION_PRELIM_FINANCIAL
+    if ACTION_WORTH_GATE not in done:
+        return ACTION_WORTH_GATE
+
+    worth = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
+    if not worth:
+        # Below-threshold / weak evidence: stop auto deep spend; keep idle.
+        return ACTION_DONE
+
+    if ACTION_PACKAGE not in done:
+        return ACTION_PACKAGE
+    if ACTION_DUAL_PASS not in done:
+        return ACTION_DUAL_PASS
+    if ACTION_QUOTE_WORTHY not in done:
+        return ACTION_QUOTE_WORTHY
+    if ACTION_SOURCING not in done and (opp.readiness_stage or "") in {
+        "quote_worthy",
+        "commercially_verified",
+        "financeable_candidate",
+        "bid_ready",
+        "owner_approved",
+    }:
+        return ACTION_SOURCING
+    return ACTION_DONE
+
+
+def _mark_done(state: dict[str, Any], action: str) -> None:
+    completed = list(state.get("completed") or [])
+    if action not in completed:
+        completed.append(action)
+    state["completed"] = completed
+    outstanding = [a for a in (state.get("outstanding") or []) if a != action]
+    state["outstanding"] = outstanding
+
+
+def _step_value_research(opp: Opportunity) -> dict[str, Any]:
+    raw = _raw(opp)
+    hist = raw.get("historical_research")
+    classification = _value_class_from_evidence(opp, hist if isinstance(hist, dict) else None)
+    raw["value_research"] = {**classification, "at": _utc()}
+    # Mirror supported estimate onto opportunity fields when we have one.
+    if classification.get("amount") is not None and classification.get("class") in {
+        "supported_preliminary_estimate",
+        "verified_current_committed",
+    }:
+        amt = float(classification["amount"])
+        if opp.estimated_value_min is None:
+            opp.estimated_value_min = amt
+        if opp.estimated_value_max is None:
+            opp.estimated_value_max = amt
+        opp.estimated_value_unknown = False
+        opp.value_estimate_method = str(classification.get("source") or "auto_pipeline")
+    opp.raw_evidence = raw
+    return {"ok": True, "action": ACTION_VALUE, "result": classification}
+
+
+def _step_historical(opp: Opportunity) -> dict[str, Any]:
+    from m3.research.historical_intelligence import research_historical_for_item
+
+    item = {
+        "title": opp.title,
+        "buyer": opp.buyer_name,
+        "buyer_name": opp.buyer_name,
+        "quantity": opp.quantity,
+        "nsn": (_raw(opp).get("nsn") or _raw(opp).get("NSN")),
+        "mpn": (_raw(opp).get("mpn") or _raw(opp).get("part_number")),
+        "solicitation_number": opp.solicitation_number,
+    }
+    hist = research_historical_for_item(item, live_usaspending=True, limit=15)
+    raw = _raw(opp)
+    raw["historical_research"] = {
+        "ok": hist.get("ok"),
+        "usable_unit_prices": hist.get("usable_unit_prices"),
+        "market_context_only": hist.get("market_context_only"),
+        "awards": (hist.get("awards") or [])[:12],
+        "pricing_profile": hist.get("pricing_profile"),
+        "research_plan": hist.get("research_plan"),
+        "errors": hist.get("errors") or [],
+        "at": _utc(),
+        "source": hist.get("mode") or hist.get("source") or "usaspending",
+    }
+    # Competitive crumbs from historical awards
+    winners = []
+    for a in hist.get("awards") or []:
+        w = a.get("awardee") or a.get("recipient") or a.get("vendor")
+        if w and w not in winners:
+            winners.append(w)
+    if winners:
+        raw.setdefault("competitive_intel", {})
+        ci = dict(raw.get("competitive_intel") or {})
+        ci["prior_winners"] = winners[:20]
+        ci["at"] = _utc()
+        ci["source"] = "historical_awards"
+        raw["competitive_intel"] = ci
+    opp.raw_evidence = raw
+    # Refresh value math now that units may exist
+    _step_value_research(opp)
+    return {"ok": True, "action": ACTION_HISTORICAL, "usable_unit_prices": hist.get("usable_unit_prices")}
+
+
+def _step_competitive(opp: Opportunity) -> dict[str, Any]:
+    """Lightweight competitive packaging from stored historical evidence (no paid web)."""
+    raw = _raw(opp)
+    ci = dict(raw.get("competitive_intel") or {})
+    hist = dict(raw.get("historical_research") or {})
+    awards = list(hist.get("awards") or [])
+    ci["award_count_observed"] = len(awards)
+    ci["independent_reseller_signal"] = bool(
+        any(
+            str(a.get("match_class") or "").lower() in {"exact", "equivalent", "exact_product"}
+            for a in awards
+        )
+    )
+    ci.setdefault("prior_winners", [])
+    ci["note"] = (
+        "Derived from free historical evidence. Not a statistical win probability. "
+        "Paid web competitive search remains disabled."
+    )
+    ci["at"] = _utc()
+    raw["competitive_intel"] = ci
+    opp.raw_evidence = raw
+    return {"ok": True, "action": ACTION_COMPETITIVE, "result": ci}
+
+
+def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
+    from m3.ops.matching import match_suppliers_for_opportunity
+    from m3.research.dual_discovery import attach_catalog_matches_to_item
+
+    matches = match_suppliers_for_opportunity(db, opp, limit=20)
+    raw = _raw(opp)
+    item = {
+        "title": opp.title,
+        "mpn": raw.get("mpn"),
+        "nsn": raw.get("nsn"),
+        "what_they_want": raw.get("what_they_want"),
+    }
+    try:
+        enriched = attach_catalog_matches_to_item(db, item)
+        catalog = (enriched.get("evidence") or {}).get("catalog_matches") or {}
+    except Exception:
+        catalog = {"matches": []}
+    raw["supplier_research"] = {
+        "match_count": len(matches),
+        "matches": [
+            {
+                "supplier_id": m.get("org_id") or m.get("supplier_id"),
+                "name": m.get("name"),
+                "score": m.get("score"),
+            }
+            for m in matches[:15]
+        ],
+        "catalog_matches": (catalog.get("matches") or [])[:15]
+        if isinstance(catalog, dict)
+        else [],
+        "at": _utc(),
+        "contacted": False,
+        "note": "Leads only — no automatic supplier outreach.",
+    }
+    opp.raw_evidence = raw
+    return {"ok": True, "action": ACTION_SUPPLIER, "match_count": len(matches)}
+
+
+def _step_prelim_financial(opp: Opportunity) -> dict[str, Any]:
+    from m3.ops.pricing import evaluate_bid_economics
+
+    raw = _raw(opp)
+    value = dict(raw.get("value_research") or {})
+    revenue = value.get("amount")
+    if revenue is None:
+        raw["prelim_financial"] = {
+            "ok": False,
+            "reason": "no_supported_revenue_estimate",
+            "at": _utc(),
+        }
+        opp.raw_evidence = raw
+        return {"ok": True, "action": ACTION_PRELIM_FINANCIAL, "skipped": "no_revenue"}
+
+    # Hypothetical target costs at policy margin — not verified supplier quotes.
+    max_landed = float(revenue) * 0.80
+    econ = evaluate_bid_economics(
+        proposed_bid_value=revenue,
+        product_cost=max_landed,  # planning ceiling as merchandise+fulfillment target
+        owner_cash_required=0,
+        use_preliminary_financing_pct=True,
+    )
+    raw["prelim_financial"] = {
+        "ok": True,
+        "proposed_revenue": revenue,
+        "max_total_landed_cost": max_landed,
+        "max_landed_per_unit": (
+            max_landed / float(value["quantity"])
+            if value.get("quantity")
+            else None
+        ),
+        "economics": econ,
+        "hypothetical_target_costs": True,
+        "verified_supplier_quote": False,
+        "at": _utc(),
+    }
+    opp.raw_evidence = raw
+    return {"ok": True, "action": ACTION_PRELIM_FINANCIAL, "revenue": revenue}
+
+
+def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
+    from m3.research.package import acquire_solicitation_package
+
+    item = {
+        "external_key": opp.external_key,
+        "title": opp.title,
+        "solicitation_number": opp.solicitation_number,
+        "official_url": opp.official_url,
+        "source_key": opp.source_key,
+        "document_urls": (_raw(opp).get("document_urls") or []),
+    }
+    try:
+        pkg = acquire_solicitation_package(
+            db,
+            item,
+            opportunity_id=opp.id,
+            refresh=False,
+            mode="full",
+        )
+        raw = _raw(opp)
+        raw["package_retrieval"] = {
+            "ok": True,
+            "package_id": str(pkg.id),
+            "package_status": pkg.package_status,
+            "downloaded_count": pkg.downloaded_count,
+            "identified_count": pkg.identified_count,
+            "at": _utc(),
+        }
+        opp.raw_evidence = raw
+        return {"ok": True, "action": ACTION_PACKAGE, "package_status": pkg.package_status}
+    except Exception as exc:  # noqa: BLE001
+        raw = _raw(opp)
+        raw["package_retrieval"] = {
+            "ok": False,
+            "error": f"{type(exc).__name__}:{exc}"[:240],
+            "at": _utc(),
+        }
+        opp.raw_evidence = raw
+        return {"ok": False, "action": ACTION_PACKAGE, "error": str(exc)[:200]}
+
+
+def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dict[str, Any]:
+    if not allow_openai:
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "skipped": "openai_disabled",
+            "queued": True,
+        }
+    from m3.models import PackageDocument, SolicitationPackage
+    from m3.research.dual_pass_analysis import run_dual_pass_on_text_pages
+
+    pkg = (
+        db.query(SolicitationPackage)
+        .filter(SolicitationPackage.opportunity_id == opp.id)
+        .order_by(SolicitationPackage.updated_at.desc())
+        .first()
+    )
+    if not pkg:
+        return {"ok": False, "action": ACTION_DUAL_PASS, "error": "package_missing"}
+
+    pages: dict[int, str] = {}
+    docs = (
+        db.query(PackageDocument)
+        .filter(PackageDocument.package_id == pkg.id)
+        .limit(30)
+        .all()
+    )
+    idx = 1
+    for d in docs:
+        text = (d.extracted_excerpt or "").strip()
+        if not text and d.storage_path:
+            try:
+                from pathlib import Path
+
+                from m3.research.documents import extract_docx_text, extract_pdf_text
+
+                p = Path(d.storage_path)
+                if p.is_file():
+                    data = p.read_bytes()
+                    if p.suffix.lower() == ".pdf":
+                        text = str((extract_pdf_text(data) or {}).get("text") or "")[:80000]
+                    elif p.suffix.lower() in {".docx", ".doc"}:
+                        text = str((extract_docx_text(data) or {}).get("text") or "")[:80000]
+            except Exception:
+                text = ""
+        if not text:
+            continue
+        # Chunk long docs into page-like segments for the dual-pass API.
+        chunk = 3500
+        for i in range(0, min(len(text), chunk * 8), chunk):
+            pages[idx] = text[i : i + chunk]
+            idx += 1
+            if idx > 40:
+                break
+        if idx > 40:
+            break
+
+    if not pages:
+        raw = _raw(opp)
+        raw["dual_pass"] = {
+            "ok": False,
+            "reason": "no_extracted_text_yet",
+            "at": _utc(),
+            "complete": False,
+        }
+        opp.raw_evidence = raw
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "skipped": "no_extracted_text",
+            "complete": False,
+            "queued": True,
+        }
+
+    try:
+        result = run_dual_pass_on_text_pages(
+            identity_key=str(opp.external_key or opp.id),
+            solicitation_number=opp.solicitation_number,
+            document_name=str(opp.title or "solicitation")[:120],
+            pages_text=pages,
+            db=db,
+            user_id=None,
+            max_segments=40,
+        )
+        raw = _raw(opp)
+        raw["dual_pass"] = {
+            "ok": bool(result.get("ok", True)),
+            "complete": bool(result.get("complete") or result.get("both_passes_complete")),
+            "summary": {
+                k: result.get(k)
+                for k in ("coverage", "findings_count", "budget", "paused", "complete")
+                if k in result
+            },
+            "at": _utc(),
+        }
+        if result.get("paused") or result.get("budget_exhausted"):
+            raw["dual_pass"]["complete"] = False
+            raw["dual_pass"]["queued_for_budget"] = True
+        opp.raw_evidence = raw
+        return {"ok": True, "action": ACTION_DUAL_PASS, "result_ok": result.get("ok"), "paused": result.get("paused")}
+    except Exception as exc:  # noqa: BLE001
+        raw = _raw(opp)
+        raw["dual_pass"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:240], "at": _utc(), "complete": False}
+        opp.raw_evidence = raw
+        return {"ok": False, "action": ACTION_DUAL_PASS, "error": str(exc)[:200]}
+
+
+def _step_quote_worthy(db: Session, opp: Opportunity) -> dict[str, Any]:
+    from m3.ops.readiness import evaluate_readiness, persist_readiness
+    from m3.research.documents import quantity_is_unspecified
+
+    raw = _raw(opp)
+    value = dict(raw.get("value_research") or {})
+    dual = dict(raw.get("dual_pass") or {})
+    pkg = dict(raw.get("package_retrieval") or {})
+    firm_qty = not quantity_is_unspecified(opp.quantity)
+    open_live = bool(opp.deadline_at)
+    if opp.deadline_at is not None:
+        dl = opp.deadline_at
+        if dl.tzinfo is None:
+            dl = dl.replace(tzinfo=timezone.utc)
+        open_live = dl >= datetime.now(timezone.utc)
+    sol_complete = bool(pkg.get("ok")) and int(pkg.get("downloaded_count") or 0) > 0
+    product_ok = (opp.requirement_class or "product_supply") in {"product_supply", "product", None, ""}
+    amount = value.get("amount")
+    gate = meets_initial_committed_award_threshold(amount) if amount is not None else {"ok": False, "unknown": True}
+
+    ready = evaluate_readiness(
+        product_verified=bool(product_ok),
+        solicitation_complete=sol_complete,
+        eligibility_verified=None,
+        open_live=open_live,
+        committed_award_value=float(amount) if amount is not None and gate.get("ok") else None,
+        has_firm_supplier_quote=False,
+        quote_expired=False,
+        availability_confirmed=False,
+        delivery_feasible=False,
+        firm_quantities_verified=firm_qty,
+        known_disqualifying_obligation=bool(raw.get("known_disqualifying_obligation")),
+        proposed_bid_value=float(amount) if amount is not None else None,
+        landed_cost=None,
+        financing_fees=None,
+        owner_cash_required=0,
+        compliance_complete=bool(dual.get("complete")),
+        bid_docs_complete=False,
+        owner_approved_current_version=False,
+        submitted=False,
+    )
+    prior = (opp.readiness_stage or "").strip()
+    protected = {
+        "commercially_verified",
+        "financeable_candidate",
+        "bid_ready",
+        "owner_approved",
+        "submitted",
+        "awarded",
+    }
+    if prior not in protected:
+        persist_readiness(db, opp, ready)
+    raw = _raw(opp)
+    raw["quote_worthy_eval"] = {
+        "stage": ready.get("stage"),
+        "quote_worthy": ready.get("quote_worthy"),
+        "blockers": ready.get("blockers"),
+        "dual_pass_complete": bool(dual.get("complete")),
+        "at": _utc(),
+    }
+    opp.raw_evidence = raw
+    return {"ok": True, "action": ACTION_QUOTE_WORTHY, "stage": ready.get("stage")}
+
+
+def _step_sourcing(db: Session, opp: Opportunity) -> dict[str, Any]:
+    raw = _raw(opp)
+    title = f"Source quote: {(opp.display_title or opp.title or '')[:80]}"
+    existing = (
+        db.query(Task)
+        .filter(
+            Task.status == "open",
+            Task.category == "sourcing",
+            Task.entity_type == "opportunity",
+            Task.entity_id == str(opp.id),
+        )
+        .first()
+    )
+    if existing:
+        raw["sourcing_queue"] = {
+            "task_id": str(existing.id),
+            "at": _utc(),
+            "duplicate_prevented": True,
+        }
+        opp.raw_evidence = raw
+        return {"ok": True, "action": ACTION_SOURCING, "task_id": str(existing.id), "reused": True}
+
+    owner = (
+        db.query(User)
+        .filter(User.is_active.is_(True))
+        .order_by(User.is_primary_owner.desc(), User.created_at.asc())
+        .first()
+    )
+    if owner is None:
+        return {"ok": False, "action": ACTION_SOURCING, "error": "no_active_user"}
+
+    fin = dict(raw.get("prelim_financial") or {})
+    body_lines = [
+        f"Buyer: {opp.buyer_name or 'Unknown'}",
+        f"Solicitation: {opp.solicitation_number or 'Unknown'}",
+        f"Product: {raw.get('what_they_want') or opp.display_title or opp.title}",
+        f"Quantity: {opp.quantity or 'Unknown'}",
+        f"Deadline: {opp.deadline_at.isoformat() if opp.deadline_at else 'Unknown'}",
+        f"Official: {opp.official_url or ''}",
+        f"Internal: /opportunities/{opp.id}",
+        f"Max landed cost (planning): {fin.get('max_total_landed_cost')}",
+        f"Value class: {(raw.get('value_research') or {}).get('class')}",
+        "Do not auto-contact suppliers — use ops supplier workflow.",
+    ]
+    task = Task(
+        title=title,
+        body="\n".join(body_lines),
+        status="open",
+        priority="high",
+        category="sourcing",
+        assigned_to=owner.id,
+        created_by=owner.id,
+        entity_type="opportunity",
+        entity_id=str(opp.id),
+    )
+    db.add(task)
+    db.flush()
+    raw["sourcing_queue"] = {"task_id": str(task.id), "at": _utc(), "duplicate_prevented": False}
+    opp.raw_evidence = raw
+    return {"ok": True, "action": ACTION_SOURCING, "task_id": str(task.id)}
+
+
+def advance_one(
+    db: Session,
+    opp: Opportunity,
+    *,
+    allow_openai: bool = True,
+) -> dict[str, Any]:
+    """Execute at most one next research action for an opportunity."""
+    state = pipeline_state(opp)
+    action = decide_next_action(opp)
+    state["next_action"] = action
+    if action in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+        save_pipeline_state(opp, state)
+        return {"ok": True, "opportunity_id": str(opp.id), "action": action, "advanced": False}
+
+    result: dict[str, Any]
+    try:
+        if action == ACTION_VALUE:
+            result = _step_value_research(opp)
+        elif action == ACTION_HISTORICAL:
+            result = _step_historical(opp)
+        elif action == ACTION_COMPETITIVE:
+            result = _step_competitive(opp)
+        elif action == ACTION_SUPPLIER:
+            result = _step_supplier(db, opp)
+        elif action == ACTION_PRELIM_FINANCIAL:
+            result = _step_prelim_financial(opp)
+        elif action == ACTION_WORTH_GATE:
+            decision = apply_worth_reviewing_flag(opp)
+            result = {"ok": True, "action": ACTION_WORTH_GATE, "decision": decision}
+        elif action == ACTION_PACKAGE:
+            result = _step_package(db, opp)
+        elif action == ACTION_DUAL_PASS:
+            result = _step_dual_pass(db, opp, allow_openai=allow_openai)
+            if result.get("queued") and not result.get("complete", True):
+                # Leave incomplete; retry later when text/budget available.
+                state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
+                save_pipeline_state(opp, state)
+                db.add(opp)
+                return {
+                    "ok": True,
+                    "opportunity_id": str(opp.id),
+                    "action": action,
+                    "advanced": True,
+                    "queued": True,
+                    "result": result,
+                }
+        elif action == ACTION_QUOTE_WORTHY:
+            result = _step_quote_worthy(db, opp)
+        elif action == ACTION_SOURCING:
+            result = _step_sourcing(db, opp)
+        else:
+            result = {"ok": False, "action": action, "error": "unknown_action"}
+    except Exception as exc:  # noqa: BLE001
+        state["last_error"] = f"{action}:{type(exc).__name__}:{exc}"[:240]
+        save_pipeline_state(opp, state)
+        db.add(opp)
+        return {
+            "ok": False,
+            "opportunity_id": str(opp.id),
+            "action": action,
+            "error": str(exc)[:200],
+        }
+
+    if action == ACTION_DUAL_PASS and (_raw(opp).get("dual_pass") or {}).get("complete") is False:
+        state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
+        if result.get("skipped") or result.get("queued"):
+            # Do not permanently complete an incomplete dual-pass.
+            pass
+        else:
+            # Attempted but incomplete — keep outstanding for resume
+            pass
+    elif result.get("ok", True) or result.get("skipped"):
+        _mark_done(state, action)
+
+    save_pipeline_state(opp, state)
+    state["next_action"] = decide_next_action(opp)
+    save_pipeline_state(opp, state)
+    db.add(opp)
+    return {
+        "ok": True,
+        "opportunity_id": str(opp.id),
+        "action": action,
+        "advanced": True,
+        "next_action": state.get("next_action"),
+        "result": result,
+    }
+
+
+def run_auto_pipeline_pass(
+    db: Session,
+    *,
+    limit: int = 25,
+    max_steps_per_opp: int = 3,
+    allow_openai: bool = True,
+    only_worth_deep: bool = False,
+) -> dict[str, Any]:
+    """Advance queued Active opportunities. Free steps first; OpenAI gated per step."""
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.updated_at.desc())
+        .limit(400)
+        .all()
+    )
+    advanced = 0
+    details: list[dict[str, Any]] = []
+    for opp in rows:
+        raw = _raw(opp)
+        state = raw.get(PIPELINE_KEY)
+        if not state and not raw.get("openai_kept") and not raw.get("openai_product_fit"):
+            # Only auto-advance product keeps / already enqueued rows.
+            continue
+        if not state:
+            enqueue_auto_pipeline(opp, reason="backfill_openai_product_fit")
+        if only_worth_deep and not (
+            raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
+        ):
+            # Still allow early free research for non-worth rows
+            next_a = decide_next_action(opp)
+            if next_a in {ACTION_PACKAGE, ACTION_DUAL_PASS, ACTION_QUOTE_WORTHY, ACTION_SOURCING}:
+                continue
+        steps = 0
+        while steps < max_steps_per_opp:
+            before = decide_next_action(opp)
+            if before in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+                break
+            if before == ACTION_DUAL_PASS and not allow_openai:
+                break
+            out = advance_one(db, opp, allow_openai=allow_openai)
+            steps += 1
+            advanced += 1 if out.get("advanced") else 0
+            details.append(out)
+            if not out.get("advanced") or out.get("queued"):
+                break
+            if out.get("action") == before and out.get("error"):
+                break
+        if len(details) >= limit * max_steps_per_opp:
+            break
+    db.commit()
+    return {
+        "ok": True,
+        "advanced_steps": advanced,
+        "detail_count": len(details),
+        "sample": details[:40],
+        "allow_openai": allow_openai,
+    }

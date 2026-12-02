@@ -567,6 +567,12 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
         BidPackage.status.in_(["draft", "ready_for_owner_review", "owner_approved"])
     ).count()
     lifecycle["bids_in_preparation"] = bid_pkgs
+    from m3.research.change_watch import unresolved_gov_changes
+
+    gov_changes = unresolved_gov_changes(db, limit=25)
+    lifecycle["gov_changes"] = len(gov_changes)
+    pursuit = owner_pursuit_candidates(db, limit=25)
+    lifecycle["pursuit_review"] = len(pursuit)
     return {
         "due_today": due_today,
         "overdue": overdue,
@@ -575,7 +581,66 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
         "approved_accounts": approved,
         "recently_contacted": recent_contacted,
         "lifecycle": lifecycle,
+        "gov_changes": gov_changes,
+        "gov_changes_count": len(gov_changes),
+        "pursuit_candidates": pursuit,
+        "pursuit_count": len(pursuit),
     }
+
+
+def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, Any]]:
+    """OpenAI-kept / quote-worthy opportunities that should show for owner action in-app."""
+    from m3.models import Opportunity
+
+    rows = (
+        db.query(Opportunity)
+        .filter(~Opportunity.status.in_(["archived", "not_interested", "lost", "cancelled"]))
+        .order_by(Opportunity.updated_at.desc())
+        .limit(900)
+        .all()
+    )
+    out: list[dict[str, Any]] = []
+    for o in rows:
+        raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        stage = (o.readiness_stage or "").strip()
+        # Worth Reviewing = commercial evidence flag (not OpenAI product-fit alone).
+        commercial = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
+        advanced = stage in {
+            "quote_worthy",
+            "commercially_verified",
+            "financeable_candidate",
+            "bid_ready",
+            "owner_approved",
+        }
+        if raw.get("pursuit_dismissed_at") and not raw.get("owner_pursuit_review") and not advanced:
+            continue
+        if not (commercial or advanced):
+            continue
+        value = dict(raw.get("value_research") or {})
+        out.append(
+            {
+                "opportunity_id": str(o.id),
+                "title": o.display_title or o.title,
+                "solicitation_number": o.solicitation_number,
+                "source_key": o.source_key,
+                "status": o.status,
+                "readiness_stage": stage or "discovered",
+                "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None,
+                "openai_kept": bool(raw.get("openai_kept") or raw.get("openai_product_fit")),
+                "openai_supplier_quote_ready": bool(raw.get("openai_supplier_quote_ready")),
+                "match_reason": (
+                    ", ".join(raw.get("worth_reviewing_reasons") or [])
+                    or (raw.get("openai_match_reason") or raw.get("match_reason") or "")
+                )[:240],
+                "owner_pursuit_review": commercial,
+                "value_class": value.get("class"),
+                "value_amount": value.get("amount"),
+                "next_action": (raw.get("auto_pipeline") or {}).get("next_action"),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def priority_tasks(db: Session, *, user: User, limit: int = 40) -> list[Task]:

@@ -213,9 +213,10 @@ def _package_view(db: Session, item: dict, *, opportunity_id=None, action_base: 
             )
     package_dict = None
     change_watch = {"watching": False}
-    if pkg:
-        from m3.research.change_watch import watch_state_public
+    listing_change_watch = {"watching": False, "change_unresolved": False, "owner_change_log": []}
+    from m3.research.change_watch import listing_watch_state_public, watch_state_public
 
+    if pkg:
         package_dict = {
             "id": str(pkg.id),
             "package_status": pkg.package_status,
@@ -232,10 +233,14 @@ def _package_view(db: Session, item: dict, *, opportunity_id=None, action_base: 
             "amendment_summary": pkg.amendment_summary or {},
         }
         change_watch = watch_state_public(pkg)
+    if opportunity_id:
+        opp_row = db.get(Opportunity, opportunity_id)
+        listing_change_watch = listing_watch_state_public(opp_row)
     return {
         "package": package_dict,
         "package_documents": docs,
         "change_watch": change_watch,
+        "listing_change_watch": listing_change_watch,
         "package_actions": {
             "acquire": f"{action_base}/package/acquire",
             "refresh": f"{action_base}/package/refresh",
@@ -619,6 +624,9 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
         .limit(12)
         .all()
     )
+    from m3.ops.services import owner_pursuit_candidates
+
+    pursuit_candidates = owner_pursuit_candidates(db, limit=12)
     recent_activity = []
     if user.is_primary_owner or user.role == "owner":
         raw_events = db.query(AuditEvent).order_by(AuditEvent.at.desc()).limit(20).all()
@@ -647,6 +655,8 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
             apps_in_progress=len(app_suppliers),
             recent_suppliers=recent_suppliers,
             recent_opps=recent_opps,
+            pursuit_candidates=pursuit_candidates,
+            pursuit_count=len(pursuit_candidates),
             recent_activity=recent_activity,
         ),
     )
@@ -661,8 +671,11 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         return RedirectResponse("/", status_code=303)
     status_filter = (request.query_params.get("status") or "active").lower()
     scope_filter = (request.query_params.get("scope") or "all").lower()
+    priority_filter = (request.query_params.get("priority") or "").lower()
     if scope_filter not in {"all", "federal", "state_local"}:
         scope_filter = "all"
+    if priority_filter not in {"", "pursuit"}:
+        priority_filter = ""
     q = db.query(Opportunity)
     if status_filter == "active":
         q = q.filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
@@ -699,6 +712,26 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
         row["status_label"] = label(o.status)
+        ev = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        lc = ev.get("listing_change_watch") or {}
+        row["gov_change"] = bool(
+            lc.get("change_unresolved") or ev.get("needs_owner_review") or ev.get("material_change_detected")
+        )
+        stage = (o.readiness_stage or "").strip()
+        advanced = stage in {
+            "quote_worthy",
+            "commercially_verified",
+            "financeable_candidate",
+            "bid_ready",
+            "owner_approved",
+        }
+        commercial = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
+        row["pursuit"] = bool(commercial or advanced) and not (
+            ev.get("pursuit_dismissed_at") and not commercial and not advanced
+        )
+        row["readiness_stage"] = o.readiness_stage
+        if priority_filter == "pursuit" and not row["pursuit"]:
+            continue
         rows.append(row)
         if len(rows) >= 100:
             break
@@ -712,6 +745,7 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             opp_tab="saved",
             status_filter=status_filter,
             scope_filter=scope_filter,
+            priority_filter=priority_filter,
         ),
     )
 
@@ -1124,6 +1158,31 @@ def opportunity_detail(
             pass
     commercial = _commercial_from_item(item, matches)
     pkg_view = _package_view(db, item, opportunity_id=opp.id, action_base=f"/opportunities/{opp.id}")
+    ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+    openai_pursuit = None
+    stage = (opp.readiness_stage or "").strip()
+    advanced = stage in {
+        "quote_worthy",
+        "commercially_verified",
+        "financeable_candidate",
+        "bid_ready",
+        "owner_approved",
+    }
+    commercial = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
+    show_pursuit = bool(commercial or advanced) and not (
+        ev.get("pursuit_dismissed_at") and not commercial and not advanced
+    )
+    if show_pursuit:
+        openai_pursuit = {
+            "quote_ready": bool(ev.get("openai_supplier_quote_ready")),
+            "match_reason": (
+                ", ".join(ev.get("worth_reviewing_reasons") or [])
+                or ev.get("openai_match_reason")
+                or ev.get("match_reason")
+                or ""
+            ),
+            "readiness_stage": stage or "discovered",
+        }
     return TEMPLATES.TemplateResponse(
         "opportunity_detail.html",
         _ctx(
@@ -1147,9 +1206,92 @@ def opportunity_detail(
             research_target=f"/opportunities/{opp.id}/research-awards",
             return_to=return_to,
             opp_tab="saved",
+            openai_pursuit=openai_pursuit,
             **pkg_view,
         ),
     )
+
+
+@app.post("/opportunities/{opportunity_id}/dismiss-pursuit")
+async def opportunity_dismiss_pursuit(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not has_perm(user.role, user.extra_permissions, "opportunities.write"):
+        return RedirectResponse(f"/opportunities/{opportunity_id}", status_code=303)
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return RedirectResponse("/opportunities", status_code=303)
+    ev = dict(opp.raw_evidence or {}) if isinstance(opp.raw_evidence, dict) else {}
+    ev["owner_pursuit_review"] = False
+    ev["pursuit_dismissed_at"] = datetime.now(timezone.utc).isoformat()
+    ev["pursuit_dismissed_by"] = str(user.id)
+    opp.raw_evidence = ev
+    db.add(opp)
+    record_audit(
+        db,
+        action="opportunity.pursuit_dismissed",
+        entity_type="opportunity",
+        entity_id=str(opp.id),
+        actor_user_id=user.id,
+        actor_label=user.email or user.full_name or "user",
+        origin="manual",
+        after={"solicitation_number": opp.solicitation_number},
+    )
+    db.commit()
+    form = await request.form()
+    return_to = str(form.get("return_to") or f"/opportunities/{opportunity_id}")
+    if not return_to.startswith("/"):
+        return_to = f"/opportunities/{opportunity_id}"
+    return RedirectResponse(return_to, status_code=303)
+
+
+@app.post("/opportunities/{opportunity_id}/acknowledge-change")
+async def opportunity_acknowledge_change(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not has_perm(user.role, user.extra_permissions, "opportunities.write"):
+        return RedirectResponse(f"/opportunities/{opportunity_id}", status_code=303)
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return RedirectResponse("/opportunities", status_code=303)
+    from m3.research.change_watch import acknowledge_change, acknowledge_listing_change
+
+    acknowledge_listing_change(opp)
+    pkgs = (
+        db.query(SolicitationPackage)
+        .filter(SolicitationPackage.opportunity_id == opp.id)
+        .all()
+    )
+    for pkg in pkgs:
+        acknowledge_change(pkg)
+        db.add(pkg)
+    db.add(opp)
+    record_audit(
+        db,
+        action="solicitation.change_acknowledged",
+        entity_type="opportunity",
+        entity_id=str(opp.id),
+        actor_user_id=user.id,
+        actor_label=user.email or user.full_name or "user",
+        origin="manual",
+        after={"solicitation_number": opp.solicitation_number, "source_key": opp.source_key},
+    )
+    db.commit()
+    form = await request.form()
+    return_to = str(form.get("return_to") or f"/opportunities/{opportunity_id}")
+    if not return_to.startswith("/"):
+        return_to = f"/opportunities/{opportunity_id}"
+    return RedirectResponse(return_to, status_code=303)
 
 
 @app.post("/opportunities/{opportunity_id}/research-awards")

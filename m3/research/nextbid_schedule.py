@@ -544,6 +544,20 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 result["dla_public"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
 
             change_watch = _run_change_watch_pass()
+            auto_pipe: dict[str, Any] = {}
+            try:
+                from m3.db import SessionLocal as _SL
+                from m3.research.auto_pipeline import run_auto_pipeline_pass
+
+                adb = _SL()
+                try:
+                    auto_pipe = run_auto_pipeline_pass(
+                        adb, limit=25, max_steps_per_opp=3, allow_openai=True
+                    )
+                finally:
+                    adb.close()
+            except Exception as exc:  # noqa: BLE001
+                auto_pipe = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
             _free_ran_slots.add(slot["slot"])
             slot_payload = {
                 "slot": slot["slot"],
@@ -554,6 +568,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 "finished_at": result.get("finished_at"),
                 "report": result.get("report"),
                 "change_watch": change_watch,
+                "auto_pipeline": auto_pipe,
                 "allow_openai": True,
                 "sam_bundled": False,
             }
@@ -659,11 +674,13 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
             else:
                 sdb = SessionLocal()
                 try:
+                    # Discovery: metadata + body triage. Full package retrieval is
+                    # advanced later by auto_pipeline for commercially promising rows.
                     result = run_federal_sam_discovery(
                         sdb,
                         max_calls=max_calls,
                         limit_per_call=1000,
-                        read_docs=True,
+                        read_docs=False,
                         allow_openai=True,
                         rotate_naics=True,
                     )
@@ -671,6 +688,20 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                     sdb.close()
 
             change_watch = _run_change_watch_pass()
+            auto_pipe: dict[str, Any] = {}
+            try:
+                from m3.db import SessionLocal as _SL
+                from m3.research.auto_pipeline import run_auto_pipeline_pass
+
+                adb = _SL()
+                try:
+                    auto_pipe = run_auto_pipeline_pass(
+                        adb, limit=20, max_steps_per_opp=3, allow_openai=True
+                    )
+                finally:
+                    adb.close()
+            except Exception as exc:  # noqa: BLE001
+                auto_pipe = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
             _sam_ran_slots.add(slot["slot"])
             slot_payload = {
                 "slot": slot["slot"],
@@ -686,6 +717,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                     "read_docs": result.get("read_docs"),
                 },
                 "change_watch": change_watch,
+                "auto_pipeline": auto_pipe,
                 "max_calls": max_calls,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -700,7 +732,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
         "slots_run": [s["slot"] for s in slot_results],
         "slot_results": slot_results,
         "allow_openai": True,
-        "read_docs": True,
+        "read_docs": False,
         "max_calls_per_slot": max_calls,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }

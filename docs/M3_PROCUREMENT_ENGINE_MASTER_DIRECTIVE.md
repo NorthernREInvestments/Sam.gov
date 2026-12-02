@@ -44,6 +44,12 @@ There is no arbitrary maximum number of opportunities to discover. Never manufac
 
 Stage C (verified product + firm quantity) alone is **not** proof an opportunity is fully bidable.
 
+### Automatic progression (executable)
+
+Canonical connector: `m3/research/auto_pipeline.py` (wired after free/SAM schedule slots and UI-ready promote).
+
+After Active Opportunity promotion, M3 automatically advances: value research → free historical pricing → competitive crumbs → supplier/catalog match → preliminary financial targets → **commercial Worth Reviewing gate** → (if promising) package retrieval → dual-pass → quote-worthy eval → Sam sourcing task. Human actions remain: supplier outreach, CO questions send, firm quotes entry, financing confirmation, bid approval/sign/submit. OpenAI product-fit ≠ Worth Reviewing.
+
 ## Permanent solicitation processing SOP (executable)
 
 Canonical enforcement module: `m3/research/solicitation_sop.py`.

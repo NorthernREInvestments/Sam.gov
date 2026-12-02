@@ -28,6 +28,8 @@
         <option value="potential_financing" {% if workspace.filter_key=='potential_financing' %}selected{% endif %}>Potential financing options</option>
         <option value="outstanding" {% if workspace.filter_key=='outstanding' %}selected{% endif %}>Outstanding financing requirements</option>
         <option value="resume" {% if workspace.filter_key=='resume' %}selected{% endif %}>Resume started analyses</option>
+        <option value="pursuit" {% if workspace.filter_key=='pursuit' %}selected{% endif %}>Worth reviewing (AI keep)</option>
+        <option value="gov_changes" {% if workspace.filter_key=='gov_changes' %}selected{% endif %}>Government updates</option>
       </select>
     </label>
     <button type="submit" class="btn">Search</button>
@@ -36,6 +38,7 @@
     Listed {{ workspace.counts.listed }} · value research {{ workspace.counts.value_research }} ·
     awaiting quotes {{ workspace.counts.awaiting_quotes }} ·
     with arrangements {{ workspace.counts.with_arrangements }} · outstanding {{ workspace.counts.outstanding }}
+    · gov updates {{ workspace.counts.gov_changes if workspace.counts.gov_changes is defined else 0 }}
   </div>
   <p class="muted" style="margin:.4rem 0 0">Temporary search only — permanent thresholds live under Settings → Company policy (primary owner).</p>
 </section>
@@ -49,6 +52,8 @@
       <div class="meta">
         {{ item.status }}
         · cost: {{ item.cost_label }}
+        {% if item.pursuit %}<span class="badge">Worth reviewing</span>{% endif %}
+        {% if item.gov_change %}<span class="badge warn">Gov update</span>{% endif %}
         {% if item.value_research %}<span class="badge warn">Value research</span>{% endif %}
         {% if item.awaiting_quote %}<span class="badge warn">Awaiting quote</span>{% endif %}
         {% if item.outstanding_requirements %}<span class="badge warn">Outstanding financing reqs</span>{% endif %}
@@ -58,7 +63,10 @@
         {% endif %}
       </div>
     </div>
-    <a class="btn small" href="/ops/opportunities/{{ item.opportunity_id }}/fulfillment">Explore fulfillment</a>
+    <div class="actions">
+      {% if item.gov_change %}<a class="btn secondary small" href="/opportunities/{{ item.opportunity_id }}">Review update</a>{% endif %}
+      <a class="btn small" href="/ops/opportunities/{{ item.opportunity_id }}/fulfillment">Explore fulfillment</a>
+    </div>
   </div>
   {% else %}
   <div class="empty">No matching opportunities. Save or pursue opportunities first, then open fulfillment here.</div>

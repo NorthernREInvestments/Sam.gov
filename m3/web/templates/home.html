@@ -14,6 +14,7 @@
 
 <div class="stat-strip">
   <a class="stat" href="/?tab=overview"><div class="n">{{ saved_opps }}</div><div class="l">Saved opportunities</div></a>
+  <a class="stat" href="/opportunities?status=active&amp;priority=pursuit"><div class="n">{{ pursuit_count if pursuit_count is defined else 0 }}</div><div class="l">Worth reviewing</div></a>
   <a class="stat" href="/?tab=deadlines"><div class="n">{{ deadlines_count }}</div><div class="l">Due in 14 days</div></a>
   <a class="stat" href="/?tab=tasks"><div class="n">{{ open_tasks }}</div><div class="l">Open tasks</div></a>
   <a class="stat" href="/?tab=followups"><div class="n">{{ followups }}</div><div class="l">Overdue follow-ups</div></a>
@@ -37,6 +38,25 @@
 </nav>
 
 {% if tab == 'overview' %}
+{% if pursuit_candidates %}
+<section class="dash-section dash-wide">
+  <h2>Worth reviewing <span class="count">{{ pursuit_candidates|length }}</span></h2>
+  <p class="muted" style="margin-top:0">Commercially promising for M3 (not product-fit alone). Already saved under Opportunities.</p>
+  {% for c in pursuit_candidates %}
+  <div class="dash-row">
+    <div>
+      <a href="/opportunities/{{ c.opportunity_id }}">{{ c.title }}</a>
+      <div class="meta">
+        <span class="badge">{{ c.readiness_stage }}</span>
+        {% if c.openai_supplier_quote_ready %}<span class="badge warn">Quote-ready signal</span>{% endif %}
+        {{ c.solicitation_number or '' }}{% if c.deadline_at %} · closes {{ c.deadline_at }}{% endif %}
+      </div>
+    </div>
+    <a class="btn secondary small" href="/opportunities/{{ c.opportunity_id }}">Open</a>
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
 <section class="dash-section dash-wide">
   <h2>Saved opportunities <span class="count">{{ recent_opps|length }}</span></h2>
   {% for o in recent_opps %}

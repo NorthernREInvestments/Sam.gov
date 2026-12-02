@@ -364,6 +364,24 @@ def fulfillment_workspace(
         if max_v is not None and stated is not None and stated > max_v:
             continue
 
+        from m3.research.change_watch import opportunity_has_unresolved_gov_change
+
+        raw_ev = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        gov_change = opportunity_has_unresolved_gov_change(o)
+        stage = (o.readiness_stage or "").strip()
+        advanced = stage in {
+            "quote_worthy",
+            "commercially_verified",
+            "financeable_candidate",
+            "bid_ready",
+            "owner_approved",
+        }
+        commercial = bool(
+            raw_ev.get("worth_reviewing_commercial") or raw_ev.get("owner_pursuit_review")
+        )
+        pursuit = bool(commercial or advanced) and not (
+            raw_ev.get("pursuit_dismissed_at") and not commercial and not advanced
+        )
         item = {
             "opportunity_id": str(o.id),
             "title": o.display_title or o.title,
@@ -378,6 +396,8 @@ def fulfillment_workspace(
             "contract_value": stated,
             "value_unknown": value_unknown,
             "value_research": in_value_research,
+            "gov_change": gov_change,
+            "pursuit": pursuit,
             "confirmed_awarded_value": False,
             "supported_estimated_purchase_value": None,
             "policy_floor_usd": policy_floor,
@@ -393,6 +413,10 @@ def fulfillment_workspace(
         if filter_key == "value_research" and not in_value_research:
             continue
         if filter_key == "large_contract" and (stated is None or stated <= policy_floor):
+            continue
+        if filter_key == "gov_changes" and not gov_change:
+            continue
+        if filter_key == "pursuit" and not pursuit:
             continue
         rows.append(item)
         if len(rows) >= limit:
@@ -413,5 +437,7 @@ def fulfillment_workspace(
             "with_arrangements": sum(1 for r in rows if r["arrangement_count"]),
             "outstanding": sum(1 for r in rows if r["outstanding_requirements"]),
             "value_research": value_research_count,
+            "gov_changes": sum(1 for r in rows if r.get("gov_change")),
+            "pursuit": sum(1 for r in rows if r.get("pursuit")),
         },
     }

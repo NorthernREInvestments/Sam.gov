@@ -3969,6 +3969,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_change_watch.add_argument("--limit", type=int, default=200)
+    p_auto = sub.add_parser(
+        "auto-pipeline-pass",
+        help="Advance queued Opportunities through automatic commercial research steps",
+    )
+    p_auto.add_argument("--limit", type=int, default=25)
+    p_auto.add_argument("--steps", type=int, default=3)
+    p_auto.add_argument("--no-openai", action="store_true")
     p_retention30 = sub.add_parser(
         "closed-retention-30d",
         help=(
@@ -4705,6 +4712,16 @@ def main(argv: list[str] | None = None) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
             report["report"] = str(out_path)
+            print(json.dumps(report, default=str), flush=True)
+        elif args.cmd == "auto-pipeline-pass":
+            from m3.research.auto_pipeline import run_auto_pipeline_pass
+
+            report = run_auto_pipeline_pass(
+                db,
+                limit=int(args.limit or 25),
+                max_steps_per_opp=int(args.steps or 3),
+                allow_openai=not bool(args.no_openai),
+            )
             print(json.dumps(report, default=str), flush=True)
         elif args.cmd == "change-watch-scan":
             from m3.models import SolicitationPackage

@@ -165,6 +165,8 @@ def ops_dashboard(request: Request, db: Session = Depends(get_db), user: User | 
             tasks=tasks,
             activities=activities,
             suppliers=suppliers,
+            gov_changes=stats.get("gov_changes") or [],
+            pursuit_candidates=stats.get("pursuit_candidates") or [],
             today=date.today(),
         ),
     )

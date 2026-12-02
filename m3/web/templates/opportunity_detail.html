@@ -6,6 +6,21 @@
 <h1>{{ display.title }}</h1>
 <p class="muted">Official title: {{ display.official_title }}</p>
 {% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+{% if openai_pursuit %}
+<section class="panel" style="margin-bottom:1rem">
+  <p style="margin:0"><span class="badge">Worth reviewing</span>
+    Commercially promising for M3{% if openai_pursuit.quote_ready %} · quote-ready signal{% endif %}.
+    {% if openai_pursuit.readiness_stage %} Stage: {{ openai_pursuit.readiness_stage }}.{% endif %}
+  </p>
+  {% if openai_pursuit.match_reason %}<p class="muted" style="margin:.4rem 0 0">{{ openai_pursuit.match_reason }}</p>{% endif %}
+  {% if can_write and saved_id %}
+  <form method="post" action="/opportunities/{{ saved_id }}/dismiss-pursuit" class="form-actions" style="margin-top:.6rem">
+    <input type="hidden" name="return_to" value="{{ return_to or ('/opportunities/' ~ saved_id) }}">
+    <button type="submit" class="secondary small">Dismiss from Worth reviewing</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
 <div class="actions" style="margin-bottom:.75rem">
   {% if not saved_id and payload %}
   <form method="post" action="/opportunities/save">
@@ -156,19 +171,38 @@
     <p class="muted">Estimated contract value is not profitability. Unknown values remain eligible for discovery.</p>
   </section>
 
-  {% if change_watch %}
   <section>
     <h2>Change / amendment watch</h2>
-    {% if change_watch.change_unresolved %}
-    <p><strong>Change detected</strong> — new government document(s) since last check. Re-read before bidding.</p>
+    {% if listing_change_watch and listing_change_watch.change_unresolved %}
+    <p><strong>Listing update detected</strong> — SAM/portal metadata changed since last check. Re-read before bidding.</p>
+    <p class="muted">{{ listing_change_watch.last_change_reasons|join(', ') if listing_change_watch.last_change_reasons else 'listing changed' }} · {{ listing_change_watch.last_change_at or '' }}</p>
+    {% if can_write and saved_id %}
+    <form method="post" action="/opportunities/{{ saved_id }}/acknowledge-change" class="form-actions" style="margin:.5rem 0 1rem">
+      <input type="hidden" name="return_to" value="{{ return_to or ('/opportunities/' ~ saved_id) }}">
+      <button type="submit" class="secondary">Acknowledge listing update</button>
+    </form>
+    {% endif %}
+    {% endif %}
+    {% if change_watch and change_watch.change_unresolved %}
+    <p><strong>Package change detected</strong> — new government document(s) since last check. Re-read before bidding.</p>
     <p class="muted">{{ change_watch.last_change_reasons|join(', ') if change_watch.last_change_reasons else 'see package' }} · {{ change_watch.last_change_at or '' }}</p>
-    {% elif change_watch.watching %}
-    <p class="muted">Watching for amendments/change orders. Last check: {{ change_watch.last_checked_at or 'not yet' }}</p>
-    {% else %}
-    <p class="muted">No package fingerprint yet. Acquire package to enable same-day change detection.</p>
+    {% elif change_watch and change_watch.watching %}
+    <p class="muted">Watching package documents for amendments/change orders. Last check: {{ change_watch.last_checked_at or 'not yet' }}</p>
+    {% elif not (listing_change_watch and listing_change_watch.watching) %}
+    <p class="muted">Change watch arms after the next acquisition pass or package acquire.</p>
+    {% endif %}
+    {% if listing_change_watch and listing_change_watch.watching and not listing_change_watch.change_unresolved %}
+    <p class="muted">Listing watch active. Last check: {{ listing_change_watch.last_checked_at or 'not yet' }}</p>
+    {% endif %}
+    {% if listing_change_watch and listing_change_watch.owner_change_log %}
+    <h3 style="margin-top:1rem;font-size:1rem">Update log</h3>
+    <ul class="muted" style="margin:.25rem 0 0;padding-left:1.2rem">
+      {% for e in listing_change_watch.owner_change_log[:8] %}
+      <li>{{ e.at }} · {{ e.kind }}{% if e.reasons %} — {{ e.reasons|join(', ') }}{% endif %}</li>
+      {% endfor %}
+    </ul>
     {% endif %}
   </section>
-  {% endif %}
 
   <section>
     <h2>Historical awards</h2>

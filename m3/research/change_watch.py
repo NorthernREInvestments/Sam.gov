@@ -300,6 +300,19 @@ def acknowledge_change(pkg: SolicitationPackage) -> None:
     pkg.amendment_summary = summary
 
 
+def acknowledge_listing_change(opportunity: Opportunity) -> None:
+    """Owner acknowledged a listing/SAM metadata change in the app."""
+    raw = dict(opportunity.raw_evidence or {}) if isinstance(opportunity.raw_evidence, dict) else {}
+    watch = dict(raw.get("listing_change_watch") or {})
+    watch["change_unresolved"] = False
+    watch["change_detected"] = False
+    watch["acknowledged_at"] = _utc_iso()
+    raw["listing_change_watch"] = watch
+    raw["needs_owner_review"] = False
+    raw["material_change_detected"] = False
+    opportunity.raw_evidence = raw
+
+
 def listing_metadata_fingerprint(item: dict[str, Any] | None) -> dict[str, Any]:
     """Stable fingerprint of free/SAM listing metadata used to spot new amendments."""
     it = item or {}
@@ -387,6 +400,18 @@ def compare_listing_metadata(
     }
 
 
+def _append_owner_change_log(raw: dict[str, Any], *, kind: str, reasons: list[Any]) -> None:
+    """In-app change history on the opportunity (raw_evidence), not a separate file."""
+    entry = {
+        "at": _utc_iso(),
+        "kind": kind,
+        "reasons": [str(r) for r in (reasons or [])][:12],
+    }
+    hist = list(raw.get("owner_change_log") or [])
+    hist.insert(0, entry)
+    raw["owner_change_log"] = hist[:40]
+
+
 def apply_listing_metadata_change(
     opportunity: Opportunity,
     comparison: dict[str, Any],
@@ -416,6 +441,9 @@ def apply_listing_metadata_change(
         raw["listing_change_watch"] = watch
         raw["needs_owner_review"] = True
         raw["material_change_detected"] = True
+        _append_owner_change_log(
+            raw, kind="listing_metadata", reasons=comparison.get("reasons") or []
+        )
         opportunity.raw_evidence = raw
         # Invalidate readiness that assumed a stable package
         if (opportunity.readiness_stage or "") in {
@@ -436,6 +464,38 @@ def apply_listing_metadata_change(
     return {"status": "unchanged", "changed": False}
 
 
+def _record_change_audit(
+    db: Session,
+    *,
+    action: str,
+    opportunity: Opportunity,
+    result: dict[str, Any],
+) -> None:
+    """Durable in-DB audit row so owner can see SAM/listing updates in the app."""
+    try:
+        from m3.audit import record_audit
+
+        record_audit(
+            db,
+            action=action[:64],
+            entity_type="opportunity",
+            entity_id=str(opportunity.id),
+            actor_label="system:change_watch",
+            origin="automated",
+            after={
+                "status": result.get("status"),
+                "reasons": result.get("reasons") or [],
+                "solicitation_number": opportunity.solicitation_number,
+                "source_key": opportunity.source_key,
+                "title": (opportunity.title or "")[:160],
+                "external_key": opportunity.external_key,
+            },
+            meta={"kind": "solicitation_change"},
+        )
+    except Exception:
+        pass
+
+
 def flag_opportunity_listing_change(
     db: Session,
     opportunity: Opportunity,
@@ -447,10 +507,33 @@ def flag_opportunity_listing_change(
     """
     current = listing_metadata_fingerprint(listing)
     raw = dict(opportunity.raw_evidence or {}) if isinstance(opportunity.raw_evidence, dict) else {}
+    # Keep live listing fields on the opportunity so later passes compare real updates.
+    if isinstance(listing, dict):
+        for k in (
+            "modified_at",
+            "modified_date",
+            "modifiedDate",
+            "amendment_number",
+            "amendmentNumber",
+            "document_urls",
+            "amendment_urls",
+            "amendment_references",
+            "posted_at",
+            "posted_date",
+        ):
+            if listing.get(k) not in (None, "", []):
+                raw[k] = listing.get(k)
+        opportunity.raw_evidence = raw
     previous = (raw.get("listing_change_watch") or {}).get("fingerprint")
     comparison = compare_listing_metadata(previous, current)
     result = apply_listing_metadata_change(opportunity, comparison, fingerprint=current)
     if result.get("changed"):
+        _record_change_audit(
+            db,
+            action="solicitation.listing_change",
+            opportunity=opportunity,
+            result=result,
+        )
         # Invalidate owner-approved package versions for this opportunity
         try:
             from m3.models import BidPackage, BidPackageVersion
@@ -525,8 +608,17 @@ def scan_package_for_changes(
                 raw = dict(opp.raw_evidence or {}) if isinstance(opp.raw_evidence, dict) else {}
                 raw["needs_owner_review"] = True
                 raw["material_change_detected"] = True
+                _append_owner_change_log(
+                    raw, kind="package_documents", reasons=result.get("reasons") or []
+                )
                 opp.raw_evidence = raw
                 db.add(opp)
+                _record_change_audit(
+                    db,
+                    action="solicitation.package_change",
+                    opportunity=opp,
+                    result=result,
+                )
                 try:
                     from m3.models import BidPackage, BidPackageVersion
 
@@ -697,3 +789,81 @@ def watch_state_public(pkg: SolicitationPackage | None) -> dict[str, Any]:
         "last_change_reasons": watch.get("last_change_reasons") or [],
         "added_urls": watch.get("added_urls") or [],
     }
+
+
+def listing_watch_state_public(opportunity: Opportunity | None) -> dict[str, Any]:
+    if opportunity is None:
+        return {"watching": False, "change_unresolved": False}
+    raw = opportunity.raw_evidence if isinstance(opportunity.raw_evidence, dict) else {}
+    watch = dict(raw.get("listing_change_watch") or {})
+    return {
+        "watching": bool(watch.get("fingerprint")),
+        "change_detected": bool(watch.get("change_detected") or watch.get("change_unresolved")),
+        "change_unresolved": bool(watch.get("change_unresolved")),
+        "last_checked_at": watch.get("last_checked_at"),
+        "last_change_at": watch.get("last_change_at"),
+        "last_change_reasons": watch.get("last_change_reasons") or [],
+        "needs_owner_review": bool(raw.get("needs_owner_review")),
+        "owner_change_log": list(raw.get("owner_change_log") or [])[:12],
+    }
+
+
+def opportunity_has_unresolved_gov_change(opportunity: Opportunity) -> bool:
+    raw = opportunity.raw_evidence if isinstance(opportunity.raw_evidence, dict) else {}
+    listing = raw.get("listing_change_watch") or {}
+    if listing.get("change_unresolved") or raw.get("needs_owner_review") or raw.get("material_change_detected"):
+        return True
+    return False
+
+
+def unresolved_gov_changes(db: Session, *, limit: int = 40) -> list[dict[str, Any]]:
+    """Owner-facing feed of solicitations with unresolved SAM/listing/package changes."""
+    rows = (
+        db.query(Opportunity)
+        .filter(~Opportunity.status.in_(["archived", "not_interested", "lost", "cancelled"]))
+        .order_by(Opportunity.updated_at.desc())
+        .limit(800)
+        .all()
+    )
+    out: list[dict[str, Any]] = []
+    for o in rows:
+        raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        listing = dict(raw.get("listing_change_watch") or {})
+        unresolved = bool(listing.get("change_unresolved") or raw.get("needs_owner_review"))
+        package_unresolved = False
+        last_change_at = listing.get("last_change_at")
+        reasons = list(listing.get("last_change_reasons") or [])
+        if o.id:
+            pkgs = (
+                db.query(SolicitationPackage)
+                .filter(SolicitationPackage.opportunity_id == o.id)
+                .limit(5)
+                .all()
+            )
+            for pkg in pkgs:
+                cw = ((pkg.amendment_summary or {}).get("change_watch") or {})
+                if cw.get("change_unresolved"):
+                    package_unresolved = True
+                    unresolved = True
+                    reasons = reasons or list(cw.get("last_change_reasons") or [])
+                    lc = cw.get("last_change_at")
+                    if lc and (not last_change_at or str(lc) > str(last_change_at)):
+                        last_change_at = lc
+        if not unresolved:
+            continue
+        out.append(
+            {
+                "opportunity_id": str(o.id),
+                "title": o.display_title or o.title,
+                "solicitation_number": o.solicitation_number,
+                "source_key": o.source_key,
+                "status": o.status,
+                "last_change_at": last_change_at,
+                "reasons": reasons[:8],
+                "listing_unresolved": bool(listing.get("change_unresolved")),
+                "package_unresolved": package_unresolved,
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out

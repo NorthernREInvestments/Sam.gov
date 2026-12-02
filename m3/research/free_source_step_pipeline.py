@@ -1883,14 +1883,148 @@ def promote_kept_to_opportunities(
                 if category:
                     ev["product_category"] = category
                 ev.update(item.get("evidence") or {})
+                # Persist live listing fields used for in-app SAM/amendment change detection.
+                for k in (
+                    "modified_at",
+                    "modified_date",
+                    "modifiedDate",
+                    "amendment_number",
+                    "amendmentNumber",
+                    "document_urls",
+                    "resource_links",
+                    "amendment_urls",
+                    "amendment_references",
+                ):
+                    if it.get(k) not in (None, "", []):
+                        ev[k] = it.get(k)
                 opp.raw_evidence = ev
                 if scheduled_no_openai and not ok:
                     # Research queue: retained, not discarded; not treated as bid-ready.
                     opp.status = "researching"
                     if not opp.readiness_stage or opp.readiness_stage == "discovered":
                         opp.readiness_stage = "discovered"
+                elif ok:
+                    # OpenAI (or deterministic) keep that is UI-ready → show in Active/Saved.
+                    # Never leave a keeper stuck in researching / invisible queues.
+                    if (opp.status or "").lower() in {"", "researching", "open", "active"}:
+                        opp.status = "saved"
+                    openai_kept = not scheduled_no_openai
+                    want_u = str(
+                        triage.get("want_type") or doc_final.get("want_type") or ""
+                    ).upper()
+                    quote_signal = bool(doc_final.get("supplier_quote_ready"))
+                    if openai_kept:
+                        ev["openai_kept"] = True
+                        ev["openai_product_fit"] = True
+                        # Worth Reviewing requires commercial evidence — set later by auto_pipeline.
+                        ev["owner_pursuit_review"] = False
+                        ev["openai_keep_at"] = datetime.now(timezone.utc).isoformat()
+                        if quote_signal:
+                            ev["openai_supplier_quote_ready"] = True
+                        reason = triage.get("match_reason") or doc_final.get("match_reason")
+                        if reason:
+                            ev["openai_match_reason"] = str(reason)[:500]
+                        opp.raw_evidence = ev
+                    # Deterministic readiness only — OpenAI confidence never invents a stage.
+                    try:
+                        from m3.audit import record_audit
+                        from m3.ops.readiness import evaluate_readiness, persist_readiness
+                        from m3.research.auto_pipeline import enqueue_auto_pipeline
+                        from m3.research.documents import quantity_is_unspecified
+
+                        firm_qty = not quantity_is_unspecified(raw_qty)
+                        product_ok = want_u == "PRODUCT" and bool(category)
+                        open_live = False
+                        if opp.deadline_at is not None:
+                            dl = opp.deadline_at
+                            if dl.tzinfo is None:
+                                dl = dl.replace(tzinfo=timezone.utc)
+                            open_live = dl >= datetime.now(timezone.utc)
+                        sol_complete = bool(it.get("saved_documents")) or str(
+                            item.get("documents_available") or ""
+                        ).lower() in {"yes", "true", "downloaded"}
+                        ready = evaluate_readiness(
+                            product_verified=product_ok,
+                            solicitation_complete=sol_complete,
+                            eligibility_verified=None,
+                            open_live=open_live,
+                            committed_award_value=opp.committed_award_value,
+                            has_firm_supplier_quote=False,
+                            quote_expired=False,
+                            availability_confirmed=False,
+                            delivery_feasible=False,
+                            firm_quantities_verified=firm_qty,
+                            known_disqualifying_obligation=False,
+                            proposed_bid_value=None,
+                            landed_cost=None,
+                            financing_fees=None,
+                            owner_cash_required=None,
+                            compliance_complete=False,
+                            bid_docs_complete=False,
+                            owner_approved_current_version=False,
+                            submitted=False,
+                        )
+                        prior = (opp.readiness_stage or "").strip()
+                        protected = {
+                            "commercially_verified",
+                            "financeable_candidate",
+                            "bid_ready",
+                            "owner_approved",
+                            "submitted",
+                            "awarded",
+                        }
+                        if prior not in protected:
+                            persist_readiness(db, opp, ready)
+                        enqueue_auto_pipeline(
+                            opp,
+                            reason="openai_product_keep" if openai_kept else "ui_ready_keep",
+                        )
+                        if openai_kept:
+                            record_audit(
+                                db,
+                                action="opportunity.openai_keep",
+                                entity_type="opportunity",
+                                entity_id=str(opp.id),
+                                actor_label="system:openai_acquisition",
+                                origin="automated",
+                                after={
+                                    "title": (opp.display_title or opp.title or "")[:160],
+                                    "solicitation_number": opp.solicitation_number,
+                                    "source_key": source_key,
+                                    "readiness_stage": opp.readiness_stage,
+                                    "supplier_quote_ready_signal": quote_signal,
+                                    "match_reason": (ev.get("openai_match_reason") or "")[:240],
+                                    "auto_pipeline_enqueued": True,
+                                    "worth_reviewing_requires_commercial_evidence": True,
+                                },
+                            )
+                    except Exception:
+                        pass
                 # Surface freshly kept contracts at the top of "newest" sorts
                 opp.updated_at = datetime.now(timezone.utc)
+                # Log listing updates into the opportunity + audit trail (visible in UI).
+                try:
+                    from m3.research.change_watch import flag_opportunity_listing_change
+
+                    listing_view = {
+                        "posted_at": it.get("posted_at") or it.get("posted_date"),
+                        "modified_at": (
+                            it.get("modified_at")
+                            or it.get("modified_date")
+                            or it.get("modifiedDate")
+                        ),
+                        "amendment_number": it.get("amendment_number") or it.get("amendmentNumber"),
+                        "listing_status": it.get("listing_status") or it.get("status") or opp.status,
+                        "deadline_at": enriched.get("deadline_at") or it.get("deadline_at"),
+                        "title": it.get("title") or opp.title,
+                        "document_urls": it.get("document_urls") or it.get("resource_links") or [],
+                        "amendment_urls": it.get("amendment_urls")
+                        or it.get("amendment_references")
+                        or [],
+                    }
+                    flag_opportunity_listing_change(db, opp, listing_view)
+                except Exception:
+                    pass
                 if existed is None:
                     created += 1
                 else:

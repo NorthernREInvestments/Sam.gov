@@ -2,6 +2,23 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Integrated auto research pipeline
+
+- Added `m3/research/auto_pipeline.py`: after UI-ready promote, opportunities enqueue automatic progression (value → historical USAspending → competitive crumbs → supplier match → prelim financial → commercial Worth Reviewing gate → package → dual-pass → quote-worthy → Sam sourcing task).
+- Wired into free + SAM scheduled slots after discovery; SAM scheduled discovery uses `read_docs=False` (packages pulled later for promising rows).
+- **Worth Reviewing** now requires commercial evidence (threshold / substantial value signal + supporting hist/supplier intel) — OpenAI product-fit alone is insufficient (`openai_product_fit` preserved separately).
+- OpenAI remains enabled; ceilings unchanged ($1 / $0.50 / $1). No new folders or dump reports.
+
+## 2026-12-02 — OpenAI keeps visible in-app (Worth reviewing)
+
+- UI-ready OpenAI product keeps are saved as Opportunities and enqueue auto research (commercial Worth Reviewing is a later gate).
+- Surfaces: Home + Ops “Worth reviewing”, Opportunities filter, fulfillment filter `pursuit`, detail banner with dismiss.
+
+## 2026-12-02 — SAM/listing updates visible in-app
+
+- Acquisition now fingerprints live listing fields on promote and writes material changes into the opportunity (`owner_change_log` / `listing_change_watch`), `audit_events`, and readiness invalidation — no separate dump file.
+- Owner surfaces: Ops dashboard “Government updates”, fulfillment filter `gov_changes`, opportunity detail change watch + acknowledge, saved-list badge.
+
 ## 2026-12-02 — Restore automatic OpenAI on scheduled acquisition
 
 - Owner correction: scheduled free + SAM workflows keep **automatic OpenAI** (classify / analyze / prioritize) after deterministic screening.

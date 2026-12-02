@@ -12,6 +12,8 @@
 <div class="stat-strip">
   <a class="stat" href="/ops/fulfillment"><div class="n">{{ stats.lifecycle.active_qualified if stats.lifecycle is defined else 0 }}</div><div class="l">Active qualified</div></a>
   <a class="stat" href="/ops/fulfillment?filter=value_research"><div class="n">{{ stats.lifecycle.value_research if stats.lifecycle is defined else 0 }}</div><div class="l">Value research</div></a>
+  <a class="stat" href="/ops/fulfillment?filter=pursuit"><div class="n">{{ stats.pursuit_count if stats.pursuit_count is defined else 0 }}</div><div class="l">Worth reviewing</div></a>
+  <a class="stat" href="/ops/fulfillment?filter=gov_changes"><div class="n">{{ stats.gov_changes_count if stats.gov_changes_count is defined else 0 }}</div><div class="l">Gov updates</div></a>
   <a class="stat" href="/ops/fulfillment"><div class="n">${{ '%.0f'|format(stats.lifecycle.potential_revenue) if stats.lifecycle is defined else 0 }}</div><div class="l">Potential contract $</div></a>
   <a class="stat" href="/ops/fulfillment"><div class="n">{{ stats.lifecycle.bids_in_preparation if stats.lifecycle is defined else 0 }}</div><div class="l">Bids in prep</div></a>
   <a class="stat" href="/ops/tasks?view=today"><div class="n">{{ stats.due_today }}</div><div class="l">Follow-ups due today</div></a>
@@ -52,6 +54,53 @@
     <a class="btn secondary" href="/ops/fulfillment?filter=resume">Resume analyses</a>
   </form>
 </section>
+
+{% if pursuit_candidates %}
+<section class="dash-section dash-wide">
+  <h2>Worth reviewing</h2>
+  <p class="muted" style="margin-top:0">Commercially promising for M3 (value / historical / supplier evidence) — not product-fit alone. Open one to pursue or dismiss.</p>
+  {% for c in pursuit_candidates[:12] %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ c.title }}</strong>
+      <div class="meta">
+        <span class="badge">{{ c.readiness_stage }}</span>
+        {% if c.openai_supplier_quote_ready %}<span class="badge warn">Quote-ready signal</span>{% endif %}
+        {% if c.solicitation_number %}{{ c.solicitation_number }} · {% endif %}
+        {{ c.source_key or 'source' }}
+        {% if c.deadline_at %} · closes {{ c.deadline_at }}{% endif %}
+        {% if c.match_reason %} · {{ c.match_reason }}{% endif %}
+      </div>
+    </div>
+    <a class="btn small" href="/opportunities/{{ c.opportunity_id }}">Open</a>
+  </div>
+  {% endfor %}
+  <p class="meta" style="margin-top:.5rem"><a href="/opportunities?status=active&amp;priority=pursuit">All worth reviewing</a></p>
+</section>
+{% endif %}
+
+{% if gov_changes %}
+<section class="dash-section dash-wide">
+  <h2>Government updates to review</h2>
+  <p class="muted" style="margin-top:0">SAM / portal listing or document changes detected on solicitations you track. Open the opportunity to review, then acknowledge.</p>
+  {% for c in gov_changes[:12] %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ c.title }}</strong>
+      <div class="meta">
+        <span class="badge warn">Change detected</span>
+        {% if c.solicitation_number %}{{ c.solicitation_number }} · {% endif %}
+        {{ c.source_key or 'source' }}
+        {% if c.last_change_at %} · {{ c.last_change_at }}{% endif %}
+        {% if c.reasons %} · {{ c.reasons|join(', ') }}{% endif %}
+      </div>
+    </div>
+    <a class="btn small" href="/opportunities/{{ c.opportunity_id }}">Open</a>
+  </div>
+  {% endfor %}
+  <p class="meta" style="margin-top:.5rem"><a href="/ops/fulfillment?filter=gov_changes">See all government updates</a></p>
+</section>
+{% endif %}
 
 <section class="dash-section dash-wide">
   <h2>Today’s priorities</h2>
