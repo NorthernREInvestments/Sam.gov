@@ -14,6 +14,7 @@
 
 <div class="stat-strip">
   <a class="stat" href="/?tab=overview"><div class="n">{{ saved_opps }}</div><div class="l">Saved opportunities</div></a>
+  <a class="stat" href="/ops#manual-next"><div class="n">{{ manual_actions_count if manual_actions_count is defined else 0 }}</div><div class="l">Manual next steps</div></a>
   <a class="stat" href="/opportunities?status=active&amp;priority=pursuit"><div class="n">{{ pursuit_count if pursuit_count is defined else 0 }}</div><div class="l">Worth reviewing</div></a>
   <a class="stat" href="/?tab=deadlines"><div class="n">{{ deadlines_count }}</div><div class="l">Due in 14 days</div></a>
   <a class="stat" href="/?tab=tasks"><div class="n">{{ open_tasks }}</div><div class="l">Open tasks</div></a>
@@ -38,6 +39,22 @@
 </nav>
 
 {% if tab == 'overview' %}
+{% if manual_actions %}
+<section class="dash-section dash-wide">
+  <h2>Manual next steps <span class="count">{{ manual_actions|length }}</span></h2>
+  <p class="muted" style="margin-top:0">Ready for Sam/owner — automation already did the research it can.</p>
+  {% for a in manual_actions %}
+  <div class="dash-row">
+    <div>
+      <a href="{{ a.href }}">{{ a.human_action }}</a>
+      <div class="meta">{{ a.title }}{% if a.detail %} · {{ a.detail }}{% endif %}</div>
+    </div>
+    <a class="btn secondary small" href="{{ a.href }}">Open</a>
+  </div>
+  {% endfor %}
+  <div class="actions"><a class="btn secondary small" href="/ops#manual-next">All in Ops</a></div>
+</section>
+{% endif %}
 {% if pursuit_candidates %}
 <section class="dash-section dash-wide">
   <h2>Worth reviewing <span class="count">{{ pursuit_candidates|length }}</span></h2>

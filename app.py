@@ -624,9 +624,10 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
         .limit(12)
         .all()
     )
-    from m3.ops.services import owner_pursuit_candidates
+    from m3.ops.services import manual_action_queue, owner_pursuit_candidates
 
     pursuit_candidates = owner_pursuit_candidates(db, limit=12)
+    manual_actions = manual_action_queue(db, limit=15)
     recent_activity = []
     if user.is_primary_owner or user.role == "owner":
         raw_events = db.query(AuditEvent).order_by(AuditEvent.at.desc()).limit(20).all()
@@ -657,6 +658,8 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
             recent_opps=recent_opps,
             pursuit_candidates=pursuit_candidates,
             pursuit_count=len(pursuit_candidates),
+            manual_actions=manual_actions,
+            manual_actions_count=len(manual_actions),
             recent_activity=recent_activity,
         ),
     )

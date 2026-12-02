@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Funnel backfill + manual next-steps UI
+
+- `funnel-backfill` / `backfill_existing_through_funnel` enqueues all Active opportunities and advances them through the auto funnel.
+- Home + Ops show **Manual next steps** (sourcing quotes, bid approval, gov updates, clarifications).
+
 ## 2026-12-02 — Integrated auto research pipeline
 
 - Added `m3/research/auto_pipeline.py`: after UI-ready promote, opportunities enqueue automatic progression (value → historical USAspending → competitive crumbs → supplier match → prelim financial → commercial Worth Reviewing gate → package → dual-pass → quote-worthy → Sam sourcing task).

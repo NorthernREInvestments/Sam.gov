@@ -12,6 +12,7 @@
 <div class="stat-strip">
   <a class="stat" href="/ops/fulfillment"><div class="n">{{ stats.lifecycle.active_qualified if stats.lifecycle is defined else 0 }}</div><div class="l">Active qualified</div></a>
   <a class="stat" href="/ops/fulfillment?filter=value_research"><div class="n">{{ stats.lifecycle.value_research if stats.lifecycle is defined else 0 }}</div><div class="l">Value research</div></a>
+  <a class="stat" href="#manual-next"><div class="n">{{ stats.manual_actions_count if stats.manual_actions_count is defined else 0 }}</div><div class="l">Manual next steps</div></a>
   <a class="stat" href="/ops/fulfillment?filter=pursuit"><div class="n">{{ stats.pursuit_count if stats.pursuit_count is defined else 0 }}</div><div class="l">Worth reviewing</div></a>
   <a class="stat" href="/ops/fulfillment?filter=gov_changes"><div class="n">{{ stats.gov_changes_count if stats.gov_changes_count is defined else 0 }}</div><div class="l">Gov updates</div></a>
   <a class="stat" href="/ops/fulfillment"><div class="n">${{ '%.0f'|format(stats.lifecycle.potential_revenue) if stats.lifecycle is defined else 0 }}</div><div class="l">Potential contract $</div></a>
@@ -54,6 +55,26 @@
     <a class="btn secondary" href="/ops/fulfillment?filter=resume">Resume analyses</a>
   </form>
 </section>
+
+{% if manual_actions %}
+<section id="manual-next" class="dash-section dash-wide">
+  <h2>Manual next steps</h2>
+  <p class="muted" style="margin-top:0">Automation finished what it could. These need Sam or owner action.</p>
+  {% for a in manual_actions[:15] %}
+  <div class="dash-row">
+    <div>
+      <strong>{{ a.human_action }}</strong>
+      <div class="meta">
+        <span class="badge warn">{{ a.priority }}</span>
+        {{ a.title }}
+        {% if a.detail %} · {{ a.detail }}{% endif %}
+      </div>
+    </div>
+    <a class="btn small" href="{{ a.href }}">Open</a>
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
 
 {% if pursuit_candidates %}
 <section class="dash-section dash-wide">

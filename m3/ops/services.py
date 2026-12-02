@@ -573,6 +573,8 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
     lifecycle["gov_changes"] = len(gov_changes)
     pursuit = owner_pursuit_candidates(db, limit=25)
     lifecycle["pursuit_review"] = len(pursuit)
+    manual = manual_action_queue(db, limit=30)
+    lifecycle["manual_next_steps"] = len(manual)
     return {
         "due_today": due_today,
         "overdue": overdue,
@@ -585,6 +587,8 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
         "gov_changes_count": len(gov_changes),
         "pursuit_candidates": pursuit,
         "pursuit_count": len(pursuit),
+        "manual_actions": manual,
+        "manual_actions_count": len(manual),
     }
 
 
@@ -641,6 +645,138 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
         if len(out) >= limit:
             break
     return out
+
+
+def manual_action_queue(db: Session, *, limit: int = 40) -> list[dict[str, Any]]:
+    """Owner/Sam queue: opportunities where the next step requires a human."""
+    from m3.models import BidPackage, Opportunity, Task
+    from m3.ops import cost_estimates as costs
+    from m3.research.change_watch import unresolved_gov_changes
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        oid = str(item.get("opportunity_id") or "")
+        key = f"{item.get('action_key')}:{oid}:{item.get('href')}"
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(item)
+
+    # 1) Open sourcing tasks (Sam)
+    tasks = (
+        db.query(Task)
+        .filter(Task.status == "open", Task.category == "sourcing")
+        .order_by(Task.updated_at.desc())
+        .limit(40)
+        .all()
+    )
+    for t in tasks:
+        oid = t.entity_id if t.entity_type == "opportunity" else None
+        _add(
+            {
+                "action_key": "get_supplier_quotes",
+                "human_action": "Get firm supplier quotes",
+                "title": t.title,
+                "detail": (t.body or "")[:180],
+                "opportunity_id": oid,
+                "href": f"/opportunities/{oid}" if oid else "/ops/tasks",
+                "priority": t.priority or "high",
+            }
+        )
+
+    # 2) Quote-worthy / commercially promising without firm quote
+    for c in owner_pursuit_candidates(db, limit=60):
+        oid = c["opportunity_id"]
+        stage = c.get("readiness_stage") or ""
+        est = costs.current_estimate(db, uuid.UUID(oid))
+        has_firm = est is not None and est.classification in {
+            costs.COST_QUOTED,
+            costs.COST_CONFIRMED,
+        }
+        if stage in {"quote_worthy", "product_verified"} or c.get("owner_pursuit_review"):
+            if not has_firm:
+                _add(
+                    {
+                        "action_key": "source_or_review",
+                        "human_action": "Review commercially promising opportunity / source quotes",
+                        "title": c.get("title"),
+                        "detail": c.get("match_reason") or c.get("value_class") or stage,
+                        "opportunity_id": oid,
+                        "href": f"/opportunities/{oid}",
+                        "priority": "high" if stage == "quote_worthy" else "normal",
+                        "readiness_stage": stage,
+                        "value_amount": c.get("value_amount"),
+                    }
+                )
+
+    # 3) Bid packages awaiting owner approval
+    pkgs = (
+        db.query(BidPackage)
+        .filter(BidPackage.status == "ready_for_owner_review")
+        .order_by(BidPackage.updated_at.desc())
+        .limit(20)
+        .all()
+    )
+    for p in pkgs:
+        oid = str(p.opportunity_id) if p.opportunity_id else None
+        _add(
+            {
+                "action_key": "owner_approve_bid",
+                "human_action": "Review and approve bid package",
+                "title": f"Bid package ready",
+                "detail": p.status,
+                "opportunity_id": oid,
+                "href": f"/ops/opportunities/{oid}/bid-package" if oid else "/ops",
+                "priority": "high",
+            }
+        )
+
+    # 4) Government listing/package changes
+    for g in unresolved_gov_changes(db, limit=20):
+        _add(
+            {
+                "action_key": "review_gov_update",
+                "human_action": "Review government update / amendment",
+                "title": g.get("title"),
+                "detail": ", ".join(g.get("reasons") or [])[:180],
+                "opportunity_id": g.get("opportunity_id"),
+                "href": f"/opportunities/{g.get('opportunity_id')}",
+                "priority": "high",
+            }
+        )
+
+    # 5) Dual-pass complete with clarifications needing owner send
+    opps = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing"]))
+        .order_by(Opportunity.updated_at.desc())
+        .limit(200)
+        .all()
+    )
+    for o in opps:
+        raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        dual = dict(raw.get("dual_pass") or {})
+        if dual.get("complete") and (raw.get("needs_owner_review") or dual.get("clarifications")):
+            _add(
+                {
+                    "action_key": "review_clarifications",
+                    "human_action": "Review clarification / CO questions (do not auto-send)",
+                    "title": o.display_title or o.title,
+                    "detail": "Document review flagged owner follow-up",
+                    "opportunity_id": str(o.id),
+                    "href": f"/opportunities/{o.id}",
+                    "priority": "normal",
+                }
+            )
+        if len(out) >= limit:
+            break
+
+    # Priority sort: high first
+    pri = {"high": 0, "normal": 1, "low": 2}
+    out.sort(key=lambda r: pri.get(str(r.get("priority") or "normal"), 1))
+    return out[:limit]
 
 
 def priority_tasks(db: Session, *, user: User, limit: int = 40) -> list[Task]:

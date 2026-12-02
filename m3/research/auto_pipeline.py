@@ -915,13 +915,14 @@ def run_auto_pipeline_pass(
     max_steps_per_opp: int = 3,
     allow_openai: bool = True,
     only_worth_deep: bool = False,
+    include_all_active: bool = False,
 ) -> dict[str, Any]:
     """Advance queued Active opportunities. Free steps first; OpenAI gated per step."""
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
         .order_by(Opportunity.updated_at.desc())
-        .limit(400)
+        .limit(800)
         .all()
     )
 
@@ -947,11 +948,19 @@ def run_auto_pipeline_pass(
     for opp in rows:
         raw = _raw(opp)
         state = raw.get(PIPELINE_KEY)
-        if not state and not raw.get("openai_kept") and not raw.get("openai_product_fit"):
-            # Only auto-advance product keeps / already enqueued rows.
+        eligible = bool(
+            state
+            or raw.get("openai_kept")
+            or raw.get("openai_product_fit")
+            or include_all_active
+        )
+        if not eligible:
             continue
         if not state:
-            enqueue_auto_pipeline(opp, reason="backfill_openai_product_fit")
+            enqueue_auto_pipeline(
+                opp,
+                reason="backfill_all_active" if include_all_active else "backfill_openai_product_fit",
+            )
         if only_worth_deep and not (
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
         ):
@@ -983,4 +992,66 @@ def run_auto_pipeline_pass(
         "detail_count": len(details),
         "sample": details[:40],
         "allow_openai": allow_openai,
+        "include_all_active": include_all_active,
+    }
+
+
+def backfill_existing_through_funnel(
+    db: Session,
+    *,
+    rounds: int = 6,
+    limit: int = 150,
+    max_steps_per_opp: int = 4,
+    allow_openai: bool = True,
+) -> dict[str, Any]:
+    """Owner backfill: enqueue every Active/researching opportunity and advance the funnel."""
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.updated_at.desc())
+        .limit(1000)
+        .all()
+    )
+    enqueued = 0
+    for opp in rows:
+        # Skip pure service/construction if already classified out of product lane.
+        req = (opp.requirement_class or "").lower()
+        if req in {"services", "service", "construction"}:
+            continue
+        enqueue_auto_pipeline(opp, reason="owner_funnel_backfill")
+        enqueued += 1
+        db.add(opp)
+    db.commit()
+
+    round_results: list[dict[str, Any]] = []
+    for i in range(max(1, int(rounds))):
+        # Early rounds: free/deterministic heavy. Later rounds may use OpenAI for dual-pass.
+        use_ai = bool(allow_openai) and i >= 2
+        round_results.append(
+            run_auto_pipeline_pass(
+                db,
+                limit=limit,
+                max_steps_per_opp=max_steps_per_opp,
+                allow_openai=use_ai,
+                include_all_active=True,
+            )
+        )
+
+    from m3.ops.services import manual_action_queue, owner_pursuit_candidates
+
+    return {
+        "ok": True,
+        "enqueued": enqueued,
+        "rounds": len(round_results),
+        "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results),
+        "round_results": [
+            {
+                "advanced_steps": r.get("advanced_steps"),
+                "detail_count": r.get("detail_count"),
+                "allow_openai": r.get("allow_openai"),
+            }
+            for r in round_results
+        ],
+        "worth_reviewing": len(owner_pursuit_candidates(db, limit=100)),
+        "manual_next_steps": manual_action_queue(db, limit=40),
     }

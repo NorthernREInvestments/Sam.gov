@@ -3976,6 +3976,19 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--limit", type=int, default=25)
     p_auto.add_argument("--steps", type=int, default=3)
     p_auto.add_argument("--no-openai", action="store_true")
+    p_auto.add_argument(
+        "--all-active",
+        action="store_true",
+        help="Include all Active/researching opportunities, not only prior OpenAI keeps",
+    )
+    p_backfill = sub.add_parser(
+        "funnel-backfill",
+        help="Enqueue all existing Active opportunities and advance them through the auto funnel",
+    )
+    p_backfill.add_argument("--rounds", type=int, default=6)
+    p_backfill.add_argument("--limit", type=int, default=150)
+    p_backfill.add_argument("--steps", type=int, default=4)
+    p_backfill.add_argument("--no-openai", action="store_true")
     p_retention30 = sub.add_parser(
         "closed-retention-30d",
         help=(
@@ -4720,6 +4733,18 @@ def main(argv: list[str] | None = None) -> int:
                 db,
                 limit=int(args.limit or 25),
                 max_steps_per_opp=int(args.steps or 3),
+                allow_openai=not bool(args.no_openai),
+                include_all_active=bool(getattr(args, "all_active", False)),
+            )
+            print(json.dumps(report, default=str), flush=True)
+        elif args.cmd == "funnel-backfill":
+            from m3.research.auto_pipeline import backfill_existing_through_funnel
+
+            report = backfill_existing_through_funnel(
+                db,
+                rounds=int(args.rounds or 6),
+                limit=int(args.limit or 150),
+                max_steps_per_opp=int(args.steps or 4),
                 allow_openai=not bool(args.no_openai),
             )
             print(json.dumps(report, default=str), flush=True)
