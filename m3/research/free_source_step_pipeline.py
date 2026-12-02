@@ -1090,6 +1090,48 @@ def step3_body_triage(
             continue
         triage_inputs.append({"nb_id": eid, "opportunity": opp})
 
+    # Hard ceilings: when daily OpenAI budget is exhausted, checkpoint remaining
+    # survivors into the research queue instead of calling OpenAI or discarding.
+    budget_paused = False
+    budget_remaining = None
+    if triage_inputs:
+        try:
+            from m3.db import SessionLocal
+            from m3.research.budget import spending_snapshot
+
+            bdb = SessionLocal()
+            try:
+                snap = spending_snapshot(bdb)
+                budget_remaining = float(snap.get("today_remaining_usd") or 0.0)
+                if budget_remaining <= 0.001 or not snap.get("paid_research_enabled"):
+                    budget_paused = True
+            finally:
+                bdb.close()
+        except Exception:
+            budget_paused = False
+
+    queued_for_budget = 0
+    if budget_paused and triage_inputs:
+        for row in triage_inputs:
+            eid = str(row.get("nb_id") or "")
+            deterministic_by_id[eid] = {
+                "ok": True,
+                "nb_id": eid,
+                "want_type": "PRODUCT",
+                "decision": "PRODUCT",
+                "next_step": "RESEARCH_QUEUE",
+                "why": "openai_budget_exhausted_queued_for_resume",
+                "what_they_want": (row.get("opportunity") or {}).get("title"),
+                "openai_spent_usd": 0.0,
+                "live_ai_invoked": False,
+                "budget_paused": True,
+                "needs_owner_openai": True,
+                "deterministic_only": False,
+                "parsed": {"queued_for_openai_resume": True},
+            }
+            queued_for_budget += 1
+        triage_inputs = []
+
     triaged = (
         triage_opportunities_parallel(triage_inputs, max_workers=max_workers) if triage_inputs else []
     )
@@ -1111,7 +1153,7 @@ def step3_body_triage(
         reused = bool(triage.get("reused_unchanged_body")) or eid in reused_by_id
         if reused:
             reused_count += 1
-        if eid in deterministic_by_id:
+        if eid in deterministic_by_id and not triage.get("budget_paused"):
             deterministic_skip_count += 1
         # Persist FULL triage JSON before any keep/trash act (paid=kept for OpenAI body).
         persist_body_triage(
@@ -1129,6 +1171,22 @@ def step3_body_triage(
             "detail_url": p.get("detail_url"),
             "body_triage_reused": reused,
         }
+        # Budget exhaustion / mid-job denial → research queue, never discard.
+        if (
+            triage.get("budget_paused")
+            or triage.get("budget_denied")
+            or str(triage.get("next_step") or "").upper() == "RESEARCH_QUEUE"
+            or "budget" in str(triage.get("error") or "").lower()
+            or "budget" in str(triage.get("why") or "").lower()
+        ):
+            row["scheduled_no_openai"] = False
+            row["research_queue"] = True
+            row["docs_fetch_gate"] = {
+                "authorized": False,
+                "reason": "openai_budget_paused_or_queued",
+            }
+            kept.append(row)
+            continue
         if (
             triage.get("ok")
             and str(triage.get("want_type") or "").upper() == "PRODUCT"
@@ -1151,6 +1209,9 @@ def step3_body_triage(
         "reused_unchanged_body": reused_count,
         "deterministic_skip_no_openai": deterministic_skip_count,
         "openai_calls": len(triage_inputs),
+        "openai_budget_paused": budget_paused,
+        "openai_budget_remaining_usd": budget_remaining,
+        "queued_for_openai_resume": queued_for_budget,
         "openai_spent_usd": sum(float((k.get("triage") or {}).get("openai_spent_usd") or 0) for k in kept)
         + sum(float((t.get("triage") or {}).get("openai_spent_usd") or 0) for t in trashed),
     }
@@ -2207,7 +2268,8 @@ def run_all_free_sources_daily(
 
     HTTP/docs are unlimited on these sites. When ``allow_openai`` is True, OpenAI
     every-word runs for PRODUCT fits (skipping unchanged doc hashes). Scheduled
-    acquisition passes ``allow_openai=False`` so discovery never spends OpenAI.
+    acquisition keeps ``allow_openai=True`` within budget; deterministic regex
+    screening runs first to conserve the daily OpenAI ceiling.
 
     Portals run concurrently up to ``source_workers`` (default 5). Within each
     portal, triage/docs still use ``max_workers``.

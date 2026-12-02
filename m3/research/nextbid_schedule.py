@@ -1,11 +1,12 @@
 """Automatic research scheduling (NextBid + free-source + SAM.gov slots).
 
 Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver, DST-aware):
-- Free portals: 08:00 and 15:00 — state/local board + change-watch (no OpenAI, no SAM)
-- SAM.gov federal: 05:00, 12:00, 17:00 — metadata discovery, read_docs=False, no OpenAI
+- Free portals: 08:00 and 15:00 — state/local board + change-watch + OpenAI within budget
+- SAM.gov federal: 05:00, 12:00, 17:00 — discovery (read_docs=False) + OpenAI triage within budget
 - Paid (NextBid): 08:00 — budgeted API calls only (locked unless owner unlocks)
 
-Weekend acquisition remains disabled.
+Deterministic screening runs before OpenAI. Daily budget exhaustion queues remaining
+analysis for resume. Weekend acquisition remains disabled.
 SCHEDULER_ENABLED=false keeps daemons from starting.
 """
 
@@ -323,7 +324,8 @@ def free_source_scheduler_status() -> dict[str, Any]:
         },
         "note": (
             "Free portals: weekdays 08:00 + 15:00 America/Denver; "
-            "no NextBid credits; no bundled SAM; no automatic OpenAI"
+            "no NextBid credits; no bundled SAM; OpenAI enabled within budget "
+            "(deterministic screen first)"
         ),
     }
     path = _free_status_path()
@@ -352,7 +354,8 @@ def sam_scheduler_status() -> dict[str, Any]:
         },
         "note": (
             "SAM.gov: weekdays 05:00 / 12:00 / 17:00 America/Denver; "
-            "read_docs=false; ≤15 search calls/slot; no automatic OpenAI"
+            "read_docs=false; ≤15 search calls/slot; OpenAI triage within budget "
+            "(deterministic screen first)"
         ),
     }
     path = _sam_status_path()
@@ -453,7 +456,8 @@ def _run_change_watch_pass() -> dict[str, Any]:
 def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
     """Pull every wired free portal for each due weekday slot (08:00 and 15:00 by default).
 
-    No bundled SAM.gov. No automatic OpenAI. Public docs may still be fetched.
+    No bundled SAM.gov. OpenAI analysis runs after deterministic screening within
+    research budget ceilings; public docs may still be fetched.
     """
     global _free_last_result, _free_ran_slots
     from m3.research.free_source_step_pipeline import archive_past_deadline_actives
@@ -522,7 +526,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
 
             result = run_all_free_sources_daily(
                 read_docs=True,
-                allow_openai=False,
+                allow_openai=True,
             )
             # DLA only when owner activates live_acquisition (unchanged gate)
             try:
@@ -549,7 +553,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 "finished_at": result.get("finished_at"),
                 "report": result.get("report"),
                 "change_watch": change_watch,
-                "allow_openai": False,
+                "allow_openai": True,
                 "sam_bundled": False,
             }
             mark_slot_finished("free", slot["slot"], result=slot_payload)
@@ -563,7 +567,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
         "slots_run": [s["slot"] for s in slot_results],
         "slot_results": slot_results,
         "past_deadline_hide": past_hide,
-        "allow_openai": False,
+        "allow_openai": True,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     payload = {
@@ -582,7 +586,8 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
 def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
     """Separate SAM.gov federal discovery for due weekday slots (05:00 / 12:00 / 17:00).
 
-    Uses read_docs=False and allow_openai=False. Caps at sam_max_calls_per_slot (15).
+    Uses read_docs=False (conserve SAM PDF credits) with OpenAI body triage enabled
+    within research budget ceilings. Caps at sam_max_calls_per_slot (15).
     """
     global _sam_last_result, _sam_ran_slots
     from m3.research.schedule_policy import is_acquisition_weekday
@@ -658,7 +663,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                         max_calls=max_calls,
                         limit_per_call=1000,
                         read_docs=False,
-                        allow_openai=False,
+                        allow_openai=True,
                         rotate_naics=True,
                     )
                 finally:
@@ -693,7 +698,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
         "day": day,
         "slots_run": [s["slot"] for s in slot_results],
         "slot_results": slot_results,
-        "allow_openai": False,
+        "allow_openai": True,
         "read_docs": False,
         "max_calls_per_slot": max_calls,
         "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -761,7 +766,7 @@ def start_free_source_daily_scheduler() -> bool:
                     "paused": False,
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "config": {"enabled": free_scheduler_enabled(), **schedule_summary()},
-                    "mode": "free_twice_daily_slots_no_openai",
+                    "mode": "free_twice_daily_slots",
                     "ran_slots_today": sorted(_free_ran_slots),
                 },
                 indent=2,
@@ -821,7 +826,7 @@ def start_sam_daily_scheduler() -> bool:
                     "paused": False,
                     "started_at": datetime.now(timezone.utc).isoformat(),
                     "config": {"enabled": sam_scheduler_enabled(), **schedule_summary()},
-                    "mode": "sam_thrice_daily_slots_no_openai",
+                    "mode": "sam_thrice_daily_slots",
                     "ran_slots_today": sorted(_sam_ran_slots),
                 },
                 indent=2,

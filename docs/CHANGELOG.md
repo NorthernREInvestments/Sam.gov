@@ -2,11 +2,16 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Restore automatic OpenAI on scheduled acquisition
+
+- Owner correction: scheduled free + SAM workflows keep **automatic OpenAI** (classify / analyze / prioritize) after deterministic screening.
+- Budget ceilings unchanged ($1 / $0.50 / $1); paid web search off; NextBid locked. Daily exhaustion checkpoints remaining work into the research queue for resume.
+- Acquisition schedules unchanged (free 08:00/15:00; SAM 05:00/12:00/17:00 America/Denver, weekdays). Manual owner approval still required for bidding.
+
 ## 2026-12-02 — Production scheduler separation and spending protection
 
 - Separated weekday acquisition schedules (America/Denver): free state/local **08:00 / 15:00**; SAM.gov **05:00 / 12:00 / 17:00**; weekends remain off.
 - Removed bundled SAM from free scheduled jobs; SAM runs independently with `read_docs=false`, ≤15 search calls/slot (≤45/weekday), NAICS rotation.
-- Scheduled acquisition no longer dispatches automatic OpenAI (no BODY_TRIAGE / DOC_READ / dual-pass / bid draft); insufficient deterministic data stays in the research queue.
 - Durable slot claims + overlap run locks; `M3_DISABLE_STARTUP_DISCOVERY=1` unambiguously skips startup harvest/resume.
 - OpenAI ceilings unchanged ($1 / $0.50 / $1); NextBid locked; DLA/PIEE unchanged; spend counters not reset.
 

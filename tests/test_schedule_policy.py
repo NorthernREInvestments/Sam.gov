@@ -116,7 +116,7 @@ def test_parse_time_list_and_summary(monkeypatch):
     assert s["sam_refresh_times"] == ["05:00", "12:00", "17:00"]
     assert s["paid_refresh_time"] == "08:00"
     assert s["scheduler_enabled_env"] is False
-    assert s["scheduled_acquisition_allow_openai"] is False
+    assert s["scheduled_acquisition_allow_openai"] is True
     assert s["sam_max_search_calls_per_weekday"] == 45
 
 

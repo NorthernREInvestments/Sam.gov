@@ -16,8 +16,8 @@
 
 | Source | Weekday times | Notes |
 |---|---|---|
-| Free state/local | **08:00**, **15:00** | No bundled SAM; no automatic OpenAI |
-| SAM.gov federal | **05:00**, **12:00**, **17:00** | `read_docs=false`; ≤15 search calls/slot; no automatic OpenAI |
+| Free state/local | **08:00**, **15:00** | No bundled SAM; OpenAI on after deterministic screen (within budget) |
+| SAM.gov federal | **05:00**, **12:00**, **17:00** | `read_docs=false`; ≤15 search calls/slot; OpenAI triage within budget |
 | NextBid paid | 08:00 (locked) | Emergency stop ON; not started |
 | Weekend | Disabled | |
 
@@ -46,7 +46,7 @@ Expected max SAM search usage: **45 calls/weekday** (3 × 15), still capped by r
 | `SCHEDULER_TIMEZONE` | America/Denver |
 | `NAICS_CODES` | Product NAICS (rotated across SAM slots) |
 
-Spending ledger is **not** reset. Scheduled acquisition does **not** dispatch OpenAI.
+Spending ledger is **not** reset. Scheduled acquisition **does** use OpenAI within ceilings (deterministic screen first). When the daily budget is exhausted, analysis is checkpointed / queued for resume — not discarded.
 
 ## Scheduler protections
 

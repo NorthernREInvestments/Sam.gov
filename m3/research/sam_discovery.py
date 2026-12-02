@@ -2,15 +2,15 @@
 
 Flow (same as free portals after list):
   1) LIST          — budgeted SAM Opportunities search (keep every field/doc URL)
-  2) REGEX_SCREEN  — shared cheap kills
+  2) REGEX_SCREEN  — shared cheap kills (conserve OpenAI budget)
   3) BODY_TRIAGE   — AI decides PRODUCT vs not (NO attachment downloads yet)
-                     Scheduled acquisition uses deterministic keep (allow_openai=False)
   4) DOCS          — ONLY if authorized → PDF-budgeted downloads
-  5) DOC_READ      — AI every-word on downloaded attachments (skipped when no OpenAI)
+  5) DOC_READ      — AI every-word on downloaded attachments
   6) KEEP_OR_TRASH — shared promote / UI-ready gate
 
 Hard rule: AI is the gate before any SAM PDF/document credit is spent.
-Scheduled SAM runs use read_docs=False and allow_openai=False.
+Scheduled SAM runs default to read_docs=False (search + OpenAI triage only)
+while keeping allow_openai=True within research budget ceilings.
 """
 
 from __future__ import annotations

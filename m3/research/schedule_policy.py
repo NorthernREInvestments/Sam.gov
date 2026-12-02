@@ -284,14 +284,14 @@ def schedule_summary() -> dict[str, Any]:
         "next_sam_slot": next_slot_after(sam, now_local=now),
         "sam_max_calls_per_slot": _sam_max_calls_per_slot(),
         "sam_max_search_calls_per_weekday": _sam_max_calls_per_slot() * max(1, len(sam)),
-        "scheduled_acquisition_allow_openai": False,
+        "scheduled_acquisition_allow_openai": True,
         "free_note": (
             "Weekdays only: free state/local board + change-watch; "
-            "no bundled SAM; no automatic OpenAI"
+            "no bundled SAM; OpenAI within budget after deterministic screen"
         ),
         "sam_note": (
             "Weekdays only: separate SAM.gov discovery slots; read_docs=false; "
-            "no automatic OpenAI; ≤15 search calls per slot"
+            "OpenAI triage within budget; ≤15 search calls per slot"
         ),
         "paid_note": (
             "Weekdays only: NextBid once daily at paid time, "
