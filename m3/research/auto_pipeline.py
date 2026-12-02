@@ -220,7 +220,14 @@ def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
     ship = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
+    dl = getattr(opp, "deadline_at", None)
+    deadline_open = False
+    if dl is not None:
+        if dl.tzinfo is None:
+            dl = dl.replace(tzinfo=timezone.utc)
+        deadline_open = dl >= datetime.now(timezone.utc)
     return {
+        "deadline_open": deadline_open,
         "historical_pricing_searched": isinstance(hist, dict) and bool(hist),
         "documents_downloaded": bool(pkg.get("ok"))
         and int(pkg.get("downloaded_count") or 0) > 0,
@@ -327,6 +334,7 @@ def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
     prereq = worth_reviewing_prerequisites(opp)
     blockers = list(decision.get("blockers") or [])
     prereq_blockers = {
+        "deadline_open": "deadline_not_open",
         "historical_pricing_searched": "historical_pricing_not_searched",
         "documents_downloaded": "documents_not_downloaded",
         "documents_openai_reviewed": "documents_not_openai_reviewed",
@@ -411,6 +419,13 @@ def decide_next_action(opp: Opportunity) -> str:
     raw = _raw(opp)
     if state.get("blocked_reason"):
         return ACTION_BLOCKED_HUMAN
+    # Expired solicitations get no further spend or advancement.
+    dl = getattr(opp, "deadline_at", None)
+    if dl is not None:
+        if dl.tzinfo is None:
+            dl = dl.replace(tzinfo=timezone.utc)
+        if dl < datetime.now(timezone.utc):
+            return ACTION_DONE
 
     if ACTION_VALUE not in done:
         return ACTION_VALUE
@@ -670,6 +685,26 @@ def _bridge_package_quantity(db: Session, opp: Opportunity) -> bool:
     return True
 
 
+def _refresh_display_title(opp: Opportunity) -> None:
+    """Keep the stored UI title as NUMBER + PRODUCT with the freshest facts."""
+    try:
+        from m3.web.titles import ui_list_title
+
+        raw = _raw(opp)
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        title = ui_list_title(
+            line_items=dual.get("line_items"),
+            quantity=opp.quantity,
+            what_they_want=raw.get("what_they_want"),
+            official_title=opp.title,
+            solicitation_number=opp.solicitation_number,
+        )
+        if title and title != "Untitled":
+            opp.display_title = title[:512]
+    except Exception:
+        pass
+
+
 def _sam_notice_id(opp: Opportunity) -> str:
     ext = str(opp.external_key or "")
     if ext.startswith("sam:"):
@@ -923,6 +958,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             rec["at"] = _utc()
             raw["dual_pass"] = rec
             opp.raw_evidence = raw
+            _refresh_display_title(opp)
             return {
                 "ok": True,
                 "action": ACTION_DUAL_PASS,
@@ -968,6 +1004,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             dual_record["queued_for_budget"] = True
         raw["dual_pass"] = dual_record
         opp.raw_evidence = raw
+        _refresh_display_title(opp)
         return {
             "ok": True,
             "action": ACTION_DUAL_PASS,

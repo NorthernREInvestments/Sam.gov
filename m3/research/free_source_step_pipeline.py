@@ -881,12 +881,13 @@ def step2_regex_screen(
     *,
     source_key: str | None = None,
 ) -> dict[str, Any]:
-    """Cheap pre-OpenAI screen.
+    """Cheap pre-OpenAI screen (all sources, owner rule).
 
-    For SAM.gov: drop closed/past-deadline, perishable-food, chemical,
-    maintenance/installation/service-work titles before any OpenAI spend
-    (owner scope). Remaining ambiguous titles pass through to OpenAI body
-    triage. Free portals keep the stricter title screen.
+    Titles never kill product+service mixes: maintenance/installation/service
+    wording passes through so OpenAI reads the full text and judges separable
+    product. Pre-OpenAI hard kills are only: closed/past-deadline notices,
+    perishable food, chemicals (owner commodity scope), and non-competitive
+    notices (sole-source/intent-to-award).
     """
     from m3.research.product_discovery_config import excluded_scope_reason
 
@@ -904,35 +905,18 @@ def step2_regex_screen(
         if food:
             trash.append({**it, "trash_reason": food, "trash_step": 2})
             continue
-        if sam_mode:
-            # Owner commodity scope, pre-OpenAI: chemicals + perishables +
-            # non-competitive notices. Maintenance/installation/service
-            # wording is NOT a title kill — mixed product+service buys go to
-            # OpenAI, which reads everything and judges separable product.
-            from m3.research.nextbid_owner_filters import listing_non_competitive_reason
+        # Owner commodity scope, pre-OpenAI (SAM + free portals alike):
+        # chemicals + non-competitive notices. Maintenance/installation/
+        # service wording is NOT a title kill — mixed product+service buys
+        # go to OpenAI, which reads everything and judges separable product.
+        from m3.research.nextbid_owner_filters import listing_non_competitive_reason
 
-            scope = excluded_scope_reason(title) or listing_non_competitive_reason(
-                title,
-                notice_type=str(it.get("procurement_type") or it.get("ptype") or ""),
-            )
-            if scope:
-                trash.append({**it, "trash_reason": scope, "trash_step": 2})
-                continue
-            keep.append(it)
-            continue
-        reason = listing_skip_before_detail_reason(title)
-        cat = str(it.get("nigp_category") or "")
-        if reason:
-            trash.append({**it, "trash_reason": reason, "trash_step": 2})
-            continue
-        if _REGEX_SERVICEISH_RE.search(f"{title} {cat}"):
-            trash.append(
-                {
-                    **it,
-                    "trash_reason": "regex_serviceish_title_or_category",
-                    "trash_step": 2,
-                }
-            )
+        scope = excluded_scope_reason(title) or listing_non_competitive_reason(
+            title,
+            notice_type=str(it.get("procurement_type") or it.get("ptype") or ""),
+        )
+        if scope:
+            trash.append({**it, "trash_reason": scope, "trash_step": 2})
             continue
         keep.append(it)
     return {

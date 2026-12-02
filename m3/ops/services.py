@@ -572,9 +572,10 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
     gov_changes = unresolved_gov_changes(db, limit=25)
     lifecycle["gov_changes"] = len(gov_changes)
     pursuit = owner_pursuit_candidates(db, limit=25)
-    lifecycle["pursuit_review"] = len(pursuit)
-    manual = manual_action_queue(db, limit=30)
-    lifecycle["manual_next_steps"] = len(manual)
+    lifecycle["pursuit_review"] = len(owner_pursuit_candidates(db, limit=500))
+    _manual_all = manual_action_queue(db, limit=500)
+    manual = _manual_all[:30]
+    lifecycle["manual_next_steps"] = len(_manual_all)
     return {
         "due_today": due_today,
         "overdue": overdue,
@@ -586,9 +587,9 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
         "gov_changes": gov_changes,
         "gov_changes_count": len(gov_changes),
         "pursuit_candidates": pursuit,
-        "pursuit_count": len(pursuit),
+        "pursuit_count": lifecycle["pursuit_review"],
         "manual_actions": manual,
-        "manual_actions_count": len(manual),
+        "manual_actions_count": len(_manual_all),
     }
 
 
@@ -626,6 +627,15 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
         # historical pricing are all complete (bid-approved rows already passed).
         if stage not in {"bid_ready", "owner_approved", "submitted", "awarded"}:
             if not all(worth_reviewing_prerequisites(o).values()):
+                continue
+        # Expired is never actionable (submitted/awarded already happened).
+        if stage not in {"submitted", "awarded"} and o.deadline_at is not None:
+            from datetime import datetime, timezone
+
+            dl = o.deadline_at
+            if dl.tzinfo is None:
+                dl = dl.replace(tzinfo=timezone.utc)
+            if dl < datetime.now(timezone.utc):
                 continue
         value = dict(raw.get("value_research") or {})
         out.append(

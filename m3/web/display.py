@@ -7,7 +7,7 @@ from typing import Any
 
 from m3.research.enrich import enrich_opportunity_fields, human_datetime
 from m3.web.labels import label
-from m3.web.titles import build_display_title, build_product_list_title
+from m3.web.titles import build_display_title, build_product_list_title, ui_list_title
 
 
 FEDERAL_SOURCE_KEYS = frozenset(
@@ -159,7 +159,8 @@ def enrich_discovery_item(item: dict[str, Any], *, saved: bool = False, catalog_
         solicitation_number=out.get("solicitation_number"),
         source_name=evidence.get("source_name"),
     )
-    list_title = build_product_list_title(
+    list_title = ui_list_title(
+        line_items=(evidence.get("dual_pass") or {}).get("line_items"),
         what_they_want=out.get("what_they_want") or evidence.get("what_they_want"),
         quantity=out.get("quantity") or evidence.get("quantity"),
         official_title=out.get("title"),

@@ -318,6 +318,46 @@ def build_product_list_title(
     return polish_list_title(product_phrase)
 
 
+def ui_list_title(
+    *,
+    line_items: Any = None,
+    quantity: Any = None,
+    what_they_want: Any = None,
+    official_title: str | None = None,
+    solicitation_number: str | None = None,
+) -> str:
+    """The one UI title: NUMBER + PRODUCT (e.g. '30 EA — Chromebooks').
+
+    Post-document line items are authoritative: first line's quantity + product,
+    with the remaining line count visible. Before documents are read, fall back
+    to the triage quantity + product builder.
+    """
+    items = [
+        i
+        for i in (line_items or [])
+        if isinstance(i, dict) and str(i.get("description") or "").strip()
+    ]
+    if items:
+        first = items[0]
+        desc = readable_product_phrase(str(first.get("description") or ""))[:70]
+        qty = str(first.get("quantity") or "").strip()
+        uom = str(first.get("uom") or "").strip()
+        head = " ".join(p for p in (qty, uom) if p)
+        if head and desc:
+            base = f"{head} — {desc}"
+        else:
+            base = desc or head
+        if len(items) > 1:
+            base = f"{base} + {len(items) - 1} more line{'s' if len(items) > 2 else ''}"
+        return polish_list_title(base)
+    return build_product_list_title(
+        what_they_want=what_they_want,
+        quantity=quantity,
+        official_title=official_title,
+        solicitation_number=solicitation_number,
+    )
+
+
 def resolve_buyer_display(buyer_name: str | None, *, source_name: str | None = None) -> str | None:
     buyer = (buyer_name or "").strip()
     if not buyer or buyer.lower() in {"unknown", "n/a", "none"}:

@@ -17,11 +17,16 @@ from m3.research.auto_pipeline import (
 
 
 def _opp(**kwargs):
+    from datetime import datetime, timedelta, timezone
+
     raw = kwargs.pop("raw_evidence", {})
     return SimpleNamespace(
         id="00000000-0000-0000-0000-000000000001",
         title=kwargs.get("title", "Test widgets"),
         display_title=kwargs.get("title", "Test widgets"),
+        deadline_at=kwargs.get(
+            "deadline_at", datetime.now(timezone.utc) + timedelta(days=14)
+        ),
         quantity=kwargs.get("quantity"),
         committed_award_value=kwargs.get("committed_award_value"),
         readiness_stage=kwargs.get("readiness_stage"),
@@ -269,6 +274,22 @@ def test_unknown_award_basis_and_shipping_block_worth_reviewing():
     assert "award_basis_unknown" in d["blockers"]
     assert "shipping_terms_unknown" in d["blockers"]
     assert "line_items_not_accounted" not in d["blockers"]
+
+
+def test_expired_contract_is_never_worth_reviewing():
+    from datetime import datetime, timedelta, timezone
+
+    opp = _opp(
+        quantity="1000",
+        deadline_at=datetime.now(timezone.utc) - timedelta(days=1),
+        raw_evidence=_promising_raw(
+            package_retrieval={"ok": True, "downloaded_count": 3, "identified_count": 3},
+            dual_pass={"ok": True, "complete": True, **_PROFILE},
+        ),
+    )
+    d = evaluate_worth_reviewing(opp)
+    assert d["worth_reviewing"] is False
+    assert "deadline_not_open" in d["blockers"]
 
 
 def test_unaccounted_line_items_block_worth_reviewing():

@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Titles show NUMBER + PRODUCT; audit pass
+
+- One UI title everywhere (`ui_list_title`): quantity + product, line-item based after the document read ("30 EA — Chromebooks + 3 more lines"); stored display titles refresh when quantities/line items land.
+- Audit fixes: Worth gate now requires a known, still-open deadline (expired can never be Worth Reviewing, and the funnel stops spending/advancing at expiry); Home and Ops "Manual next steps" / Worth counts no longer capped by display limits; free-portal listing screen aligned to the separable-product rule (titles never kill mixes on any source).
+
 ## 2026-12-02 — Full buying knowledge: line items, award basis, shipping
 
 - Dual-pass now extracts and KEEPS every priced line item (previously asked, then discarded), the award basis (per-line-item / all-or-none / lot / single price, with quoted evidence), and shipping terms (FOB, freight payer, destination, delivery days). Both passes hunt for them; conflicts become discrepancies; unstated terms become clarifications.

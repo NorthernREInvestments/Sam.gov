@@ -631,7 +631,8 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
 
     _all_pursuit = owner_pursuit_candidates(db, limit=200)
     pursuit_candidates = _all_pursuit[:12]
-    manual_actions = manual_action_queue(db, limit=15)
+    _all_manual = manual_action_queue(db, limit=500)
+    manual_actions = _all_manual[:15]
     recent_activity = []
     if user.is_primary_owner or user.role == "owner":
         raw_events = db.query(AuditEvent).order_by(AuditEvent.at.desc()).limit(20).all()
@@ -663,7 +664,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
             pursuit_candidates=pursuit_candidates,
             pursuit_count=len(_all_pursuit),
             manual_actions=manual_actions,
-            manual_actions_count=len(manual_actions),
+            manual_actions_count=len(_all_manual),
             recent_activity=recent_activity,
         ),
     )

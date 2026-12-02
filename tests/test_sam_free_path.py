@@ -72,6 +72,31 @@ def test_regex_screen_keeps_productish_sam_title():
     assert out["kept_count"] == 1
 
 
+def test_regex_screen_free_portal_also_lets_openai_judge_mixes():
+    def item(key, title):
+        return {
+            "title": title,
+            "external_key": key,
+            "deadline_at": "2099-01-01T00:00:00+00:00",
+            "listing_status": "active",
+            "source_key": "nebraska_spb",
+        }
+
+    items = [
+        item("n:c", "Bulk Chemicals and Solvents"),
+        item("n:m", "HVAC Maintenance Services"),
+        item("n:i", "Furnish and Install Generators"),
+        item("n:g", "Generator, 400 Amp, DC"),
+    ]
+    out = step2_regex_screen(items, source_key="nebraska_spb")
+    kept_titles = [i["title"] for i in out["kept"]]
+    assert "Bulk Chemicals and Solvents" not in kept_titles
+    # Product+service mixes reach OpenAI on free portals too — titles don't decide.
+    assert "HVAC Maintenance Services" in kept_titles
+    assert "Furnish and Install Generators" in kept_titles
+    assert "Generator, 400 Amp, DC" in kept_titles
+
+
 def test_regex_screen_drops_owner_exclusions_before_openai_for_sam():
     def item(key, title):
         return {

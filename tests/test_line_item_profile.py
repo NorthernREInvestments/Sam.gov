@@ -53,6 +53,25 @@ def test_merge_line_items_keeps_every_distinct_line():
     assert items[-1]["quantity"] == "22"
 
 
+def test_ui_title_shows_number_and_product():
+    from m3.web.titles import ui_list_title
+
+    items = [
+        {"line_ref": "0001", "description": "Chromebooks", "quantity": "30", "uom": "EA"},
+        {"line_ref": "0002", "description": "Servers", "quantity": "14", "uom": "EA"},
+        {"line_ref": "0003", "description": "Wireless keyboards", "quantity": "80", "uom": "EA"},
+        {"line_ref": "0004", "description": "USB mice", "quantity": "80", "uom": "EA"},
+    ]
+    title = ui_list_title(line_items=items, official_title="IT Equipment")
+    assert title.startswith("30 EA — Chromebooks")
+    assert "3 more lines" in title
+    single = ui_list_title(line_items=items[:1], official_title="IT Equipment")
+    assert single == "30 EA — Chromebooks"
+    # Pre-document fallback still shows number + product.
+    pre = ui_list_title(quantity="500 EA", what_they_want="Ball Valves", official_title="Valves")
+    assert pre.startswith("500 EA")
+
+
 def test_merge_structured_unknown_never_overwrites_known():
     known = merge_structured({}, {"type": "per_line_item", "evidence": "award by line"})
     assert known["type"] == "per_line_item"
