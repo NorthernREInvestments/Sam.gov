@@ -453,6 +453,38 @@ def opportunity_body_sha256(opportunity: dict[str, Any] | None) -> str:
     return sha256(blob.encode("utf-8")).hexdigest()
 
 
+def listing_identity_fingerprint(item: dict[str, Any] | None) -> str:
+    """Stable listing identity — ignores volatile HTML churn on re-fetch.
+
+    Used to reuse prior OpenAI triage/doc-read when the solicitation has not
+    materially changed (title / close / official link / attachment URL set).
+    """
+    it = item or {}
+    docs = it.get("document_urls") or it.get("resource_links") or []
+    if not isinstance(docs, list):
+        docs = []
+    doc_urls = sorted({str(u).strip().lower() for u in docs if str(u).strip()})[:80]
+    blob = json.dumps(
+        {
+            "external_key": str(it.get("external_key") or "").strip().lower(),
+            "solicitation_number": str(it.get("solicitation_number") or "").strip().lower(),
+            "title": str(it.get("title") or "").strip().lower()[:240],
+            "deadline_at": str(it.get("deadline_at") or it.get("response_deadline") or "").strip(),
+            "official_url": str(it.get("official_url") or it.get("detail_url") or "").strip().lower(),
+            "document_urls": doc_urls,
+            "amendment_number": str(
+                it.get("amendment_number") or it.get("amendmentNumber") or ""
+            ).strip(),
+            "modified_at": str(
+                it.get("modified_at") or it.get("modified_date") or it.get("modifiedDate") or ""
+            ).strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return sha256(blob.encode("utf-8")).hexdigest()
+
+
 def persist_body_triage(
     *,
     source_key: str,
@@ -460,16 +492,19 @@ def persist_body_triage(
     opportunity: dict[str, Any] | None,
     triage: dict[str, Any],
     reused: bool = False,
+    listing_item: dict[str, Any] | None = None,
 ) -> Path:
     """Durable full OpenAI body-triage JSON BEFORE keep/trash acts on it."""
     dest = body_triage_root() / source_key
     dest.mkdir(parents=True, exist_ok=True)
     path = dest / f"{nb_key}.json"
+    listing_src = listing_item or opportunity or {}
     payload = {
         "persisted_at": _utc(),
         "source_key": source_key,
         "nb_id": nb_key,
         "body_sha256": opportunity_body_sha256(opportunity) if opportunity else None,
+        "listing_identity": listing_identity_fingerprint(listing_src),
         "reused_unchanged_body": reused,
         "opportunity_snapshot": {
             "title": (opportunity or {}).get("title"),
@@ -488,6 +523,8 @@ def load_reusable_body_triage(
     source_key: str,
     nb_key: str,
     body_sha: str,
+    listing_identity: str | None = None,
+    listing_item: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     path = body_triage_root() / source_key / f"{nb_key}.json"
     if not path.exists():
@@ -496,16 +533,45 @@ def load_reusable_body_triage(
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
-    if data.get("body_sha256") != body_sha:
-        return None
     triage = data.get("triage")
     if not isinstance(triage, dict) or not triage.get("ok"):
+        return None
+    body_match = bool(body_sha) and data.get("body_sha256") == body_sha
+    stored_listing = data.get("listing_identity")
+    listing_match = bool(listing_identity) and bool(stored_listing) and stored_listing == listing_identity
+    # Legacy triage files (pre-listing_identity): reuse when listing fields still match
+    # the prior snapshot (title + close) so HTML churn does not re-buy OpenAI.
+    legacy_stable = False
+    if not body_match and not listing_match and not stored_listing and listing_item is not None:
+        snap = data.get("opportunity_snapshot") or {}
+        snap_title = str(snap.get("title") or "").strip().lower()
+        cur_title = str(listing_item.get("title") or "").strip().lower()
+        snap_close = str(triage.get("close_date") or "").strip()
+        cur_close = str(
+            listing_item.get("deadline_at") or listing_item.get("response_deadline") or ""
+        ).strip()
+        if snap_title and cur_title and snap_title == cur_title:
+            if not snap_close or not cur_close or snap_close[:10] == cur_close[:10]:
+                legacy_stable = True
+    if not body_match and not listing_match and not legacy_stable:
         return None
     # Replayed triage is free — zero out spend attribution for this run.
     out = dict(triage)
     out["openai_spent_usd"] = 0.0
     out["reused_unchanged_body"] = True
     out["live_ai_invoked"] = False
+    out["reuse_reason"] = (
+        "body_sha"
+        if body_match
+        else ("listing_identity" if listing_match else "legacy_listing_stable")
+    )
+    # Backfill listing identity so later cycles reuse without legacy heuristics.
+    if listing_identity and not stored_listing:
+        try:
+            data["listing_identity"] = listing_identity
+            path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        except Exception:
+            pass
     return out
 
 
@@ -1038,7 +1104,14 @@ def step3_body_triage(
         nb_key = re.sub(r"[^\w\-]+", "_", eid)
         opp = p["opportunity"]
         body_sha = opportunity_body_sha256(opp)
-        prior = load_reusable_body_triage(source_key=source_key, nb_key=nb_key, body_sha=body_sha)
+        listing_fp = listing_identity_fingerprint(it)
+        prior = load_reusable_body_triage(
+            source_key=source_key,
+            nb_key=nb_key,
+            body_sha=body_sha,
+            listing_identity=listing_fp,
+            listing_item=it,
+        )
         if prior is not None:
             reused_by_id[eid] = prior
             continue
@@ -1162,6 +1235,7 @@ def step3_body_triage(
             opportunity=p.get("opportunity"),
             triage=triage,
             reused=reused,
+            listing_item=it,
         )
         gate = authorize_document_fetch(triage, opportunity=p.get("opportunity"))
         row = {
@@ -1258,6 +1332,28 @@ def step4_download_docs(
     items = gated
 
     def _one(it: dict[str, Any]) -> dict[str, Any]:
+        # Skip re-download when KEEP already has a successful package for an
+        # unchanged listing identity (same notice / same attachment URL set).
+        prior_row = _prior_keep_row(source_key, it)
+        listing_fp = listing_identity_fingerprint(it)
+        if (
+            prior_row
+            and prior_row.get("listing_identity")
+            and prior_row.get("listing_identity") == listing_fp
+            and prior_row.get("docs")
+        ):
+            prior_docs = list(prior_row.get("docs") or [])
+            if prior_docs and all(Path(str(d.get("path") or "")).exists() for d in prior_docs if d.get("path")):
+                sol = str(it.get("solicitation_number") or it.get("external_key") or "unknown")
+                dest_dir = keep_root() / "by_source" / source_key / re.sub(r"[^\w\-]+", "_", sol)
+                return {
+                    **it,
+                    "saved_documents": prior_docs,
+                    "failed_documents": [],
+                    "keep_dir": str(dest_dir),
+                    "docs_reused_unchanged": True,
+                }
+
         if source_key == "sam_gov":
             from m3.research.sam_documents import download_docs_for_pipeline_item
 
@@ -1376,20 +1472,29 @@ def _load_keep_index(source_key: str) -> dict[str, Any]:
         return {"items": []}
 
 
-def _prior_doc_fingerprint(source_key: str, solicitation_number: str) -> set[str]:
+def _prior_keep_row(source_key: str, item: dict[str, Any]) -> dict[str, Any] | None:
     idx = _load_keep_index(source_key)
-    want = str(solicitation_number or "")
-    for item in idx.get("items") or []:
-        if str(item.get("solicitation_number") or "") != want:
-            continue
-        if not item.get("doc_read_ok"):
-            return set()
-        # Prefer explicit real-attachment fingerprint; fall back to filtered docs list.
-        stored = item.get("attachment_fingerprint")
-        if isinstance(stored, list) and stored:
-            return {str(h) for h in stored if h}
-        return real_attachment_hashes(item.get("docs") or [])
-    return set()
+    sol = str(item.get("solicitation_number") or "").strip()
+    ext = str(item.get("external_key") or "").strip()
+    for row in idx.get("items") or []:
+        row_sol = str(row.get("solicitation_number") or "").strip()
+        row_ext = str(row.get("external_key") or "").strip()
+        if (sol and row_sol and sol == row_sol) or (ext and row_ext and ext == row_ext):
+            return row if isinstance(row, dict) else None
+    return None
+
+
+def _prior_doc_fingerprint(source_key: str, item: dict[str, Any] | str) -> set[str]:
+    # Back-compat: older callers passed solicitation_number string only.
+    if isinstance(item, str):
+        item = {"solicitation_number": item}
+    row = _prior_keep_row(source_key, item or {})
+    if not row or not row.get("doc_read_ok"):
+        return set()
+    stored = row.get("attachment_fingerprint")
+    if isinstance(stored, list) and stored:
+        return {str(h) for h in stored if h}
+    return real_attachment_hashes(row.get("docs") or [])
 
 
 def step5_doc_read(
@@ -1425,8 +1530,10 @@ def step5_doc_read(
                 / source_key
                 / f"{nb_key}.json"
             )
-            if skip_unchanged and current_hashes:
-                prior = _prior_doc_fingerprint(source_key, sol)
+            listing_fp = listing_identity_fingerprint(it)
+            if skip_unchanged:
+                prior = _prior_doc_fingerprint(source_key, it)
+                prior_row = _prior_keep_row(source_key, it)
                 cached = None
                 if ai_path.exists():
                     try:
@@ -1443,9 +1550,17 @@ def step5_doc_read(
                         for f in (cached.get("files") or [])
                         if f.get("sha256")
                     }
-                if (prior and prior == current_hashes) or (
-                    cached_hashes and cached_hashes == current_hashes
-                ):
+                listing_unchanged = bool(
+                    prior_row
+                    and prior_row.get("doc_read_ok")
+                    and prior_row.get("listing_identity")
+                    and prior_row.get("listing_identity") == listing_fp
+                )
+                hash_unchanged = bool(current_hashes) and (
+                    (prior and prior == current_hashes)
+                    or (cached_hashes and cached_hashes == current_hashes)
+                )
+                if hash_unchanged or listing_unchanged:
                     return {
                         **it,
                         "doc_read": cached
@@ -1454,6 +1569,7 @@ def step5_doc_read(
                             "nb_id": nb_key,
                             "status": "REUSED_UNCHANGED_PACKAGE",
                             "openai_spent_usd": 0.0,
+                            "reuse_reason": "hashes" if hash_unchanged else "listing_identity",
                         },
                         "doc_read_reused": True,
                     }
@@ -1815,6 +1931,7 @@ def step6_keep_or_trash(
                 "attachment_fingerprint": sorted(
                     real_attachment_hashes(enriched.get("saved_documents") or [])
                 ),
+                "listing_identity": listing_identity_fingerprint(enriched),
                 "doc_read_ok": (enriched.get("doc_read") or {}).get("ok"),
                 "supplier_quote_ready": ((enriched.get("doc_read") or {}).get("final") or {}).get(
                     "supplier_quote_ready"
