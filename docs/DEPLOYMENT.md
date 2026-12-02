@@ -5,10 +5,10 @@
 | Field | Value |
 |---|---|
 | Production URL | https://app.m3supplyllc.com |
-| Active deployment | `f8e2991a-f4ad-4d6e-90f4-8985b9263edf` |
-| Deployed commit | `f4eeef5` |
-| Health | `/healthz` → `{"ok":true,"build":"20261202-scheduler-separation"}` |
-| Prior rollback target | `ca861824-c904-4725-b3a7-58b658bdcab2` / build `20261202-controlled-production-2e81fda` |
+| Active deployment | `c6b4fa5b-0066-4ed2-952f-66e670aa7f94` |
+| Deployed commit | `31f8a0d` (OpenAI restore on scheduled acquisition) |
+| Health | `/healthz` → `{"ok":true,"build":"20261202-scheduler-openai-restored"}` |
+| Prior rollback target | `f8e2991a-…` / `20261202-scheduler-separation` or `ca861824-…` baseline |
 | Volume | `sam.gov-volume` mounted at `/data` (persists across deploys) |
 | Postgres | Railway Postgres online (separate volume) |
 
