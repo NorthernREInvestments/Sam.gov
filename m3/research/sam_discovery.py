@@ -9,8 +9,8 @@ Flow (same as free portals after list):
   6) KEEP_OR_TRASH — shared promote / UI-ready gate
 
 Hard rule: AI is the gate before any SAM PDF/document credit is spent.
-Scheduled SAM runs default to read_docs=False (search + OpenAI triage only)
-while keeping allow_openai=True within research budget ceilings.
+Scheduled SAM keeps allow_openai=True and may set read_docs=True so authorized
+PRODUCT notices download PDFs after triage (still PDF-budget gated).
 """
 
 from __future__ import annotations

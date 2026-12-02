@@ -876,14 +876,34 @@ def listing_not_open_live_reason(item: dict[str, Any]) -> str | None:
     return None
 
 
-def step2_regex_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
+def step2_regex_screen(
+    items: list[dict[str, Any]],
+    *,
+    source_key: str | None = None,
+) -> dict[str, Any]:
+    """Cheap pre-OpenAI screen.
+
+    For SAM.gov: only drop closed/past-deadline and clear perishable-food titles.
+    Ambiguous service-ish titles pass through to OpenAI so we do not miss product
+    buys hidden behind mixed wording. Free portals keep the stricter title screen.
+    """
     keep: list[dict[str, Any]] = []
     trash: list[dict[str, Any]] = []
+    sam_mode = (source_key or "") == "sam_gov"
     for it in items:
         title = str(it.get("title") or "")
         live_reason = listing_not_open_live_reason(it)
         if live_reason:
             trash.append({**it, "trash_reason": live_reason, "trash_step": 2})
+            continue
+        # Always drop clear perishable-food commodities before OpenAI.
+        food = perishable_food_reason(title)
+        if food:
+            trash.append({**it, "trash_reason": food, "trash_step": 2})
+            continue
+        if sam_mode:
+            # Do not hard-kill on serviceish title regex — OpenAI body triage decides.
+            keep.append(it)
             continue
         reason = listing_skip_before_detail_reason(title)
         cat = str(it.get("nigp_category") or "")
@@ -907,6 +927,7 @@ def step2_regex_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
         "trashed": trash,
         "kept_count": len(keep),
         "trashed_count": len(trash),
+        "sam_pass_ambiguous_titles": sam_mode,
     }
 
 
@@ -2059,9 +2080,19 @@ def continue_free_source_steps_after_list(
     if list_meta:
         summary["steps"].append({"step": 1, "name": "LIST", **list_meta})
 
-    s2 = step2_regex_screen(items)
+    s2 = step2_regex_screen(items, source_key=source_key)
     summary["steps"].append({k: s2[k] for k in s2 if k not in {"kept", "trashed"}})
-    print(json.dumps({"phase": "REGEX_SCREEN", "kept": s2["kept_count"], "trash": s2["trashed_count"]}), flush=True)
+    print(
+        json.dumps(
+            {
+                "phase": "REGEX_SCREEN",
+                "kept": s2["kept_count"],
+                "trash": s2["trashed_count"],
+                "sam_pass_ambiguous_titles": s2.get("sam_pass_ambiguous_titles"),
+            }
+        ),
+        flush=True,
+    )
 
     all_trash: list[dict[str, Any]] = list(s2.get("trashed") or [])
     if not s2.get("kept"):

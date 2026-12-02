@@ -290,8 +290,8 @@ def schedule_summary() -> dict[str, Any]:
             "no bundled SAM; OpenAI within budget after deterministic screen"
         ),
         "sam_note": (
-            "Weekdays only: separate SAM.gov discovery slots; read_docs=false; "
-            "OpenAI triage within budget; ≤15 search calls per slot"
+            "Weekdays only: separate SAM.gov discovery slots; "
+            "OpenAI before PDFs; ambiguous titles to OpenAI; ≤15 search calls/slot"
         ),
         "paid_note": (
             "Weekdays only: NextBid once daily at paid time, "

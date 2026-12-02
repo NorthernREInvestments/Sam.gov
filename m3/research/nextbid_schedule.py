@@ -2,7 +2,7 @@
 
 Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver, DST-aware):
 - Free portals: 08:00 and 15:00 — state/local board + change-watch + OpenAI within budget
-- SAM.gov federal: 05:00, 12:00, 17:00 — discovery (read_docs=False) + OpenAI triage within budget
+- SAM.gov federal: 05:00, 12:00, 17:00 — discovery + OpenAI triage; PDFs only after OpenAI authorizes
 - Paid (NextBid): 08:00 — budgeted API calls only (locked unless owner unlocks)
 
 Deterministic screening runs before OpenAI. Daily budget exhaustion queues remaining
@@ -355,8 +355,8 @@ def sam_scheduler_status() -> dict[str, Any]:
         },
         "note": (
             "SAM.gov: weekdays 05:00 / 12:00 / 17:00 America/Denver; "
-            "read_docs=false; ≤15 search calls/slot; OpenAI triage within budget "
-            "(deterministic screen first)"
+            "≤15 search calls/slot; OpenAI decides before PDF spend; "
+            "ambiguous titles pass to OpenAI (not title-only kills)"
         ),
     }
     path = _sam_status_path()
@@ -587,8 +587,8 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
 def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
     """Separate SAM.gov federal discovery for due weekday slots (05:00 / 12:00 / 17:00).
 
-    Uses read_docs=False (conserve SAM PDF credits) with OpenAI body triage enabled
-    within research budget ceilings. Caps at sam_max_calls_per_slot (15).
+    OpenAI body triage first; PDFs only for notices OpenAI authorizes (read_docs=True
+    with existing AI document gate + PDF budget). Caps at sam_max_calls_per_slot (15).
     """
     global _sam_last_result, _sam_ran_slots
     from m3.research.schedule_policy import is_acquisition_weekday
@@ -663,7 +663,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                         sdb,
                         max_calls=max_calls,
                         limit_per_call=1000,
-                        read_docs=False,
+                        read_docs=True,
                         allow_openai=True,
                         rotate_naics=True,
                     )
@@ -700,7 +700,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
         "slots_run": [s["slot"] for s in slot_results],
         "slot_results": slot_results,
         "allow_openai": True,
-        "read_docs": False,
+        "read_docs": True,
         "max_calls_per_slot": max_calls,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
