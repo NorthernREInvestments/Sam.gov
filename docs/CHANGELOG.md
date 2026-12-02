@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Product+service mixes: OpenAI decides, titles don't
+
+- Removed title/wording kills for maintenance, installation, repair, and service terms at the SAM listing screen, the pre-OpenAI deterministic step, and the post-model override. Mixed solicitations now reach OpenAI body triage (and the document dual-pass).
+- Checklist prompt: separately priced/awarded product CLINs that M3 can supply without performing the service portion classify as PRODUCT (bid the product only); inseparable bundles stay SKIP.
+- Perishables, chemicals, and non-competitive notices remain pre-OpenAI hard kills.
+
 ## 2026-12-02 — Strict Worth Reviewing gate + owner scope exclusions
 
 - Worth Reviewing now requires historical pricing searched + documents downloaded + documents pushed through OpenAI (dual-pass) + commercial promise. The old gate set the flag before package/dual-pass; now the promise check only authorizes that spend, and the flag is set after dual-pass.

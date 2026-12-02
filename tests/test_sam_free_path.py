@@ -91,7 +91,13 @@ def test_regex_screen_drops_owner_exclusions_before_openai_for_sam():
     ]
     out = step2_regex_screen(items, source_key="sam_gov")
     kept_titles = [i["title"] for i in out["kept"]]
-    assert kept_titles == ["Generator, 400 Amp, DC"]
+    # Chemicals/perishables die on title; product+service mixes survive to
+    # OpenAI, which reads the full solicitation for separable product.
+    assert kept_titles == [
+        "HVAC Maintenance Services",
+        "Furnish and Install Fencing",
+        "Generator, 400 Amp, DC",
+    ]
     reasons = " ".join(i["trash_reason"] for i in out["trashed"])
     assert "excluded_scope" in reasons
     assert "perishable_food" in reasons

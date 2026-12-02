@@ -52,6 +52,15 @@ SYSTEM = (
     "SKIP chemical buys: chemicals, herbicides, pesticides, fertilizers, "
     "disinfectants, sanitizers, solvents, and other chemical commodities. "
     "M3 does not supply chemicals. "
+    "PRODUCT + SERVICE MIXES: solicitations may bundle goods with installation, "
+    "maintenance, repair, or other services. If the product items are separately "
+    "priced / separately awarded line items (CLINs) that M3 could supply WITHOUT "
+    "performing the service portion, classify PRODUCT, set what_they_want to the "
+    "product portion only, and note the excluded service portion in why. "
+    "MIX / SKIP only when the product is inseparably bundled with the work "
+    "(single lump sum, or the product cannot be bid without performing the "
+    "installation/maintenance/service). Never let title wording alone decide — "
+    "judge from the full solicitation text. "
     "Do NOT set FETCH_DOCUMENTS unless want_type=PRODUCT, agency_is_buying=true, "
     "is_product_only=true. "
     "If what_they_want is services/management/administration with no tangible goods, "
@@ -202,6 +211,25 @@ _SERVICE_TITLE = re.compile(
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def title_hard_skip_reason(title: str) -> str | None:
+    """Pre-OpenAI hard kills ONLY: non-competitive notices and perishables.
+
+    Product+service wording (maintenance / installation / repair / services)
+    is never a title-only kill — mixed solicitations go to OpenAI, which reads
+    the full text and judges whether the product portion is separately
+    biddable.
+    """
+    from m3.research.nextbid_owner_filters import listing_non_competitive_reason
+
+    t = (title or "").strip()
+    if not t:
+        return None
+    noncomp = listing_non_competitive_reason(t)
+    if noncomp:
+        return noncomp
+    return perishable_food_reason(t)
 
 
 def title_signal_decision(title: str) -> dict[str, Any] | None:
@@ -902,13 +930,14 @@ def triage_opportunity(
 
     decision, next_step = normalize_decision(parsed)
     title_override = None
-    # Always force-skip non-competitive / obvious service titles even if model said PRODUCT.
-    from m3.research.nextbid_owner_filters import listing_skip_before_detail_reason
+    # Force-skip only non-competitive notices even if the model said PRODUCT.
+    # Service/install wording never overrides the model: it read the full text
+    # and judged whether the product portion is separately biddable.
+    from m3.research.nextbid_owner_filters import listing_non_competitive_reason
 
-    pre_skip = listing_skip_before_detail_reason(title)
+    pre_skip = listing_non_competitive_reason(title)
     surplus = body_surplus_sale_reason(opportunity)
     not_buying = body_agency_not_buying_reason(opportunity)
-    labor = body_install_labor_reason(opportunity)
     service_buy = body_service_contract_reason(opportunity)
     food = body_perishable_food_reason(opportunity) or perishable_food_reason(title)
     if surplus:
@@ -930,15 +959,6 @@ def triage_opportunity(
                 f"({not_buying})"
             ),
             "agency_is_buying": False,
-            "is_product_only": False,
-        }
-    elif labor:
-        title_override = {
-            "want_type": "MIX",
-            "decision": "SERVICE_OR_MIX",
-            "next_step": "SKIP",
-            "why": f"Body includes install/labor — not pure goods ({labor})",
-            "agency_is_buying": True,
             "is_product_only": False,
         }
     elif service_buy:

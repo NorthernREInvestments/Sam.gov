@@ -905,9 +905,13 @@ def step2_regex_screen(
             trash.append({**it, "trash_reason": food, "trash_step": 2})
             continue
         if sam_mode:
-            # Owner scope, pre-OpenAI: no chemicals / maintenance /
-            # installation / service work — do not spend triage calls on them.
-            scope = excluded_scope_reason(title) or listing_skip_before_detail_reason(
+            # Owner commodity scope, pre-OpenAI: chemicals + perishables +
+            # non-competitive notices. Maintenance/installation/service
+            # wording is NOT a title kill — mixed product+service buys go to
+            # OpenAI, which reads everything and judges separable product.
+            from m3.research.nextbid_owner_filters import listing_non_competitive_reason
+
+            scope = excluded_scope_reason(title) or listing_non_competitive_reason(
                 title,
                 notice_type=str(it.get("procurement_type") or it.get("ptype") or ""),
             )
@@ -1176,7 +1180,24 @@ def step3_body_triage(
                 },
             }
             continue
-        title_dec = title_signal_decision(str(opp.get("title") or it.get("title") or ""))
+        # Pre-OpenAI title kills are ONLY non-competitive / perishable.
+        # Product+service titles go to OpenAI, which reads the full body and
+        # decides if the product portion is separately biddable.
+        from m3.research.opportunity_checklist_triage import title_hard_skip_reason
+
+        hard_title_skip = title_hard_skip_reason(
+            str(opp.get("title") or it.get("title") or "")
+        )
+        title_dec = (
+            {
+                "want_type": "MIX",
+                "decision": "SERVICE_OR_MIX",
+                "next_step": "SKIP",
+                "why": hard_title_skip,
+            }
+            if hard_title_skip
+            else None
+        )
         if title_dec and title_dec.get("next_step") == "SKIP":
             deterministic_by_id[eid] = {
                 "ok": True,

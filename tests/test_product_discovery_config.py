@@ -72,9 +72,11 @@ def test_excluded_scope_reason_hits_owner_exclusions():
 
     assert excluded_scope_reason("Bulk Chemicals for Water Treatment")
     assert excluded_scope_reason("Herbicide Application Chemicals")
-    assert excluded_scope_reason("Preventive Maintenance Services for HVAC")
-    assert excluded_scope_reason("Furnish and Install Generators")
-    assert excluded_scope_reason("Janitorial Service Contract") is not None
+    # Maintenance / installation / service wording is NOT a hard kill: mixed
+    # product+service buys go to OpenAI, which judges separable product.
+    assert excluded_scope_reason("Preventive Maintenance Services for HVAC") is None
+    assert excluded_scope_reason("Furnish and Install Generators") is None
+    assert excluded_scope_reason("Janitorial Service Contract") is None
     assert excluded_scope_reason("Portable Air Conditioners") is None
     assert excluded_scope_reason("Generator, 400 Amp, DC") is None
     assert excluded_scope_reason("Circuit Breaker, 100A") is None

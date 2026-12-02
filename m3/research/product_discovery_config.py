@@ -127,24 +127,24 @@ EXCLUDED_NAICS_CODES: frozenset[str] = frozenset(
 
 import re as _re
 
-# Clear out-of-scope work/commodities — checked before any OpenAI/API spend.
+# Clear out-of-scope commodities — checked before any OpenAI/API spend.
+# NOTE: maintenance / installation / service *wording* is deliberately NOT a
+# hard kill. Mixed product+service solicitations may contain separately
+# biddable product line items; OpenAI reads the full solicitation and decides
+# (see checklist prompt separable-product rule). Only commodity scope that is
+# never biddable for M3 — chemicals — kills on sight, with perishables.
 _EXCLUDED_SCOPE_RE = _re.compile(
     r"(?i)("
     r"\bchemicals?\b|\bherbicides?\b|\bpesticides?\b|\binsecticides?\b|"
     r"\bfungicides?\b|\bfertilizers?\b|\bdisinfectants?\b|\bsanitizers?\b|"
     r"\bsolvents?\b|\bdegreasers?\b|\bchlorine\b|\banhydrous\s+ammonia\b|"
-    r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b|"
-    r"\b(?:maintenance|repair|installation)\s+(?:services?|contracts?|work)\b|"
-    r"\bpreventive\s+maintenance\b|\bmaintenance\s+and\s+repair\b|"
-    r"\bfurnish\s+and\s+install\b|\bsupply\s+and\s+install\b|"
-    r"\bdesign[-\s]build\b|\bturnkey\s+installation\b|"
-    r"\bservice\s+contracts?\b|\bmaintenance\s+contracts?\b"
+    r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b"
     r")"
 )
 
 
 def excluded_scope_reason(*texts: Any) -> str | None:
-    """Owner scope: no chemicals, maintenance, installation, or service work."""
+    """Owner commodity scope: no chemical buys (perishables are screened too)."""
     blob = " ".join(str(t or "") for t in texts)
     m = _EXCLUDED_SCOPE_RE.search(blob)
     if m:

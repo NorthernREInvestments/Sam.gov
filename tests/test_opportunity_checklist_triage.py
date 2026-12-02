@@ -109,6 +109,18 @@ def test_title_override_skips_sole_source():
     assert hit["next_step"] == "SKIP"
 
 
+def test_title_hard_skip_only_noncompetitive_and_perishable():
+    from m3.research.opportunity_checklist_triage import title_hard_skip_reason
+
+    assert title_hard_skip_reason("Sole Source Notice: Laboratory Supplies")
+    assert title_hard_skip_reason("Food Items RFP 2026")
+    # Product+service mixes must reach OpenAI (separable-product judgment).
+    assert title_hard_skip_reason("HVAC Maintenance Services") is None
+    assert title_hard_skip_reason("Furnish and Install Generators") is None
+    assert title_hard_skip_reason("Pumps and Repair Parts") is None
+    assert title_hard_skip_reason("Generator, 400 Amp, DC") is None
+
+
 def test_title_triage_schema_constants_exist():
     from m3.research.opportunity_checklist_triage import TITLE_TRIAGE_SCHEMA, triage_listing_titles
 
