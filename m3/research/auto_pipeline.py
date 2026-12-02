@@ -837,6 +837,77 @@ def advance_one(
     }
 
 
+def reevaluate_after_supplier_cost(
+    db: Session,
+    opp: Opportunity,
+    *,
+    landed_cost: float | None,
+    classification: str,
+    quote_expired: bool = False,
+) -> dict[str, Any]:
+    """When Sam records a firm/confirmed supplier cost, re-run readiness automatically."""
+    from m3.ops.readiness import evaluate_readiness, persist_readiness
+    from m3.research.documents import quantity_is_unspecified
+
+    raw = _raw(opp)
+    value = dict(raw.get("value_research") or {})
+    amount = value.get("amount") or opp.committed_award_value or opp.estimated_value_max
+    firm = classification in {"supplier_quoted", "confirmed_cost"} and landed_cost is not None
+    open_live = bool(opp.deadline_at)
+    if opp.deadline_at is not None:
+        dl = opp.deadline_at
+        if dl.tzinfo is None:
+            dl = dl.replace(tzinfo=timezone.utc)
+        open_live = dl >= datetime.now(timezone.utc)
+    pkg = dict(raw.get("package_retrieval") or {})
+    dual = dict(raw.get("dual_pass") or {})
+    ready = evaluate_readiness(
+        product_verified=True,
+        solicitation_complete=bool(pkg.get("ok")) or bool(opp.official_url),
+        eligibility_verified=None,
+        open_live=open_live,
+        committed_award_value=float(amount) if amount is not None else None,
+        has_firm_supplier_quote=firm,
+        quote_expired=quote_expired,
+        availability_confirmed=firm and classification == "confirmed_cost",
+        delivery_feasible=firm and classification == "confirmed_cost",
+        firm_quantities_verified=not quantity_is_unspecified(opp.quantity),
+        known_disqualifying_obligation=bool(raw.get("known_disqualifying_obligation")),
+        proposed_bid_value=float(amount) if amount is not None else None,
+        landed_cost=float(landed_cost) if landed_cost is not None else None,
+        financing_fees=None,
+        owner_cash_required=0,
+        compliance_complete=bool(dual.get("complete")),
+        bid_docs_complete=False,
+        owner_approved_current_version=False,
+        submitted=False,
+    )
+    persist_readiness(db, opp, ready)
+    raw = _raw(opp)
+    raw["commercial_verification"] = {
+        "at": _utc(),
+        "classification": classification,
+        "landed_cost": landed_cost,
+        "stage": ready.get("stage"),
+        "bid_ready": ready.get("bid_ready"),
+        "quote_worthy": ready.get("quote_worthy"),
+    }
+    opp.raw_evidence = raw
+    # After commercial verification, try financing/sourcing next actions if eligible.
+    if ready.get("stage") in {
+        "commercially_verified",
+        "financeable_candidate",
+        "quote_worthy",
+        "bid_ready",
+    }:
+        state = pipeline_state(opp)
+        if ACTION_SOURCING not in set(state.get("completed") or []):
+            state["next_action"] = ACTION_SOURCING
+            save_pipeline_state(opp, state)
+    db.add(opp)
+    return {"ok": True, "stage": ready.get("stage"), "readiness": ready}
+
+
 def run_auto_pipeline_pass(
     db: Session,
     *,
@@ -853,6 +924,24 @@ def run_auto_pipeline_pass(
         .limit(400)
         .all()
     )
+
+    def _priority(o: Opportunity) -> tuple:
+        raw = _raw(o)
+        pipe = dict(raw.get(PIPELINE_KEY) or {})
+        outstanding = set(pipe.get("outstanding") or [])
+        # Prefer budget-paused dual-pass / researching queue over brand-new discovery noise.
+        resume = 0 if (
+            (o.status or "") == "researching"
+            or raw.get("queued_for_openai_resume")
+            or ACTION_DUAL_PASS in outstanding
+            or raw.get("dual_pass", {}).get("queued_for_budget")
+        ) else 1
+        worth = 0 if (
+            raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
+        ) else 1
+        return (resume, worth, -(o.updated_at.timestamp() if o.updated_at else 0))
+
+    rows = sorted(rows, key=_priority)
     advanced = 0
     details: list[dict[str, Any]] = []
     for opp in rows:

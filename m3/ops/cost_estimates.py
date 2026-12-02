@@ -168,6 +168,26 @@ def save_estimate(
         origin="manual",
         meta={"opportunity_id": str(opportunity_id), "classification": cls},
     )
+    # Auto commercial reevaluation when a real supplier quote/cost is recorded.
+    if cls in {COST_QUOTED, COST_CONFIRMED}:
+        try:
+            from m3.models import Opportunity
+            from m3.research.auto_pipeline import reevaluate_after_supplier_cost
+
+            opp = db.get(Opportunity, opportunity_id)
+            if opp is not None:
+                expired = bool(
+                    quote_valid_until and quote_valid_until < date.today()
+                )
+                reevaluate_after_supplier_cost(
+                    db,
+                    opp,
+                    landed_cost=total,
+                    classification=cls,
+                    quote_expired=expired,
+                )
+        except Exception:
+            pass
     db.commit()
     db.refresh(row)
     return row

@@ -7,6 +7,7 @@ Concise running log of material product changes. Prefer updating this file over 
 - Added `m3/research/auto_pipeline.py`: after UI-ready promote, opportunities enqueue automatic progression (value → historical USAspending → competitive crumbs → supplier match → prelim financial → commercial Worth Reviewing gate → package → dual-pass → quote-worthy → Sam sourcing task).
 - Wired into free + SAM scheduled slots after discovery; SAM scheduled discovery uses `read_docs=False` (packages pulled later for promising rows).
 - **Worth Reviewing** now requires commercial evidence (threshold / substantial value signal + supporting hist/supplier intel) — OpenAI product-fit alone is insufficient (`openai_product_fit` preserved separately).
+- Auto-pipeline prioritizes `researching` / budget-paused dual-pass resumes over new noise; saving a supplier_quoted/confirmed cost estimate auto-reevaluates readiness.
 - OpenAI remains enabled; ceilings unchanged ($1 / $0.50 / $1). No new folders or dump reports.
 
 ## 2026-12-02 — OpenAI keeps visible in-app (Worth reviewing)
