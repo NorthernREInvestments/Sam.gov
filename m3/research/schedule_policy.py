@@ -282,16 +282,16 @@ def schedule_summary() -> dict[str, Any]:
         "startup_discovery_disabled": startup_discovery_disabled(),
         "next_free_slot": next_slot_after(free, now_local=now),
         "next_sam_slot": next_slot_after(sam, now_local=now),
-        "sam_max_calls_per_slot": _sam_max_calls_per_slot(),
-        "sam_max_search_calls_per_weekday": _sam_max_calls_per_slot() * max(1, len(sam)),
+        "sam_call_cap": "daily_search_budget_only",
         "scheduled_acquisition_allow_openai": True,
         "free_note": (
             "Weekdays only: free state/local board + change-watch; "
             "no bundled SAM; OpenAI within budget after deterministic screen"
         ),
         "sam_note": (
-            "Weekdays only: separate SAM.gov discovery slots; "
-            "OpenAI before PDFs; ambiguous titles to OpenAI; ≤15 search calls/slot"
+            "Weekdays only: separate SAM.gov discovery slots; broad paged sweep "
+            "(no NAICS gate, no per-slot cap) bounded only by the daily SAM "
+            "search budget; OpenAI before PDFs; ambiguous titles to OpenAI"
         ),
         "paid_note": (
             "Weekdays only: NextBid once daily at paid time, "
@@ -299,19 +299,6 @@ def schedule_summary() -> dict[str, Any]:
         ),
         "scheduler_enabled_env": _scheduler_enabled_flag(),
     }
-
-
-def _sam_max_calls_per_slot() -> int:
-    try:
-        from m3.config import get_settings
-
-        return max(1, int(get_settings().sam_max_calls_per_slot))
-    except Exception:
-        pass
-    try:
-        return max(1, int(os.getenv("SAM_MAX_CALLS_PER_SLOT") or "15"))
-    except Exception:
-        return 15
 
 
 def _scheduler_enabled_flag() -> bool:

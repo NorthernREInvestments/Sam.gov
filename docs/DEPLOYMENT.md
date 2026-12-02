@@ -17,11 +17,11 @@
 | Source | Weekday times | Notes |
 |---|---|---|
 | Free state/local | **08:00**, **15:00** | No bundled SAM; OpenAI on after deterministic screen (within budget) |
-| SAM.gov federal | **05:00**, **12:00**, **17:00** | `read_docs=false`; ≤15 search calls/slot; OpenAI triage within budget |
+| SAM.gov federal | **05:00**, **12:00**, **17:00** | `read_docs=false`; broad paged sweep (no NAICS gate, no per-slot cap); OpenAI triage within budget |
 | NextBid paid | 08:00 (locked) | Emergency stop ON; not started |
 | Weekend | Disabled | |
 
-Expected max SAM search usage: **45 calls/weekday** (3 × 15), still capped by remaining daily API allowance and NAICS rotation.
+SAM search usage is bounded **only** by the daily SAM API budget (`SAM_DAILY_API_BUDGET` / `SAM_API_CALL_LIMIT`); each slot pages through all active notices in the posted window (1,000/call) until SAM is exhausted or that budget runs out. Same-day pages re-read from the paid store — never re-bought.
 
 ## Operating ceilings (production — preserved)
 
@@ -42,9 +42,9 @@ Expected max SAM search usage: **45 calls/weekday** (3 × 15), still capped by r
 | `SAM_SCHEDULER_ENABLED` | true |
 | `FREE_REFRESH_TIMES` | 08:00,15:00 |
 | `SAM_REFRESH_TIMES` | 05:00,12:00,17:00 |
-| `SAM_MAX_CALLS_PER_SLOT` | 15 |
+| `SAM_MAX_CALLS_PER_SLOT` | deprecated — no per-slot cap; daily SAM search budget is the only ceiling |
 | `SCHEDULER_TIMEZONE` | America/Denver |
-| `NAICS_CODES` | Product NAICS (rotated across SAM slots) |
+| `NAICS_CODES` | Legacy product-NAICS list (classification signal only; no longer gates SAM discovery) |
 
 Spending ledger is **not** reset. Scheduled acquisition **does** use OpenAI within ceilings (deterministic screen first). When the daily budget is exhausted, analysis is checkpointed / queued for resume — not discarded.
 

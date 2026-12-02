@@ -1,12 +1,17 @@
 """Federal SAM.gov discovery — max data from search, then the free-source path.
 
 Flow (same as free portals after list):
-  1) LIST          — budgeted SAM Opportunities search (keep every field/doc URL)
+  1) LIST          — broad paged SAM Opportunities search (no NAICS gate; every
+                     active notice posted in the window, paged 1,000/call until
+                     SAM says we're done or the daily SAM search budget runs out)
   2) REGEX_SCREEN  — shared cheap kills (conserve OpenAI budget)
   3) BODY_TRIAGE   — AI decides PRODUCT vs not (NO attachment downloads yet)
   4) DOCS          — ONLY if authorized → PDF-budgeted downloads
   5) DOC_READ      — AI every-word on downloaded attachments
   6) KEEP_OR_TRASH — shared promote / UI-ready gate
+
+NAICS/PSC are classification signals after listing — never a discovery allowlist.
+The only search ceiling is SAM's daily API-call budget (sam_budget).
 
 Hard rule: AI is the gate before any SAM PDF/document credit is spent.
 Scheduled SAM keeps allow_openai=True and may set read_docs=True so authorized
@@ -150,6 +155,76 @@ def _collect_search_items(
     return list(by_key.values()), meta
 
 
+def _collect_broad_search_items(
+    *,
+    max_calls: int,
+    limit_per_call: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Page through ALL active SAM notices in the posted window (no NAICS filter).
+
+    One call = one page of up to ``limit_per_call`` records. Stops only when SAM
+    returns a short/empty page, ``totalRecords`` is covered, or the call budget
+    (daily SAM search ceiling) is exhausted. Same-day pages re-read from the
+    durable paid store inside ``search_opportunities`` — never re-bought.
+    """
+    by_key: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    calls = 0
+    offset = 0
+    total_records: int | None = None
+    while calls < max(1, int(max_calls)):
+        try:
+            result = search_opportunities(
+                naics_code=None,
+                limit=limit_per_call,
+                offset=offset,
+            )
+            calls += 1
+        except SamBudgetExhausted as exc:
+            errors.append(str(exc))
+            break
+        except SamUnauthorized:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"broad_offset:{offset}:{exc}")
+            break
+        if result.get("total_records") is not None:
+            try:
+                total_records = int(result["total_records"])
+            except Exception:
+                pass
+        rows = result.get("items") or []
+        for item in rows:
+            key = str(item.get("external_key") or item.get("notice_id") or "").strip()
+            if not key:
+                continue
+            prev = by_key.get(key)
+            if prev is None:
+                by_key[key] = item
+                continue
+            prev_docs = len(prev.get("document_urls") or [])
+            new_docs = len(item.get("document_urls") or [])
+            prev_body = len(str(prev.get("body_text") or ""))
+            new_body = len(str(item.get("body_text") or ""))
+            if new_docs > prev_docs or new_body > prev_body:
+                by_key[key] = item
+        if not rows or len(rows) < max(1, int(limit_per_call)):
+            break
+        offset += int(limit_per_call)
+        if total_records is not None and offset >= total_records:
+            break
+    meta = {
+        "calls_used": calls,
+        "notices_seen": len(by_key),
+        "naics_attempted": ["ALL"],
+        "strategy": "broad_paged_no_naics",
+        "total_records": total_records,
+        "pages": calls,
+        "errors": errors[:20],
+    }
+    return list(by_key.values()), meta
+
+
 def run_federal_sam_discovery(
     db: Session | None = None,
     *,
@@ -161,8 +236,14 @@ def run_federal_sam_discovery(
     max_workers: int = 10,
     allow_openai: bool = True,
     rotate_naics: bool = True,
+    broad_sweep: bool = True,
 ) -> dict[str, Any]:
     """Owner-unlocked SAM pull: max search payload, then free-source steps 2–6.
+
+    Default discovery is a broad paged sweep (no NAICS gate) bounded only by the
+    remaining daily SAM search budget — or by ``max_calls`` when a caller sets an
+    explicit smaller cap. ``broad_sweep=False`` keeps the legacy NAICS-rotation
+    path for targeted/manual use.
 
     ``db`` / ``actor`` retained for API compatibility; promote opens its own session
     like the free pipeline.
@@ -191,19 +272,29 @@ def run_federal_sam_discovery(
     page = max(1, min(int(limit_per_call), 1000))
 
     rotation_meta: dict[str, Any] = {}
-    if naics_codes is not None:
-        codes = list(naics_codes) or [""]
-    elif rotate_naics:
-        codes, rotation_meta = rotated_naics_codes(max_calls=call_cap, advance=True)
-    else:
-        codes = default_naics_codes() or [""]
-
     try:
-        items, list_meta = _collect_search_items(
-            naics_codes=codes,
-            max_calls=call_cap,
-            limit_per_call=page,
-        )
+        if broad_sweep and naics_codes is None:
+            items, list_meta = _collect_broad_search_items(
+                max_calls=call_cap,
+                limit_per_call=page,
+            )
+            rotation_meta = {
+                "strategy": "broad_paged_no_naics",
+                "total_records": list_meta.get("total_records"),
+                "calls_planned": call_cap,
+            }
+        else:
+            if naics_codes is not None:
+                codes = list(naics_codes) or [""]
+            elif rotate_naics:
+                codes, rotation_meta = rotated_naics_codes(max_calls=call_cap, advance=True)
+            else:
+                codes = default_naics_codes() or [""]
+            items, list_meta = _collect_search_items(
+                naics_codes=codes,
+                max_calls=call_cap,
+                limit_per_call=page,
+            )
     except SamUnauthorized as exc:
         return {
             "ok": False,

@@ -117,7 +117,7 @@ def test_parse_time_list_and_summary(monkeypatch):
     assert s["paid_refresh_time"] == "08:00"
     assert s["scheduler_enabled_env"] is False
     assert s["scheduled_acquisition_allow_openai"] is True
-    assert s["sam_max_search_calls_per_weekday"] == 45
+    assert s["sam_call_cap"] == "daily_search_budget_only"
 
 
 def test_scheduler_blocked_still(monkeypatch):

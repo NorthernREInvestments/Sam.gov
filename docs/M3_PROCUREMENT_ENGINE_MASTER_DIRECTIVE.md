@@ -20,7 +20,7 @@ There is no arbitrary maximum number of opportunities to discover. Never manufac
 - Zero unauthorized API spending.
 - Paid = kept: every metered NextBid (or other paid) response must be durably stored before use; persist failure is a hard stop; never re-buy a kept response; downloaded document bytes must be saved locally.
 - Zero metered NextBid calls while the emergency lock is engaged.
-- SAM.gov is owner-unlocked when `SAM_FEDERAL_DISCOVERY_ENABLED` + `SAM_GOV_API_KEY` are set; search vs PDF budgets are separate (`SAM_DAILY_API_BUDGET` / `SAM_PDF_DOWNLOAD_BUDGET`). Authenticated DIBBS/PIEE remain deferred; public DLA sources may be wired pending owner allowlist activation.
+- SAM.gov is owner-unlocked when `SAM_FEDERAL_DISCOVERY_ENABLED` + `SAM_GOV_API_KEY` are set; search vs PDF budgets are separate (`SAM_DAILY_API_BUDGET` / `SAM_PDF_DOWNLOAD_BUDGET`). SAM discovery is a broad paged sweep with **no NAICS gate and no per-slot call cap** — the daily SAM search budget is the only ceiling; NAICS/PSC classify after listing. Authenticated DIBBS/PIEE remain deferred; public DLA sources may be wired pending owner allowlist activation.
 - Qualification policy is canonical in `m3/policy/qualification.py` (initial financing lane: committed award **strictly > $350,000**, ≥20% gross margin before financing, $0 owner cash, no PG / personal credit). Smaller deals stay discoverable but off Sam priority until another lane applies.
 - **No automatic bid submission** — ever. Owner reviews, signs, and submits manually. Material changes invalidate prior package approval.
 - OpenAI daily ceiling $1.00; per-job ceiling $0.50 unless owner authorizes a one-time change.

@@ -598,8 +598,9 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
 def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
     """Separate SAM.gov federal discovery for due weekday slots (05:00 / 12:00 / 17:00).
 
-    OpenAI body triage first; PDFs only for notices OpenAI authorizes (read_docs=True
-    with existing AI document gate + PDF budget). Caps at sam_max_calls_per_slot (15).
+    Broad paged sweep (no NAICS gate, no per-slot call cap) bounded only by the
+    daily SAM search budget. OpenAI body triage first; PDFs only for notices
+    OpenAI authorizes (read_docs=True with existing AI document gate + PDF budget).
     """
     global _sam_last_result, _sam_ran_slots
     from m3.research.schedule_policy import is_acquisition_weekday
@@ -644,7 +645,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
             "ran_slots_today": sorted(_sam_ran_slots),
         }
 
-    max_calls = max(1, int(getattr(settings, "sam_max_calls_per_slot", 15) or 15))
+    # No per-slot call cap: the daily SAM search budget is the only ceiling.
     slot_results: list[dict[str, Any]] = []
     try:
         from m3.db import SessionLocal
@@ -652,7 +653,9 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
         from m3.research.sam_discovery import run_federal_sam_discovery
 
         for slot in slots:
-            claim = claim_slot("sam", slot["slot"], meta={"force": force, "max_calls": max_calls})
+            claim = claim_slot(
+                "sam", slot["slot"], meta={"force": force, "call_cap": "sam_daily_search_budget"}
+            )
             if not claim.get("claimed") and not force:
                 slot_results.append(
                     {
@@ -670,15 +673,16 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
             else:
                 sdb = SessionLocal()
                 try:
-                    # Discovery: metadata + body triage. Full package retrieval is
-                    # advanced later by auto_pipeline for commercially promising rows.
+                    # Broad paged discovery: metadata + body triage. Full package
+                    # retrieval is advanced later by auto_pipeline for
+                    # commercially promising rows.
                     result = run_federal_sam_discovery(
                         sdb,
-                        max_calls=max_calls,
+                        max_calls=None,
                         limit_per_call=1000,
                         read_docs=False,
                         allow_openai=True,
-                        rotate_naics=True,
+                        broad_sweep=True,
                     )
                 finally:
                     sdb.close()
@@ -695,15 +699,18 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                     "ok": result.get("ok"),
                     "skipped": result.get("skipped"),
                     "calls_used": result.get("calls_used"),
+                    "notices_seen": result.get("notices_seen"),
+                    "total_records": (result.get("rotation") or {}).get("total_records"),
                     "kept_count": result.get("kept_count"),
                     "trashed_count": result.get("trashed_count"),
                     "rotation": result.get("rotation"),
+                    "budget": result.get("budget"),
                     "allow_openai": result.get("allow_openai"),
                     "read_docs": result.get("read_docs"),
                 },
                 "change_watch": change_watch,
                 "auto_pipeline": auto_pipe,
-                "max_calls": max_calls,
+                "call_cap": "sam_daily_search_budget",
                 "finished_at": datetime.now(timezone.utc).isoformat(),
             }
             mark_slot_finished("sam", slot["slot"], result=slot_payload)
@@ -718,7 +725,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
         "slot_results": slot_results,
         "allow_openai": True,
         "read_docs": False,
-        "max_calls_per_slot": max_calls,
+        "call_cap": "sam_daily_search_budget",
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     payload = {
