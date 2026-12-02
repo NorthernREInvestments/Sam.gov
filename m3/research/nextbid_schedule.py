@@ -1,11 +1,11 @@
-"""Automatic research scheduling (NextBid + free-source slots).
+"""Automatic research scheduling (NextBid + free-source + SAM.gov slots).
 
-Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver):
-- Free portals: 08:00 and 15:00 — full board + change-watch fingerprint
-- Paid (NextBid): 08:00 — budgeted API calls only
+Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver, DST-aware):
+- Free portals: 08:00 and 15:00 — state/local board + change-watch (no OpenAI, no SAM)
+- SAM.gov federal: 05:00, 12:00, 17:00 — metadata discovery, read_docs=False, no OpenAI
+- Paid (NextBid): 08:00 — budgeted API calls only (locked unless owner unlocks)
 
-NextBid: emergency stop / NEXTBID_ENABLED=false blocks metered acquisition.
-Free slots: independent of NextBid lock (public portals).
+Weekend acquisition remains disabled.
 SCHEDULER_ENABLED=false keeps daemons from starting.
 """
 
@@ -22,11 +22,24 @@ from m3.config import get_settings
 from m3.research.nextbid_killswitch import emergency_stop_status
 from m3.research.schedule_policy import (
     due_free_slots,
+    due_sam_slots,
+    free_refresh_slots,
+    free_scheduler_enabled,
     local_now,
     paid_due,
     paid_refresh_slot,
+    sam_refresh_slots,
+    sam_scheduler_enabled,
     schedule_summary,
     schedule_timezone,
+    slot_key,
+)
+from m3.research.scheduler_locks import (
+    claim_slot,
+    load_claimed_slots,
+    mark_slot_finished,
+    release_run_lock,
+    try_acquire_run_lock,
 )
 
 _scheduler_lock = threading.Lock()
@@ -41,6 +54,12 @@ _free_scheduler_started = False
 _free_stop_event = threading.Event()
 _free_ran_slots: set[str] = set()
 _free_last_result: dict[str, Any] | None = None
+
+_sam_scheduler_lock = threading.Lock()
+_sam_scheduler_started = False
+_sam_stop_event = threading.Event()
+_sam_ran_slots: set[str] = set()
+_sam_last_result: dict[str, Any] | None = None
 
 
 def _status_path() -> Path:
@@ -123,11 +142,18 @@ def run_scheduled_acquisition(*, force: bool = False) -> dict[str, Any]:
                 "runs_at": f"{due_info['hour']:02d}:{due_info['minute']:02d} {schedule_timezone()}",
             }
 
-    # Cap discovery/detail by configured daily + job call limits
+    claim = claim_slot("nextbid", due_info["slot"], meta={"force": force})
+    if not claim.get("claimed") and not force:
+        return {
+            "ok": True,
+            "skipped": "slot_already_claimed",
+            "slot": due_info["slot"],
+            "claim": claim,
+        }
+
     daily_cap = max(1, int(settings.nextbid_daily_call_limit))
     job_cap = max(1, int(settings.nextbid_job_call_limit))
     max_calls = min(daily_cap, job_cap)
-    # Split budget: prefer discovery then detail within job cap
     max_discovery = min(int(settings.nextbid_budget_discovery), max(1, max_calls // 2))
     max_detail = min(int(settings.nextbid_budget_detail), max(0, max_calls - max_discovery))
 
@@ -155,6 +181,7 @@ def run_scheduled_acquisition(*, force: bool = False) -> dict[str, Any]:
         },
         "slot": due_info["slot"],
     }
+    mark_slot_finished("nextbid", due_info["slot"], result=_last_result)
     _write_status(
         {
             "started": True,
@@ -216,7 +243,6 @@ def start_nextbid_scheduler() -> bool:
                             "schedule": schedule_summary(),
                         }
                     )
-                # Poll about once a minute for the 08:00 local window
                 for _ in range(60):
                     if _stop_event.is_set() or not emergency_stop_status().get("metered_calls_allowed"):
                         break
@@ -249,16 +275,40 @@ def _free_status_path() -> Path:
     return p
 
 
-def _free_scheduler_enabled() -> bool:
-    import os
+def _sam_status_path() -> Path:
+    p = get_settings().data_root() / "sam_checkpoints" / "scheduler_status.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
 
-    # Prefer Settings (.env via pydantic); fall back to process env.
-    try:
-        if bool(get_settings().scheduler_enabled):
-            return True
-    except Exception:
-        pass
-    return (os.getenv("SCHEDULER_ENABLED") or "").strip().lower() in {"1", "true", "yes"}
+
+def _hydrate_free_ran_slots(day: str) -> None:
+    global _free_ran_slots
+    durable = load_claimed_slots("free", day_prefix=day)
+    path = _free_status_path()
+    if path.exists():
+        try:
+            file_st = json.loads(path.read_text(encoding="utf-8"))
+            for s in file_st.get("ran_slots_today") or []:
+                if str(s).startswith(day):
+                    durable.add(str(s))
+        except Exception:
+            pass
+    _free_ran_slots = {k for k in (_free_ran_slots | durable) if k.startswith(day)}
+
+
+def _hydrate_sam_ran_slots(day: str) -> None:
+    global _sam_ran_slots
+    durable = load_claimed_slots("sam", day_prefix=day)
+    path = _sam_status_path()
+    if path.exists():
+        try:
+            file_st = json.loads(path.read_text(encoding="utf-8"))
+            for s in file_st.get("ran_slots_today") or []:
+                if str(s).startswith(day):
+                    durable.add(str(s))
+        except Exception:
+            pass
+    _sam_ran_slots = {k for k in (_sam_ran_slots | durable) if k.startswith(day)}
 
 
 def free_source_scheduler_status() -> dict[str, Any]:
@@ -268,12 +318,12 @@ def free_source_scheduler_status() -> dict[str, Any]:
         "ran_slots_today": sorted(_free_ran_slots),
         "last_result": _free_last_result,
         "config": {
-            "enabled": _free_scheduler_enabled(),
+            "enabled": free_scheduler_enabled(),
             **schedule_summary(),
         },
         "note": (
-            "Free portals: weekdays only, twice daily (default 08:00 + 15:00 local); "
-            "no NextBid credits; independent of NextBid lock"
+            "Free portals: weekdays 08:00 + 15:00 America/Denver; "
+            "no NextBid credits; no bundled SAM; no automatic OpenAI"
         ),
     }
     path = _free_status_path()
@@ -282,7 +332,36 @@ def free_source_scheduler_status() -> dict[str, Any]:
             file_st = json.loads(path.read_text(encoding="utf-8"))
             base.update(file_st)
             base["config"] = {
-                "enabled": _free_scheduler_enabled(),
+                "enabled": free_scheduler_enabled(),
+                **schedule_summary(),
+            }
+        except Exception:
+            pass
+    return base
+
+
+def sam_scheduler_status() -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "started": _sam_scheduler_started,
+        "paused": _sam_stop_event.is_set(),
+        "ran_slots_today": sorted(_sam_ran_slots),
+        "last_result": _sam_last_result,
+        "config": {
+            "enabled": sam_scheduler_enabled(),
+            **schedule_summary(),
+        },
+        "note": (
+            "SAM.gov: weekdays 05:00 / 12:00 / 17:00 America/Denver; "
+            "read_docs=false; ≤15 search calls/slot; no automatic OpenAI"
+        ),
+    }
+    path = _sam_status_path()
+    if path.exists():
+        try:
+            file_st = json.loads(path.read_text(encoding="utf-8"))
+            base.update(file_st)
+            base["config"] = {
+                "enabled": sam_scheduler_enabled(),
                 **schedule_summary(),
             }
         except Exception:
@@ -297,24 +376,93 @@ def pause_free_source_scheduler(*, reason: str = "owner_pause") -> dict[str, Any
         "paused": True,
         "pause_reason": reason,
         "paused_at": datetime.now(timezone.utc).isoformat(),
-        "config": {"enabled": _free_scheduler_enabled(), **schedule_summary()},
+        "config": {"enabled": free_scheduler_enabled(), **schedule_summary()},
     }
     _free_status_path().write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return payload
 
 
+def pause_sam_scheduler(*, reason: str = "owner_pause") -> dict[str, Any]:
+    _sam_stop_event.set()
+    payload = {
+        "started": _sam_scheduler_started,
+        "paused": True,
+        "pause_reason": reason,
+        "paused_at": datetime.now(timezone.utc).isoformat(),
+        "config": {"enabled": sam_scheduler_enabled(), **schedule_summary()},
+    }
+    _sam_status_path().write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    return payload
+
+
+def _run_change_watch_pass() -> dict[str, Any]:
+    """Fingerprint stored packages + listing-metadata flags. No full package re-download."""
+    try:
+        from m3.db import SessionLocal
+        from m3.models import Opportunity, SolicitationPackage
+        from m3.research.change_watch import (
+            flag_opportunity_listing_change,
+            scan_package_for_changes,
+        )
+
+        db = SessionLocal()
+        try:
+            pkgs = (
+                db.query(SolicitationPackage)
+                .order_by(SolicitationPackage.updated_at.desc())
+                .limit(300)
+                .all()
+            )
+            cw = [scan_package_for_changes(db, p, live_docs=None) for p in pkgs]
+            listing_flags = 0
+            opps = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(["saved", "pursuing", "researching", "open", "active"]))
+                .order_by(Opportunity.updated_at.desc())
+                .limit(400)
+                .all()
+            )
+            for opp in opps:
+                listing = dict(opp.raw_evidence or {}) if isinstance(opp.raw_evidence, dict) else {}
+                # Reconstruct a minimal listing view from stored fields
+                listing_view = {
+                    "posted_at": opp.posted_at.isoformat() if opp.posted_at else listing.get("posted_at"),
+                    "modified_at": listing.get("modified_at") or listing.get("modifiedDate"),
+                    "amendment_number": listing.get("amendment_number"),
+                    "listing_status": opp.status,
+                    "deadline_at": opp.deadline_at.isoformat() if opp.deadline_at else None,
+                    "title": opp.title,
+                    "document_urls": listing.get("document_urls") or [],
+                    "amendment_urls": listing.get("amendment_urls") or listing.get("amendment_references") or [],
+                }
+                res = flag_opportunity_listing_change(db, opp, listing_view)
+                if res.get("changed"):
+                    listing_flags += 1
+            db.commit()
+            return {
+                "scanned_packages": len(cw),
+                "package_changes_detected": sum(1 for r in cw if r.get("changed")),
+                "listing_metadata_changes": listing_flags,
+            }
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+
+
 def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
-    """Pull every wired free portal for each due weekday slot (08:00 and 15:00 by default)."""
+    """Pull every wired free portal for each due weekday slot (08:00 and 15:00 by default).
+
+    No bundled SAM.gov. No automatic OpenAI. Public docs may still be fetched.
+    """
     global _free_last_result, _free_ran_slots
     from m3.research.free_source_step_pipeline import archive_past_deadline_actives
     from m3.research.schedule_policy import is_acquisition_weekday
 
     now_local = local_now()
     day = now_local.date().isoformat()
-    # Drop yesterday's slot keys
-    _free_ran_slots = {k for k in _free_ran_slots if k.startswith(day)}
+    _hydrate_free_ran_slots(day)
 
-    # Always hide past-due Active rows (including weekends) so the list stays clean.
     past_hide = archive_past_deadline_actives()
 
     if not force and not is_acquisition_weekday(now_local):
@@ -330,9 +478,6 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
     if force:
         slots = due_free_slots(now_local=now_local, already_ran=set())
         if not slots:
-            # Force the nearest configured slot label for reporting (owner override)
-            from m3.research.schedule_policy import free_refresh_slots, slot_key
-
             h, m = free_refresh_slots()[0]
             slots = [{"slot": slot_key(day, h, m), "hour": h, "minute": m, "day": day}]
     else:
@@ -347,71 +492,55 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 "schedule": schedule_summary(),
             }
 
+    run_lock = try_acquire_run_lock("free")
+    if not run_lock.get("acquired"):
+        return {
+            "ok": True,
+            "skipped": "overlap_lock",
+            "day": day,
+            "run_lock": run_lock,
+            "ran_slots_today": sorted(_free_ran_slots),
+        }
+
     from m3.research.free_source_step_pipeline import run_all_free_sources_daily
 
     slot_results: list[dict[str, Any]] = []
-    for slot in slots:
-        result = run_all_free_sources_daily(read_docs=True)
-        # Owner-unlocked federal SAM pull (budgeted; skipped when not authorized)
-        try:
-            from m3.db import SessionLocal
-            from m3.research.sam_budget import sam_live_authorized
-            from m3.research.sam_discovery import run_federal_sam_discovery
-
-            if sam_live_authorized():
-                sdb = SessionLocal()
-                try:
-                    result["sam_federal"] = run_federal_sam_discovery(
-                        sdb, max_calls=15, limit_per_call=1000, read_docs=True
-                    )
-                finally:
-                    sdb.close()
-            else:
-                result["sam_federal"] = {"ok": False, "skipped": "sam_not_authorized"}
-        except Exception as exc:  # noqa: BLE001
-            result["sam_federal"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
-        # Public DLA RFQ index — only when owner activates live_acquisition
-        try:
-            from m3.research.dla_discovery import run_dla_public_discovery
-            from m3.research.dla_public import live_acquisition_allowed as dla_live
-
-            if dla_live():
-                result["dla_public"] = run_dla_public_discovery(
-                    days_back=5, read_docs=True
+    try:
+        for slot in slots:
+            claim = claim_slot("free", slot["slot"], meta={"force": force})
+            if not claim.get("claimed") and not force:
+                slot_results.append(
+                    {
+                        "slot": slot["slot"],
+                        "ok": True,
+                        "skipped": "slot_already_claimed",
+                        "claim": claim,
+                    }
                 )
-            else:
-                result["dla_public"] = {"ok": False, "skipped": "dla_not_activated"}
-        except Exception as exc:  # noqa: BLE001
-            result["dla_public"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
-        # Fingerprint packages for same-day change orders after each free pull
-        change_watch = None
-        try:
-            from m3.db import SessionLocal
-            from m3.models import SolicitationPackage
-            from m3.research.change_watch import scan_package_for_changes
+                _free_ran_slots.add(slot["slot"])
+                continue
 
-            db = SessionLocal()
+            result = run_all_free_sources_daily(
+                read_docs=True,
+                allow_openai=False,
+            )
+            # DLA only when owner activates live_acquisition (unchanged gate)
             try:
-                pkgs = (
-                    db.query(SolicitationPackage)
-                    .order_by(SolicitationPackage.updated_at.desc())
-                    .limit(300)
-                    .all()
-                )
-                cw = [scan_package_for_changes(db, p, live_docs=None) for p in pkgs]
-                db.commit()
-                change_watch = {
-                    "scanned": len(cw),
-                    "changes_detected": sum(1 for r in cw if r.get("changed")),
-                }
-            finally:
-                db.close()
-        except Exception as exc:  # noqa: BLE001
-            change_watch = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+                from m3.research.dla_discovery import run_dla_public_discovery
+                from m3.research.dla_public import live_acquisition_allowed as dla_live
 
-        _free_ran_slots.add(slot["slot"])
-        slot_results.append(
-            {
+                if dla_live():
+                    result["dla_public"] = run_dla_public_discovery(
+                        days_back=5, read_docs=True
+                    )
+                else:
+                    result["dla_public"] = {"ok": False, "skipped": "dla_not_activated"}
+            except Exception as exc:  # noqa: BLE001
+                result["dla_public"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+
+            change_watch = _run_change_watch_pass()
+            _free_ran_slots.add(slot["slot"])
+            slot_payload = {
                 "slot": slot["slot"],
                 "ok": True,
                 "kept_total": result.get("kept_total"),
@@ -420,8 +549,13 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 "finished_at": result.get("finished_at"),
                 "report": result.get("report"),
                 "change_watch": change_watch,
+                "allow_openai": False,
+                "sam_bundled": False,
             }
-        )
+            mark_slot_finished("free", slot["slot"], result=slot_payload)
+            slot_results.append(slot_payload)
+    finally:
+        release_run_lock("free")
 
     _free_last_result = {
         "ok": True,
@@ -429,6 +563,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
         "slots_run": [s["slot"] for s in slot_results],
         "slot_results": slot_results,
         "past_deadline_hide": past_hide,
+        "allow_openai": False,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     payload = {
@@ -437,11 +572,143 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
         "ran_slots_today": sorted(_free_ran_slots),
         "last_ok": True,
         "last_result": _free_last_result,
-        "config": {"enabled": _free_scheduler_enabled(), **schedule_summary()},
+        "config": {"enabled": free_scheduler_enabled(), **schedule_summary()},
         "at": datetime.now(timezone.utc).isoformat(),
     }
     _free_status_path().write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return {"ok": True, "forced": force, **_free_last_result}
+
+
+def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
+    """Separate SAM.gov federal discovery for due weekday slots (05:00 / 12:00 / 17:00).
+
+    Uses read_docs=False and allow_openai=False. Caps at sam_max_calls_per_slot (15).
+    """
+    global _sam_last_result, _sam_ran_slots
+    from m3.research.schedule_policy import is_acquisition_weekday
+
+    settings = get_settings()
+    now_local = local_now()
+    day = now_local.date().isoformat()
+    _hydrate_sam_ran_slots(day)
+
+    if not force and not is_acquisition_weekday(now_local):
+        return {
+            "ok": True,
+            "skipped": "weekend",
+            "day": day,
+            "ran_slots_today": sorted(_sam_ran_slots),
+            "schedule": schedule_summary(),
+        }
+
+    if force:
+        slots = due_sam_slots(now_local=now_local, already_ran=set())
+        if not slots:
+            h, m = sam_refresh_slots()[0]
+            slots = [{"slot": slot_key(day, h, m), "hour": h, "minute": m, "day": day}]
+    else:
+        slots = due_sam_slots(now_local=now_local, already_ran=_sam_ran_slots)
+        if not slots:
+            return {
+                "ok": True,
+                "skipped": "no_sam_slot_due",
+                "day": day,
+                "ran_slots_today": sorted(_sam_ran_slots),
+                "schedule": schedule_summary(),
+            }
+
+    run_lock = try_acquire_run_lock("sam")
+    if not run_lock.get("acquired"):
+        return {
+            "ok": True,
+            "skipped": "overlap_lock",
+            "day": day,
+            "run_lock": run_lock,
+            "ran_slots_today": sorted(_sam_ran_slots),
+        }
+
+    max_calls = max(1, int(getattr(settings, "sam_max_calls_per_slot", 15) or 15))
+    slot_results: list[dict[str, Any]] = []
+    try:
+        from m3.db import SessionLocal
+        from m3.research.sam_budget import sam_live_authorized
+        from m3.research.sam_discovery import run_federal_sam_discovery
+
+        for slot in slots:
+            claim = claim_slot("sam", slot["slot"], meta={"force": force, "max_calls": max_calls})
+            if not claim.get("claimed") and not force:
+                slot_results.append(
+                    {
+                        "slot": slot["slot"],
+                        "ok": True,
+                        "skipped": "slot_already_claimed",
+                        "claim": claim,
+                    }
+                )
+                _sam_ran_slots.add(slot["slot"])
+                continue
+
+            if not sam_live_authorized():
+                result = {"ok": False, "skipped": "sam_not_authorized"}
+            else:
+                sdb = SessionLocal()
+                try:
+                    result = run_federal_sam_discovery(
+                        sdb,
+                        max_calls=max_calls,
+                        limit_per_call=1000,
+                        read_docs=False,
+                        allow_openai=False,
+                        rotate_naics=True,
+                    )
+                finally:
+                    sdb.close()
+
+            change_watch = _run_change_watch_pass()
+            _sam_ran_slots.add(slot["slot"])
+            slot_payload = {
+                "slot": slot["slot"],
+                "ok": bool(result.get("ok")),
+                "result": {
+                    "ok": result.get("ok"),
+                    "skipped": result.get("skipped"),
+                    "calls_used": result.get("calls_used"),
+                    "kept_count": result.get("kept_count"),
+                    "trashed_count": result.get("trashed_count"),
+                    "rotation": result.get("rotation"),
+                    "allow_openai": result.get("allow_openai"),
+                    "read_docs": result.get("read_docs"),
+                },
+                "change_watch": change_watch,
+                "max_calls": max_calls,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
+            mark_slot_finished("sam", slot["slot"], result=slot_payload)
+            slot_results.append(slot_payload)
+    finally:
+        release_run_lock("sam")
+
+    _sam_last_result = {
+        "ok": True,
+        "day": day,
+        "slots_run": [s["slot"] for s in slot_results],
+        "slot_results": slot_results,
+        "allow_openai": False,
+        "read_docs": False,
+        "max_calls_per_slot": max_calls,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    payload = {
+        "started": _sam_scheduler_started,
+        "paused": _sam_stop_event.is_set(),
+        "ran_slots_today": sorted(_sam_ran_slots),
+        "last_ok": True,
+        "last_result": _sam_last_result,
+        "config": {"enabled": sam_scheduler_enabled(), **schedule_summary()},
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    _sam_status_path().write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    return {"ok": True, "forced": force, **_sam_last_result}
 
 
 def start_free_source_daily_scheduler() -> bool:
@@ -450,10 +717,12 @@ def start_free_source_daily_scheduler() -> bool:
     with _free_scheduler_lock:
         if _free_scheduler_started:
             return False
-        if not _free_scheduler_enabled():
-            pause_free_source_scheduler(reason="SCHEDULER_ENABLED_false")
+        if not free_scheduler_enabled():
+            pause_free_source_scheduler(reason="FREE_SCHEDULER_disabled")
             return False
         _free_stop_event.clear()
+        day = local_now().date().isoformat()
+        _hydrate_free_ran_slots(day)
 
         def _loop() -> None:
             time.sleep(20)
@@ -469,7 +738,7 @@ def start_free_source_daily_scheduler() -> bool:
                                 "last_error": f"{type(exc).__name__}:{exc}"[:240],
                                 "at": datetime.now(timezone.utc).isoformat(),
                                 "config": {
-                                    "enabled": _free_scheduler_enabled(),
+                                    "enabled": free_scheduler_enabled(),
                                     **schedule_summary(),
                                 },
                             },
@@ -491,8 +760,69 @@ def start_free_source_daily_scheduler() -> bool:
                     "started": True,
                     "paused": False,
                     "started_at": datetime.now(timezone.utc).isoformat(),
-                    "config": {"enabled": _free_scheduler_enabled(), **schedule_summary()},
-                    "mode": "free_twice_daily_slots",
+                    "config": {"enabled": free_scheduler_enabled(), **schedule_summary()},
+                    "mode": "free_twice_daily_slots_no_openai",
+                    "ran_slots_today": sorted(_free_ran_slots),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return True
+
+
+def start_sam_daily_scheduler() -> bool:
+    """Start SAM.gov daemon for 05:00 / 12:00 / 17:00 local slots."""
+    global _sam_scheduler_started
+    with _sam_scheduler_lock:
+        if _sam_scheduler_started:
+            return False
+        if not sam_scheduler_enabled():
+            pause_sam_scheduler(reason="SAM_SCHEDULER_disabled")
+            return False
+        _sam_stop_event.clear()
+        day = local_now().date().isoformat()
+        _hydrate_sam_ran_slots(day)
+
+        def _loop() -> None:
+            time.sleep(25)
+            while not _sam_stop_event.is_set():
+                try:
+                    run_scheduled_sam_discovery(force=False)
+                except Exception as exc:  # noqa: BLE001
+                    _sam_status_path().write_text(
+                        json.dumps(
+                            {
+                                "started": True,
+                                "paused": _sam_stop_event.is_set(),
+                                "last_error": f"{type(exc).__name__}:{exc}"[:240],
+                                "at": datetime.now(timezone.utc).isoformat(),
+                                "config": {
+                                    "enabled": sam_scheduler_enabled(),
+                                    **schedule_summary(),
+                                },
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                for _ in range(60):
+                    if _sam_stop_event.is_set():
+                        break
+                    time.sleep(1)
+
+        th = threading.Thread(target=_loop, name="sam-slot-scheduler", daemon=True)
+        th.start()
+        _sam_scheduler_started = True
+        _sam_status_path().write_text(
+            json.dumps(
+                {
+                    "started": True,
+                    "paused": False,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "config": {"enabled": sam_scheduler_enabled(), **schedule_summary()},
+                    "mode": "sam_thrice_daily_slots_no_openai",
+                    "ran_slots_today": sorted(_sam_ran_slots),
                 },
                 indent=2,
             ),

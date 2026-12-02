@@ -2,6 +2,20 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Production scheduler separation and spending protection
+
+- Separated weekday acquisition schedules (America/Denver): free state/local **08:00 / 15:00**; SAM.gov **05:00 / 12:00 / 17:00**; weekends remain off.
+- Removed bundled SAM from free scheduled jobs; SAM runs independently with `read_docs=false`, ≤15 search calls/slot (≤45/weekday), NAICS rotation.
+- Scheduled acquisition no longer dispatches automatic OpenAI (no BODY_TRIAGE / DOC_READ / dual-pass / bid draft); insufficient deterministic data stays in the research queue.
+- Durable slot claims + overlap run locks; `M3_DISABLE_STARTUP_DISCOVERY=1` unambiguously skips startup harvest/resume.
+- OpenAI ceilings unchanged ($1 / $0.50 / $1); NextBid locked; DLA/PIEE unchanged; spend counters not reset.
+
+## 2026-12-02 — OpenAI competitive intelligence directive
+
+- Updated `docs/OPENAI_OPERATING_INSTRUCTIONS.md` and runtime `operating_instructions()` for reseller-focused competitor / supplier-accessibility research priorities.
+- Command center refreshes system instructions each turn; `show_policy` returns the same text.
+- Spending ceilings and qualification/financing safeguards unchanged. Production deploy required to activate on Railway.
+
 ## 2026-12-02 — Controlled Railway production deployment
 
 - Deployed accepted baseline to https://app.m3supplyllc.com (`2e81fda` + hotfix `eb7802e`).

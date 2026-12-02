@@ -81,9 +81,15 @@ class Settings(BaseSettings):
     nextbid_max_concurrency: int = 4
     # Free-portal weekday auto-pulls (NextBid still gated separately)
     scheduler_enabled: bool = False
+    free_scheduler_enabled: bool = True
+    sam_scheduler_enabled: bool = True
     free_refresh_times: str = "08:00,15:00"
+    sam_refresh_times: str = "05:00,12:00,17:00"
     paid_refresh_time: str = "08:00"
     scheduler_timezone: str = "America/Denver"
+    sam_max_calls_per_slot: int = 15
+    # Default ON: never harvest or resume acquisition jobs on process start
+    m3_disable_startup_discovery: bool = True
 
     def resolved_secret(self) -> str:
         key = (self.secret_key or os.getenv("SECRET_KEY") or "").strip()

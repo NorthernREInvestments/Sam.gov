@@ -1,17 +1,28 @@
 # Deployment and Rollback
 
-**Current status:** Controlled Railway production deployment **completed** 2026-12-02.
+**Current status:** Scheduler separation deploy **ready / in progress** 2026-12-02 (America/Denver schedule).
 
 | Field | Value |
 |---|---|
 | Production URL | https://app.m3supplyllc.com |
-| Active deployment | `9ad2243c-2203-4705-8977-b76c5ed57761` |
-| Deployed commits | `2e81fda` (baseline) → `eb7802e` (fulfillment Jinja hotfix + BUILD_ID) |
-| Health | `/healthz` → `{"ok":true,"build":"20261202-controlled-production-2e81fda"}` |
+| Prior successful deployment | `ca861824-c904-4725-b3a7-58b658bdcab2` |
+| Prior health build | `20261202-controlled-production-2e81fda` |
+| Target health build | `20261202-scheduler-separation` |
 | Volume | `sam.gov-volume` mounted at `/data` (persists across deploys) |
 | Postgres | Railway Postgres online (separate volume) |
 
-## Operating ceilings (production)
+## Active production acquisition schedule (America/Denver, DST-aware)
+
+| Source | Weekday times | Notes |
+|---|---|---|
+| Free state/local | **08:00**, **15:00** | No bundled SAM; no automatic OpenAI |
+| SAM.gov federal | **05:00**, **12:00**, **17:00** | `read_docs=false`; ≤15 search calls/slot; no automatic OpenAI |
+| NextBid paid | 08:00 (locked) | Emergency stop ON; not started |
+| Weekend | Disabled | |
+
+Expected max SAM search usage: **45 calls/weekday** (3 × 15), still capped by remaining daily API allowance and NAICS rotation.
+
+## Operating ceilings (production — preserved)
 
 | Setting | Value |
 |---|---:|
@@ -25,50 +36,43 @@
 | `PIEE_FETCH_ENABLED` | false |
 | `SAM_FEDERAL_DISCOVERY_ENABLED` | true |
 | `M3_DISABLE_STARTUP_DISCOVERY` | 1 |
-| `NAICS_CODES` | Product NAICS (95 codes; not facilities-only) |
+| `SCHEDULER_ENABLED` | true |
+| `FREE_SCHEDULER_ENABLED` | true |
+| `SAM_SCHEDULER_ENABLED` | true |
+| `FREE_REFRESH_TIMES` | 08:00,15:00 |
+| `SAM_REFRESH_TIMES` | 05:00,12:00,17:00 |
+| `SAM_MAX_CALLS_PER_SLOT` | 15 |
+| `SCHEDULER_TIMEZONE` | America/Denver |
+| `NAICS_CODES` | Product NAICS (rotated across SAM slots) |
 
-Spending ledger is **not** reset. Budget exhaustion pauses AI work.
+Spending ledger is **not** reset. Scheduled acquisition does **not** dispatch OpenAI.
 
-## Preconditions (verified this deploy)
+## Scheduler protections
+
+- Durable per-slot claim files under `/data/scheduler_locks` (survive restarts; block duplicate slot runs).
+- In-process run locks prevent overlapping free or SAM pulls.
+- `M3_DISABLE_STARTUP_DISCOVERY=1` skips resume/harvest of population acquisition jobs on app start (slot daemons only).
+
+## Preconditions
 
 1. Production Postgres logical backup under `Sam.Gov App/_archives/pre_deploy_20261202/` (manifest + SHA256).
 2. Railway `/data` volume retained in place (no wipe).
 3. NextBid locked; DLA public live acquisition not activated; authenticated PIEE fetch disabled.
-4. Additive schema only (`create_all` / ALTERs). No DB reset.
+4. Additive schema only. No DB reset. No spend-counter reset.
 
-## Deploy steps used
+## Deploy steps
 
-1. Backup production database (logical dump + integrity hash).
-2. Set Railway env vars (product NAICS + OpenAI $1/$0.50 + locks).
-3. Commit and push accepted baseline to `origin/main`.
-4. Railway auto-built Dockerfile service; confirm `/healthz`.
-5. Hotfix Jinja `workspace.items` shadowing on `/ops/fulfillment`; redeploy.
-6. Smoke authenticated UI paths; bounded SAM metadata discovery (`read_docs=false`, 2 search calls).
-
-## Smoke results (production)
-
-| Path | Result |
-|---|---|
-| `/healthz` | OK |
-| `/ops` | OK |
-| `/ops/fulfillment` | OK (after hotfix) |
-| `/ops/command-center` | OK |
-| `/settings/company-policy` | OK ($1 / $0.50 / 6% / $350k / 20%) |
-| `/ops/suppliers` | OK |
-| Opportunity fulfillment + bid-package | OK (existing + new SAM rows) |
-
-## Bounded SAM discovery (production)
-
-- 2 SAM search calls; `read_docs=false` (no new PDF spend this run).
-- OpenAI triage spend for that run: **$0.00**.
-- Pipeline kept 7 / trashed 28 from listed notices; opportunity inventory grew (deduped promote into shared DB).
-- Sources-sought-like notices kept out of actionable bidding treatment via classifiers; values largely unstated → value research.
+1. Confirm env vars above on Railway (scheduler split + ceilings).
+2. Commit and push scheduler-separation changes to `origin/main`.
+3. Railway auto-builds Dockerfile service; confirm `/healthz` build id.
+4. Confirm `/api/m3/nextbid/status` shows free + SAM scheduler configs and next slots.
+5. Do **not** force live acquisition or OpenAI spend for verification.
 
 ## Rollback
 
-1. Railway → redeploy prior successful image / commit `e3b06b5253eebf9f03872d8a53556fd1fef0096d` (deployment `33e0bbdc-…`) or `2e81fda` if only hotfix must revert.
+1. Railway → redeploy prior successful image / commit before scheduler separation (deployment `ca861824-…` / prior BUILD_ID).
 2. Restore Postgres from `_archives/pre_deploy_20261202/` logical dump **only if** data integrity requires it.
-3. Do **not** delete `/data` paid stores, free_source_keep, or bid packages.
+3. Do **not** delete `/data` paid stores, free_source_keep, scheduler_locks, or bid packages.
 4. Re-confirm env ceilings after rollback.
 
 ## Related
@@ -76,3 +80,4 @@ Spending ledger is **not** reset. Budget exhaustion pauses AI work.
 - Current readiness report: `docs/acceptance_archive/FINAL_OWNER_ACCEPTANCE_AND_OPPORTUNITY_REPORT.md`
 - Master rules: `docs/M3_PROCUREMENT_ENGINE_MASTER_DIRECTIVE.md`
 - OpenAI: `docs/OPENAI_OPERATING_INSTRUCTIONS.md`
+- Changelog: `docs/CHANGELOG.md`

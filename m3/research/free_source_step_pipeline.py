@@ -1633,15 +1633,22 @@ def promote_kept_to_opportunities(
                     },
                 }
                 ok, reasons = opportunity_ui_ready(item)
-                # Incomplete = FAIL. Gov postings have closes; if we don't have them,
-                # we failed extraction — do NOT show as Active/Saved. Keep on disk only.
+                scheduled_no_openai = bool(
+                    it.get("scheduled_no_openai")
+                    or (triage.get("deterministic_only"))
+                    or (triage.get("needs_owner_openai"))
+                )
+                # Incomplete = FAIL for Active UI. Scheduled no-OpenAI path still
+                # stores the row in the research queue instead of discarding it.
                 item["evidence"] = {
                     **(item.get("evidence") or {}),
                     "needs_openai_field_repair": (not ok),
                     "ui_ready_fail": reasons if not ok else [],
-                    "blocked_from_ui_incomplete": (not ok),
+                    "blocked_from_ui_incomplete": (not ok) and not scheduled_no_openai,
+                    "research_queue": bool(scheduled_no_openai and not ok),
+                    "scheduled_acquisition_no_openai": scheduled_no_openai,
                 }
-                if not ok:
+                if not ok and not scheduled_no_openai:
                     skipped += 1
                     skip_reasons.append(
                         f"{it.get('solicitation_number') or key}:{','.join(reasons)}"
@@ -1677,7 +1684,13 @@ def promote_kept_to_opportunities(
                     ev["what_they_want"] = what
                 if category:
                     ev["product_category"] = category
+                ev.update(item.get("evidence") or {})
                 opp.raw_evidence = ev
+                if scheduled_no_openai and not ok:
+                    # Research queue: retained, not discarded; not treated as bid-ready.
+                    opp.status = "researching"
+                    if not opp.readiness_stage or opp.readiness_stage == "discovered":
+                        opp.readiness_stage = "discovered"
                 # Surface freshly kept contracts at the top of "newest" sorts
                 opp.updated_at = datetime.now(timezone.utc)
                 if existed is None:
@@ -1781,6 +1794,68 @@ def step6_keep_or_trash(
     }
 
 
+def step3_deterministic_keep(
+    items: list[dict[str, Any]],
+    *,
+    source_key: str = "nebraska_spb",
+    authorize_public_docs: bool = False,
+) -> dict[str, Any]:
+    """Scheduled acquisition path: keep regex survivors without OpenAI BODY_TRIAGE.
+
+    Deterministic kills already happened in step2. Insufficient product certainty
+    stays in the research queue — never discarded solely for missing AI analysis.
+    """
+    kept: list[dict[str, Any]] = []
+    for it in items:
+        triage = {
+            "ok": True,
+            "nb_id": it.get("external_key") or it.get("solicitation_number"),
+            "want_type": "PRODUCT",
+            "decision": "PRODUCT",
+            "next_step": "FETCH_DOCUMENTS" if authorize_public_docs else "RESEARCH_QUEUE",
+            "why": "deterministic_scheduled_acquisition_no_openai",
+            "openai_spent_usd": 0.0,
+            "deterministic_only": True,
+            "needs_owner_openai": True,
+            "match_reason": "regex_screen_survivor_scheduled_no_openai",
+            "what_they_want": it.get("title"),
+            "close_date": it.get("deadline_at") or it.get("response_deadline"),
+            "product_category": it.get("product_category"),
+        }
+        gate = {
+            "authorized": bool(authorize_public_docs),
+            "reason": (
+                "scheduled_public_doc_discovery"
+                if authorize_public_docs
+                else "scheduled_no_openai_docs_deferred"
+            ),
+        }
+        kept.append(
+            {
+                **it,
+                "triage": triage,
+                "docs_fetch_gate": gate,
+                "detail_url": it.get("official_url") or it.get("detail_url"),
+                "scheduled_no_openai": True,
+                "body_triage_reused": False,
+            }
+        )
+    return {
+        "step": 3,
+        "name": "BODY_TRIAGE",
+        "mode": "deterministic_no_openai",
+        "kept": kept,
+        "trashed": [],
+        "kept_count": len(kept),
+        "trashed_count": 0,
+        "reused_unchanged_body": 0,
+        "deterministic_skip_no_openai": len(kept),
+        "openai_calls": 0,
+        "openai_spent_usd": 0.0,
+        "source_key": source_key,
+    }
+
+
 def continue_free_source_steps_after_list(
     items: list[dict[str, Any]],
     *,
@@ -1789,6 +1864,7 @@ def continue_free_source_steps_after_list(
     read_docs: bool = True,
     skip_unchanged_doc_read: bool = True,
     list_meta: dict[str, Any] | None = None,
+    allow_openai: bool = True,
 ) -> dict[str, Any]:
     """Shared steps 2–6 after any list source (free portals or SAM search)."""
     if source_key not in FREE_SOURCE_SPECS:
@@ -1799,6 +1875,7 @@ def continue_free_source_steps_after_list(
         "started_at": _utc(),
         "source": source_key,
         "listed": len(items),
+        "allow_openai": bool(allow_openai),
         "steps": [],
     }
     if list_meta:
@@ -1818,13 +1895,22 @@ def continue_free_source_steps_after_list(
         _write_summary(summary, source_key=source_key)
         return summary
 
-    s3 = step3_body_triage(s2["kept"], source_key=source_key, max_workers=max_workers)
+    if allow_openai:
+        s3 = step3_body_triage(s2["kept"], source_key=source_key, max_workers=max_workers)
+    else:
+        # Free public docs may still download; SAM scheduled path uses read_docs=False.
+        s3 = step3_deterministic_keep(
+            s2["kept"],
+            source_key=source_key,
+            authorize_public_docs=bool(read_docs) and source_key != "sam_gov",
+        )
     summary["steps"].append({k: s3[k] for k in s3 if k not in {"kept", "trashed"}})
     all_trash.extend(s3.get("trashed") or [])
     print(
         json.dumps(
             {
                 "phase": "BODY_TRIAGE",
+                "mode": s3.get("mode") or "openai",
                 "kept": s3["kept_count"],
                 "trash": s3["trashed_count"],
                 "openai_usd": s3.get("openai_spent_usd"),
@@ -1858,16 +1944,30 @@ def continue_free_source_steps_after_list(
             flush=True,
         )
         for blocked in s4.get("blocked") or []:
-            all_trash.append(
-                {
-                    **blocked,
-                    "trash_reason": "ai_gate_blocked_before_docs",
-                    "trash_step": 4,
-                }
-            )
+            # Without OpenAI, deferred docs stay in research queue — do not trash.
+            if not allow_openai or blocked.get("scheduled_no_openai"):
+                kept.append({**blocked, "saved_documents": [], "docs_deferred": True})
+            else:
+                all_trash.append(
+                    {
+                        **blocked,
+                        "trash_reason": "ai_gate_blocked_before_docs",
+                        "trash_step": 4,
+                    }
+                )
         docs_items = s4.get("items") or []
+        if not allow_openai:
+            # Include any deferred (unauthorized) rows so they remain stored.
+            deferred_keys = {
+                str(d.get("external_key") or d.get("solicitation_number") or "")
+                for d in docs_items
+            }
+            for row in kept:
+                k = str(row.get("external_key") or row.get("solicitation_number") or "")
+                if k and k not in deferred_keys and row.get("docs_deferred"):
+                    docs_items.append(row)
     else:
-        # Metadata-only path: keep body-triage winners without spending PDF credits.
+        # Metadata-only path: keep winners without spending PDF credits.
         summary["steps"].append(
             {
                 "step": 4,
@@ -1880,7 +1980,7 @@ def continue_free_source_steps_after_list(
         print(json.dumps({"phase": "DOCS", "skipped": True, "reason": "read_docs=false"}), flush=True)
         docs_items = kept
 
-    if read_docs and docs_items:
+    if read_docs and docs_items and allow_openai:
         s5 = step5_doc_read(
             docs_items,
             source_key=source_key,
@@ -1895,6 +1995,26 @@ def continue_free_source_steps_after_list(
                     "phase": "DOC_READ",
                     "openai_usd": s5.get("openai_spent_usd"),
                     "reused_unchanged": s5.get("reused_unchanged"),
+                }
+            ),
+            flush=True,
+        )
+    elif not allow_openai:
+        summary["steps"].append(
+            {
+                "step": 5,
+                "name": "DOC_READ",
+                "skipped": True,
+                "reason": "scheduled_acquisition_no_openai",
+                "openai_spent_usd": 0.0,
+            }
+        )
+        print(
+            json.dumps(
+                {
+                    "phase": "DOC_READ",
+                    "skipped": True,
+                    "reason": "scheduled_acquisition_no_openai",
                 }
             ),
             flush=True,
@@ -1961,6 +2081,7 @@ def run_free_source_steps(
     max_workers: int = 10,
     read_docs: bool = True,
     skip_unchanged_doc_read: bool = True,
+    allow_openai: bool = True,
 ) -> dict[str, Any]:
     """Full stepped run for a free portal — stop investing when it doesn't fit.
 
@@ -1974,6 +2095,7 @@ def run_free_source_steps(
     summary_head: dict[str, Any] = {
         "limit": limit,
         "full_board": limit is None,
+        "allow_openai": bool(allow_openai),
     }
 
     s1 = step1_list_source(source_key, limit=limit)
@@ -1995,6 +2117,7 @@ def run_free_source_steps(
         read_docs=read_docs,
         skip_unchanged_doc_read=skip_unchanged_doc_read,
         list_meta={k: s1[k] for k in s1 if k != "items"},
+        allow_openai=allow_openai,
     )
     result.update(summary_head)
     return result
@@ -2078,11 +2201,13 @@ def run_all_free_sources_daily(
     sources: list[str] | None = None,
     max_source_attempts: int = 3,
     resume_failed_only: bool = False,
+    allow_openai: bool = True,
 ) -> dict[str, Any]:
     """Once-a-day full pull: every wired free portal, entire board, no listing cap.
 
-    HTTP/docs are unlimited on these sites. OpenAI every-word runs for PRODUCT
-    fits, but skips packages whose doc hashes already match a prior successful read.
+    HTTP/docs are unlimited on these sites. When ``allow_openai`` is True, OpenAI
+    every-word runs for PRODUCT fits (skipping unchanged doc hashes). Scheduled
+    acquisition passes ``allow_openai=False`` so discovery never spends OpenAI.
 
     Portals run concurrently up to ``source_workers`` (default 5). Within each
     portal, triage/docs still use ``max_workers``.
@@ -2111,6 +2236,7 @@ def run_all_free_sources_daily(
         "sources": keys,
         "source_workers": max(1, int(source_workers)),
         "max_source_attempts": attempts,
+        "allow_openai": bool(allow_openai),
         "results": [],
         "retries": [],
     }
@@ -2123,6 +2249,7 @@ def run_all_free_sources_daily(
                 "source_workers": summary["source_workers"],
                 "max_source_attempts": attempts,
                 "resume_failed_only": bool(resume_failed_only),
+                "allow_openai": bool(allow_openai),
             }
         ),
         flush=True,
@@ -2151,6 +2278,7 @@ def run_all_free_sources_daily(
                     max_workers=max_workers,
                     read_docs=read_docs,
                     skip_unchanged_doc_read=True,
+                    allow_openai=allow_openai,
                 )
                 return {
                     "source": key,

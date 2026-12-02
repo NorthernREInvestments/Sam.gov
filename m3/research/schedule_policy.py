@@ -1,6 +1,7 @@
 """Canonical acquisition schedule policy (times + limits).
 
-Free portals: weekdays only, twice daily (default 08:00 and 15:00 local).
+Free portals: weekdays only, twice daily (default 08:00 and 15:00 America/Denver).
+SAM.gov federal: weekdays only, three times daily (default 05:00, 12:00, 17:00).
 Paid portals (NextBid): weekdays only, once daily at 08:00 local, capped by API call limits.
 
 Does not enable the scheduler — only defines when runs are due.
@@ -10,12 +11,13 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 
 DEFAULT_FREE_TIMES = ("08:00", "15:00")
+DEFAULT_SAM_TIMES = ("05:00", "12:00", "17:00")
 DEFAULT_PAID_TIME = "08:00"
 DEFAULT_TZ = "America/Denver"
 
@@ -67,7 +69,6 @@ def schedule_timezone() -> str:
 
 def free_refresh_slots() -> list[tuple[int, int]]:
     """Local clock times for free-portal pulls (default 8am + 3pm)."""
-    # Prefer FREE_REFRESH_TIMES; fall back to legacy single DAILY_REFRESH_* + 15:00
     raw = (os.getenv("FREE_REFRESH_TIMES") or "").strip()
     if not raw:
         try:
@@ -81,10 +82,22 @@ def free_refresh_slots() -> list[tuple[int, int]]:
     hour = int(os.getenv("DAILY_REFRESH_HOUR") or "8")
     minute = int(os.getenv("DAILY_REFRESH_MINUTE") or "0")
     slots = [(hour, minute)]
-    # Ensure afternoon slot exists when using legacy single-hour env
     if (15, 0) not in slots and hour != 15:
         slots.append((15, 0))
     return slots
+
+
+def sam_refresh_slots() -> list[tuple[int, int]]:
+    """Local clock times for SAM.gov federal discovery (default 05:00 / 12:00 / 17:00)."""
+    raw = (os.getenv("SAM_REFRESH_TIMES") or "").strip()
+    if not raw:
+        try:
+            from m3.config import get_settings
+
+            raw = (get_settings().sam_refresh_times or "").strip()
+        except Exception:
+            raw = ""
+    return parse_time_list(raw, default=DEFAULT_SAM_TIMES)
 
 
 def paid_refresh_slot() -> tuple[int, int]:
@@ -110,23 +123,41 @@ def slot_key(day: str, hour: int, minute: int) -> str:
     return f"{day}T{hour:02d}:{minute:02d}"
 
 
+def _due_slots_for(
+    slots: list[tuple[int, int]],
+    *,
+    now_local: datetime,
+    already_ran: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    if not is_acquisition_weekday(now_local):
+        return []
+    already = already_ran or set()
+    day = now_local.date().isoformat()
+    due: list[dict[str, Any]] = []
+    for hour, minute in slots:
+        key = slot_key(day, hour, minute)
+        reached = (now_local.hour, now_local.minute) >= (hour, minute)
+        if reached and key not in already:
+            due.append({"slot": key, "hour": hour, "minute": minute, "day": day})
+    return due
+
+
 def due_free_slots(
     *,
     now_local: datetime,
     already_ran: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Which free slots are due now and not yet completed today (weekdays only)."""
-    if not is_acquisition_weekday(now_local):
-        return []
-    already = already_ran or set()
-    day = now_local.date().isoformat()
-    due: list[dict[str, Any]] = []
-    for hour, minute in free_refresh_slots():
-        key = slot_key(day, hour, minute)
-        reached = (now_local.hour, now_local.minute) >= (hour, minute)
-        if reached and key not in already:
-            due.append({"slot": key, "hour": hour, "minute": minute, "day": day})
-    return due
+    return _due_slots_for(free_refresh_slots(), now_local=now_local, already_ran=already_ran)
+
+
+def due_sam_slots(
+    *,
+    now_local: datetime,
+    already_ran: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Which SAM.gov slots are due now and not yet completed today (weekdays only)."""
+    return _due_slots_for(sam_refresh_slots(), now_local=now_local, already_ran=already_ran)
 
 
 def paid_due(
@@ -162,19 +193,125 @@ def local_now(tz_name: str | None = None) -> datetime:
     return datetime.now(tz)
 
 
+def next_slot_after(
+    slots: list[tuple[int, int]],
+    *,
+    now_local: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Next weekday slot after now (later today or next acquisition day)."""
+    now = now_local or local_now()
+    if not slots:
+        return None
+    for day_offset in range(0, 8):
+        day_dt = now + timedelta(days=day_offset)
+        if not is_acquisition_weekday(day_dt):
+            continue
+        day = day_dt.date().isoformat()
+        for hour, minute in sorted(slots):
+            if day_offset == 0 and (hour, minute) <= (now.hour, now.minute):
+                continue
+            return {
+                "slot": slot_key(day, hour, minute),
+                "hour": hour,
+                "minute": minute,
+                "day": day,
+                "local_time": f"{hour:02d}:{minute:02d}",
+                "timezone": schedule_timezone(),
+            }
+    return None
+
+
+def free_scheduler_enabled() -> bool:
+    try:
+        from m3.config import get_settings
+
+        s = get_settings()
+        if not bool(s.scheduler_enabled):
+            return False
+        return bool(getattr(s, "free_scheduler_enabled", True))
+    except Exception:
+        pass
+    if (os.getenv("SCHEDULER_ENABLED") or "").strip().lower() not in {"1", "true", "yes"}:
+        return False
+    raw = (os.getenv("FREE_SCHEDULER_ENABLED") or "true").strip().lower()
+    return raw in {"1", "true", "yes"}
+
+
+def sam_scheduler_enabled() -> bool:
+    try:
+        from m3.config import get_settings
+
+        s = get_settings()
+        if not bool(s.scheduler_enabled):
+            return False
+        return bool(getattr(s, "sam_scheduler_enabled", True))
+    except Exception:
+        pass
+    if (os.getenv("SCHEDULER_ENABLED") or "").strip().lower() not in {"1", "true", "yes"}:
+        return False
+    raw = (os.getenv("SAM_SCHEDULER_ENABLED") or "true").strip().lower()
+    return raw in {"1", "true", "yes"}
+
+
+def startup_discovery_disabled() -> bool:
+    """When True, application startup must not harvest or resume acquisition jobs."""
+    try:
+        from m3.config import get_settings
+
+        return bool(get_settings().m3_disable_startup_discovery)
+    except Exception:
+        pass
+    raw = (os.getenv("M3_DISABLE_STARTUP_DISCOVERY") or "1").strip().lower()
+    return raw in {"1", "true", "yes"}
+
+
 def schedule_summary() -> dict[str, Any]:
     free = free_refresh_slots()
+    sam = sam_refresh_slots()
     paid_h, paid_m = paid_refresh_slot()
+    now = local_now()
     return {
         "timezone": schedule_timezone(),
         "weekdays_only": True,
         "acquisition_days": "Mon-Fri",
         "free_refresh_times": [f"{h:02d}:{m:02d}" for h, m in free],
+        "sam_refresh_times": [f"{h:02d}:{m:02d}" for h, m in sam],
         "paid_refresh_time": f"{paid_h:02d}:{paid_m:02d}",
-        "free_note": "Weekdays only: full free-portal board + change-watch each slot",
-        "paid_note": "Weekdays only: NextBid once daily at paid time, subject to API limits + emergency lock",
+        "free_scheduler_enabled": free_scheduler_enabled(),
+        "sam_scheduler_enabled": sam_scheduler_enabled(),
+        "startup_discovery_disabled": startup_discovery_disabled(),
+        "next_free_slot": next_slot_after(free, now_local=now),
+        "next_sam_slot": next_slot_after(sam, now_local=now),
+        "sam_max_calls_per_slot": _sam_max_calls_per_slot(),
+        "sam_max_search_calls_per_weekday": _sam_max_calls_per_slot() * max(1, len(sam)),
+        "scheduled_acquisition_allow_openai": False,
+        "free_note": (
+            "Weekdays only: free state/local board + change-watch; "
+            "no bundled SAM; no automatic OpenAI"
+        ),
+        "sam_note": (
+            "Weekdays only: separate SAM.gov discovery slots; read_docs=false; "
+            "no automatic OpenAI; ≤15 search calls per slot"
+        ),
+        "paid_note": (
+            "Weekdays only: NextBid once daily at paid time, "
+            "subject to API limits + emergency lock"
+        ),
         "scheduler_enabled_env": _scheduler_enabled_flag(),
     }
+
+
+def _sam_max_calls_per_slot() -> int:
+    try:
+        from m3.config import get_settings
+
+        return max(1, int(get_settings().sam_max_calls_per_slot))
+    except Exception:
+        pass
+    try:
+        return max(1, int(os.getenv("SAM_MAX_CALLS_PER_SLOT") or "15"))
+    except Exception:
+        return 15
 
 
 def _scheduler_enabled_flag() -> bool:

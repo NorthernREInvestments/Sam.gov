@@ -300,6 +300,198 @@ def acknowledge_change(pkg: SolicitationPackage) -> None:
     pkg.amendment_summary = summary
 
 
+def listing_metadata_fingerprint(item: dict[str, Any] | None) -> dict[str, Any]:
+    """Stable fingerprint of free/SAM listing metadata used to spot new amendments."""
+    it = item or {}
+    fields = {
+        "posted_at": str(it.get("posted_at") or it.get("posted_date") or it.get("postedDate") or ""),
+        "modified_at": str(
+            it.get("modified_at")
+            or it.get("modified_date")
+            or it.get("modifiedDate")
+            or it.get("last_modified")
+            or ""
+        ),
+        "amendment_number": str(
+            it.get("amendment_number")
+            or it.get("amendmentNumber")
+            or it.get("mod_number")
+            or ""
+        ),
+        "solicitation_status": str(
+            it.get("listing_status")
+            or it.get("solicitation_status")
+            or it.get("status")
+            or ""
+        ),
+        "deadline_at": str(it.get("deadline_at") or it.get("response_deadline") or ""),
+        "title": str(it.get("title") or "")[:240],
+        "document_urls": sorted(
+            str(u).strip().lower()
+            for u in (it.get("document_urls") or it.get("resource_links") or [])
+            if str(u).strip()
+        )[:80],
+        "amendment_refs": sorted(
+            str(u).strip().lower()
+            for u in (it.get("amendment_urls") or it.get("amendment_references") or [])
+            if str(u).strip()
+        )[:40],
+    }
+    blob = json.dumps(fields, sort_keys=True, default=str)
+    return {
+        "listing_hash": hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32],
+        "fields": fields,
+    }
+
+
+def compare_listing_metadata(
+    previous: dict[str, Any] | None, current: dict[str, Any] | None
+) -> dict[str, Any]:
+    prev = previous or {}
+    cur = current or {}
+    if not prev.get("listing_hash"):
+        return {
+            "changed": False,
+            "baseline_only": True,
+            "reasons": ["no_prior_listing_fingerprint"],
+        }
+    if prev.get("listing_hash") == cur.get("listing_hash"):
+        return {"changed": False, "baseline_only": False, "reasons": []}
+    reasons: list[str] = []
+    pf = prev.get("fields") or {}
+    cf = cur.get("fields") or {}
+    if pf.get("modified_at") != cf.get("modified_at") and cf.get("modified_at"):
+        reasons.append("listing_modified_at_changed")
+    if pf.get("amendment_number") != cf.get("amendment_number") and cf.get("amendment_number"):
+        reasons.append("amendment_number_changed")
+    if pf.get("deadline_at") != cf.get("deadline_at"):
+        reasons.append("deadline_changed")
+    if pf.get("title") != cf.get("title"):
+        reasons.append("title_changed")
+    prev_docs = set(pf.get("document_urls") or [])
+    cur_docs = set(cf.get("document_urls") or [])
+    if cur_docs - prev_docs:
+        reasons.append("new_listing_document_urls")
+    prev_am = set(pf.get("amendment_refs") or [])
+    cur_am = set(cf.get("amendment_refs") or [])
+    if cur_am - prev_am:
+        reasons.append("new_amendment_references")
+    if not reasons:
+        reasons.append("listing_metadata_hash_changed")
+    return {
+        "changed": True,
+        "baseline_only": False,
+        "reasons": reasons,
+        "added_document_urls": sorted(cur_docs - prev_docs)[:50],
+        "added_amendment_refs": sorted(cur_am - prev_am)[:50],
+    }
+
+
+def apply_listing_metadata_change(
+    opportunity: Opportunity,
+    comparison: dict[str, Any],
+    *,
+    fingerprint: dict[str, Any],
+) -> dict[str, Any]:
+    """Flag opportunity for review and invalidate readiness / owner approval on material change."""
+    raw = dict(opportunity.raw_evidence or {}) if isinstance(opportunity.raw_evidence, dict) else {}
+    watch = dict(raw.get("listing_change_watch") or {})
+    watch["fingerprint"] = {
+        "listing_hash": fingerprint.get("listing_hash"),
+        "fields": fingerprint.get("fields") or {},
+    }
+    watch["last_checked_at"] = _utc_iso()
+    if comparison.get("baseline_only"):
+        watch.setdefault("baseline_at", _utc_iso())
+        raw["listing_change_watch"] = watch
+        opportunity.raw_evidence = raw
+        return {"status": "baseline_recorded", "changed": False}
+    if comparison.get("changed"):
+        watch["change_detected"] = True
+        watch["change_unresolved"] = True
+        watch["last_change_at"] = _utc_iso()
+        watch["last_change_reasons"] = comparison.get("reasons") or []
+        watch["added_document_urls"] = comparison.get("added_document_urls") or []
+        watch["added_amendment_refs"] = comparison.get("added_amendment_refs") or []
+        raw["listing_change_watch"] = watch
+        raw["needs_owner_review"] = True
+        raw["material_change_detected"] = True
+        opportunity.raw_evidence = raw
+        # Invalidate readiness that assumed a stable package
+        if (opportunity.readiness_stage or "") in {
+            "commercially_verified",
+            "financeable_candidate",
+            "bid_ready",
+            "owner_approved",
+        }:
+            opportunity.readiness_stage = "discovered"
+        return {
+            "status": "LISTING_CHANGE_DETECTED",
+            "changed": True,
+            "reasons": comparison.get("reasons"),
+        }
+    watch["change_detected"] = bool(watch.get("change_unresolved"))
+    raw["listing_change_watch"] = watch
+    opportunity.raw_evidence = raw
+    return {"status": "unchanged", "changed": False}
+
+
+def flag_opportunity_listing_change(
+    db: Session,
+    opportunity: Opportunity,
+    listing: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compare free-source listing metadata; flag + invalidate on material change.
+
+    Does not re-download entire solicitation packages.
+    """
+    current = listing_metadata_fingerprint(listing)
+    raw = dict(opportunity.raw_evidence or {}) if isinstance(opportunity.raw_evidence, dict) else {}
+    previous = (raw.get("listing_change_watch") or {}).get("fingerprint")
+    comparison = compare_listing_metadata(previous, current)
+    result = apply_listing_metadata_change(opportunity, comparison, fingerprint=current)
+    if result.get("changed"):
+        # Invalidate owner-approved package versions for this opportunity
+        try:
+            from m3.models import BidPackage, BidPackageVersion
+
+            pkgs = (
+                db.query(BidPackage)
+                .filter(BidPackage.opportunity_id == opportunity.id)
+                .all()
+            )
+            for pkg in pkgs:
+                vers = (
+                    db.query(BidPackageVersion)
+                    .filter(
+                        BidPackageVersion.package_id == pkg.id,
+                        BidPackageVersion.status == "owner_approved",
+                    )
+                    .all()
+                )
+                for ver in vers:
+                    ver.status = "draft"
+                    ver.approval_invalidated_at = _utc()
+                    ver.approval_invalidation_reason = "listing_material_change"
+                    db.add(ver)
+                summary = dict(pkg.amendment_summary or {})
+                summary["invalidates_prior_approvals"] = True
+                summary["listing_change"] = result
+                pkg.amendment_summary = summary
+                if pkg.status == "owner_approved":
+                    pkg.status = "ready_for_owner_review"
+                db.add(pkg)
+        except Exception as exc:  # noqa: BLE001
+            result["invalidate_error"] = f"{type(exc).__name__}:{exc}"[:160]
+    db.add(opportunity)
+    return {
+        "opportunity_id": str(opportunity.id),
+        "external_key": opportunity.external_key,
+        **result,
+        "comparison": comparison,
+    }
+
+
 def scan_package_for_changes(
     db: Session,
     pkg: SolicitationPackage,
@@ -318,6 +510,48 @@ def scan_package_for_changes(
     current = package_doc_fingerprint(live_docs) if live_docs is not None else stored
     comparison = compare_fingerprints(previous, current)
     result = apply_change_event_to_package(pkg, comparison, fingerprint=current)
+    if result.get("changed"):
+        # Material package change → invalidate readiness / owner approval on linked opp
+        if pkg.opportunity_id:
+            opp = db.query(Opportunity).filter(Opportunity.id == pkg.opportunity_id).one_or_none()
+            if opp is not None:
+                if (opp.readiness_stage or "") in {
+                    "commercially_verified",
+                    "financeable_candidate",
+                    "bid_ready",
+                    "owner_approved",
+                }:
+                    opp.readiness_stage = "discovered"
+                raw = dict(opp.raw_evidence or {}) if isinstance(opp.raw_evidence, dict) else {}
+                raw["needs_owner_review"] = True
+                raw["material_change_detected"] = True
+                opp.raw_evidence = raw
+                db.add(opp)
+                try:
+                    from m3.models import BidPackage, BidPackageVersion
+
+                    for bp in (
+                        db.query(BidPackage)
+                        .filter(BidPackage.opportunity_id == opp.id)
+                        .all()
+                    ):
+                        for ver in (
+                            db.query(BidPackageVersion)
+                            .filter(
+                                BidPackageVersion.package_id == bp.id,
+                                BidPackageVersion.status == "owner_approved",
+                            )
+                            .all()
+                        ):
+                            ver.status = "draft"
+                            ver.approval_invalidated_at = _utc()
+                            ver.approval_invalidation_reason = "package_material_change"
+                            db.add(ver)
+                        if bp.status == "owner_approved":
+                            bp.status = "ready_for_owner_review"
+                        db.add(bp)
+                except Exception:
+                    pass
     pkg.last_verified_at = _utc()
     db.add(pkg)
     return {

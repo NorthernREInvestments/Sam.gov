@@ -307,16 +307,20 @@ def _supplier_form_options() -> dict:
 @app.on_event("startup")
 def _startup() -> None:
     init_database()
-    # Resume interrupted full-population acquisition jobs (Build 002E)
+    # Startup harvest / resume is off when M3_DISABLE_STARTUP_DISCOVERY=1 (default).
+    # Scheduled slot daemons below are separate from a full acquisition harvest.
     try:
-        from m3.db import SessionLocal
-        from m3.research.population_acquire import resume_incomplete_jobs
+        from m3.research.schedule_policy import startup_discovery_disabled
 
-        db = SessionLocal()
-        try:
-            resume_incomplete_jobs(db)
-        finally:
-            db.close()
+        if not startup_discovery_disabled():
+            from m3.db import SessionLocal
+            from m3.research.population_acquire import resume_incomplete_jobs
+
+            db = SessionLocal()
+            try:
+                resume_incomplete_jobs(db)
+            finally:
+                db.close()
     except Exception:
         pass
     # NextBid: engage killswitch status; NEVER auto-start under emergency stop
@@ -326,6 +330,7 @@ def _startup() -> None:
             pause_scheduler,
             start_free_source_daily_scheduler,
             start_nextbid_scheduler,
+            start_sam_daily_scheduler,
         )
 
         settings = get_settings()
@@ -336,8 +341,10 @@ def _startup() -> None:
             start_nextbid_scheduler()
         else:
             pause_scheduler(reason="killswitch_engaged")
-        # Free portals: full-board once/day when SCHEDULER_ENABLED=true (no NextBid credits)
+        # Free portals: 08:00 + 15:00 weekdays (no OpenAI, no bundled SAM)
         start_free_source_daily_scheduler()
+        # SAM.gov: separate 05:00 / 12:00 / 17:00 weekdays (read_docs=false, no OpenAI)
+        start_sam_daily_scheduler()
     except Exception:
         pass
 
@@ -1355,7 +1362,11 @@ def api_nextbid_status(
         return {"ok": False, "error": "auth_required"}
     settings = get_settings()
     from m3.research.nextbid_controller import controller_status, refresh_account_usage
-    from m3.research.nextbid_schedule import free_source_scheduler_status, scheduler_status
+    from m3.research.nextbid_schedule import (
+        free_source_scheduler_status,
+        sam_scheduler_status,
+        scheduler_status,
+    )
 
     ctrl = controller_status()
     usage_probe = None
@@ -1373,6 +1384,7 @@ def api_nextbid_status(
         "key_configured": bool((settings.nextbid_api_key or "").strip()),
         "scheduler": scheduler_status(),
         "free_source_daily_scheduler": free_source_scheduler_status(),
+        "sam_daily_scheduler": sam_scheduler_status(),
         "usage_free_probe": usage_probe,
         "usage_note": "Pass live_usage=1 for free /v1/usage probe only; never metered from this endpoint.",
         "budgets": {

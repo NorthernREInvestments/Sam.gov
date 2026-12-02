@@ -4,19 +4,24 @@ Flow (same as free portals after list):
   1) LIST          — budgeted SAM Opportunities search (keep every field/doc URL)
   2) REGEX_SCREEN  — shared cheap kills
   3) BODY_TRIAGE   — AI decides PRODUCT vs not (NO attachment downloads yet)
-  4) DOCS          — ONLY if AI authorizes FETCH_DOCUMENTS → PDF-budgeted downloads
-  5) DOC_READ      — AI every-word on downloaded attachments
+                     Scheduled acquisition uses deterministic keep (allow_openai=False)
+  4) DOCS          — ONLY if authorized → PDF-budgeted downloads
+  5) DOC_READ      — AI every-word on downloaded attachments (skipped when no OpenAI)
   6) KEEP_OR_TRASH — shared promote / UI-ready gate
 
 Hard rule: AI is the gate before any SAM PDF/document credit is spent.
+Scheduled SAM runs use read_docs=False and allow_openai=False.
 """
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from m3.config import get_settings
 from m3.models import User
 from m3.research import sam_budget as budget
 from m3.research.sam_client import (
@@ -26,6 +31,70 @@ from m3.research.sam_client import (
     default_naics_codes,
     search_opportunities,
 )
+
+
+def _naics_rotation_path() -> Path:
+    p = get_settings().data_root() / "sam_checkpoints" / "naics_rotation.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def load_naics_rotation_offset() -> int:
+    path = _naics_rotation_path()
+    if not path.exists():
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return max(0, int(data.get("offset") or 0))
+    except Exception:
+        return 0
+
+
+def save_naics_rotation_offset(offset: int, *, meta: dict[str, Any] | None = None) -> None:
+    path = _naics_rotation_path()
+    payload = {
+        "offset": max(0, int(offset)),
+        **(meta or {}),
+    }
+    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+
+def rotated_naics_codes(
+    codes: list[str] | None = None,
+    *,
+    max_calls: int,
+    advance: bool = True,
+) -> tuple[list[str], dict[str, Any]]:
+    """Rotate through the product NAICS list so each slot advances the scope.
+
+    Returns the slice for this run (length ≤ max_calls) and rotation metadata.
+    When ``advance`` is True, persists the next offset after the slice length.
+    """
+    all_codes = list(codes) if codes is not None else default_naics_codes()
+    if not all_codes:
+        all_codes = [""]
+    offset = load_naics_rotation_offset() % len(all_codes)
+    # Rotate so we start mid-list, then wrap
+    rotated = all_codes[offset:] + all_codes[:offset]
+    take = max(1, min(int(max_calls), len(rotated)))
+    slice_codes = rotated[:take]
+    next_offset = (offset + take) % len(all_codes)
+    meta = {
+        "naics_total": len(all_codes),
+        "rotation_offset_before": offset,
+        "rotation_offset_after": next_offset if advance else offset,
+        "naics_this_run": [c or "ALL" for c in slice_codes],
+        "calls_planned": take,
+    }
+    if advance:
+        save_naics_rotation_offset(
+            next_offset,
+            meta={
+                "last_run_naics": meta["naics_this_run"],
+                "last_calls_planned": take,
+            },
+        )
+    return slice_codes, meta
 
 
 def _collect_search_items(
@@ -89,6 +158,8 @@ def run_federal_sam_discovery(
     limit_per_call: int = 1000,
     read_docs: bool = True,
     max_workers: int = 10,
+    allow_openai: bool = True,
+    rotate_naics: bool = True,
 ) -> dict[str, Any]:
     """Owner-unlocked SAM pull: max search payload, then free-source steps 2–6.
 
@@ -105,10 +176,6 @@ def run_federal_sam_discovery(
             "hint": "Set SAM_FEDERAL_DISCOVERY_ENABLED=1 and SAM_GOV_API_KEY on Railway.",
         }
 
-    codes = naics_codes if naics_codes is not None else default_naics_codes()
-    if not codes:
-        codes = [""]
-
     ceiling = budget.search_daily_budget()
     remaining = budget.remaining_today(budget.KIND_SEARCH, ceiling=ceiling)
     if remaining <= 0:
@@ -120,8 +187,15 @@ def run_federal_sam_discovery(
         }
 
     call_cap = min(remaining, int(max_calls) if max_calls is not None else remaining)
-    # Cap per-call page size but prefer max (1000) so one credit buys more notices
     page = max(1, min(int(limit_per_call), 1000))
+
+    rotation_meta: dict[str, Any] = {}
+    if naics_codes is not None:
+        codes = list(naics_codes) or [""]
+    elif rotate_naics:
+        codes, rotation_meta = rotated_naics_codes(max_calls=call_cap, advance=True)
+    else:
+        codes = default_naics_codes() or [""]
 
     try:
         items, list_meta = _collect_search_items(
@@ -135,6 +209,7 @@ def run_federal_sam_discovery(
             "error": str(exc),
             "budget": budget.search_snapshot(),
             "pdf_budget": budget.pdf_snapshot(),
+            "rotation": rotation_meta,
         }
 
     if not items:
@@ -147,6 +222,9 @@ def run_federal_sam_discovery(
             "trashed_count": 0,
             "budget": budget.search_snapshot(),
             "pdf_budget": budget.pdf_snapshot(),
+            "rotation": rotation_meta,
+            "allow_openai": bool(allow_openai),
+            "read_docs": bool(read_docs),
             "note": "search returned no notices",
         }
 
@@ -158,6 +236,7 @@ def run_federal_sam_discovery(
         max_workers=max_workers,
         read_docs=read_docs,
         skip_unchanged_doc_read=True,
+        allow_openai=allow_openai,
     )
 
     return {
@@ -171,7 +250,11 @@ def run_federal_sam_discovery(
             "steps": pipeline.get("steps"),
             "kept": pipeline.get("kept"),
             "trashed_sample": pipeline.get("trashed_sample"),
+            "allow_openai": pipeline.get("allow_openai"),
         },
         "budget": budget.search_snapshot(),
         "pdf_budget": budget.pdf_snapshot(),
+        "rotation": rotation_meta,
+        "allow_openai": bool(allow_openai),
+        "read_docs": bool(read_docs),
     }
