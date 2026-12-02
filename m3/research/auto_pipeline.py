@@ -706,13 +706,21 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "pdf_budget" in str(f.get("error") or "") for f in failed
             )
             uploads: list[dict[str, Any]] = []
+            seen_upload_names: set[str] = set()
             for saved in dl.get("saved_documents") or []:
                 path = Path(str(saved.get("blob") or saved.get("path") or ""))
                 if not path.is_file():
                     continue
+                # Unique per content: manual-upload URLs key on filename, and
+                # SAM notices can carry same-named files with different bytes.
+                digest = str(saved.get("sha256") or "")[:12] or "doc"
+                fname = f"{digest}_{saved.get('name') or path.name}"
+                if fname in seen_upload_names:
+                    continue
+                seen_upload_names.add(fname)
                 uploads.append(
                     {
-                        "filename": saved.get("name") or path.name,
+                        "filename": fname,
                         "data": path.read_bytes(),
                         "content_type": saved.get("content_type"),
                     }
@@ -757,6 +765,10 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
         opp.raw_evidence = raw
         return {"ok": True, "action": ACTION_PACKAGE, "package_status": pkg.package_status}
     except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
         raw = _raw(opp)
         raw["package_retrieval"] = {
             "ok": False,
@@ -1092,6 +1104,10 @@ def advance_one(
         else:
             result = {"ok": False, "action": action, "error": "unknown_action"}
     except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
         state["last_error"] = f"{action}:{type(exc).__name__}:{exc}"[:240]
         save_pipeline_state(opp, state)
         db.add(opp)
