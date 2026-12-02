@@ -629,7 +629,8 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
     )
     from m3.ops.services import manual_action_queue, owner_pursuit_candidates
 
-    pursuit_candidates = owner_pursuit_candidates(db, limit=12)
+    _all_pursuit = owner_pursuit_candidates(db, limit=200)
+    pursuit_candidates = _all_pursuit[:12]
     manual_actions = manual_action_queue(db, limit=15)
     recent_activity = []
     if user.is_primary_owner or user.role == "owner":
@@ -660,7 +661,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
             recent_suppliers=recent_suppliers,
             recent_opps=recent_opps,
             pursuit_candidates=pursuit_candidates,
-            pursuit_count=len(pursuit_candidates),
+            pursuit_count=len(_all_pursuit),
             manual_actions=manual_actions,
             manual_actions_count=len(manual_actions),
             recent_activity=recent_activity,
@@ -689,18 +690,25 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         q = q.filter(Opportunity.deadline_at.isnot(None))
     elif status_filter in {"saved", "pursuing", "archived", "not_interested"}:
         q = q.filter(Opportunity.status == status_filter)
-    # Newest contracts first: posted date, then most recently updated/saved
-    items = (
-        q.order_by(
-            Opportunity.posted_at.desc().nulls_last(),
-            Opportunity.updated_at.desc(),
-            Opportunity.created_at.desc(),
+    # Newest contracts first: posted date, then most recently updated/saved.
+    # The Worth reviewing (pursuit) view must scan the whole active pool —
+    # gate-passed contracts are often older postings and a 300-row newest-first
+    # window silently hid every one of them.
+    if priority_filter == "pursuit":
+        items = q.order_by(Opportunity.updated_at.desc()).limit(5000).all()
+    else:
+        items = (
+            q.order_by(
+                Opportunity.posted_at.desc().nulls_last(),
+                Opportunity.updated_at.desc(),
+                Opportunity.created_at.desc(),
+            )
+            .limit(300)
+            .all()
         )
-        .limit(300)
-        .all()
-    )
     rows = []
     from m3.research.opportunity_ui_ready import opportunity_ui_ready
+    from m3.research.auto_pipeline import worth_reviewing_prerequisites
     from m3.web.display import opportunity_jurisdiction
 
     for o in items:
@@ -735,6 +743,11 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         row["pursuit"] = bool(commercial or advanced) and not (
             ev.get("pursuit_dismissed_at") and not commercial and not advanced
         )
+        # Same strict gate as Worth Reviewing: docs downloaded + OpenAI
+        # doc-read + historical pricing, unless already past owner approval.
+        if row["pursuit"] and stage not in {"bid_ready", "owner_approved", "submitted", "awarded"}:
+            if not all(worth_reviewing_prerequisites(o).values()):
+                row["pursuit"] = False
         row["readiness_stage"] = o.readiness_stage
         if priority_filter == "pursuit" and not row["pursuit"]:
             continue

@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Worth Reviewing list was hiding every flagged contract
+
+- The Opportunities "Worth reviewing" view scanned only the 300 newest-posted active contracts before filtering; all gate-passed contracts were older postings, so the view rendered empty. The pursuit view now scans the full active pool (newest-updated first) and applies the same strict gate (docs downloaded + OpenAI doc-read + historical pricing) as the Home/Ops lists.
+- Home tile count now reflects the true Worth Reviewing total instead of the 12-row display cap.
+
 ## 2026-12-02 — Product+service mixes: OpenAI decides, titles don't
 
 - Removed title/wording kills for maintenance, installation, repair, and service terms at the SAM listing screen, the pre-OpenAI deterministic step, and the post-model override. Mixed solicitations now reach OpenAI body triage (and the document dual-pass).
