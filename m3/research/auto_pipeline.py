@@ -174,6 +174,34 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     }
 
 
+def _dual_review_complete(dual: dict[str, Any]) -> bool:
+    """True when every document page went through both OpenAI passes.
+
+    Unresolved requirements found by the review do NOT block this — they are
+    findings for humans. What matters is the review actually ran to coverage.
+    """
+    if not isinstance(dual, dict) or not dual:
+        return False
+    if dual.get("review_complete") is True:
+        return True
+    cov = dual.get("coverage")
+    if not isinstance(cov, dict):
+        summary = dual.get("summary")
+        cov = summary.get("coverage") if isinstance(summary, dict) else None
+    if not isinstance(cov, dict):
+        return dual.get("complete") is True
+    pages_total = int(cov.get("pages_total") or 0)
+    return bool(
+        pages_total > 0
+        and cov.get("pass1_complete")
+        and cov.get("pass2_complete")
+        and cov.get("inventory_complete")
+        and not cov.get("budget_paused")
+        and int(cov.get("pages_analyzed") or 0) >= pages_total
+        and int(cov.get("pages_independent_review") or 0) >= pages_total
+    )
+
+
 def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
     """Owner rule: before Worth Reviewing, ALL prior research must be complete.
 
@@ -189,7 +217,7 @@ def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
         "historical_pricing_searched": isinstance(hist, dict) and bool(hist),
         "documents_downloaded": bool(pkg.get("ok"))
         and int(pkg.get("downloaded_count") or 0) > 0,
-        "documents_openai_reviewed": dual.get("complete") is True,
+        "documents_openai_reviewed": _dual_review_complete(dual),
     }
 
 
@@ -587,6 +615,14 @@ def _step_prelim_financial(opp: Opportunity) -> dict[str, Any]:
     return {"ok": True, "action": ACTION_PRELIM_FINANCIAL, "revenue": revenue}
 
 
+def _sam_notice_id(opp: Opportunity) -> str:
+    ext = str(opp.external_key or "")
+    if ext.startswith("sam:"):
+        return ext[4:]
+    raw = _raw(opp)
+    return str(raw.get("notice_id") or "")
+
+
 def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
     from m3.research.package import acquire_solicitation_package
 
@@ -606,6 +642,58 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             refresh=False,
             mode="full",
         )
+        sam_budget_blocked = False
+        if (opp.source_key or "") == "sam_gov" and not (pkg.downloaded_count or 0):
+            # The portal package engine cannot see SAM.gov attachments. Pull
+            # them through the SAM document API (PDF-budgeted, bytes kept on
+            # the volume first) and register the bytes into the package so
+            # dual-pass can read them.
+            from pathlib import Path
+
+            from m3.research.sam_documents import download_docs_for_pipeline_item
+
+            sam_item = {
+                **item,
+                "notice_id": _sam_notice_id(opp),
+                "docs_fetch_gate": {
+                    "authorized": True,
+                    "reason": "auto_pipeline_product_verified",
+                },
+            }
+            dl = download_docs_for_pipeline_item(sam_item)
+            failed = dl.get("failed_documents") or []
+            sam_budget_blocked = any(
+                "pdf_budget" in str(f.get("error") or "") for f in failed
+            )
+            uploads: list[dict[str, Any]] = []
+            for saved in dl.get("saved_documents") or []:
+                path = Path(str(saved.get("blob") or saved.get("path") or ""))
+                if not path.is_file():
+                    continue
+                uploads.append(
+                    {
+                        "filename": saved.get("name") or path.name,
+                        "data": path.read_bytes(),
+                        "content_type": saved.get("content_type"),
+                    }
+                )
+            if uploads:
+                pkg = acquire_solicitation_package(
+                    db,
+                    item,
+                    opportunity_id=opp.id,
+                    refresh=False,
+                    mode="full",
+                    uploaded_files=uploads,
+                )
+            raw_dl = _raw(opp)
+            raw_dl["sam_documents"] = {
+                "saved": len(dl.get("saved_documents") or []),
+                "failed": len(failed),
+                "budget_blocked": sam_budget_blocked,
+                "at": _utc(),
+            }
+            opp.raw_evidence = raw_dl
         raw = _raw(opp)
         raw["package_retrieval"] = {
             "ok": True,
@@ -615,6 +703,16 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             "identified_count": pkg.identified_count,
             "at": _utc(),
         }
+        if sam_budget_blocked and not (pkg.downloaded_count or 0):
+            # PDF budget spent for today: do not mark package complete —
+            # the funnel resumes tomorrow instead of stranding the row.
+            opp.raw_evidence = raw
+            return {
+                "ok": False,
+                "action": ACTION_PACKAGE,
+                "error": "sam_pdf_budget_exhausted_retry_next_day",
+                "queued": True,
+            }
         opp.raw_evidence = raw
         return {"ok": True, "action": ACTION_PACKAGE, "package_status": pkg.package_status}
     except Exception as exc:  # noqa: BLE001
@@ -629,6 +727,10 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
 
 
 def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dict[str, Any]:
+    existing = _raw(opp).get("dual_pass")
+    if isinstance(existing, dict) and _dual_review_complete(existing):
+        # Already pushed through OpenAI — never re-buy the review.
+        return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
     if not allow_openai:
         return {
             "ok": True,
@@ -713,21 +815,34 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             max_segments=40,
         )
         raw = _raw(opp)
-        raw["dual_pass"] = {
+        coverage = result.get("coverage") if isinstance(result.get("coverage"), dict) else {}
+        dual_record = {
             "ok": bool(result.get("ok", True)),
-            "complete": bool(result.get("complete") or result.get("both_passes_complete")),
+            # Bid-readiness completeness (all requirements verified) stays strict.
+            "complete": bool(coverage.get("complete_document_review")),
             "summary": {
                 k: result.get(k)
                 for k in ("coverage", "findings_count", "budget", "paused", "complete")
                 if k in result
             },
+            "coverage": coverage,
             "at": _utc(),
         }
+        # Owner prerequisite: documents pushed through OpenAI (both passes, all pages).
+        dual_record["review_complete"] = _dual_review_complete(dual_record)
         if result.get("paused") or result.get("budget_exhausted"):
-            raw["dual_pass"]["complete"] = False
-            raw["dual_pass"]["queued_for_budget"] = True
+            dual_record["complete"] = False
+            dual_record["review_complete"] = False
+            dual_record["queued_for_budget"] = True
+        raw["dual_pass"] = dual_record
         opp.raw_evidence = raw
-        return {"ok": True, "action": ACTION_DUAL_PASS, "result_ok": result.get("ok"), "paused": result.get("paused")}
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "result_ok": result.get("ok"),
+            "paused": result.get("paused"),
+            "complete": bool(dual_record["review_complete"]),
+        }
     except Exception as exc:  # noqa: BLE001
         raw = _raw(opp)
         raw["dual_pass"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:240], "at": _utc(), "complete": False}
@@ -945,7 +1060,9 @@ def advance_one(
             "error": str(exc)[:200],
         }
 
-    if action == ACTION_DUAL_PASS and (_raw(opp).get("dual_pass") or {}).get("complete") is False:
+    if action == ACTION_DUAL_PASS and not _dual_review_complete(
+        _raw(opp).get("dual_pass") or {}
+    ):
         state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
         if result.get("skipped") or result.get("queued"):
             # Do not permanently complete an incomplete dual-pass.

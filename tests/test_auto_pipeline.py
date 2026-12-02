@@ -175,6 +175,31 @@ def test_doc_eligible_but_not_promising_still_gets_docs_first():
     assert decide_next_action(opp) == ACTION_PACKAGE
 
 
+def test_dual_coverage_counts_as_openai_reviewed():
+    from m3.research.auto_pipeline import worth_reviewing_prerequisites
+
+    coverage = {
+        "pages_total": 3,
+        "pages_analyzed": 3,
+        "pages_independent_review": 3,
+        "pass1_complete": True,
+        "pass2_complete": True,
+        "inventory_complete": True,
+        "budget_paused": False,
+        "complete_document_review": False,  # unresolved findings do not block
+        "requirements_unresolved": 5,
+    }
+    opp = _opp(
+        raw_evidence=_promising_raw(
+            package_retrieval={"ok": True, "downloaded_count": 2, "identified_count": 2},
+            dual_pass={"ok": True, "complete": False, "summary": {"coverage": coverage}},
+        )
+    )
+    prereq = worth_reviewing_prerequisites(opp)
+    assert prereq["documents_openai_reviewed"] is True
+    assert evaluate_worth_reviewing(opp)["worth_reviewing"] is True
+
+
 def test_neither_promising_nor_doc_eligible_stops():
     opp = _opp(
         raw_evidence={
