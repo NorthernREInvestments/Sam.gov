@@ -18,8 +18,8 @@ from m3.config import get_settings
 
 
 def locks_root() -> Path:
-    p = get_settings().data_root() / "scheduler_locks"
-    p.parent.mkdir(parents=True, exist_ok=True)
+    # Reuse existing nextbid_checkpoints tree — do not create a new top-level folder.
+    p = get_settings().data_root() / "nextbid_checkpoints"
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -31,7 +31,7 @@ def _claim_path(kind: str, slot: str) -> Path:
         "".join(c if c.isalnum() or c in "-_T" else "-" for c in (slot or "unknown"))
         .replace(":", "-")
     )
-    return locks_root() / f"{safe_kind}_{safe_slot}.json"
+    return locks_root() / f"sched_slot_{safe_kind}_{safe_slot}.json"
 
 
 def claim_slot(kind: str, slot: str, *, meta: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -81,21 +81,19 @@ def slot_already_claimed(kind: str, slot: str) -> bool:
 def load_claimed_slots(kind: str, *, day_prefix: str | None = None) -> set[str]:
     """Return slot keys already claimed for ``kind`` (optionally filtered by day ISO prefix)."""
     root = locks_root()
-    prefix = f"{kind}_"
+    prefix = f"sched_slot_{kind}_"
     out: set[str] = set()
-    for path in root.glob(f"{kind}_*.json"):
-        name = path.name
-        if not name.startswith(prefix) or not name.endswith(".json"):
-            continue
-        slot = name[len(prefix) : -5]
-        # Restore colons that were sanitized? We keep T and : in safe_slot.
-        if day_prefix and not slot.startswith(day_prefix):
-            continue
+    for path in root.glob(f"sched_slot_{kind}_*.json"):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            slot = str(data.get("slot") or slot)
+            slot = str(data.get("slot") or "")
         except Exception:
-            pass
+            name = path.name
+            if not name.startswith(prefix) or not name.endswith(".json"):
+                continue
+            slot = name[len(prefix) : -5]
+        if not slot:
+            continue
         if day_prefix and not slot.startswith(day_prefix):
             continue
         out.add(slot)
@@ -127,7 +125,7 @@ def try_acquire_run_lock(kind: str, *, stale_seconds: int = 7200) -> dict[str, A
     Prevents two free (or SAM) pulls from overlapping. Stale locks older than
     ``stale_seconds`` may be stolen after a crash.
     """
-    path = locks_root() / f"runlock_{kind}.json"
+    path = locks_root() / f"sched_runlock_{kind}.json"
     now = time.time()
     payload = {
         "kind": kind,
@@ -155,7 +153,7 @@ def try_acquire_run_lock(kind: str, *, stale_seconds: int = 7200) -> dict[str, A
 
 
 def release_run_lock(kind: str) -> None:
-    path = locks_root() / f"runlock_{kind}.json"
+    path = locks_root() / f"sched_runlock_{kind}.json"
     try:
         path.unlink(missing_ok=True)  # type: ignore[call-arg]
     except TypeError:

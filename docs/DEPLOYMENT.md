@@ -50,7 +50,7 @@ Spending ledger is **not** reset. Scheduled acquisition **does** use OpenAI with
 
 ## Scheduler protections
 
-- Durable per-slot claim files under `/data/scheduler_locks` (survive restarts; block duplicate slot runs).
+- Durable per-slot claim files under `/data/nextbid_checkpoints` (`sched_slot_*` / `sched_runlock_*`; survive restarts; block duplicate slot runs).
 - In-process run locks prevent overlapping free or SAM pulls.
 - `M3_DISABLE_STARTUP_DISCOVERY=1` skips resume/harvest of population acquisition jobs on app start (slot daemons only).
 
@@ -73,7 +73,7 @@ Spending ledger is **not** reset. Scheduled acquisition **does** use OpenAI with
 
 1. Railway → redeploy prior successful image / commit before scheduler separation (deployment `ca861824-…` / prior BUILD_ID).
 2. Restore Postgres from `_archives/pre_deploy_20261202/` logical dump **only if** data integrity requires it.
-3. Do **not** delete `/data` paid stores, free_source_keep, scheduler_locks, or bid packages.
+3. Do **not** delete `/data` paid stores, free_source_keep, sam_keep, nextbid_checkpoints, or bid packages.
 4. Re-confirm env ceilings after rollback.
 
 ## Related

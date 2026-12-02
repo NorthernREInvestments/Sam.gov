@@ -277,7 +277,8 @@ def _free_status_path() -> Path:
 
 
 def _sam_status_path() -> Path:
-    p = get_settings().data_root() / "sam_checkpoints" / "scheduler_status.json"
+    # Reuse existing sam_keep tree — do not create a new top-level folder.
+    p = get_settings().data_root() / "sam_keep" / "scheduler_status.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

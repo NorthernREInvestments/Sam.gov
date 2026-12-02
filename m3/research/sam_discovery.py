@@ -34,9 +34,10 @@ from m3.research.sam_client import (
 
 
 def _naics_rotation_path() -> Path:
-    p = get_settings().data_root() / "sam_checkpoints" / "naics_rotation.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+    # Reuse existing sam_keep tree — do not create a new top-level folder.
+    p = get_settings().data_root() / "sam_keep"
+    p.mkdir(parents=True, exist_ok=True)
+    return p / "naics_rotation.json"
 
 
 def load_naics_rotation_offset() -> int:
