@@ -260,6 +260,13 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
         reasons.append("historical_pricing_evidence")
     if usable > 0 and has_qty and vclass in {"", "value_unknown"}:
         reasons.append("qty_plus_historical_unit_awaiting_value_verification")
+    # Post-document path: firm quantity extracted from the solicitation docs,
+    # documents pushed through OpenAI, and proven agency demand (historical
+    # awards) — the directive's quote-worthy structure even when no usable
+    # historical unit price exists yet (Sam finds current supplier pricing).
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if has_qty and hist.get("awards") and _dual_review_complete(dual):
+        reasons.append("docs_verified_firm_qty_historical_demand")
     if competitive.get("independent_reseller_signal") or competitive.get("prior_winners"):
         reasons.append("competitive_intel_present")
     if (suppliers.get("match_count") or 0) > 0 or suppliers.get("catalog_matches"):
@@ -274,6 +281,10 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     ):
         promising = True
     elif "qty_plus_historical_unit_awaiting_value_verification" in reasons and (
+        "supplier_leads_present" in reasons or "competitive_intel_present" in reasons
+    ):
+        promising = True
+    elif "docs_verified_firm_qty_historical_demand" in reasons and (
         "supplier_leads_present" in reasons or "competitive_intel_present" in reasons
     ):
         promising = True
@@ -615,6 +626,35 @@ def _step_prelim_financial(opp: Opportunity) -> dict[str, Any]:
     return {"ok": True, "action": ACTION_PRELIM_FINANCIAL, "revenue": revenue}
 
 
+def _bridge_package_quantity(db: Session, opp: Opportunity) -> bool:
+    """Copy firm quantity extracted from downloaded documents onto the opp.
+
+    Package acquisition extracts quantities from document text but stores them
+    on the package; value research reads ``opp.quantity``. Bridging makes the
+    doc-verified quantity available to the final Worth gate (never invented —
+    only copied when extraction found one).
+    """
+    if _parse_qty(opp.quantity) is not None:
+        return False
+    from m3.models import SolicitationPackage
+
+    pkg = (
+        db.query(SolicitationPackage)
+        .filter(SolicitationPackage.opportunity_id == opp.id)
+        .order_by(SolicitationPackage.updated_at.desc())
+        .first()
+    )
+    if not pkg:
+        return False
+    hint = pkg.classification_hint if isinstance(pkg.classification_hint, dict) else {}
+    detail = pkg.detail_fields if isinstance(pkg.detail_fields, dict) else {}
+    qty = hint.get("quantity") or detail.get("extracted_quantity")
+    if qty in (None, ""):
+        return False
+    opp.quantity = str(qty)[:120]
+    return True
+
+
 def _sam_notice_id(opp: Opportunity) -> str:
     ext = str(opp.external_key or "")
     if ext.startswith("sam:"):
@@ -713,6 +753,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "error": "sam_pdf_budget_exhausted_retry_next_day",
                 "queued": True,
             }
+        _bridge_package_quantity(db, opp)
         opp.raw_evidence = raw
         return {"ok": True, "action": ACTION_PACKAGE, "package_status": pkg.package_status}
     except Exception as exc:  # noqa: BLE001
@@ -727,6 +768,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
 
 
 def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dict[str, Any]:
+    _bridge_package_quantity(db, opp)
     existing = _raw(opp).get("dual_pass")
     if isinstance(existing, dict) and _dual_review_complete(existing):
         # Already pushed through OpenAI — never re-buy the review.
@@ -1075,6 +1117,8 @@ def advance_one(
         if action == ACTION_DUAL_PASS:
             # Final gate: docs downloaded + OpenAI-read + historical searched
             # + commercial promise → only now may Worth Reviewing be set.
+            # Refresh value math with any doc-extracted quantity first.
+            _step_value_research(opp)
             apply_worth_reviewing_flag(opp)
 
     save_pipeline_state(opp, state)
@@ -1298,7 +1342,23 @@ def backfill_existing_through_funnel(
                     "migrated_from_legacy_gate": True,
                 }
             opp.raw_evidence = raw0
+        # SAM packages marked complete before the SAM document bridge existed
+        # may hold zero downloads — reopen them so documents actually download.
+        if (opp.source_key or "") == "sam_gov":
+            state2 = pipeline_state(opp)
+            done2 = set(state2.get("completed") or [])
+            pkg0 = _raw(opp).get("package_retrieval") or {}
+            if ACTION_PACKAGE in done2 and not int(pkg0.get("downloaded_count") or 0):
+                state2["completed"] = [
+                    a for a in state2["completed"] if a not in {ACTION_PACKAGE, ACTION_DUAL_PASS}
+                ]
+                save_pipeline_state(opp, state2)
+        _bridge_package_quantity(db, opp)
         if raw0.get("owner_pursuit_review") or raw0.get("worth_reviewing_commercial"):
+            apply_worth_reviewing_flag(opp)
+        elif _dual_review_complete(_raw(opp).get("dual_pass") or {}):
+            # Research already complete under the new rules: settle the flag.
+            _step_value_research(opp)
             apply_worth_reviewing_flag(opp)
         enqueue_auto_pipeline(opp, reason="owner_funnel_backfill")
         enqueued += 1

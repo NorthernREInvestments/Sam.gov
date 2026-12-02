@@ -175,6 +175,33 @@ def test_doc_eligible_but_not_promising_still_gets_docs_first():
     assert decide_next_action(opp) == ACTION_PACKAGE
 
 
+def test_docs_verified_firm_qty_demand_is_worth_reviewing():
+    coverage = {
+        "pages_total": 2,
+        "pages_analyzed": 2,
+        "pages_independent_review": 2,
+        "pass1_complete": True,
+        "pass2_complete": True,
+        "inventory_complete": True,
+        "budget_paused": False,
+    }
+    opp = _opp(
+        quantity="250",
+        raw_evidence={
+            # No usable unit prices and no $ value yet — Sam finds pricing.
+            "value_research": {"class": "value_unknown", "amount": None},
+            "historical_research": {"usable_unit_prices": 0, "awards": [{"awardee": "ACME"}]},
+            "competitive_intel": {"prior_winners": ["ACME"]},
+            "supplier_research": {"match_count": 0},
+            "package_retrieval": {"ok": True, "downloaded_count": 1, "identified_count": 1},
+            "dual_pass": {"ok": True, "complete": False, "coverage": coverage},
+        },
+    )
+    d = evaluate_worth_reviewing(opp)
+    assert "docs_verified_firm_qty_historical_demand" in d["reasons"]
+    assert d["worth_reviewing"] is True
+
+
 def test_dual_coverage_counts_as_openai_reviewed():
     from m3.research.auto_pipeline import worth_reviewing_prerequisites
 
