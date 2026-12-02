@@ -221,6 +221,20 @@ def run_turn(
             db.commit()
             return {"ok": False, "refused": True, "reason": bad, "reply": reply}
 
+    # Keep system instructions current (competitive intelligence + policy) without
+    # requiring a new session after instructional updates.
+    msgs = list(session.messages or [])
+    if msgs and msgs[0].get("role") == "system":
+        msgs[0] = {
+            **msgs[0],
+            "content": operating_instructions(),
+            "at": _utc(),
+            "refreshed": True,
+        }
+        session.messages = msgs
+    elif not msgs:
+        _append_message(session, "system", operating_instructions())
+
     _append_message(session, "user", text)
     session.last_progress = {"status": "planning", "at": _utc()}
     db.add(session)

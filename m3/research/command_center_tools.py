@@ -178,9 +178,11 @@ def execute_tool(
             "tool": name,
             "policy": policy_snapshot(),
             "owner_settings": load_owner_settings(),
+            "operating_instructions": operating_instructions(),
             "notes": [
                 "Read-only. Session criteria do not modify this without explicit owner approval.",
                 "OpenAI may recommend configuration changes but cannot authorize them.",
+                "Competitive intelligence and reseller-accessibility priorities are in operating_instructions.",
             ],
             "session_criteria_active": bool(criteria),
         }

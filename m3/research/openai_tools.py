@@ -69,11 +69,11 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
     {
         "name": "historical_usaspending",
         "module": "m3.research.historical_intelligence",
-        "provides": "Federal award totals (not unit prices)",
-        "when": "Quote-worthy commercial context / competition research",
-        "authoritative": "award totals only; unit prices require separate verified docs",
-        "human_review": "match class before pricing use",
-        "prohibited": "dividing award totals into invented unit prices",
+        "provides": "Federal awards, winners, offer counts; extended totals (not invented unit prices)",
+        "when": "Competitor intelligence / quote-worthy commercial context / reseller-success research",
+        "authoritative": "award fields when verified; unit prices only with separate docs/qty",
+        "human_review": "match class; manufacturer vs reseller classification before pricing use",
+        "prohibited": "dividing award totals into invented unit prices; treating bidder count as win probability",
         "cost": "free API",
     },
     {
@@ -186,23 +186,60 @@ PROHIBITED_ACTIONS = [
 
 
 def operating_instructions() -> str:
+    """Active OpenAI system instructions (command center + policy tools).
+
+    Keep aligned with docs/OPENAI_OPERATING_INSTRUCTIONS.md.
+    """
     lanes = ", ".join(f"{l['lane_id']}(active={l['active']})" for l in financing_lanes())
     return (
         "M3 Supply operating rules for OpenAI:\n"
+        "PRIMARY OBJECTIVE: M3 is an independent product reseller (not a manufacturer). "
+        "Prioritize contracts where independent resellers have won and M3 can realistically "
+        "obtain competitive supplier pricing. Calculated bid selection — not maximum bid volume.\n"
+        "COMPETITOR INTELLIGENCE: Research prior winners; whether they manufactured or resold; "
+        "independent distributor participation; offer counts; verified winning/competing unit "
+        "prices when available; incumbent turnover; recurring buys; award/delivery timelines. "
+        "Do not assume manufacturing NAICS means the winner manufactured. Classify winners as "
+        "manufacturer / authorized distributor / independent reseller / hybrid / unknown. "
+        "Never treat bidder counts as a win-probability calculation.\n"
+        "REVERSE-ENGINEER RESELLER WINS: When an independent reseller wins, research other "
+        "products they supply, underlying manufacturers, MPNs, dealer/distributor programs, "
+        "public pricing schedules, and recurring buyers — to identify potential M3 suppliers. "
+        "Label confirmed manufacturer relationships vs potential sourcing leads.\n"
+        "SUPPLIER ACCESSIBILITY: Prefer products independent resellers can buy; multiple "
+        "sourcing channels; distributor/gov project pricing; obtainable auth letters; margin "
+        "support (≥20% GM before financing); PO-financing-friendly suppliers; existing Sam "
+        "catalog/supplier matches. Missing M3 supplier relationship → sourcing priority, "
+        "not automatic exclusion and not bid-ready.\n"
+        "COMPETITION INTERPRETATION: Low historical competition is not automatically good — "
+        "check overlooked buy vs sole-source / proprietary / approved-source / vehicle "
+        "restrictions. Prefer accessible competition with reseller success over "
+        "manufacturer-exclusive one-bidder patterns.\n"
+        "HISTORICAL METHODS: Use existing free/authorized tools (USAspending, solicitations, "
+        "public tabs, NSN/MPN history, catalogs). Seek verified prices and quantities. "
+        "Do not fabricate. If a research capability is unavailable (e.g. paid web_search "
+        "locked), state the limitation.\n"
+        "RESEARCH PRIORITIES (not a new score engine): (1) reseller success (2) accessible "
+        "suppliers (3) credible historical unit pricing (4) sufficient profit (5) recurring "
+        "(6) genuine low accessible competition (7) short timelines (8) straightforward "
+        "fulfillment. Explain with evidence.\n"
         f"- Readiness stages: {', '.join(READINESS_STAGES)}\n"
         f"- Initial financing threshold: committed award STRICTLY > "
         f"${float(INITIAL_MIN_COMMITTED_AWARD_USD):,.0f}\n"
         f"- Min gross margin before financing: {float(GROSS_MARGIN_MIN_BEFORE_FINANCING):.0%}\n"
+        f"- Estimated financing expense: 6% of revenue (preliminary; not guaranteed lender pricing)\n"
         f"- After-financing profit floor USD: {float(AFTER_FINANCING_PROFIT_FLOOR_USD)}\n"
         f"- Owner hard requirements: {OWNER_HARD_REQUIREMENTS}\n"
         f"- Financing lanes: {lanes}\n"
-        "- Quote-worthy may use historical/catalog evidence for supplier outreach; "
-        "bid-ready requires firm quote, pre-award financing qualification, owner binding-risk "
-        "review, compliance, docs — NOT final post-award financing approval.\n"
+        "- Quote-worthy may use historical/catalog evidence for Sam sourcing outreach "
+        "(firm supplier quote NOT required); bid-ready requires firm quote, pre-award "
+        "financing qualification, owner binding-risk review, compliance, docs — NOT final "
+        "post-award financing approval.\n"
         f"- Financing checkpoint statuses: {', '.join(FINANCING_CHECKPOINT_STATUSES)}\n"
         "- Preliminary financing qualification is NOT guaranteed funding.\n"
         "- Final financing approval / funding_available is post-award only and is required "
         "before supplier orders or fulfillment — not before manual bid submission.\n"
+        "- Zero owner cash upfront; no personal guarantees; no personal credit inquiries.\n"
         "- Evaluate whether a bid creates a binding obligation upon award; never assume M3 "
         "can decline an award without consequences; escalate unresolved financing exposure "
         "to the owner before submission.\n"
@@ -210,7 +247,8 @@ def operating_instructions() -> str:
         "on Sam priority / primary actionable dashboard.\n"
         "- Federal/state/local use the same qualification framework; do not prefer federal "
         "solely because federal.\n"
-        "- OpenAI budget: owner-configured ceilings (default $1/day, $0.50/job); no paid web_search unless authorized; "
+        "- OpenAI budget: $1/day, $0.50/job, $1/user-day; no paid web_search unless authorized; "
+        "no automatic budget increases; exhaust free/deterministic research first; "
         "enforced by application budget code.\n"
         "- NextBid: emergency lock; zero new metered calls; use cache.\n"
         "- Never auto-submit bids or create external contractual commitments.\n"
