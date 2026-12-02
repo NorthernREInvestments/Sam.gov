@@ -67,6 +67,11 @@ def test_ui_title_shows_number_and_product():
     assert "3 more lines" in title
     single = ui_list_title(line_items=items[:1], official_title="IT Equipment")
     assert single == "30 EA — Chromebooks"
+    ugly = ui_list_title(
+        line_items=[{"description": "Ice Melt", "quantity": "840.00000", "uom": "EA"}],
+        official_title="Ice Melt",
+    )
+    assert ugly == "840 EA — Ice Melt"
     # Pre-document fallback still shows number + product.
     pre = ui_list_title(quantity="500 EA", what_they_want="Ball Valves", official_title="Valves")
     assert pre.startswith("500 EA")

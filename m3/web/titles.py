@@ -341,6 +341,9 @@ def ui_list_title(
         first = items[0]
         desc = readable_product_phrase(str(first.get("description") or ""))[:70]
         qty = str(first.get("quantity") or "").strip()
+        # "840.00000" -> "840"; "2.50" -> "2.5"
+        if re.fullmatch(r"\d+\.\d+", qty):
+            qty = qty.rstrip("0").rstrip(".")
         uom = str(first.get("uom") or "").strip()
         head = " ".join(p for p in (qty, uom) if p)
         if head and desc:
