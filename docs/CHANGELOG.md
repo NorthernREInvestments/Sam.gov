@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Controlled Railway production deployment
+
+- Deployed accepted baseline to https://app.m3supplyllc.com (`2e81fda` + hotfix `eb7802e`).
+- Production env: product NAICS, OpenAI **$1/$0.50/$1**, NextBid locked, PIEE fetch off, startup discovery disabled.
+- Backed up production Postgres before cutover; spend ledger preserved.
+- Fixed production `/ops/fulfillment` Jinja `dict.items` shadowing.
+- Bounded SAM metadata discovery (2 calls, `read_docs=false`, $0 OpenAI).
+
 ## 2026-12-02 — Cleanup and configuration corrections
 
 - Restored OpenAI operating ceilings to **$1/day**, **$0.50/job**, **$1/user-day** after one-time $5 acceptance-test allowance.
