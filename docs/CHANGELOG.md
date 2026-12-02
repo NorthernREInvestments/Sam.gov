@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Strict Worth Reviewing gate + owner scope exclusions
+
+- Worth Reviewing now requires historical pricing searched + documents downloaded + documents pushed through OpenAI (dual-pass) + commercial promise. The old gate set the flag before package/dual-pass; now the promise check only authorizes that spend, and the flag is set after dual-pass.
+- Owner queues (Home/Ops Worth reviewing + Manual next steps) hide rows missing those prerequisites.
+- NAICS list audited to products only (removed utility service, pharma/chemical, cleaning-chemical, chemical-wholesale, ready-mix codes; env lists are stripped of them too).
+- Perishables, chemicals, maintenance, installation, and service-work titles are hard-excluded at the SAM listing screen before any OpenAI call.
+
 ## 2026-12-02 — SAM broad sweep (no NAICS gate, no per-slot cap)
 
 - SAM discovery now sweeps **all** active notices in the posted window (no NAICS filter), bounded only by the daily SAM search budget. SAM serves only the first 1,000 records per query, so the sweep goes one posted-day at a time (notice-type split if a day overflows).

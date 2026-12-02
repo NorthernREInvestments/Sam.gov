@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from m3.research.auto_pipeline import (
     ACTION_DONE,
     ACTION_HISTORICAL,
+    ACTION_PACKAGE,
     ACTION_VALUE,
     decide_next_action,
     enqueue_auto_pipeline,
@@ -39,20 +40,42 @@ def test_product_fit_alone_is_not_worth_reviewing():
     assert "insufficient_commercial_evidence" in d["blockers"]
 
 
+def _promising_raw(**extra):
+    raw = {
+        "value_research": {
+            "class": "supported_preliminary_estimate",
+            "amount": 500000,
+            "gate": {"ok": True},
+        },
+        "historical_research": {"usable_unit_prices": 2, "awards": [{"awardee": "ACME"}]},
+    }
+    raw.update(extra)
+    return raw
+
+
+def test_promising_but_docs_not_reviewed_is_not_worth_reviewing():
+    # Owner rule: Worth Reviewing requires docs downloaded + OpenAI doc-read
+    # + historical pricing searched — commercial promise alone is not enough.
+    opp = _opp(quantity="1000", raw_evidence=_promising_raw())
+    d = evaluate_worth_reviewing(opp)
+    assert d["worth_reviewing"] is False
+    assert d["promising"] is True
+    assert "documents_not_downloaded" in d["blockers"]
+    assert "documents_not_openai_reviewed" in d["blockers"]
+    assert "historical_pricing_not_searched" not in d["blockers"]
+
+
 def test_supported_estimate_above_threshold_is_worth_reviewing():
     opp = _opp(
         quantity="1000",
-        raw_evidence={
-            "value_research": {
-                "class": "supported_preliminary_estimate",
-                "amount": 500000,
-                "gate": {"ok": True},
-            },
-            "historical_research": {"usable_unit_prices": 2, "awards": [{"awardee": "ACME"}]},
-        },
+        raw_evidence=_promising_raw(
+            package_retrieval={"ok": True, "downloaded_count": 3, "identified_count": 3},
+            dual_pass={"ok": True, "complete": True},
+        ),
     )
     d = evaluate_worth_reviewing(opp)
     assert d["worth_reviewing"] is True
+    assert all(d["prerequisites"].values())
     assert any(r.startswith("value_") for r in d["reasons"])
 
 
@@ -105,6 +128,28 @@ def test_non_worth_stops_before_package():
         }
     )
     assert decide_next_action(opp) == ACTION_DONE
+
+
+def test_promising_flows_to_package_still_not_worth():
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ]
+            },
+            "commercial_promise": {"promising": True, "reasons": ["value_supported"]},
+            "worth_reviewing_commercial": False,
+            "owner_pursuit_review": False,
+        }
+    )
+    # Docs/OpenAI spend happens before the Worth Reviewing flag can exist.
+    assert decide_next_action(opp) == ACTION_PACKAGE
 
 
 def test_auto_pipeline_drain_skips_weekend(monkeypatch):

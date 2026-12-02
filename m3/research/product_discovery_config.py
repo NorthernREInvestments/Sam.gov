@@ -54,7 +54,6 @@ PRODUCT_NAICS_CODES: tuple[str, ...] = (
     "335313",
     "335314",
     "423610",
-    "221122",  # electric power (sometimes used for equipment buys — classify carefully)
     # Medical equipment / consumables / laboratory
     "339112",
     "339113",
@@ -63,9 +62,6 @@ PRODUCT_NAICS_CODES: tuple[str, ...] = (
     "339116",
     "423450",
     "423460",
-    "325412",
-    "325413",
-    "325414",
     # Tools / MRO / safety
     "332212",
     "332216",
@@ -76,7 +72,6 @@ PRODUCT_NAICS_CODES: tuple[str, ...] = (
     "339991",
     "339999",
     "423710",
-    "423840",
     # Furniture / office / school / appliances
     "337122",
     "337127",
@@ -89,7 +84,6 @@ PRODUCT_NAICS_CODES: tuple[str, ...] = (
     "335210",
     "335220",
     # Construction materials (product without installation)
-    "327320",
     "327390",
     "331110",
     "331210",
@@ -110,14 +104,52 @@ PRODUCT_NAICS_CODES: tuple[str, ...] = (
     "423110",
     "423120",
     "423820",
-    # Commercial cleaning equipment / bulk consumables
-    "333318",
-    "325611",
-    "325612",
+    # Commercial cleaning equipment / bulk consumables (equipment & dry goods, not chemicals)
     "423850",
     "424130",
-    "424690",
 )
+
+# Owner scope exclusions — never product discovery targets, even if an env
+# NAICS list still carries them: utilities/services, chemicals & pharma,
+# cleaning chemicals, chemical wholesale, perishable ready-mix.
+EXCLUDED_NAICS_CODES: frozenset[str] = frozenset(
+    {
+        "221122",  # electric power utility service
+        "325412",  # pharmaceutical preparations (chemicals)
+        "325413",  # in-vitro diagnostics (chemicals)
+        "325414",  # biological products (chemicals)
+        "325611",  # soap / detergents (chemicals)
+        "325612",  # polish / sanitation chemicals
+        "424690",  # chemical & allied products merchant wholesalers
+        "327320",  # ready-mix concrete (perishable)
+    }
+)
+
+import re as _re
+
+# Clear out-of-scope work/commodities — checked before any OpenAI/API spend.
+_EXCLUDED_SCOPE_RE = _re.compile(
+    r"(?i)("
+    r"\bchemicals?\b|\bherbicides?\b|\bpesticides?\b|\binsecticides?\b|"
+    r"\bfungicides?\b|\bfertilizers?\b|\bdisinfectants?\b|\bsanitizers?\b|"
+    r"\bsolvents?\b|\bdegreasers?\b|\bchlorine\b|\banhydrous\s+ammonia\b|"
+    r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b|"
+    r"\b(?:maintenance|repair|installation)\s+(?:services?|contracts?|work)\b|"
+    r"\bpreventive\s+maintenance\b|\bmaintenance\s+and\s+repair\b|"
+    r"\bfurnish\s+and\s+install\b|\bsupply\s+and\s+install\b|"
+    r"\bdesign[-\s]build\b|\bturnkey\s+installation\b|"
+    r"\bservice\s+contracts?\b|\bmaintenance\s+contracts?\b"
+    r")"
+)
+
+
+def excluded_scope_reason(*texts: Any) -> str | None:
+    """Owner scope: no chemicals, maintenance, installation, or service work."""
+    blob = " ".join(str(t or "") for t in texts)
+    m = _EXCLUDED_SCOPE_RE.search(blob)
+    if m:
+        return f"excluded_scope:{m.group(0).lower()}"
+    return None
 
 # Product Service Codes commonly used for supply (not exhaustive).
 PRODUCT_PSC_PREFIXES: tuple[str, ...] = (
@@ -231,25 +263,32 @@ NOTICE_TYPES_NON_BIDDABLE_FOR_QUOTE = frozenset(
 
 
 def product_naics_from_env_or_default() -> list[str]:
-    """Runtime NAICS list for SAM discovery / scheduler.
+    """Runtime NAICS list (classification signal / legacy targeted search).
 
+    Products only: service, chemical, and perishable codes in
+    ``EXCLUDED_NAICS_CODES`` are stripped from env lists and defaults alike.
     If NAICS_CODES is unset → product defaults.
     If NAICS_CODES is exclusively legacy facilities/services → replace with product defaults
     (operational defect correction). Mixed lists keep non-legacy codes and append products.
     """
+    defaults = [c for c in PRODUCT_NAICS_CODES if c not in EXCLUDED_NAICS_CODES]
     raw = (os.getenv("NAICS_CODES") or "").strip()
     if not raw:
-        return list(PRODUCT_NAICS_CODES)
+        return defaults
     parsed = [c.strip() for c in raw.split(",") if c.strip()]
     if not parsed:
-        return list(PRODUCT_NAICS_CODES)
-    non_legacy = [c for c in parsed if c not in LEGACY_FACILITIES_SERVICE_NAICS]
+        return defaults
+    non_legacy = [
+        c
+        for c in parsed
+        if c not in LEGACY_FACILITIES_SERVICE_NAICS and c not in EXCLUDED_NAICS_CODES
+    ]
     if not non_legacy:
-        return list(PRODUCT_NAICS_CODES)
+        return defaults
     # Prefer explicit product codes; append remaining non-legacy then fill from defaults
     seen = set(non_legacy)
     out = list(non_legacy)
-    for c in PRODUCT_NAICS_CODES:
+    for c in defaults:
         if c not in seen:
             out.append(c)
             seen.add(c)

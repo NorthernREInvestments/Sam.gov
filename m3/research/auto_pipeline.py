@@ -174,8 +174,31 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     }
 
 
-def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
-    """Commercial Worth Reviewing gate — product fit alone is insufficient."""
+def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
+    """Owner rule: before Worth Reviewing, ALL prior research must be complete.
+
+    - historical pricing searched (USAspending step ran and stored evidence)
+    - solicitation documents downloaded (package retrieval with files on disk)
+    - documents pushed through OpenAI (dual-pass every-word read complete)
+    """
+    raw = _raw(opp)
+    hist = raw.get("historical_research")
+    pkg = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    return {
+        "historical_pricing_searched": isinstance(hist, dict) and bool(hist),
+        "documents_downloaded": bool(pkg.get("ok"))
+        and int(pkg.get("downloaded_count") or 0) > 0,
+        "documents_openai_reviewed": dual.get("complete") is True,
+    }
+
+
+def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
+    """Cheap commercial-promise pre-check (free evidence only, no flag set).
+
+    Decides whether an opportunity justifies spending on package retrieval +
+    OpenAI dual-pass. Product fit alone is insufficient.
+    """
     raw = _raw(opp)
     reasons: list[str] = []
     blockers: list[str] = []
@@ -233,10 +256,39 @@ def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
 
     return {
         "worth_reviewing": promising,
+        "promising": promising,
         "reasons": reasons,
         "blockers": blockers,
         "value_class": vclass,
         "value_amount": amount,
+    }
+
+
+def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
+    """Final Worth Reviewing gate — commercial promise AND all prior research.
+
+    Requires: historical pricing searched, documents downloaded, documents
+    pushed through OpenAI (dual-pass complete). Until then an opportunity may
+    be commercially promising but is NOT Worth Reviewing and must not reach
+    the owner queue.
+    """
+    decision = evaluate_commercial_promise(opp)
+    prereq = worth_reviewing_prerequisites(opp)
+    blockers = list(decision.get("blockers") or [])
+    prereq_blockers = {
+        "historical_pricing_searched": "historical_pricing_not_searched",
+        "documents_downloaded": "documents_not_downloaded",
+        "documents_openai_reviewed": "documents_not_openai_reviewed",
+    }
+    for key, blocker in prereq_blockers.items():
+        if not prereq.get(key) and blocker not in blockers:
+            blockers.append(blocker)
+    worth = bool(decision.get("promising")) and all(prereq.values())
+    return {
+        **decision,
+        "worth_reviewing": worth,
+        "blockers": blockers,
+        "prerequisites": prereq,
     }
 
 
@@ -276,8 +328,15 @@ def decide_next_action(opp: Opportunity) -> str:
     if ACTION_WORTH_GATE not in done:
         return ACTION_WORTH_GATE
 
-    worth = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
-    if not worth:
+    # Commercial-promise pre-check gates all downstream spend (package/docs/
+    # OpenAI). The Worth Reviewing flag itself is only set after dual-pass.
+    promise = raw.get("commercial_promise")
+    if isinstance(promise, dict):
+        promising = bool(promise.get("promising"))
+    else:
+        # Legacy rows gated under the old order: prior flag counts as promise.
+        promising = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
+    if not promising:
         # Below-threshold / weak evidence: stop auto deep spend; keep idle.
         return ACTION_DONE
 
@@ -285,6 +344,9 @@ def decide_next_action(opp: Opportunity) -> str:
         return ACTION_PACKAGE
     if ACTION_DUAL_PASS not in done:
         return ACTION_DUAL_PASS
+    if not raw.get("worth_reviewing_commercial"):
+        # Docs downloaded + OpenAI-read, but final gate failed: no owner queue.
+        return ACTION_DONE
     if ACTION_QUOTE_WORTHY not in done:
         return ACTION_QUOTE_WORTHY
     if ACTION_SOURCING not in done and (opp.readiness_stage or "") in {
@@ -776,7 +838,21 @@ def advance_one(
         elif action == ACTION_PRELIM_FINANCIAL:
             result = _step_prelim_financial(opp)
         elif action == ACTION_WORTH_GATE:
-            decision = apply_worth_reviewing_flag(opp)
+            # Pre-check only: never set the Worth Reviewing flag here. Rows
+            # that fail the promise check stop before any doc/OpenAI spend.
+            decision = evaluate_commercial_promise(opp)
+            raw = _raw(opp)
+            raw["commercial_promise"] = {
+                "promising": bool(decision.get("promising")),
+                "reasons": decision.get("reasons") or [],
+                "blockers": decision.get("blockers") or [],
+                "at": _utc(),
+            }
+            if not decision.get("promising"):
+                raw["worth_reviewing_commercial"] = False
+                raw["owner_pursuit_review"] = False
+                raw.pop("worth_reviewing_at", None)
+            opp.raw_evidence = raw
             result = {"ok": True, "action": ACTION_WORTH_GATE, "decision": decision}
         elif action == ACTION_PACKAGE:
             result = _step_package(db, opp)
@@ -822,6 +898,10 @@ def advance_one(
             pass
     elif result.get("ok", True) or result.get("skipped"):
         _mark_done(state, action)
+        if action == ACTION_DUAL_PASS:
+            # Final gate: docs downloaded + OpenAI-read + historical searched
+            # + commercial promise → only now may Worth Reviewing be set.
+            apply_worth_reviewing_flag(opp)
 
     save_pipeline_state(opp, state)
     state["next_action"] = decide_next_action(opp)
@@ -1018,6 +1098,25 @@ def backfill_existing_through_funnel(
         req = (opp.requirement_class or "").lower()
         if req in {"services", "service", "construction"}:
             continue
+        # Migration to the strict Worth Reviewing gate: rows flagged under the
+        # old order keep their promise decision, but the flag itself is
+        # re-earned only after docs download + OpenAI doc-read + historical.
+        state = pipeline_state(opp)
+        raw0 = _raw(opp)
+        if ACTION_WORTH_GATE in set(state.get("completed") or []) and not isinstance(
+            raw0.get("commercial_promise"), dict
+        ):
+            decision = evaluate_commercial_promise(opp)
+            raw0["commercial_promise"] = {
+                "promising": bool(decision.get("promising")),
+                "reasons": decision.get("reasons") or [],
+                "blockers": decision.get("blockers") or [],
+                "at": _utc(),
+                "migrated_from_legacy_gate": True,
+            }
+            opp.raw_evidence = raw0
+        if raw0.get("owner_pursuit_review") or raw0.get("worth_reviewing_commercial"):
+            apply_worth_reviewing_flag(opp)
         enqueue_auto_pipeline(opp, reason="owner_funnel_backfill")
         enqueued += 1
         db.add(opp)

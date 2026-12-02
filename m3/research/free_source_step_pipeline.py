@@ -883,10 +883,13 @@ def step2_regex_screen(
 ) -> dict[str, Any]:
     """Cheap pre-OpenAI screen.
 
-    For SAM.gov: only drop closed/past-deadline and clear perishable-food titles.
-    Ambiguous service-ish titles pass through to OpenAI so we do not miss product
-    buys hidden behind mixed wording. Free portals keep the stricter title screen.
+    For SAM.gov: drop closed/past-deadline, perishable-food, chemical,
+    maintenance/installation/service-work titles before any OpenAI spend
+    (owner scope). Remaining ambiguous titles pass through to OpenAI body
+    triage. Free portals keep the stricter title screen.
     """
+    from m3.research.product_discovery_config import excluded_scope_reason
+
     keep: list[dict[str, Any]] = []
     trash: list[dict[str, Any]] = []
     sam_mode = (source_key or "") == "sam_gov"
@@ -902,7 +905,15 @@ def step2_regex_screen(
             trash.append({**it, "trash_reason": food, "trash_step": 2})
             continue
         if sam_mode:
-            # Do not hard-kill on serviceish title regex — OpenAI body triage decides.
+            # Owner scope, pre-OpenAI: no chemicals / maintenance /
+            # installation / service work — do not spend triage calls on them.
+            scope = excluded_scope_reason(title) or listing_skip_before_detail_reason(
+                title,
+                notice_type=str(it.get("procurement_type") or it.get("ptype") or ""),
+            )
+            if scope:
+                trash.append({**it, "trash_reason": scope, "trash_step": 2})
+                continue
             keep.append(it)
             continue
         reason = listing_skip_before_detail_reason(title)
@@ -1136,14 +1147,16 @@ def step3_body_triage(
         if prior is not None:
             reused_by_id[eid] = prior
             continue
-        # Product + install with separable goods line items is KEEP — do NOT
-        # deterministically kill on install/labor wording alone.
+        # Owner scope: chemicals / service work / perishables never reach OpenAI.
+        from m3.research.product_discovery_config import excluded_scope_reason
+
         det_reason = (
             body_surplus_sale_reason(opp)
             or body_agency_not_buying_reason(opp)
             or body_service_contract_reason(opp)
             or body_perishable_food_reason(opp)
             or perishable_food_reason(it.get("title"), opp.get("title"))
+            or excluded_scope_reason(it.get("title"), opp.get("title"))
         )
         if det_reason:
             deterministic_by_id[eid] = {

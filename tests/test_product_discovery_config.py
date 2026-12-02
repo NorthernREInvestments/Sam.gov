@@ -44,3 +44,37 @@ def test_discovery_snapshot_railway_keys():
     snap = discovery_config_snapshot()
     assert snap["do_not_auto_deploy"] is True
     assert "RESEARCH_DAILY_BUDGET_USD" in snap["railway_env_required"]
+
+
+def test_naics_products_only_no_services_chemicals_perishables(monkeypatch):
+    from m3.research.product_discovery_config import EXCLUDED_NAICS_CODES
+
+    monkeypatch.delenv("NAICS_CODES", raising=False)
+    codes = product_naics_from_env_or_default()
+    # Utility service, pharma/chemical, cleaning-chemical, chemical wholesale,
+    # ready-mix (perishable) codes must never be discovery targets.
+    for bad in ("221122", "325412", "325413", "325414", "325611", "325612", "424690", "327320"):
+        assert bad in EXCLUDED_NAICS_CODES
+        assert bad not in codes
+        assert bad not in PRODUCT_NAICS_CODES
+    assert not set(codes) & LEGACY_FACILITIES_SERVICE_NAICS
+
+
+def test_env_naics_excluded_codes_are_stripped(monkeypatch):
+    monkeypatch.setenv("NAICS_CODES", "334111,325611,221122,423610")
+    codes = product_naics_from_env_or_default()
+    assert "334111" in codes and "423610" in codes
+    assert "325611" not in codes and "221122" not in codes
+
+
+def test_excluded_scope_reason_hits_owner_exclusions():
+    from m3.research.product_discovery_config import excluded_scope_reason
+
+    assert excluded_scope_reason("Bulk Chemicals for Water Treatment")
+    assert excluded_scope_reason("Herbicide Application Chemicals")
+    assert excluded_scope_reason("Preventive Maintenance Services for HVAC")
+    assert excluded_scope_reason("Furnish and Install Generators")
+    assert excluded_scope_reason("Janitorial Service Contract") is not None
+    assert excluded_scope_reason("Portable Air Conditioners") is None
+    assert excluded_scope_reason("Generator, 400 Amp, DC") is None
+    assert excluded_scope_reason("Circuit Breaker, 100A") is None

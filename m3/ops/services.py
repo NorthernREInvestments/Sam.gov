@@ -593,8 +593,10 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
 
 
 def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, Any]]:
-    """OpenAI-kept / quote-worthy opportunities that should show for owner action in-app."""
+    """Worth Reviewing: commercially promising AND docs downloaded, docs pushed
+    through OpenAI, historical pricing searched. Nothing less reaches the owner."""
     from m3.models import Opportunity
+    from m3.research.auto_pipeline import worth_reviewing_prerequisites
 
     rows = (
         db.query(Opportunity)
@@ -620,6 +622,11 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
             continue
         if not (commercial or advanced):
             continue
+        # Owner gate: no Worth Reviewing until docs + OpenAI doc-read +
+        # historical pricing are all complete (bid-approved rows already passed).
+        if stage not in {"bid_ready", "owner_approved", "submitted", "awarded"}:
+            if not all(worth_reviewing_prerequisites(o).values()):
+                continue
         value = dict(raw.get("value_research") or {})
         out.append(
             {

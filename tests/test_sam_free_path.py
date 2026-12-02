@@ -72,6 +72,31 @@ def test_regex_screen_keeps_productish_sam_title():
     assert out["kept_count"] == 1
 
 
+def test_regex_screen_drops_owner_exclusions_before_openai_for_sam():
+    def item(key, title):
+        return {
+            "title": title,
+            "external_key": key,
+            "deadline_at": "2099-01-01T00:00:00+00:00",
+            "listing_status": "active",
+            "source_key": "sam_gov",
+        }
+
+    items = [
+        item("sam:c", "Bulk Chemicals and Solvents"),
+        item("sam:m", "HVAC Maintenance Services"),
+        item("sam:i", "Furnish and Install Fencing"),
+        item("sam:p", "Fresh Produce and Dairy Products"),
+        item("sam:g", "Generator, 400 Amp, DC"),
+    ]
+    out = step2_regex_screen(items, source_key="sam_gov")
+    kept_titles = [i["title"] for i in out["kept"]]
+    assert kept_titles == ["Generator, 400 Amp, DC"]
+    reasons = " ".join(i["trash_reason"] for i in out["trashed"])
+    assert "excluded_scope" in reasons
+    assert "perishable_food" in reasons
+
+
 def test_discovery_feeds_continue_after_list():
     from m3.research import sam_discovery as disc
 

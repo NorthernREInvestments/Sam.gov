@@ -48,7 +48,9 @@ Stage C (verified product + firm quantity) alone is **not** proof an opportunity
 
 Canonical connector: `m3/research/auto_pipeline.py` (wired after UI-ready promote, after free/SAM slots, and via weekday ~15‑minute funnel drain on Railway).
 
-After Active Opportunity promotion, M3 automatically advances: value research → free historical pricing → competitive crumbs → supplier/catalog match → preliminary financial targets → **commercial Worth Reviewing gate** → (if promising) package retrieval → dual-pass → quote-worthy eval → Sam sourcing task. Results surface in-app under **Worth reviewing** and **Manual next steps**. Human actions remain: supplier outreach, CO questions send, firm quotes entry, financing confirmation, bid approval/sign/submit. OpenAI product-fit ≠ Worth Reviewing.
+After Active Opportunity promotion, M3 automatically advances: value research → free historical pricing → competitive crumbs → supplier/catalog match → preliminary financial targets → **commercial-promise pre-check** → (only if promising) package retrieval (documents downloaded) → dual-pass (documents pushed through OpenAI) → **final Worth Reviewing gate** → quote-worthy eval → Sam sourcing task. **Worth Reviewing requires all three: historical pricing searched, documents downloaded, documents OpenAI-reviewed — plus commercial promise.** Rows failing the promise pre-check stop before any document/OpenAI spend. Results surface in-app under **Worth reviewing** and **Manual next steps**. Human actions remain: supplier outreach, CO questions send, firm quotes entry, financing confirmation, bid approval/sign/submit. OpenAI product-fit ≠ Worth Reviewing.
+
+Owner scope exclusions (enforced before OpenAI spend, at listing screen): **no perishables, no chemicals, no maintenance, no installation, no service work.** Discovery NAICS (`product_discovery_config.PRODUCT_NAICS_CODES`) are products only — service/utility, chemical/pharma, cleaning-chemical, chemical-wholesale, and perishable codes are excluded even if an env list carries them.
 
 ## Permanent solicitation processing SOP (executable)
 
