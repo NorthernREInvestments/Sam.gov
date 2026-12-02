@@ -65,12 +65,27 @@ def test_promising_but_docs_not_reviewed_is_not_worth_reviewing():
     assert "historical_pricing_not_searched" not in d["blockers"]
 
 
+_PROFILE = {
+    "line_items": [
+        {"line_ref": "0001", "description": "Chromebooks", "quantity": "30", "uom": "EA"},
+        {"line_ref": "0002", "description": "Servers", "quantity": "14", "uom": "EA"},
+    ],
+    "line_items_complete": True,
+    "award_basis": {"type": "per_line_item", "evidence": "award by line item"},
+    "shipping_delivery": {
+        "fob": "destination",
+        "freight_paid_by": "contractor_prices_include_delivery",
+        "destination": "Fort Worth, TX",
+    },
+}
+
+
 def test_supported_estimate_above_threshold_is_worth_reviewing():
     opp = _opp(
         quantity="1000",
         raw_evidence=_promising_raw(
             package_retrieval={"ok": True, "downloaded_count": 3, "identified_count": 3},
-            dual_pass={"ok": True, "complete": True},
+            dual_pass={"ok": True, "complete": True, **_PROFILE},
         ),
     )
     d = evaluate_worth_reviewing(opp)
@@ -194,7 +209,7 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
             "competitive_intel": {"prior_winners": ["ACME"]},
             "supplier_research": {"match_count": 0},
             "package_retrieval": {"ok": True, "downloaded_count": 1, "identified_count": 1},
-            "dual_pass": {"ok": True, "complete": False, "coverage": coverage},
+            "dual_pass": {"ok": True, "complete": False, "coverage": coverage, **_PROFILE},
         },
     )
     d = evaluate_worth_reviewing(opp)
@@ -219,12 +234,54 @@ def test_dual_coverage_counts_as_openai_reviewed():
     opp = _opp(
         raw_evidence=_promising_raw(
             package_retrieval={"ok": True, "downloaded_count": 2, "identified_count": 2},
-            dual_pass={"ok": True, "complete": False, "summary": {"coverage": coverage}},
+            dual_pass={
+                "ok": True,
+                "complete": False,
+                "summary": {"coverage": coverage},
+                **_PROFILE,
+            },
         )
     )
     prereq = worth_reviewing_prerequisites(opp)
     assert prereq["documents_openai_reviewed"] is True
     assert evaluate_worth_reviewing(opp)["worth_reviewing"] is True
+
+
+def test_unknown_award_basis_and_shipping_block_worth_reviewing():
+    # Owner: full knowledge or it does not reach the desk — unknown award
+    # basis / shipping terms fail the gate even when everything else passes.
+    opp = _opp(
+        quantity="1000",
+        raw_evidence=_promising_raw(
+            package_retrieval={"ok": True, "downloaded_count": 3, "identified_count": 3},
+            dual_pass={
+                "ok": True,
+                "complete": True,
+                "line_items": [{"description": "Widgets", "quantity": "10", "uom": "EA"}],
+                "line_items_complete": True,
+                "award_basis": {"type": "unknown", "evidence": ""},
+                "shipping_delivery": {"fob": "unknown", "freight_paid_by": "unknown"},
+            },
+        ),
+    )
+    d = evaluate_worth_reviewing(opp)
+    assert d["worth_reviewing"] is False
+    assert "award_basis_unknown" in d["blockers"]
+    assert "shipping_terms_unknown" in d["blockers"]
+    assert "line_items_not_accounted" not in d["blockers"]
+
+
+def test_unaccounted_line_items_block_worth_reviewing():
+    opp = _opp(
+        quantity="1000",
+        raw_evidence=_promising_raw(
+            package_retrieval={"ok": True, "downloaded_count": 3, "identified_count": 3},
+            dual_pass={"ok": True, "complete": True, **_PROFILE, "line_items_complete": False},
+        ),
+    )
+    d = evaluate_worth_reviewing(opp)
+    assert d["worth_reviewing"] is False
+    assert "line_items_not_accounted" in d["blockers"]
 
 
 def test_neither_promising_nor_doc_eligible_stops():

@@ -646,6 +646,11 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
                 "owner_pursuit_review": commercial,
                 "value_class": value.get("class"),
                 "value_amount": value.get("amount"),
+                "award_basis": ((raw.get("dual_pass") or {}).get("award_basis") or {}).get("type"),
+                "line_item_count": len((raw.get("dual_pass") or {}).get("line_items") or []),
+                "shipping_fob": (
+                    ((raw.get("dual_pass") or {}).get("shipping_delivery") or {}).get("fob")
+                ),
                 "next_action": (raw.get("auto_pipeline") or {}).get("next_action"),
             }
         )
@@ -759,19 +764,28 @@ def manual_action_queue(db: Session, *, limit: int = 40) -> list[dict[str, Any]]
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing"]))
         .order_by(Opportunity.updated_at.desc())
-        .limit(200)
+        .limit(2000)
         .all()
     )
     for o in opps:
         raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
         dual = dict(raw.get("dual_pass") or {})
-        if dual.get("complete") and (raw.get("needs_owner_review") or dual.get("clarifications")):
+        reviewed = bool(dual.get("complete") or dual.get("review_complete"))
+        clarifications = dual.get("clarifications") or []
+        if reviewed and (raw.get("needs_owner_review") or clarifications):
+            first_q = ""
+            if clarifications and isinstance(clarifications[0], dict):
+                first_q = str(
+                    clarifications[0].get("recommended_question")
+                    or clarifications[0].get("what_is_unknown")
+                    or ""
+                )[:150]
             _add(
                 {
                     "action_key": "review_clarifications",
                     "human_action": "Review clarification / CO questions (do not auto-send)",
                     "title": o.display_title or o.title,
-                    "detail": "Document review flagged owner follow-up",
+                    "detail": first_q or "Document review flagged owner follow-up",
                     "opportunity_id": str(o.id),
                     "href": f"/opportunities/{o.id}",
                     "priority": "normal",

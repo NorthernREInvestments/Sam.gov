@@ -208,16 +208,28 @@ def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
     - historical pricing searched (USAspending step ran and stored evidence)
     - solicitation documents downloaded (package retrieval with files on disk)
     - documents pushed through OpenAI (dual-pass every-word read complete)
+    - EVERY line item accounted for (item, quantity, UoM — nothing grouped away)
+    - award basis known: per-line-item vs all-or-none vs lot vs single price
+    - shipping terms known: FOB + who pays freight
+    Unknown mandatory knowledge fails the gate; it becomes a clarification
+    in Manual next steps instead of reaching the owner as a decision.
     """
     raw = _raw(opp)
     hist = raw.get("historical_research")
     pkg = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
+    ship = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
     return {
         "historical_pricing_searched": isinstance(hist, dict) and bool(hist),
         "documents_downloaded": bool(pkg.get("ok"))
         and int(pkg.get("downloaded_count") or 0) > 0,
         "documents_openai_reviewed": _dual_review_complete(dual),
+        "line_items_accounted": bool(dual.get("line_items_complete"))
+        and isinstance(dual.get("line_items"), list),
+        "award_basis_known": str(award.get("type") or "unknown") != "unknown",
+        "shipping_terms_known": str(ship.get("fob") or "unknown") != "unknown"
+        and str(ship.get("freight_paid_by") or "unknown") != "unknown",
     }
 
 
@@ -318,6 +330,9 @@ def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
         "historical_pricing_searched": "historical_pricing_not_searched",
         "documents_downloaded": "documents_not_downloaded",
         "documents_openai_reviewed": "documents_not_openai_reviewed",
+        "line_items_accounted": "line_items_not_accounted",
+        "award_basis_known": "award_basis_unknown",
+        "shipping_terms_known": "shipping_terms_unknown",
     }
     for key, blocker in prereq_blockers.items():
         if not prereq.get(key) and blocker not in blockers:
@@ -782,8 +797,13 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
 def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dict[str, Any]:
     _bridge_package_quantity(db, opp)
     existing = _raw(opp).get("dual_pass")
-    if isinstance(existing, dict) and _dual_review_complete(existing):
-        # Already pushed through OpenAI — never re-buy the review.
+    existing = existing if isinstance(existing, dict) else {}
+    review_done = _dual_review_complete(existing)
+    profile_done = bool(existing.get("line_items_complete")) and isinstance(
+        existing.get("line_items"), list
+    )
+    if review_done and profile_done:
+        # Already pushed through OpenAI with full buying profile — never re-buy.
         return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
     if not allow_openai:
         return {
@@ -793,7 +813,10 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "queued": True,
         }
     from m3.models import PackageDocument, SolicitationPackage
-    from m3.research.dual_pass_analysis import run_dual_pass_on_text_pages
+    from m3.research.dual_pass_analysis import (
+        extract_line_item_profile,
+        run_dual_pass_on_text_pages,
+    )
 
     pkg = (
         db.query(SolicitationPackage)
@@ -803,6 +826,18 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     )
     if not pkg:
         return {"ok": False, "action": ACTION_DUAL_PASS, "error": "package_missing"}
+    # One profile extraction per package version: unknowns stay unknown
+    # (clarifications for humans) instead of burning spend re-asking.
+    attempted_at = str(existing.get("line_item_profile_attempted_at") or "")
+    pkg_stamp = pkg.updated_at.isoformat() if getattr(pkg, "updated_at", None) else ""
+    if review_done and attempted_at and attempted_at >= pkg_stamp:
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "complete": True,
+            "reused": True,
+            "profile_attempted": True,
+        }
 
     pages: dict[int, str] = {}
     docs = (
@@ -842,6 +877,9 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             break
 
     if not pages:
+        if review_done:
+            # Stored review stands; without text we cannot add the profile.
+            return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
         raw = _raw(opp)
         raw["dual_pass"] = {
             "ok": False,
@@ -859,6 +897,39 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         }
 
     try:
+        if review_done:
+            # Review already kept; add the buying profile (new questions only).
+            prof = extract_line_item_profile(
+                identity_key=str(opp.external_key or opp.id),
+                solicitation_number=opp.solicitation_number,
+                document_name=str(opp.title or "solicitation")[:120],
+                pages_text=pages,
+                db=db,
+                user_id=None,
+                max_segments=40,
+            )
+            raw = _raw(opp)
+            rec = dict(raw.get("dual_pass") or {})
+            rec["line_items"] = prof.get("line_items") or []
+            rec["line_items_complete"] = bool(prof.get("line_items_complete"))
+            rec["award_basis"] = prof.get("award_basis") or {}
+            rec["shipping_delivery"] = prof.get("shipping_delivery") or {}
+            if prof.get("clarifications"):
+                rec["clarifications"] = (rec.get("clarifications") or []) + prof["clarifications"]
+            if prof.get("paused"):
+                rec["queued_for_budget"] = True
+            else:
+                rec["line_item_profile_attempted_at"] = _utc()
+            rec["at"] = _utc()
+            raw["dual_pass"] = rec
+            opp.raw_evidence = raw
+            return {
+                "ok": True,
+                "action": ACTION_DUAL_PASS,
+                "complete": not prof.get("paused"),
+                "profile_extracted": True,
+                "paused": prof.get("paused"),
+            }
         result = run_dual_pass_on_text_pages(
             identity_key=str(opp.external_key or opp.id),
             solicitation_number=opp.solicitation_number,
@@ -880,8 +951,15 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 if k in result
             },
             "coverage": coverage,
+            "line_items": result.get("line_items") or [],
+            "line_items_complete": bool(result.get("line_items_complete")),
+            "award_basis": result.get("award_basis") or {},
+            "shipping_delivery": result.get("shipping_delivery") or {},
+            "clarifications": result.get("clarifications") or [],
             "at": _utc(),
         }
+        if not result.get("paused"):
+            dual_record["line_item_profile_attempted_at"] = _utc()
         # Owner prerequisite: documents pushed through OpenAI (both passes, all pages).
         dual_record["review_complete"] = _dual_review_complete(dual_record)
         if result.get("paused") or result.get("budget_exhausted"):
@@ -1236,7 +1314,7 @@ def run_auto_pipeline_pass(
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
         .order_by(Opportunity.updated_at.desc())
-        .limit(800)
+        .limit(5000)
         .all()
     )
 
@@ -1325,7 +1403,7 @@ def backfill_existing_through_funnel(
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
         .order_by(Opportunity.updated_at.desc())
-        .limit(1000)
+        .limit(5000)
         .all()
     )
     enqueued = 0

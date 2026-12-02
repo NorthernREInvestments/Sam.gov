@@ -84,6 +84,47 @@
     </dl>
   </section>
 
+  {% if doc_profile is defined %}
+  <section>
+    <h2>What they want — every line item</h2>
+    {% if doc_profile.review_complete %}
+    <dl class="kv">
+      <dt>Award basis</dt><dd>{% if doc_profile.award_basis.type and doc_profile.award_basis.type != 'unknown' %}<strong>{{ doc_profile.award_basis.type|replace('_', ' ') }}</strong>{% if doc_profile.award_basis.evidence %} — “{{ doc_profile.award_basis.evidence }}”{% endif %}{% else %}<span class="badge warn">UNKNOWN — clarification needed</span>{% endif %}</dd>
+      <dt>Shipping / delivery</dt><dd>{% if doc_profile.shipping_delivery.fob and doc_profile.shipping_delivery.fob != 'unknown' %}FOB {{ doc_profile.shipping_delivery.fob }} · freight: {{ (doc_profile.shipping_delivery.freight_paid_by or 'unknown')|replace('_', ' ') }}{% if doc_profile.shipping_delivery.destination %} · to {{ doc_profile.shipping_delivery.destination }}{% endif %}{% if doc_profile.shipping_delivery.delivery_days %} · {{ doc_profile.shipping_delivery.delivery_days }}{% endif %}{% if doc_profile.shipping_delivery.evidence %} — “{{ doc_profile.shipping_delivery.evidence }}”{% endif %}{% else %}<span class="badge warn">UNKNOWN — clarification needed</span>{% endif %}</dd>
+      <dt>Line items accounted</dt><dd>{{ doc_profile.line_items|length }}{% if not doc_profile.line_items_complete %} <span class="badge warn">inventory may be incomplete</span>{% endif %}</dd>
+    </dl>
+    {% if doc_profile.line_items %}
+    <table class="data" style="margin-top:.5rem">
+      <thead><tr><th>Line</th><th>Description</th><th>Qty</th><th>UoM</th><th>Specs / identifiers</th></tr></thead>
+      <tbody>
+      {% for li in doc_profile.line_items %}
+        <tr>
+          <td>{{ li.line_ref or '—' }}</td>
+          <td>{{ li.description }}</td>
+          <td>{{ li.quantity or '—' }}</td>
+          <td>{{ li.uom or '—' }}</td>
+          <td class="muted">{{ li.specs or '' }}{% if li.nsn %} NSN {{ li.nsn }}{% endif %}{% if li.mpn %} MPN {{ li.mpn }}{% endif %}{% if li.manufacturer %} · {{ li.manufacturer }}{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">No priced line items were extracted from the documents.</p>
+    {% endif %}
+    {% if doc_profile.clarifications %}
+    <h3 style="margin-top:1rem;font-size:1rem">Open clarifications ({{ doc_profile.clarifications|length }})</h3>
+    <ul class="muted" style="margin:.25rem 0 0;padding-left:1.2rem">
+      {% for q in doc_profile.clarifications[:10] %}
+      <li>{{ q.recommended_question or q.what_is_unknown or q }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% else %}
+    <p class="muted">The OpenAI every-word document read has not completed for this opportunity yet, so line items, award basis, and shipping terms are not yet known. This section fills in automatically when the read finishes — nothing reaches Worth Reviewing without it.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
   <section>
     <h2>Documents</h2>
     <dl class="kv">

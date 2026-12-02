@@ -68,6 +68,26 @@ def preflight_budget(*, pages: int, dual: bool = True, db=None, user_id=None) ->
     }
 
 
+_LINE_ITEM_SCHEMA = """  "line_items": [{"line_ref": str|null, "description": str, "quantity": str, "uom": str|null, "specs": str|null, "nsn": str|null, "mpn": str|null, "manufacturer": str|null, "page_ref": str}],
+  "line_items_complete_here": bool,
+  "award_basis": {"type": "per_line_item|all_or_none|lot_or_group|single_total_price|unknown", "evidence": str, "page_ref": str},
+  "shipping_delivery": {"fob": "destination|origin|unknown", "freight_paid_by": "contractor_prices_include_delivery|government|prepaid_and_add|unknown", "destination": str|null, "delivery_days": str|null, "partial_shipments": "allowed|not_allowed|unknown", "evidence": str, "page_ref": str},"""
+
+_PROFILE_RULES = """LINE ITEMS: list EVERY separately priced line (CLIN / item / lot line) in this excerpt as its
+own line_items entry with its own quantity and unit of measure. Example: 30 Chromebooks,
+14 servers, 80 wireless keyboards and 80 USB mice are FOUR line items — never group,
+subtotal, or summarize them away. Set line_items_complete_here=true only if every priced
+line visible in this excerpt is listed.
+AWARD BASIS: determine how the government awards and whether a bidder may bid individual
+lines: "per_line_item" (award/bid by line), "all_or_none" (must bid every line),
+"lot_or_group" (awarded by lot/group), "single_total_price" (one lump price for all),
+or "unknown" when the excerpt does not say. Quote the deciding clause in evidence.
+SHIPPING: extract FOB terms (destination/origin), who pays freight, delivery destination,
+and required delivery days after award. FOB destination normally means the contractor's
+prices include delivery (freight_paid_by=contractor_prices_include_delivery).
+If award basis or shipping terms are not stated in this excerpt, use "unknown" AND add an
+unknowns entry saying so — never guess."""
+
 PASS1_PROMPT = """You are analyzing a federal/state solicitation package for a tangible-product reseller.
 Extract EVERY mandatory requirement, quantity, delivery, eligibility, insurance, bonding,
 installation, certification, packaging, inspection, payment, and submission rule from the text.
@@ -77,9 +97,11 @@ Return JSON:
   "quantities": [{"item": str, "qty": str, "uom": str, "page_ref": str}],
   "product_identifiers": [{"nsn": str|null, "mpn": str|null, "manufacturer": str|null, "description": str}],
   "deadlines": [{"label": str, "value": str, "page_ref": str}],
+""" + _LINE_ITEM_SCHEMA + """
   "unknowns": [{"what": str, "why": str, "page_ref": str}],
   "notes": str
 }
+""" + _PROFILE_RULES + """
 Do not invent missing facts. Unknown stays unknown.
 """
 
@@ -88,16 +110,104 @@ Re-read the solicitation excerpt and actively search for missed requirements:
 hidden obligations, footnotes, amendments, UOM issues, delivery restrictions,
 eligibility, insurance, bonding, installation, training, warranty, packaging,
 inspection/acceptance, payment restrictions, certifications, penalties, conflicts.
+Also hunt for priced line items, award-basis clauses (per-line vs all-or-none), and
+shipping/FOB clauses the first pass typically misses — check instructions, terms,
+and footnotes, not just the schedule table.
 Return JSON:
 {
   "additional_requirements": [{"source_wording": str, "page_ref": str, "category": str, "mandatory": bool}],
+  "additional_line_items": [{"line_ref": str|null, "description": str, "quantity": str, "uom": str|null, "specs": str|null, "nsn": str|null, "mpn": str|null, "manufacturer": str|null, "page_ref": str}],
+""" + _LINE_ITEM_SCHEMA.split("\n", 1)[1] + """
   "discrepancies": [{"issue": str, "page_ref": str, "severity": str}],
   "missed_by_typical_skim": [str],
   "unknowns": [{"what": str, "why": str, "page_ref": str}],
   "notes": str
 }
+""" + _PROFILE_RULES + """
 Do not invent. Do not mark incomplete text as complete.
 """
+
+LINE_ITEM_PROFILE_PROMPT = """You are extracting the complete buying profile from a solicitation
+package for a tangible-product reseller. The owner must know EXACTLY what the government
+wants before deciding: every line item, how award works, and shipping terms.
+Return JSON:
+{
+""" + _LINE_ITEM_SCHEMA + """
+  "unknowns": [{"what": str, "why": str, "page_ref": str}],
+  "notes": str
+}
+""" + _PROFILE_RULES + """
+Do not invent missing facts. Unknown stays unknown.
+"""
+
+
+def _line_item_key(item: dict[str, Any]) -> str:
+    ref = str(item.get("line_ref") or "").strip().lower()
+    desc = " ".join(str(item.get("description") or "").strip().lower().split())[:80]
+    return f"{ref}|{desc}"
+
+
+def merge_line_items(existing: list[dict[str, Any]], new_items: Any) -> list[dict[str, Any]]:
+    """Append genuinely new line items; a later sighting with a quantity wins."""
+    out = list(existing or [])
+    seen = {_line_item_key(i): idx for idx, i in enumerate(out) if isinstance(i, dict)}
+    for item in new_items or []:
+        if not isinstance(item, dict) or not str(item.get("description") or "").strip():
+            continue
+        clean = {
+            "line_ref": item.get("line_ref"),
+            "description": str(item.get("description") or "")[:300],
+            "quantity": str(item.get("quantity") or ""),
+            "uom": item.get("uom"),
+            "specs": item.get("specs"),
+            "nsn": item.get("nsn"),
+            "mpn": item.get("mpn"),
+            "manufacturer": item.get("manufacturer"),
+            "page_ref": str(item.get("page_ref") or ""),
+        }
+        key = _line_item_key(clean)
+        if key in seen:
+            idx = seen[key]
+            if clean["quantity"] and not out[idx].get("quantity"):
+                out[idx] = {**out[idx], **{k: v for k, v in clean.items() if v}}
+            continue
+        seen[key] = len(out)
+        out.append(clean)
+    return out
+
+
+def merge_structured(current: dict[str, Any] | None, candidate: Any, *, type_key: str = "type") -> dict[str, Any]:
+    """Keep the first KNOWN structured answer; unknowns never overwrite knowns."""
+    cur = dict(current or {})
+    if not isinstance(candidate, dict):
+        return cur
+    cand = dict(candidate)
+    cur_type = str(cur.get(type_key) or "unknown")
+    cand_type = str(cand.get(type_key) or "unknown")
+    if cur_type == "unknown" and cand_type != "unknown":
+        merged = {**cur, **cand}
+        return merged
+    if cur_type == "unknown":
+        # Both unknown: keep whichever carries evidence/destination detail.
+        for k, v in cand.items():
+            if v and not cur.get(k):
+                cur[k] = v
+        return cur
+    # Known already: only fill still-empty detail fields.
+    for k, v in cand.items():
+        if v and not cur.get(k):
+            cur[k] = v
+    return cur
+
+
+def structured_conflict(a: dict[str, Any] | None, b: Any, *, type_key: str = "type") -> str | None:
+    if not isinstance(b, dict):
+        return None
+    ta = str((a or {}).get(type_key) or "unknown")
+    tb = str(b.get(type_key) or "unknown")
+    if ta != "unknown" and tb != "unknown" and ta != tb:
+        return f"conflicting {type_key}: {ta} vs {tb}"
+    return None
 
 
 def _call_openai_json(
@@ -275,6 +385,10 @@ def _run_dual_pass_on_text_pages_inner(
     discrepancies: list[dict[str, Any]] = []
     unknowns: list[dict[str, Any]] = []
     clarifications: list[dict[str, Any]] = []
+    line_items: list[dict[str, Any]] = []
+    award_basis: dict[str, Any] = {}
+    shipping_delivery: dict[str, Any] = {}
+    seg_line_flags: list[bool] = []
 
     for i, seg in enumerate(segments):
         # Re-check remaining budget before each segment pair
@@ -330,6 +444,16 @@ def _run_dual_pass_on_text_pages_inner(
             for u in p1_data.get("unknowns") or []:
                 if isinstance(u, dict):
                     unknowns.append({"pass": 1, **u})
+            # Line-item / award / shipping profile (owner decision knowledge).
+            conflict = structured_conflict(award_basis, p1_data.get("award_basis"))
+            if conflict:
+                discrepancies.append({"issue": conflict, "page_ref": "", "severity": "high"})
+            line_items = merge_line_items(line_items, p1_data.get("line_items"))
+            award_basis = merge_structured(award_basis, p1_data.get("award_basis"))
+            shipping_delivery = merge_structured(
+                shipping_delivery, p1_data.get("shipping_delivery"), type_key="fob"
+            )
+        seg_line_flags.append(bool(p1.get("ok") and p1_data.get("line_items_complete_here")))
 
         # Independent second pass — original text only, different system prompt
         p2 = _call_openai_json(
@@ -373,6 +497,17 @@ def _run_dual_pass_on_text_pages_inner(
             for u in p2_data.get("unknowns") or []:
                 if isinstance(u, dict):
                     unknowns.append({"pass": 2, **u})
+            conflict = structured_conflict(award_basis, p2_data.get("award_basis"))
+            if conflict:
+                discrepancies.append({"issue": conflict, "page_ref": "", "severity": "high"})
+            line_items = merge_line_items(
+                line_items,
+                (p2_data.get("additional_line_items") or []) + (p2_data.get("line_items") or []),
+            )
+            award_basis = merge_structured(award_basis, p2_data.get("award_basis"))
+            shipping_delivery = merge_structured(
+                shipping_delivery, p2_data.get("shipping_delivery"), type_key="fob"
+            )
 
         doc["pages_ai_analyzed"] = max(int(doc.get("pages_ai_analyzed") or 0), int(seg["page_end"]))
         doc["pages_independently_checked"] = max(
@@ -425,6 +560,15 @@ def _run_dual_pass_on_text_pages_inner(
         "discrepancies": discrepancies,
         "unknowns": unknowns,
         "clarifications": clarifications,
+        "line_items": line_items,
+        "line_items_complete": bool(
+            not ledger.get("budget_paused")
+            and segments
+            and len(seg_line_flags) == len(segments)
+            and all(seg_line_flags)
+        ),
+        "award_basis": award_basis,
+        "shipping_delivery": shipping_delivery,
         "actual_cost_usd": round(total_cost, 6),
         "input_tokens": total_in,
         "output_tokens": total_out,
@@ -435,3 +579,95 @@ def _run_dual_pass_on_text_pages_inner(
     (out_dir / "result.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     result["result_path"] = str(out_dir / "result.json")
     return result
+
+
+def extract_line_item_profile(
+    *,
+    identity_key: str,
+    solicitation_number: str | None,
+    document_name: str,
+    pages_text: dict[int, str],
+    db=None,
+    user_id=None,
+    max_segments: int | None = None,
+) -> dict[str, Any]:
+    """Single-pass buying-profile extraction for documents whose dual-pass
+    review already completed before line-item capture existed.
+
+    New paid analysis (new questions), never a re-buy of the stored review.
+    Budget denial pauses cleanly; partial results are returned for storage.
+    """
+    total_pages = max(pages_text.keys()) if pages_text else 0
+    pre = preflight_budget(pages=max(total_pages, 1), dual=False, db=db, user_id=user_id)
+    if not pre.get("ok"):
+        return {"ok": False, "paused": True, "preflight": pre, "line_items": [],
+                "line_items_complete": False, "award_basis": {}, "shipping_delivery": {}}
+    segments = segment_pages(
+        solicitation_id=solicitation_number or identity_key,
+        document_id=identity_key,
+        document_version=None,
+        total_pages=total_pages,
+        pages_text=pages_text,
+    )
+    if max_segments is not None:
+        segments = segments[: max(0, int(max_segments))]
+    line_items: list[dict[str, Any]] = []
+    award_basis: dict[str, Any] = {}
+    shipping_delivery: dict[str, Any] = {}
+    unknowns: list[dict[str, Any]] = []
+    flags: list[bool] = []
+    total_cost = 0.0
+    paused = False
+    for seg in segments:
+        user_blob = (
+            f"Document: {document_name}\nPages {seg['page_start']}-{seg['page_end']}\n\n{seg['text'][:50000]}"
+        )
+        r = _call_openai_json(
+            system=LINE_ITEM_PROFILE_PROMPT,
+            user=user_blob,
+            db=db,
+            user_id=user_id,
+            objective="line_item_profile",
+            job_spent_usd=total_cost,
+        )
+        if r.get("budget_denied"):
+            paused = True
+            break
+        total_cost += float(r.get("cost_usd") or 0)
+        data = r.get("data") if isinstance(r.get("data"), dict) else {}
+        if r.get("ok") and data:
+            line_items = merge_line_items(line_items, data.get("line_items"))
+            award_basis = merge_structured(award_basis, data.get("award_basis"))
+            shipping_delivery = merge_structured(
+                shipping_delivery, data.get("shipping_delivery"), type_key="fob"
+            )
+            for u in data.get("unknowns") or []:
+                if isinstance(u, dict):
+                    unknowns.append(u)
+        flags.append(bool(r.get("ok") and data.get("line_items_complete_here")))
+    clarifications = [
+        build_clarification_question(
+            what_is_unknown=str(u.get("what") or "Unresolved buying-profile item"),
+            why_it_matters="Affects whether and how M3 can bid (lines, award basis, shipping).",
+            provision=None,
+            document=document_name,
+            page_ref=str(u.get("page_ref") or ""),
+            pass1_finding="Line-item profile extraction",
+            pass2_finding=None,
+        )
+        for u in unknowns
+    ]
+    return {
+        "ok": not paused,
+        "paused": paused,
+        "line_items": line_items,
+        "line_items_complete": bool(
+            not paused and segments and len(flags) == len(segments) and all(flags)
+        ),
+        "award_basis": award_basis,
+        "shipping_delivery": shipping_delivery,
+        "unknowns": unknowns,
+        "clarifications": clarifications,
+        "actual_cost_usd": round(total_cost, 6),
+        "finished_at": _utc(),
+    }

@@ -66,6 +66,9 @@
       <div class="meta">
         <span class="badge">{{ c.readiness_stage }}</span>
         {% if c.openai_supplier_quote_ready %}<span class="badge warn">Quote-ready signal</span>{% endif %}
+        {% if c.award_basis %}<span class="badge">Award: {{ c.award_basis|replace('_', ' ') }}</span>{% endif %}
+        {% if c.line_item_count %}<span class="badge">{{ c.line_item_count }} line items</span>{% endif %}
+        {% if c.shipping_fob and c.shipping_fob != 'unknown' %}<span class="badge">FOB {{ c.shipping_fob }}</span>{% endif %}
         {{ c.solicitation_number or '' }}{% if c.deadline_at %} · closes {{ c.deadline_at }}{% endif %}
       </div>
     </div>

@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Full buying knowledge: line items, award basis, shipping
+
+- Dual-pass now extracts and KEEPS every priced line item (previously asked, then discarded), the award basis (per-line-item / all-or-none / lot / single price, with quoted evidence), and shipping terms (FOB, freight payer, destination, delivery days). Both passes hunt for them; conflicts become discrepancies; unstated terms become clarifications.
+- Already-reviewed documents get a one-time line-item profile extraction (new questions, never a re-buy of the stored review; one attempt per package version).
+- Worth Reviewing gate now also requires line items accounted + award basis known + shipping terms known. Detail page shows the full "What they want" table; Worth rows carry award/line-count/FOB badges.
+- Coverage: funnel pass/backfill scan caps raised (800/1000 → 5000) so nothing unexpired is skipped; SAM discovery window widened to 90 posted days.
+
 ## 2026-12-02 — Worth Reviewing list was hiding every flagged contract
 
 - The Opportunities "Worth reviewing" view scanned only the 300 newest-posted active contracts before filtering; all gate-passed contracts were older postings, so the view rendered empty. The pursuit view now scans the full active pool (newest-updated first) and applies the same strict gate (docs downloaded + OpenAI doc-read + historical pricing) as the Home/Ops lists.

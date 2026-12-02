@@ -1178,6 +1178,15 @@ def opportunity_detail(
     commercial = _commercial_from_item(item, matches)
     pkg_view = _package_view(db, item, opportunity_id=opp.id, action_base=f"/opportunities/{opp.id}")
     ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+    _dual_ev = ev.get("dual_pass") if isinstance(ev.get("dual_pass"), dict) else {}
+    doc_profile = {
+        "review_complete": bool(_dual_ev.get("review_complete")),
+        "line_items": _dual_ev.get("line_items") or [],
+        "line_items_complete": bool(_dual_ev.get("line_items_complete")),
+        "award_basis": _dual_ev.get("award_basis") or {},
+        "shipping_delivery": _dual_ev.get("shipping_delivery") or {},
+        "clarifications": _dual_ev.get("clarifications") or [],
+    }
     openai_pursuit = None
     stage = (opp.readiness_stage or "").strip()
     advanced = stage in {
@@ -1226,6 +1235,7 @@ def opportunity_detail(
             return_to=return_to,
             opp_tab="saved",
             openai_pursuit=openai_pursuit,
+            doc_profile=doc_profile,
             **pkg_view,
         ),
     )
