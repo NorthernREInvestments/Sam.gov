@@ -152,7 +152,7 @@ def test_discovery_default_broad_sweep_no_naics_gate():
     # Call cap = remaining daily budget (900), not an artificial per-slot cap.
     assert broad.call_args.kwargs["max_calls"] == 900
     legacy.assert_not_called()
-    assert result["rotation"]["strategy"] == "broad_paged_no_naics"
+    assert result["rotation"]["strategy"] == "broad_daily_windows_no_naics"
     assert result["rotation"]["total_records"] == 11500
 
 
@@ -160,17 +160,18 @@ def test_broad_collect_pages_until_short_page():
     from m3.research import sam_discovery as disc
 
     pages = {
-        0: {"items": [{"external_key": "sam:1"}], "total_records": 3},
-        1: {"items": [{"external_key": "sam:2"}], "total_records": 3},
+        0: {"items": [{"external_key": "sam:1"}, {"external_key": "sam:2"}], "total_records": 3},
         2: {"items": [{"external_key": "sam:3"}], "total_records": 3},
     }
 
-    def fake_search(*, naics_code=None, limit, offset):
+    def fake_search(*, naics_code=None, limit, offset, posted_from, posted_to, ptype=None):
         assert naics_code is None
+        assert posted_from == posted_to  # one posted-day at a time (SAM 1,000 cap)
         return pages[offset]
 
     with patch.object(disc, "search_opportunities", side_effect=fake_search):
-        items, meta = disc._collect_broad_search_items(max_calls=750, limit_per_call=1)
+        items, meta = disc._collect_broad_search_items(max_calls=750, limit_per_call=2, days_back=0)
     assert [i["external_key"] for i in items] == ["sam:1", "sam:2", "sam:3"]
-    assert meta["calls_used"] == 3
+    assert meta["calls_used"] == 2
     assert meta["total_records"] == 3
+    assert meta["strategy"] == "broad_daily_windows_no_naics"

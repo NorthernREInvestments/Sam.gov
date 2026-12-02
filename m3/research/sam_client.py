@@ -331,6 +331,7 @@ def search_opportunities(
     offset: int = 0,
     title: str | None = None,
     state: str | None = None,
+    ptype: str | None = None,
 ) -> dict[str, Any]:
     """One budgeted Opportunities v2 search. Persists raw body before return."""
     if not budget.sam_live_authorized():
@@ -356,7 +357,7 @@ def search_opportunities(
         "offset": max(0, int(offset)),
         "active": "yes",
         # Prefer solicitations/RFQs over forecasts/award notices when API accepts ptype
-        "ptype": "o,k,p,r",
+        "ptype": ptype or "o,k,p,r",
     }
     if naics_code:
         params["ncode"] = str(naics_code).strip()

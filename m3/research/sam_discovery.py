@@ -155,71 +155,120 @@ def _collect_search_items(
     return list(by_key.values()), meta
 
 
+def _merge_broad_item(by_key: dict[str, dict[str, Any]], item: dict[str, Any]) -> None:
+    key = str(item.get("external_key") or item.get("notice_id") or "").strip()
+    if not key:
+        return
+    prev = by_key.get(key)
+    if prev is None:
+        by_key[key] = item
+        return
+    prev_docs = len(prev.get("document_urls") or [])
+    new_docs = len(item.get("document_urls") or [])
+    prev_body = len(str(prev.get("body_text") or ""))
+    new_body = len(str(item.get("body_text") or ""))
+    if new_docs > prev_docs or new_body > prev_body:
+        by_key[key] = item
+
+
 def _collect_broad_search_items(
     *,
     max_calls: int,
     limit_per_call: int,
+    days_back: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Page through ALL active SAM notices in the posted window (no NAICS filter).
+    """Collect ALL active SAM notices in the posted window (no NAICS filter).
 
-    One call = one page of up to ``limit_per_call`` records. Stops only when SAM
-    returns a short/empty page, ``totalRecords`` is covered, or the call budget
-    (daily SAM search ceiling) is exhausted. Same-day pages re-read from the
-    durable paid store inside ``search_opportunities`` — never re-bought.
+    SAM serves only the first 1,000 records of any single query (deep offsets
+    return empty), so the window is swept one posted-day at a time — a day
+    holds well under 1,000 notices. A day that still overflows is split by
+    notice type. The only stop before the window is covered is the daily SAM
+    search budget. Same-day queries re-read from the durable paid store
+    inside ``search_opportunities`` — never re-bought.
     """
+    from datetime import datetime, timedelta, timezone
+
     by_key: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     calls = 0
-    offset = 0
-    total_records: int | None = None
-    while calls < max(1, int(max_calls)):
-        try:
-            result = search_opportunities(
-                naics_code=None,
-                limit=limit_per_call,
-                offset=offset,
-            )
-            calls += 1
-        except SamBudgetExhausted as exc:
-            errors.append(str(exc))
-            break
-        except SamUnauthorized:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"broad_offset:{offset}:{exc}")
-            break
-        if result.get("total_records") is not None:
+    call_cap = max(1, int(max_calls))
+    page_size = max(1, min(int(limit_per_call), 1000))
+    window = int(days_back) if days_back is not None else budget.federal_days_back()
+    posted_to = datetime.now(timezone.utc).date()
+    posted_from = posted_to - timedelta(days=max(0, window))
+    total_records = 0
+    days_covered = 0
+
+    def _collect_query(*, day_from, day_to, ptype=None) -> tuple[int | None, bool]:
+        """Page one query until short page / total covered / SAM's 1,000 cap.
+
+        Returns (total_records, capped_at_sam_limit).
+        """
+        nonlocal calls
+        offset = 0
+        query_total: int | None = None
+        while calls < call_cap:
             try:
-                total_records = int(result["total_records"])
-            except Exception:
-                pass
-        rows = result.get("items") or []
-        for item in rows:
-            key = str(item.get("external_key") or item.get("notice_id") or "").strip()
-            if not key:
-                continue
-            prev = by_key.get(key)
-            if prev is None:
-                by_key[key] = item
-                continue
-            prev_docs = len(prev.get("document_urls") or [])
-            new_docs = len(item.get("document_urls") or [])
-            prev_body = len(str(prev.get("body_text") or ""))
-            new_body = len(str(item.get("body_text") or ""))
-            if new_docs > prev_docs or new_body > prev_body:
-                by_key[key] = item
-        if not rows or len(rows) < max(1, int(limit_per_call)):
-            break
-        offset += int(limit_per_call)
-        if total_records is not None and offset >= total_records:
-            break
+                result = search_opportunities(
+                    naics_code=None,
+                    limit=page_size,
+                    offset=offset,
+                    posted_from=day_from,
+                    posted_to=day_to,
+                    ptype=ptype,
+                )
+                calls += 1
+            except SamBudgetExhausted as exc:
+                errors.append(str(exc))
+                break
+            except SamUnauthorized:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"broad:{day_from}:{ptype or 'all'}:{offset}:{exc}")
+                break
+            if result.get("total_records") is not None:
+                try:
+                    query_total = int(result["total_records"])
+                except Exception:
+                    pass
+            rows = result.get("items") or []
+            for item in rows:
+                _merge_broad_item(by_key, item)
+            if not rows or len(rows) < page_size:
+                break
+            offset += page_size
+            if query_total is not None and offset >= query_total:
+                break
+            if offset >= 1000:
+                break  # SAM serves only the first 1,000 records per query
+        capped = bool(query_total and query_total > 1000 and offset >= 1000)
+        return query_total, capped
+
+    day = posted_from
+    while day <= posted_to and calls < call_cap:
+        day_total, capped = _collect_query(day_from=day, day_to=day)
+        if day_total:
+            total_records += int(day_total)
+        days_covered += 1
+        if capped:
+            # Rare spike day: split by notice type so each slice is < 1,000.
+            for ptype in ("o", "k", "p", "r"):
+                if calls >= call_cap:
+                    break
+                _, sub_capped = _collect_query(day_from=day, day_to=day, ptype=ptype)
+                if sub_capped:
+                    errors.append(f"broad_day_ptype_overflow:{day}:{ptype}")
+        day += timedelta(days=1)
+
     meta = {
         "calls_used": calls,
         "notices_seen": len(by_key),
         "naics_attempted": ["ALL"],
-        "strategy": "broad_paged_no_naics",
-        "total_records": total_records,
-        "pages": calls,
+        "strategy": "broad_daily_windows_no_naics",
+        "total_records": total_records or None,
+        "days_covered": days_covered,
+        "posted_from": posted_from.isoformat(),
+        "posted_to": posted_to.isoformat(),
         "errors": errors[:20],
     }
     return list(by_key.values()), meta
@@ -279,7 +328,7 @@ def run_federal_sam_discovery(
                 limit_per_call=page,
             )
             rotation_meta = {
-                "strategy": "broad_paged_no_naics",
+                "strategy": "broad_daily_windows_no_naics",
                 "total_records": list_meta.get("total_records"),
                 "calls_planned": call_cap,
             }

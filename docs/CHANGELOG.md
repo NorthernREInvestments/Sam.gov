@@ -4,7 +4,7 @@ Concise running log of material product changes. Prefer updating this file over 
 
 ## 2026-12-02 — SAM broad sweep (no NAICS gate, no per-slot cap)
 
-- SAM discovery now pages through **all** active notices in the posted window (no NAICS filter), bounded only by the daily SAM search budget.
+- SAM discovery now sweeps **all** active notices in the posted window (no NAICS filter), bounded only by the daily SAM search budget. SAM serves only the first 1,000 records per query, so the sweep goes one posted-day at a time (notice-type split if a day overflows).
 - Removed the 15-calls/slot throttle from scheduled SAM slots; NAICS is a post-listing classification signal, not a discovery allowlist.
 
 ## 2026-12-02 — Ongoing auto funnel for new keeps
