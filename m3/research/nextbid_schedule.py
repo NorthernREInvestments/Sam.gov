@@ -3,6 +3,7 @@
 Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver, DST-aware):
 - Free portals: 08:00 and 15:00 — state/local board + change-watch + OpenAI within budget
 - SAM.gov federal: 05:00, 12:00, 17:00 — discovery + OpenAI triage; PDFs only after OpenAI authorizes
+- Auto funnel drain: every ~15 min weekdays — advances UI-ready keeps through commercial pipeline
 - Paid (NextBid): 08:00 — budgeted API calls only (locked unless owner unlocks)
 
 Deterministic screening runs before OpenAI. Daily budget exhaustion queues remaining
@@ -61,6 +62,12 @@ _sam_scheduler_started = False
 _sam_stop_event = threading.Event()
 _sam_ran_slots: set[str] = set()
 _sam_last_result: dict[str, Any] | None = None
+
+_auto_pipe_scheduler_lock = threading.Lock()
+_auto_pipe_scheduler_started = False
+_auto_pipe_stop_event = threading.Event()
+_auto_pipe_last_result: dict[str, Any] | None = None
+_AUTO_PIPE_INTERVAL_SEC = 15 * 60
 
 
 def _status_path() -> Path:
@@ -544,20 +551,9 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 result["dla_public"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
 
             change_watch = _run_change_watch_pass()
-            auto_pipe: dict[str, Any] = {}
-            try:
-                from m3.db import SessionLocal as _SL
-                from m3.research.auto_pipeline import run_auto_pipeline_pass
-
-                adb = _SL()
-                try:
-                    auto_pipe = run_auto_pipeline_pass(
-                        adb, limit=25, max_steps_per_opp=3, allow_openai=True
-                    )
-                finally:
-                    adb.close()
-            except Exception as exc:  # noqa: BLE001
-                auto_pipe = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+            auto_pipe = _run_post_acquisition_auto_pipeline(
+                rounds=3, limit=80, max_steps_per_opp=4, allow_openai=True
+            )
             _free_ran_slots.add(slot["slot"])
             slot_payload = {
                 "slot": slot["slot"],
@@ -688,20 +684,9 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                     sdb.close()
 
             change_watch = _run_change_watch_pass()
-            auto_pipe: dict[str, Any] = {}
-            try:
-                from m3.db import SessionLocal as _SL
-                from m3.research.auto_pipeline import run_auto_pipeline_pass
-
-                adb = _SL()
-                try:
-                    auto_pipe = run_auto_pipeline_pass(
-                        adb, limit=20, max_steps_per_opp=3, allow_openai=True
-                    )
-                finally:
-                    adb.close()
-            except Exception as exc:  # noqa: BLE001
-                auto_pipe = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+            auto_pipe = _run_post_acquisition_auto_pipeline(
+                rounds=3, limit=80, max_steps_per_opp=4, allow_openai=True
+            )
             _sam_ran_slots.add(slot["slot"])
             slot_payload = {
                 "slot": slot["slot"],
@@ -747,6 +732,181 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
     }
     _sam_status_path().write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return {"ok": True, "forced": force, **_sam_last_result}
+
+
+def _auto_pipe_status_path() -> Path:
+    p = get_settings().data_root() / "auto_pipeline" / "scheduler_status.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _run_post_acquisition_auto_pipeline(
+    *,
+    rounds: int = 3,
+    limit: int = 80,
+    max_steps_per_opp: int = 4,
+    allow_openai: bool = True,
+) -> dict[str, Any]:
+    """Drain the commercial funnel after a discovery slot so new keeps hit the UI."""
+    from m3.db import SessionLocal as _SL
+    from m3.research.auto_pipeline import run_auto_pipeline_pass
+
+    round_results: list[dict[str, Any]] = []
+    try:
+        adb = _SL()
+        try:
+            for i in range(max(1, int(rounds))):
+                # First round free/deterministic-heavy; later rounds may use OpenAI.
+                use_ai = bool(allow_openai) and i >= 1
+                round_results.append(
+                    run_auto_pipeline_pass(
+                        adb,
+                        limit=limit,
+                        max_steps_per_opp=max_steps_per_opp,
+                        allow_openai=use_ai,
+                    )
+                )
+        finally:
+            adb.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], "rounds": round_results}
+    return {
+        "ok": True,
+        "rounds": len(round_results),
+        "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results),
+        "round_results": [
+            {
+                "advanced_steps": r.get("advanced_steps"),
+                "detail_count": r.get("detail_count"),
+                "allow_openai": r.get("allow_openai"),
+            }
+            for r in round_results
+        ],
+    }
+
+
+def auto_pipeline_scheduler_status() -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "started": _auto_pipe_scheduler_started,
+        "paused": _auto_pipe_stop_event.is_set(),
+        "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+        "last_result": _auto_pipe_last_result,
+        "config": {
+            "enabled": free_scheduler_enabled() or sam_scheduler_enabled(),
+            **schedule_summary(),
+        },
+    }
+    path = _auto_pipe_status_path()
+    if path.exists():
+        try:
+            file_st = json.loads(path.read_text(encoding="utf-8"))
+            base.update(file_st)
+            base["started"] = _auto_pipe_scheduler_started
+            base["paused"] = _auto_pipe_stop_event.is_set()
+        except Exception:
+            pass
+    return base
+
+
+def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
+    """Weekday drain: advance enqueued UI-ready opportunities between discovery slots."""
+    global _auto_pipe_last_result
+    from m3.research.schedule_policy import is_acquisition_weekday
+
+    now_local = local_now()
+    if not force and not is_acquisition_weekday(now_local):
+        return {"ok": True, "skipped": "weekend", "at": datetime.now(timezone.utc).isoformat()}
+    if not force and not (free_scheduler_enabled() or sam_scheduler_enabled()):
+        return {"ok": True, "skipped": "schedulers_disabled"}
+
+    # Prefer free steps always; OpenAI only when budget allows (gated inside advance_one).
+    result = _run_post_acquisition_auto_pipeline(
+        rounds=2, limit=60, max_steps_per_opp=4, allow_openai=True
+    )
+    _auto_pipe_last_result = {
+        **result,
+        "forced": force,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    payload = {
+        "started": _auto_pipe_scheduler_started,
+        "paused": _auto_pipe_stop_event.is_set(),
+        "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+        "last_ok": bool(result.get("ok")),
+        "last_result": _auto_pipe_last_result,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "config": {
+            "enabled": free_scheduler_enabled() or sam_scheduler_enabled(),
+            **schedule_summary(),
+        },
+    }
+    _auto_pipe_status_path().write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    return {"ok": True, **_auto_pipe_last_result}
+
+
+def start_auto_pipeline_scheduler() -> bool:
+    """Start weekday funnel-drain daemon so new keeps reach Manual next steps / Worth reviewing."""
+    global _auto_pipe_scheduler_started
+    with _auto_pipe_scheduler_lock:
+        if _auto_pipe_scheduler_started:
+            return False
+        if not (free_scheduler_enabled() or sam_scheduler_enabled()):
+            _auto_pipe_status_path().write_text(
+                json.dumps(
+                    {
+                        "started": False,
+                        "paused": True,
+                        "reason": "schedulers_disabled",
+                        "at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            return False
+        _auto_pipe_stop_event.clear()
+
+        def _loop() -> None:
+            time.sleep(45)
+            while not _auto_pipe_stop_event.is_set():
+                try:
+                    run_auto_pipeline_drain(force=False)
+                except Exception as exc:  # noqa: BLE001
+                    _auto_pipe_status_path().write_text(
+                        json.dumps(
+                            {
+                                "started": True,
+                                "paused": _auto_pipe_stop_event.is_set(),
+                                "last_error": f"{type(exc).__name__}:{exc}"[:240],
+                                "at": datetime.now(timezone.utc).isoformat(),
+                                "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                for _ in range(_AUTO_PIPE_INTERVAL_SEC):
+                    if _auto_pipe_stop_event.is_set():
+                        break
+                    time.sleep(1)
+
+        th = threading.Thread(target=_loop, name="auto-pipeline-drain", daemon=True)
+        th.start()
+        _auto_pipe_scheduler_started = True
+        _auto_pipe_status_path().write_text(
+            json.dumps(
+                {
+                    "started": True,
+                    "paused": False,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+                    "mode": "weekday_funnel_drain",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return True
 
 
 def start_free_source_daily_scheduler() -> bool:

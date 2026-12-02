@@ -105,3 +105,18 @@ def test_non_worth_stops_before_package():
         }
     )
     assert decide_next_action(opp) == ACTION_DONE
+
+
+def test_auto_pipeline_drain_skips_weekend(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from m3.research import nextbid_schedule as sched
+
+    monkeypatch.setattr(
+        sched,
+        "local_now",
+        lambda: datetime(2026, 11, 28, 10, 0, tzinfo=ZoneInfo("America/Denver")),  # Saturday
+    )
+    out = sched.run_auto_pipeline_drain(force=False)
+    assert out.get("skipped") == "weekend"

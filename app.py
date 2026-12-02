@@ -333,6 +333,7 @@ def _startup() -> None:
         from m3.research.nextbid_killswitch import engage_emergency_stop, emergency_stop_status
         from m3.research.nextbid_schedule import (
             pause_scheduler,
+            start_auto_pipeline_scheduler,
             start_free_source_daily_scheduler,
             start_nextbid_scheduler,
             start_sam_daily_scheduler,
@@ -346,10 +347,12 @@ def _startup() -> None:
             start_nextbid_scheduler()
         else:
             pause_scheduler(reason="killswitch_engaged")
-        # Free portals: 08:00 + 15:00 weekdays (no OpenAI, no bundled SAM)
+        # Free portals: 08:00 + 15:00 weekdays
         start_free_source_daily_scheduler()
-        # SAM.gov: separate 05:00 / 12:00 / 17:00 weekdays (read_docs=false, no OpenAI)
+        # SAM.gov: separate 05:00 / 12:00 / 17:00 weekdays
         start_sam_daily_scheduler()
+        # Funnel drain: new UI-ready keeps → commercial pipeline → Manual next steps / Worth reviewing
+        start_auto_pipeline_scheduler()
     except Exception:
         pass
 

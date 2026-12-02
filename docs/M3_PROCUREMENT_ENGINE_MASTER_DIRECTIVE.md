@@ -46,9 +46,9 @@ Stage C (verified product + firm quantity) alone is **not** proof an opportunity
 
 ### Automatic progression (executable)
 
-Canonical connector: `m3/research/auto_pipeline.py` (wired after free/SAM schedule slots and UI-ready promote).
+Canonical connector: `m3/research/auto_pipeline.py` (wired after UI-ready promote, after free/SAM slots, and via weekday ~15‑minute funnel drain on Railway).
 
-After Active Opportunity promotion, M3 automatically advances: value research → free historical pricing → competitive crumbs → supplier/catalog match → preliminary financial targets → **commercial Worth Reviewing gate** → (if promising) package retrieval → dual-pass → quote-worthy eval → Sam sourcing task. Human actions remain: supplier outreach, CO questions send, firm quotes entry, financing confirmation, bid approval/sign/submit. OpenAI product-fit ≠ Worth Reviewing.
+After Active Opportunity promotion, M3 automatically advances: value research → free historical pricing → competitive crumbs → supplier/catalog match → preliminary financial targets → **commercial Worth Reviewing gate** → (if promising) package retrieval → dual-pass → quote-worthy eval → Sam sourcing task. Results surface in-app under **Worth reviewing** and **Manual next steps**. Human actions remain: supplier outreach, CO questions send, firm quotes entry, financing confirmation, bid approval/sign/submit. OpenAI product-fit ≠ Worth Reviewing.
 
 ## Permanent solicitation processing SOP (executable)
 

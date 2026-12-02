@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Ongoing auto funnel for new keeps
+
+- Weekday ~15‑minute auto-pipeline drain on Railway advances new UI-ready contracts between discovery slots.
+- Free/SAM acquisition slots run multi-round funnel passes so keeps reach Worth reviewing / Manual next steps without a manual backfill.
+
 ## 2026-12-02 — Funnel backfill + manual next-steps UI
 
 - `funnel-backfill` / `backfill_existing_through_funnel` enqueues all Active opportunities and advances them through the auto funnel.
