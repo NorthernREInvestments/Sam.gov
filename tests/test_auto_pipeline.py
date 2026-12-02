@@ -152,6 +152,51 @@ def test_promising_flows_to_package_still_not_worth():
     assert decide_next_action(opp) == ACTION_PACKAGE
 
 
+def test_doc_eligible_but_not_promising_still_gets_docs_first():
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ]
+            },
+            "commercial_promise": {"promising": False},
+            "doc_research": {"eligible": True, "blockers": []},
+            "worth_reviewing_commercial": False,
+            "owner_pursuit_review": False,
+        }
+    )
+    # Docs/OpenAI run on base criteria; Worth flag waits for the final gate.
+    assert decide_next_action(opp) == ACTION_PACKAGE
+
+
+def test_neither_promising_nor_doc_eligible_stops():
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ]
+            },
+            "commercial_promise": {"promising": False},
+            "doc_research": {"eligible": False, "blockers": ["product_not_verified"]},
+            "worth_reviewing_commercial": False,
+            "owner_pursuit_review": False,
+        }
+    )
+    assert decide_next_action(opp) == ACTION_DONE
+
+
 def test_auto_pipeline_drain_skips_weekend(monkeypatch):
     from datetime import datetime
     from zoneinfo import ZoneInfo

@@ -292,6 +292,49 @@ def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
     }
 
 
+def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
+    """Base criteria to spend on document download + OpenAI doc-read.
+
+    Deliberately NOT the $350k commercial-promise test: quantities and pricing
+    evidence often exist only inside the documents, so gating downloads on
+    already-proven value starves the funnel. Base = owner scope + product
+    verified + open solicitation. The Worth Reviewing flag still requires
+    commercial promise after all research completes.
+    """
+    from m3.research.opportunity_checklist_triage import perishable_food_reason
+    from m3.research.product_discovery_config import excluded_scope_reason
+
+    raw = _raw(opp)
+    blockers: list[str] = []
+    if (opp.status or "") not in {"saved", "pursuing", "researching"}:
+        blockers.append("status_not_active")
+    if raw.get("known_disqualifying_obligation"):
+        blockers.append("known_disqualifying_obligation")
+    title = opp.display_title or opp.title or ""
+    scope = excluded_scope_reason(title) or perishable_food_reason(title)
+    if scope:
+        blockers.append(scope)
+    req = (opp.requirement_class or "").lower()
+    if req in {"services", "service", "construction"}:
+        blockers.append(f"requirement_class_{req}")
+    stage = (opp.readiness_stage or "").strip()
+    product_ok = (
+        req in {"product", "products", "goods"}
+        or stage in {"product_verified", "quote_worthy", "commercially_verified"}
+        or bool(raw.get("openai_product_fit") or raw.get("openai_kept"))
+        or bool(raw.get("free_source_keep"))
+    )
+    if not product_ok:
+        blockers.append("product_not_verified")
+    if opp.deadline_at is not None:
+        dl = opp.deadline_at
+        if dl.tzinfo is None:
+            dl = dl.replace(tzinfo=timezone.utc)
+        if dl < datetime.now(timezone.utc):
+            blockers.append("deadline_passed")
+    return {"eligible": not blockers, "blockers": blockers}
+
+
 def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     decision = evaluate_worth_reviewing(opp)
     raw = _raw(opp)
@@ -328,16 +371,23 @@ def decide_next_action(opp: Opportunity) -> str:
     if ACTION_WORTH_GATE not in done:
         return ACTION_WORTH_GATE
 
-    # Commercial-promise pre-check gates all downstream spend (package/docs/
-    # OpenAI). The Worth Reviewing flag itself is only set after dual-pass.
+    # Commercial promise decides the final Worth flag; document research
+    # (package + OpenAI dual-pass) runs on base criteria — product-verified,
+    # open, in-scope — because quantities/pricing often exist only in docs.
+    # The Worth Reviewing flag itself is only set after dual-pass.
     promise = raw.get("commercial_promise")
     if isinstance(promise, dict):
         promising = bool(promise.get("promising"))
     else:
         # Legacy rows gated under the old order: prior flag counts as promise.
         promising = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
-    if not promising:
-        # Below-threshold / weak evidence: stop auto deep spend; keep idle.
+    doc_elig = raw.get("doc_research")
+    if isinstance(doc_elig, dict):
+        base_eligible = bool(doc_elig.get("eligible"))
+    else:
+        base_eligible = promising
+    if not (promising or base_eligible):
+        # Out of scope / not product-verified / closed: no doc or OpenAI spend.
         return ACTION_DONE
 
     if ACTION_PACKAGE not in done:
@@ -838,14 +888,21 @@ def advance_one(
         elif action == ACTION_PRELIM_FINANCIAL:
             result = _step_prelim_financial(opp)
         elif action == ACTION_WORTH_GATE:
-            # Pre-check only: never set the Worth Reviewing flag here. Rows
-            # that fail the promise check stop before any doc/OpenAI spend.
+            # Pre-check only: never set the Worth Reviewing flag here. Record
+            # commercial promise (for the final gate) and base doc-research
+            # eligibility (authorizes package download + OpenAI dual-pass).
             decision = evaluate_commercial_promise(opp)
+            base = doc_research_base_criteria(opp)
             raw = _raw(opp)
             raw["commercial_promise"] = {
                 "promising": bool(decision.get("promising")),
                 "reasons": decision.get("reasons") or [],
                 "blockers": decision.get("blockers") or [],
+                "at": _utc(),
+            }
+            raw["doc_research"] = {
+                "eligible": bool(base.get("eligible")),
+                "blockers": base.get("blockers") or [],
                 "at": _utc(),
             }
             if not decision.get("promising"):
@@ -1020,7 +1077,9 @@ def run_auto_pipeline_pass(
         worth = 0 if (
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
         ) else 1
-        return (resume, worth, -(o.updated_at.timestamp() if o.updated_at else 0))
+        promise = raw.get("commercial_promise") or {}
+        promising = 0 if (worth == 0 or promise.get("promising")) else 1
+        return (resume, promising, -(o.updated_at.timestamp() if o.updated_at else 0))
 
     rows = sorted(rows, key=_priority)
     advanced = 0
@@ -1103,17 +1162,24 @@ def backfill_existing_through_funnel(
         # re-earned only after docs download + OpenAI doc-read + historical.
         state = pipeline_state(opp)
         raw0 = _raw(opp)
-        if ACTION_WORTH_GATE in set(state.get("completed") or []) and not isinstance(
-            raw0.get("commercial_promise"), dict
-        ):
-            decision = evaluate_commercial_promise(opp)
-            raw0["commercial_promise"] = {
-                "promising": bool(decision.get("promising")),
-                "reasons": decision.get("reasons") or [],
-                "blockers": decision.get("blockers") or [],
-                "at": _utc(),
-                "migrated_from_legacy_gate": True,
-            }
+        if ACTION_WORTH_GATE in set(state.get("completed") or []):
+            if not isinstance(raw0.get("commercial_promise"), dict):
+                decision = evaluate_commercial_promise(opp)
+                raw0["commercial_promise"] = {
+                    "promising": bool(decision.get("promising")),
+                    "reasons": decision.get("reasons") or [],
+                    "blockers": decision.get("blockers") or [],
+                    "at": _utc(),
+                    "migrated_from_legacy_gate": True,
+                }
+            if not isinstance(raw0.get("doc_research"), dict):
+                base = doc_research_base_criteria(opp)
+                raw0["doc_research"] = {
+                    "eligible": bool(base.get("eligible")),
+                    "blockers": base.get("blockers") or [],
+                    "at": _utc(),
+                    "migrated_from_legacy_gate": True,
+                }
             opp.raw_evidence = raw0
         if raw0.get("owner_pursuit_review") or raw0.get("worth_reviewing_commercial"):
             apply_worth_reviewing_flag(opp)
