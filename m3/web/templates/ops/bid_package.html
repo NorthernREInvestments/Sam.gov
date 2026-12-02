@@ -44,7 +44,7 @@
 <section class="panel">
   <h2 style="margin-top:0">Checklist</h2>
   <ul>
-    {% for item in preview.checklist.items %}
+    {% for item in preview.checklist['items'] %}
     <li>
       {% if item.ok %}✓{% else %}○{% endif %}
       {{ item.label }}
