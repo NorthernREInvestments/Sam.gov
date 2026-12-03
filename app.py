@@ -728,6 +728,10 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         _amt = ((_ev_amt.get("value_research") or {}).get("amount"))
         if _amt is None:
             _amt = o.estimated_value_max if o.estimated_value_max is not None else o.estimated_value_min
+        # Sanity: NSN/part numbers have been ingested as dollar figures
+        # (e.g. a $5.9T "estimate"). Anything implausible is not an estimate.
+        if _amt is not None and not (0 < float(_amt) <= 100_000_000):
+            _amt = None
         row["estimate_amount"] = float(_amt) if _amt is not None else None
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
