@@ -2,6 +2,16 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Evidence acquisition repair (owner-directed, GPT-plan review)
+
+- Conflicts resolved: $10,000 stays the discovery/retention threshold; a separate configurable preliminary pursuit target of $100,000 (`M3_PRELIMINARY_PURSUIT_TARGET_USD`, no upper limit) now rides on every value record. Smaller contracts are retained, never discarded. Chemical exclusion retained; all other tangible categories open.
+- Document acquisition decoupled from valuation: new funnel stage `doc_capture` (after the worth gate, before any commercial-promise judgment) downloads the package through the existing engine and runs deterministic extraction only — quantities, MPN/NSN, submission, set-aside, delivery, buyer-published estimates — with evidence, then re-values. Expensive OpenAI dual-pass remains gated downstream. SAM PDF budget exhaustion queues to the next day instead of failing the contract. Out-of-scope/non-product rows skip without spend.
+- Fixed a root cause: `requirements.txt` lacked the PDF/DOCX libraries the code imports (`pdfminer` errors on ~112 documents); `pypdf` fallback added (+ `python-docx`, `beautifulsoup4` declared). Doc capture reads stored extracted excerpts first, matching dual-pass.
+- Purchasing-type classification (`firm_purchase` / `estimated_demand` / `open_ended_agreement` / `unknown`) with guaranteed-minimum capture; open-ended ceilings are never presented as expected revenue.
+- Valuation filter UI: distinct Known ≥ threshold / Known < threshold / Partial / Value-unknown states with population counts; unknown contracts visible by default.
+- TD SYNNEX supplier record created from owner-confirmed facts only: established relationship, Net-30 approved (no extended terms), credit limit/catalog/authorizations unconfirmed.
+- Benchmark validation: none of the manually discovered school-district benchmarks (Warren Township, Kirksville, Withlacoochee, Macomb, Omaha, El Dorado, Columbia County, Conejo, Timberlane, North Wasco, Mountain Education) exist in production — failure at the discovery stage (school/co-op/E-Rate sources not yet integrated), not extraction or valuation. Non-technology categories are present in the pool (industrial, electrical, fleet, plumbing, medical, furniture).
+
 ## 2026-12-02 — Supplier directory separation + full-pool valuation pass
 
 - Financing-only organizations (TradeCap, Riviera, SouthStar) no longer appear in supplier lists/counts on the top-nav Suppliers page, follow-ups, or Home widgets — supplier directory semantics everywhere (Sam Operations already filtered correctly). They remain under Financing, where they belong.
