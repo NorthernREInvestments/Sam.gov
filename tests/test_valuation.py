@@ -62,6 +62,27 @@ def test_extract_requires_estimate_context():
     assert extract_published_estimates("") == []
 
 
+def test_extract_rejects_page_numbers_and_binary_garbage():
+    # "maximum" next to a small bare number (page/section refs) is not a value.
+    assert extract_published_estimates("maximum 5. THE COUNTY RESERVES THE RIGHT") == []
+    assert extract_published_estimates("Section 1.16 TABLE OF CONTENTS maximum 1") == []
+    garbage = "\x06\x00=>;;o$2K}A \x181$^^TE F6d\x18s}l=Npr\x1bi\x07HR pb\x1a maximum 6"
+    assert extract_published_estimates(garbage) == []
+    # A real budget without a $ sign still needs scale to be believed.
+    assert extract_published_estimates("estimated value 85 for the lot") == []
+    out = extract_published_estimates("estimated contract value 250000 over five years")
+    assert out and out[0]["amount_min"] == 250000.0
+
+
+def test_extract_rejects_solicitation_numbers_and_fsc_codes():
+    # FSC prefixes ("59--ANTENNA"), solicitation numbers ("T0438"), NSNs and
+    # product numbers near value words are identifiers, not published values.
+    assert extract_published_estimates("59--ANTENNA maximum frequency range") == []
+    assert extract_published_estimates("T0438 - Battery Chargers, not to exceed") == []
+    assert extract_published_estimates("Antenna, NSN #: 5985014552544, estimated value") == []
+    assert extract_published_estimates("PVS-14 tubes, maximum 14 per system") == []
+
+
 def test_quantity_basis_distinguishes_estimated_volumes():
     assert classify_quantity_basis("100 EA") == "firm"
     assert classify_quantity_basis("Estimated quantity: 100 EA (IDIQ)") == "estimated"

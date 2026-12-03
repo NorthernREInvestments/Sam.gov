@@ -35,7 +35,8 @@ _CTX_VALUE = (
     r"(?:estimated\s+(?:contract\s+)?(?:value|cost|amount|price)|"
     r"contract\s+(?:value|ceiling)|estimated\s+budget|budget(?:ed)?\s+(?:amount|of)?|"
     r"not[\s-]to[\s-]exceed|NTE|ceiling\s+(?:price|amount|value)|"
-    r"maximum\s+(?:contract\s+)?(?:value|amount)|anticipated\s+(?:contract\s+)?value|"
+    r"maximum\s+(?:contract\s+)?(?:value|amount|price|ceiling)|"
+    r"anticipated\s+(?:contract\s+)?value|"
     r"independent\s+government\s+(?:cost\s+)?estimate|IGCE|government\s+estimate|"
     r"total\s+estimated)"
 )
@@ -60,16 +61,24 @@ def _money_value(num: str, suffix: str | None) -> float | None:
     return v if v > 0 else None
 
 
+def _clean_text(text: str) -> str:
+    """Strip control/binary garbage so extraction never reads mojibake."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+
+
 def extract_published_estimates(
     text: str | None, *, source: str = "solicitation_text"
 ) -> list[dict[str, Any]]:
     """Buyer-published budget / estimate / ceiling figures in solicitation text.
 
     Conservative by construction: a money figure counts only when an
-    estimate/budget/ceiling phrase sits immediately before it, and the exact
-    matched phrase is kept as evidence. Ceilings are labeled ceilings.
+    estimate/budget/ceiling phrase sits immediately before it, the exact
+    matched phrase is kept as evidence, and the figure is plausible — a
+    currency marker ($ or k/m suffix) or at least $10,000, and never under
+    $100 (page numbers and section references are not budgets). Ceilings
+    are labeled ceilings.
     """
-    body = str(text or "")
+    body = _clean_text(str(text or ""))
     if not body.strip():
         return []
     out: list[dict[str, Any]] = []
@@ -88,10 +97,17 @@ def extract_published_estimates(
             return "buyer_published_budget"
         return "buyer_published_estimate"
 
+    def _plausible(m: re.Match[str], value: float | None, suffix: str | None) -> bool:
+        if value is None or value < 100 or value > 10_000_000_000:
+            return False
+        if "$" in m.group(0) or (suffix or "").strip():
+            return True
+        return value >= 10_000
+
     for m in _RANGE_RE.finditer(body):
         lo = _money_value(m.group(1), m.group(2))
         hi = _money_value(m.group(3), m.group(4))
-        if lo is None or hi is None:
+        if not _plausible(m, lo, m.group(2)) or not _plausible(m, hi, m.group(4)):
             continue
         if hi < lo:
             lo, hi = hi, lo
@@ -110,7 +126,9 @@ def extract_published_estimates(
         )
     for m in _SINGLE_RE.finditer(body):
         v = _money_value(m.group(1), m.group(2))
-        if v is None or (v, None) in seen or any(o["amount_min"] == v for o in out):
+        if not _plausible(m, v, m.group(2)):
+            continue
+        if (v, None) in seen or any(o["amount_min"] == v for o in out):
             continue
         seen.add((v, None))
         out.append(

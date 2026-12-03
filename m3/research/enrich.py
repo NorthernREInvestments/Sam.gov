@@ -248,6 +248,12 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
                 amount *= 1_000
             elif unit in {"m", "million"}:
                 amount *= 1_000_000
+            # Plausibility guard: solicitation numbers, FSC codes, NSN digits
+            # and years are not budgets. Require a $ marker, a k/m suffix,
+            # or a five-figure scale, and never under $100.
+            if amount < 100 or ("$" not in bm.group(0) and not unit and amount < 10_000):
+                bm = None
+        if bm:
             out["estimated_value_min"] = amount
             out["estimated_value_max"] = amount
             out["estimated_value_unknown"] = False
