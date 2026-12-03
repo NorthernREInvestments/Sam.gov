@@ -130,6 +130,49 @@ def test_decide_next_skips_to_historical_after_value():
     assert decide_next_action(opp) == ACTION_HISTORICAL
 
 
+def test_historical_refresh_requeues_completed_historical():
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ]
+            },
+            "worth_reviewing_commercial": False,
+            "historical_research": {"at": "2026-12-01T00:00:00+00:00", "usable_unit_prices": 0},
+            "historical_refresh": {"requested_at": "2026-12-02T00:00:00+00:00", "reason": "owner"},
+        }
+    )
+    assert decide_next_action(opp) == ACTION_HISTORICAL
+
+
+def test_historical_refresh_not_pending_after_research_ran():
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ]
+            },
+            "worth_reviewing_commercial": False,
+            "owner_pursuit_review": False,
+            "historical_research": {"at": "2026-12-03T00:00:00+00:00", "usable_unit_prices": 1},
+            "historical_refresh": {"requested_at": "2026-12-02T00:00:00+00:00", "reason": "owner"},
+        }
+    )
+    assert decide_next_action(opp) == ACTION_DONE
+
+
 def test_non_worth_stops_before_package():
     opp = _opp(
         raw_evidence={

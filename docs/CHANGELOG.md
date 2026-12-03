@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — One-time historical refresh queue
+
+- Owner-approved one-time refresh: a `historical_refresh` flag on an opportunity makes the existing funnel drain re-run its historical step (free USAspending + source quantity lookup + derived pricing) even though the step was previously completed, and the drain prioritizes flagged contracts. The flag clears itself when the step re-runs; expired solicitations still get no spend.
+
 ## 2026-12-02 — Not a warehouse: source-on-demand + no-note record cleanup
 
 - Owner correction: M3 does not stockpile solicitations (expired solicitations follow the existing close+30-day soft-retention path) and does not seed starter company lists. Historical quantities are found at the source when needed — USAspending's solicitation number → SAM/source lookup — not from captured solicitations kept in M3; the stored-solicitation lookup channel and the extra SAM "originals" stockpile cache were removed.

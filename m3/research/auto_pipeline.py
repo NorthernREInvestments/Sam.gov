@@ -550,6 +550,30 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     return decision
 
 
+def _historical_refresh_pending(opp: Opportunity) -> bool:
+    """One-time owner-requested re-run of the historical step.
+
+    Set `raw_evidence["historical_refresh"]["requested_at"]` to queue; the
+    step clears it when it re-runs. Expired solicitations never refresh
+    (decide_next_action's deadline guard runs first).
+    """
+    raw = _raw(opp)
+    req = raw.get("historical_refresh")
+    if not isinstance(req, dict) or not req.get("requested_at"):
+        return False
+    hist = raw.get("historical_research")
+    hist_at = str(hist.get("at") or "") if isinstance(hist, dict) else ""
+    return hist_at < str(req["requested_at"])
+
+
+def request_historical_refresh(opp: Opportunity, *, reason: str) -> bool:
+    """Queue a one-time historical re-research for this opportunity."""
+    raw = _raw(opp)
+    raw["historical_refresh"] = {"requested_at": _utc(), "reason": reason}
+    opp.raw_evidence = raw
+    return True
+
+
 def decide_next_action(opp: Opportunity) -> str:
     state = pipeline_state(opp)
     done = set(state.get("completed") or [])
@@ -567,6 +591,8 @@ def decide_next_action(opp: Opportunity) -> str:
     if ACTION_VALUE not in done:
         return ACTION_VALUE
     if ACTION_HISTORICAL not in done:
+        return ACTION_HISTORICAL
+    if _historical_refresh_pending(opp):
         return ACTION_HISTORICAL
     if ACTION_COMPETITIVE not in done:
         return ACTION_COMPETITIVE
@@ -714,6 +740,7 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         quantity_lookups=_original_contract_quantity_lookups(opp),
     )
     raw = _raw(opp)
+    raw.pop("historical_refresh", None)  # one-time refresh consumed by this run
     raw["historical_research"] = {
         "ok": hist.get("ok"),
         "usable_unit_prices": hist.get("usable_unit_prices"),
@@ -1554,6 +1581,8 @@ def run_auto_pipeline_pass(
         raw = _raw(o)
         pipe = dict(raw.get(PIPELINE_KEY) or {})
         outstanding = set(pipe.get("outstanding") or [])
+        # Owner-queued one-time historical refreshes go first.
+        refresh = 0 if _historical_refresh_pending(o) else 1
         # Prefer budget-paused dual-pass / researching queue over brand-new discovery noise.
         resume = 0 if (
             (o.status or "") == "researching"
@@ -1566,7 +1595,7 @@ def run_auto_pipeline_pass(
         ) else 1
         promise = raw.get("commercial_promise") or {}
         promising = 0 if (worth == 0 or promise.get("promising")) else 1
-        return (resume, promising, -(o.updated_at.timestamp() if o.updated_at else 0))
+        return (refresh, resume, promising, -(o.updated_at.timestamp() if o.updated_at else 0))
 
     rows = sorted(rows, key=_priority)
     advanced = 0
