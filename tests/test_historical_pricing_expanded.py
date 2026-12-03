@@ -45,6 +45,39 @@ def test_winning_vs_unsuccessful_bid_pricing_types():
     assert "ceiling" in normalize_pricing_type("contract_ceiling")
 
 
+def test_age_adjusted_average_escalates_old_prices_before_averaging():
+    from datetime import date
+
+    from m3.research.historical_pricing_profile import age_adjusted_unit_average
+
+    rows = [
+        {"unit_price": 500, "award_date": "2025-12-02", "awardee": "A"},  # 1 yr old
+        {"unit_price": 400, "award_date": "2021-12-02", "awardee": "B"},  # 5 yrs old
+        {"unit_price": 520, "award_date": "2026-12-02", "awardee": "C"},  # today
+    ]
+    adj = age_adjusted_unit_average(rows, today=date(2026, 12, 2))
+    expected = (500 * 1.04 + 400 * 1.04**5 + 520) / 3
+    assert adj["count"] == 3
+    assert abs(adj["average_unit_price"] - round(expected, 4)) < 0.01
+    # Escalation lifts the average above the raw mean (470) — old price adjusted up.
+    assert adj["average_unit_price"] > adj["raw_average_unit_price"]
+    assert adj["oldest_age_years"] == 5.0
+
+    profile = build_historical_pricing_profile(
+        current_quantity=30,
+        current_buyer="Army",
+        awards=[
+            {"award_id": "x1", "buyer": "Army", "unit_price": 500,
+             "match_class": "EXACT_NSN_MATCH", "award_date": "2025-12-02"},
+            {"award_id": "x2", "buyer": "Army", "unit_price": 400,
+             "match_class": "EXACT_NSN_MATCH", "award_date": "2021-12-02"},
+        ],
+    )
+    assert profile["representative_unit_price"] is not None
+    assert profile["representative_unit_price"] > 450  # raw mean would be 450
+    assert profile["representative_unit_price_basis"]["basis"].startswith("exact_")
+
+
 def test_comparable_vs_exact_stats_separated():
     profile = build_historical_pricing_profile(
         current_quantity=50,

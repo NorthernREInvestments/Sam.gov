@@ -152,7 +152,7 @@ def _line_item_value_estimates(
             continue
         awards.append((a, price))
     profile = hist.get("pricing_profile") or {}
-    fallback_unit = profile.get("median_unit_price") or profile.get("representative_unit_price")
+    fallback_unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
     if fallback_unit is None and awards:
         fallback_unit = awards[0][1]
     margin = float(GROSS_MARGIN_MIN_BEFORE_FINANCING)
@@ -165,18 +165,27 @@ def _line_item_value_estimates(
         unit: float | None = None
         source: str | None = None
         ltokens = _desc_tokens(desc)
-        best_score, best_price, best_award = 0.0, None, None
-        for a, price in awards:
+        matched: list[dict[str, Any]] = []
+        for a, _price in awards:
             atokens = _desc_tokens(
                 a.get("product") or a.get("description") or a.get("title") or ""
             )
             score = (len(ltokens & atokens) / max(1, len(ltokens))) if ltokens else 0.0
-            if score > best_score:
-                best_score, best_price, best_award = score, price, a
-        if best_price is not None and best_score > 0:
-            unit = best_price
-            source = f"historical_award:{str((best_award or {}).get('awardee') or 'prior winner')}"[:90]
-        elif len(lines) == 1 and fallback_unit is not None:
+            if score > 0:
+                matched.append(a)
+        if matched:
+            # Average ALL matching historical prices, each escalated to
+            # today's dollars first (old prices must not drag it down raw).
+            from m3.research.historical_pricing_profile import age_adjusted_unit_average
+
+            adj = age_adjusted_unit_average(matched)
+            if adj:
+                unit = float(adj["average_unit_price"])
+                source = (
+                    f"historical_awards_age_adjusted_avg:n={adj['count']},"
+                    f"ages {adj['newest_age_years']}-{adj['oldest_age_years']}y"
+                )[:110]
+        if unit is None and len(lines) == 1 and fallback_unit is not None:
             try:
                 unit = float(fallback_unit)
                 source = "historical_pricing_profile"
@@ -218,15 +227,21 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     if hist:
         usable = int(hist.get("usable_unit_prices") or 0)
         profile = hist.get("pricing_profile") or {}
-        unit = profile.get("median_unit_price") or profile.get("representative_unit_price")
+        unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
         if unit is None:
-            for a in hist.get("awards") or []:
-                if a.get("unit_price") not in (None, "", "UNKNOWN"):
-                    try:
-                        unit = float(str(a.get("unit_price")).replace(",", "").replace("$", ""))
-                        break
-                    except Exception:
-                        continue
+            # Average all usable historical prices, age-escalated (owner model).
+            from m3.research.historical_pricing_profile import age_adjusted_unit_average
+
+            usable_awards = [
+                a
+                for a in hist.get("awards") or []
+                if a.get("unit_price") not in (None, "", "UNKNOWN")
+                and str(a.get("relevance") or "").upper()
+                not in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}
+            ]
+            adj = age_adjusted_unit_average(usable_awards)
+            if adj:
+                unit = float(adj["average_unit_price"])
 
     # Per-line-item ballpark (owner model): each line quantity × the
     # historical government unit price for that product, summed.
@@ -253,8 +268,8 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             "usable_unit_prices": usable,
             "note": (
                 "Ballpark only: line quantity × historical government unit price "
-                "(past winner's awarded price). Prices generally rise — a floor, "
-                "not a verified current value."
+                "(past winners' awarded prices, each escalated to today's dollars "
+                "at 4%/yr then averaged). A floor, not a verified current value."
             ),
         }
 

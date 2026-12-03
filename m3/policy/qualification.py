@@ -26,6 +26,13 @@ INITIAL_FINANCING_LANE_ID = "initial_trade_finance"
 # above five figures are worth sourcing; the financing lane follows.
 INITIAL_MIN_COMMITTED_AWARD_USD = _decimal_env("M3_INITIAL_MIN_COMMITTED_AWARD_USD", "10000")
 GROSS_MARGIN_MIN_BEFORE_FINANCING = _decimal_env("M3_GROSS_MARGIN_MIN", "0.20")
+# Ballpark aging assumption: historical unit prices are escalated to today's
+# dollars at this annual rate before averaging (prices generally rise; a
+# 5-year-old price must not drag down last year's). Planning assumption only —
+# labeled wherever used, never a verified current price.
+HISTORICAL_PRICE_ESCALATION_PCT_PER_YEAR = _decimal_env(
+    "M3_HISTORICAL_PRICE_ESCALATION_PCT", "0.04"
+)
 # After-financing projected profit floor — configurable; default $0 means "must be > 0 profit"
 # Owner must approve any mandatory percentage beyond this.
 AFTER_FINANCING_PROFIT_FLOOR_USD = _decimal_env("M3_AFTER_FINANCING_PROFIT_FLOOR_USD", "0")

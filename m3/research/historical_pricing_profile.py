@@ -10,7 +10,11 @@ from statistics import median
 from typing import Any
 
 from m3.policy.owner_settings import estimated_financing_expense, load_owner_settings
-from m3.policy.qualification import GROSS_MARGIN_MIN_BEFORE_FINANCING, min_bid_for_gross_margin
+from m3.policy.qualification import (
+    GROSS_MARGIN_MIN_BEFORE_FINANCING,
+    HISTORICAL_PRICE_ESCALATION_PCT_PER_YEAR,
+    min_bid_for_gross_margin,
+)
 from m3.research.historical_match import normalize_award_record
 
 
@@ -35,6 +39,79 @@ def _f(v: Any) -> float | None:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _award_age_years(value: Any, *, today: Any = None) -> float:
+    """Whole years (fractional) between an award date and today; 0 if unknown."""
+    from datetime import date, datetime
+
+    if value is None:
+        return 0.0
+    if isinstance(value, datetime):
+        d = value.date()
+    elif isinstance(value, date):
+        d = value
+    else:
+        s = str(value).strip()
+        d = None
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y"):
+            try:
+                d = datetime.strptime(s[:10], fmt).date()
+                break
+            except Exception:
+                continue
+        if d is None:
+            try:
+                d = datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+            except Exception:
+                return 0.0
+    t = today or date.today()
+    return max(0.0, (t - d).days / 365.25)
+
+
+def age_adjusted_unit_average(
+    rows: list[dict[str, Any]], *, today: Any = None
+) -> dict[str, Any] | None:
+    """Owner ballpark: average the historical unit prices, but first escalate
+    each to today's dollars — a 5-year-old price is considerably lower than
+    last year's and must not drag the average down raw.
+
+    Escalation: HISTORICAL_PRICE_ESCALATION_PCT_PER_YEAR (default 4%/yr,
+    age capped at 10 years). Labeled planning assumption, never a verified
+    current price.
+    """
+    esc = float(HISTORICAL_PRICE_ESCALATION_PCT_PER_YEAR)
+    used: list[dict[str, Any]] = []
+    for r in rows or []:
+        p = _f(r.get("unit_price"))
+        if p is None or p <= 0:
+            continue
+        age = _award_age_years(r.get("award_date"), today=today)
+        adjusted = p * ((1 + esc) ** min(age, 10.0))
+        used.append(
+            {
+                "unit_price": p,
+                "award_date": r.get("award_date"),
+                "awardee": r.get("awardee"),
+                "age_years": round(age, 2),
+                "adjusted_unit_price": round(adjusted, 4),
+            }
+        )
+    if not used:
+        return None
+    avg = sum(u["adjusted_unit_price"] for u in used) / len(used)
+    raw_avg = sum(u["unit_price"] for u in used) / len(used)
+    return {
+        "method": "escalate_each_price_to_today_then_average",
+        "average_unit_price": round(avg, 4),
+        "raw_average_unit_price": round(raw_avg, 4),
+        "count": len(used),
+        "escalation_pct_per_year": esc,
+        "age_cap_years": 10,
+        "oldest_age_years": max(u["age_years"] for u in used),
+        "newest_age_years": min(u["age_years"] for u in used),
+        "prices": used,
+    }
 
 
 def classify_evidence_tier(row: dict[str, Any], *, current_buyer: str | None = None) -> str:
@@ -214,6 +291,23 @@ def build_historical_pricing_profile(
         and str(r.get("bidder_count")).isdigit()
     ]
 
+    exact_adj = age_adjusted_unit_average(exact_unit_rows)
+    comparable_adj = age_adjusted_unit_average(comparable)
+    representative = None
+    representative_basis = None
+    if exact_adj:
+        representative = exact_adj["average_unit_price"]
+        representative_basis = {**exact_adj, "basis": "exact_product_age_adjusted_average"}
+    elif comparable_adj:
+        representative = comparable_adj["average_unit_price"]
+        representative_basis = {
+            **comparable_adj,
+            "basis": "comparable_product_age_adjusted_average",
+        }
+    adjusted_exact_prices = [
+        u["adjusted_unit_price"] for u in (exact_adj or {}).get("prices", [])
+    ]
+
     return {
         "ok": True,
         "observations": len(normalized),
@@ -222,6 +316,12 @@ def build_historical_pricing_profile(
         "comparable_product_observations": len(comparable),
         "unit_price_stats_exact": _stats(unit_prices),
         "unit_price_stats_comparable": _stats(comp_prices),
+        "unit_price_stats_exact_age_adjusted": _stats(adjusted_exact_prices),
+        "median_unit_price": (
+            float(median(adjusted_exact_prices)) if adjusted_exact_prices else None
+        ),
+        "representative_unit_price": representative,
+        "representative_unit_price_basis": representative_basis,
         "supported_contract_value_range": value_range,
         "value_research_priority": value_research_priority,
         "supported_estimate_meets_initial_lane_floor": financing_lane_candidate,

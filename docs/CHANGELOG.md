@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Age-adjusted averaging for historical ballparks
+
+- Multiple historical prices are averaged only after escalating each to today's dollars (+4%/yr default, `M3_HISTORICAL_PRICE_ESCALATION_PCT`, age capped at 10y) — old prices no longer drag the ballpark down raw. Applies to the pricing profile's representative price (also fixing a dead `representative_unit_price`/`median_unit_price` lookup), whole-contract estimates, and per-line estimates.
+- Scope confirmed by owner: historical pricing ballparks value only; profitability math waits for catalogs; until then Sam sources quotes by phone.
+
 ## 2026-12-02 — $10k threshold, per-line ballpark valuation, value slider
 
 - Committed-award threshold lowered $350,000 → **$10,000** (still strictly-greater) across qualification policy, settings defaults, fulfillment, and historical pricing.

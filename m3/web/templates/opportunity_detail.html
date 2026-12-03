@@ -213,7 +213,7 @@
     {% if value_profile is defined and value_profile.line_item_estimates %}
     <h3 style="margin-top:1rem;font-size:1rem">Ballpark by line item — quantity × historical government unit price</h3>
     <table class="data" style="margin-top:.5rem">
-      <thead><tr><th>Line</th><th>Qty</th><th>Hist. unit price</th><th>Ballpark</th><th>Max buy/unit (20% margin)</th></tr></thead>
+      <thead><tr><th>Line</th><th>Qty</th><th>Hist. unit price (age-adj. avg)</th><th>Ballpark</th><th>Max buy/unit (20% margin)</th></tr></thead>
       <tbody>
       {% for e in value_profile.line_item_estimates %}
         <tr>

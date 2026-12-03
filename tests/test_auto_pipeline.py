@@ -310,6 +310,41 @@ def test_line_item_ballpark_uses_historical_unit_prices():
     assert v["class"] == "supported_preliminary_estimate"  # $31,800 > $10k
 
 
+def test_line_ballpark_averages_multiple_historical_prices_age_adjusted():
+    # Two historical prices for the same product: $500 (recent) and $400
+    # (5 years old). Raw mean = $450; age-adjusted must be higher.
+    from datetime import date, timedelta
+
+    from m3.research.auto_pipeline import _value_class_from_evidence
+    from m3.research.historical_pricing_profile import age_adjusted_unit_average
+
+    today = date.today()
+    recent = (today - timedelta(days=365)).isoformat()
+    old = (today - timedelta(days=1826)).isoformat()
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [
+                    {"description": "Chromebook laptops", "quantity": "30", "uom": "EA"}
+                ]
+            }
+        }
+    )
+    awards = [
+        {"product": "Chromebook laptops", "unit_price": 500, "awardee": "A",
+         "relevance": "EXACT", "award_date": recent},
+        {"product": "Chromebook laptops", "unit_price": 400, "awardee": "B",
+         "relevance": "EXACT", "award_date": old},
+    ]
+    hist = {"usable_unit_prices": 2, "pricing_profile": {}, "awards": awards}
+    v = _value_class_from_evidence(opp, hist)
+    expected_unit = age_adjusted_unit_average(awards)["average_unit_price"]
+    line = v["line_item_estimates"][0]
+    assert abs(line["unit_price"] - round(expected_unit, 4)) < 0.01
+    assert line["unit_price"] > 450  # not the raw $450 mean
+    assert v["amount"] == round(30 * line["unit_price"], 2)
+
+
 def test_expired_contract_is_never_worth_reviewing():
     from datetime import datetime, timedelta, timezone
 
