@@ -25,6 +25,8 @@ def _opp(**kwargs):
         display_title=kwargs.get("display_title", kwargs.get("title", "Test widgets")),
         quantity=kwargs.get("quantity"),
         committed_award_value=kwargs.get("committed_award_value"),
+        deadline_at=None,
+        procurement_type=None,
         raw_evidence=raw,
         estimated_value_min=kwargs.get("estimated_value_min"),
         estimated_value_max=kwargs.get("estimated_value_max"),
@@ -202,6 +204,64 @@ def test_no_sources_no_fabricated_value():
     names = {c["source"] for c in v["sources_checked"]}
     assert "historical_awarded_unit_price" in names
     assert "buyer_published_estimate" in names
+
+
+def test_purchasing_type_classification():
+    from m3.research.valuation import classify_purchasing_type
+
+    assert classify_purchasing_type("Purchase of 30 laptops, firm fixed price")["type"] == "firm_purchase"
+    est = classify_purchasing_type("Estimated annual quantity 5,000 units for planning")
+    assert est["type"] == "estimated_demand"
+    oo = classify_purchasing_type(
+        "IDIQ blanket purchase agreement, ceiling $2,000,000, guaranteed minimum of $25,000"
+    )
+    assert oo["type"] == "open_ended_agreement"
+    assert oo["guaranteed_minimum"] == 25_000.0
+    assert classify_purchasing_type("")["type"] == "unknown"
+
+
+def test_pursuit_target_independent_of_retention_threshold():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        estimated_value_min=50_000.0,
+        estimated_value_max=50_000.0,
+        value_estimate_method="published_estimate",
+        value_evidence="estimated contract value $50,000",
+    )
+    v = _value_class_from_evidence(opp, None)
+    # $50k clears the $10k retention lane but not the $100k pursuit target.
+    assert v["class"] == "supported_preliminary_estimate"
+    assert v["pursuit_target"]["meets"] is False
+    assert v["pursuit_target"]["target_usd"] == 100_000.0
+    assert v["pursuit_target"]["retention_threshold_usd"] == 10_000.0
+
+
+def test_doc_capture_precedes_package_and_value_gate():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE, decide_next_action, pipeline_state
+
+    opp = _opp(raw_evidence={"openai_kept": True})
+    # Simulate all pre-gate steps complete; doc capture must come before
+    # the commercial-promise package gate so value cannot starve documents.
+    state = pipeline_state(opp)
+    state["completed"] = [
+        "value_research", "historical_pricing", "competitive_intel",
+        "supplier_research", "prelim_financial", "worth_reviewing_gate",
+    ]
+    opp.raw_evidence = {**(opp.raw_evidence or {}), "auto_pipeline": state}
+    assert decide_next_action(opp) == ACTION_DOC_CAPTURE
+
+
+def test_doc_capture_skips_out_of_scope_without_spend():
+    from m3.research.auto_pipeline import _step_doc_capture
+
+    opp = _opp(title="Janitorial cleaning services contract")
+    opp.requirement_class = "services"
+    opp.status = "saved"
+    opp.readiness_stage = None
+    result = _step_doc_capture(None, opp)
+    assert result["skipped"] is True
+    assert opp.raw_evidence["doc_capture"]["status"] == "skipped_not_product_or_out_of_scope"
 
 
 def test_published_estimate_in_documents_beats_quantity_math():

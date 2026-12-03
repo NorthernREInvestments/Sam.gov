@@ -141,6 +141,7 @@ def test_historical_refresh_requeues_completed_historical():
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
+                    "doc_capture",
                 ]
             },
             "worth_reviewing_commercial": False,
@@ -162,6 +163,7 @@ def test_historical_refresh_not_pending_after_research_ran():
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
+                    "doc_capture",
                 ]
             },
             "worth_reviewing_commercial": False,
@@ -184,6 +186,7 @@ def test_non_worth_stops_before_package():
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
+                    "doc_capture",
                 ]
             },
             "worth_reviewing_commercial": False,
@@ -204,6 +207,7 @@ def test_promising_flows_to_package_still_not_worth():
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
+                    "doc_capture",
                 ]
             },
             "commercial_promise": {"promising": True, "reasons": ["value_supported"]},
@@ -226,6 +230,7 @@ def test_doc_eligible_but_not_promising_still_gets_docs_first():
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
+                    "doc_capture",
                 ]
             },
             "commercial_promise": {"promising": False},
@@ -428,6 +433,7 @@ def test_neither_promising_nor_doc_eligible_stops():
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
+                    "doc_capture",
                 ]
             },
             "commercial_promise": {"promising": False},

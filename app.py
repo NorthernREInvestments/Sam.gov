@@ -733,6 +733,17 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         if _amt is not None and not (0 < float(_amt) <= 100_000_000):
             _amt = None
         row["estimate_amount"] = float(_amt) if _amt is not None else None
+        _vr = _ev_amt.get("value_research") or {}
+        if row["estimate_amount"] is not None and _vr.get("estimate_partial"):
+            row["value_state"] = "partial"
+        elif row["estimate_amount"] is not None:
+            row["value_state"] = "known"
+        else:
+            row["value_state"] = "unknown"
+        _checked = _vr.get("sources_checked") or []
+        row["value_researched"] = bool(_checked) and all(
+            c.get("status") != "not_searched_yet" for c in _checked
+        )
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
         row["status_label"] = label(o.status)
@@ -771,6 +782,11 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             user,
             "opportunities",
             rows=rows,
+            value_state_counts={
+                "known": sum(1 for r in rows if r.get("value_state") == "known"),
+                "partial": sum(1 for r in rows if r.get("value_state") == "partial"),
+                "unknown": sum(1 for r in rows if r.get("value_state") == "unknown"),
+            },
             opp_tab="saved",
             status_filter=status_filter,
             scope_filter=scope_filter,

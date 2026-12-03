@@ -29,6 +29,7 @@ ACTION_COMPETITIVE = "competitive_intel"
 ACTION_SUPPLIER = "supplier_research"
 ACTION_PRELIM_FINANCIAL = "prelim_financial"
 ACTION_WORTH_GATE = "worth_reviewing_gate"
+ACTION_DOC_CAPTURE = "doc_capture"
 ACTION_PACKAGE = "package_retrieval"
 ACTION_DUAL_PASS = "dual_pass_review"
 ACTION_QUOTE_WORTHY = "quote_worthy_eval"
@@ -455,6 +456,27 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     result = build_value_result(
         signals=signals, sources_checked=sources_checked, quantity_basis=qbasis
     )
+    from m3.policy.qualification import PRELIMINARY_PURSUIT_TARGET_USD
+    from m3.research.valuation import classify_purchasing_type
+
+    result["purchasing_type"] = classify_purchasing_type(
+        " ".join(
+            str(x or "")
+            for x in (
+                opp.title,
+                getattr(opp, "procurement_type", None),
+                raw.get("what_they_want"),
+                opp.quantity or raw.get("quantity"),
+            )
+        )
+    )
+    _amt = result.get("amount")
+    result["pursuit_target"] = {
+        "target_usd": float(PRELIMINARY_PURSUIT_TARGET_USD),
+        "meets": bool(_amt is not None and float(_amt) >= float(PRELIMINARY_PURSUIT_TARGET_USD)),
+        "retention_threshold_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
+        "note": "Pursuit target only — smaller contracts are retained, never discarded.",
+    }
     result["usable_unit_prices"] = usable
     result["line_item_estimates"] = line_estimates
     result["estimate_partial"] = len(priced_lines) < len(line_estimates)
@@ -776,6 +798,15 @@ def decide_next_action(opp: Opportunity) -> str:
         return ACTION_PRELIM_FINANCIAL
     if ACTION_WORTH_GATE not in done:
         return ACTION_WORTH_GATE
+
+    # Decoupled document capture (owner, 2026-12-02): every accessible
+    # active product solicitation gets the low-cost document + deterministic
+    # extraction pass BEFORE any value/promise judgment — an opportunity can
+    # no longer be required to prove financial potential before we obtain
+    # the documents that determine it. Expensive AI dual-pass stays gated
+    # downstream; this stage is downloads + deterministic extraction only.
+    if ACTION_DOC_CAPTURE not in done:
+        return ACTION_DOC_CAPTURE
 
     # Commercial promise decides the final Worth flag; document research
     # (package + OpenAI dual-pass) runs on base criteria — product-verified,
@@ -1124,6 +1155,187 @@ def _sam_notice_id(opp: Opportunity) -> str:
         return ext[4:]
     raw = _raw(opp)
     return str(raw.get("notice_id") or "")
+
+
+def _extract_package_text(db: Session, opp: Opportunity) -> dict[str, Any]:
+    """Deterministic text extraction over already-downloaded package docs.
+
+    No AI, no network: reads stored document bytes and runs the existing
+    deterministic extractors. Returns combined text + per-doc status so
+    failures are documented, never silent.
+    """
+    from pathlib import Path
+
+    from m3.models import PackageDocument, SolicitationPackage
+    from m3.research.documents import (
+        extract_csv_or_txt,
+        extract_docx_text,
+        extract_pdf_text,
+        extract_xlsx_text,
+        guess_format,
+    )
+
+    pkg = (
+        db.query(SolicitationPackage)
+        .filter(SolicitationPackage.opportunity_id == opp.id)
+        .order_by(SolicitationPackage.updated_at.desc())
+        .first()
+    )
+    if not pkg:
+        return {"ok": False, "reason": "package_missing", "text": "", "docs": []}
+    docs = (
+        db.query(PackageDocument)
+        .filter(PackageDocument.package_id == pkg.id)
+        .order_by(PackageDocument.created_at.asc())
+        .all()
+    )
+    parts: list[str] = []
+    doc_status: list[dict[str, Any]] = []
+    total_chars = 0
+    for d in docs:
+        entry: dict[str, Any] = {
+            "name": (d.original_filename or d.document_title or "")[:120],
+            "download_status": d.download_status,
+            "format": d.file_format,
+        }
+        if d.download_status != "downloaded" or not d.storage_path:
+            entry["extraction"] = "not_downloaded"
+            doc_status.append(entry)
+            continue
+        path = Path(str(d.storage_path))
+        if not path.is_file():
+            entry["extraction"] = "file_missing_on_volume"
+            doc_status.append(entry)
+            continue
+        try:
+            data = path.read_bytes()
+            fmt = guess_format(str(d.source_url or ""), "", data[:8])
+            if fmt == "pdf":
+                res = extract_pdf_text(data, allow_ocr=False)
+            elif fmt == "docx":
+                res = extract_docx_text(data)
+            elif fmt in {"xlsx", "xls"}:
+                res = extract_xlsx_text(data)
+            else:
+                res = extract_csv_or_txt(data)
+            text = str(res.get("text") or "")
+            entry["extraction"] = "ok" if text.strip() else (res.get("reason") or "empty_text")
+            entry["chars"] = len(text)
+            if text.strip() and total_chars < 240_000:
+                parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{text[:80_000]}")
+                total_chars += len(text)
+        except Exception as exc:  # noqa: BLE001
+            entry["extraction"] = f"error:{type(exc).__name__}"[:80]
+        doc_status.append(entry)
+    return {
+        "ok": bool(parts),
+        "reason": None if parts else "no_extractable_text",
+        "text": "\n".join(parts),
+        "docs": doc_status,
+        "downloaded_count": int(pkg.downloaded_count or 0),
+        "identified_count": int(pkg.identified_count or 0),
+    }
+
+
+def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
+    """Low-cost document capture + deterministic extraction (no AI).
+
+    Independent stage: runs for every active product solicitation whether
+    or not value is known. Downloads go through the existing package engine
+    (SAM attachments via the existing PDF-budgeted bridge — budget
+    exhaustion queues for the next day, never fails the contract).
+    Extraction is deterministic; every field keeps its evidence. Results
+    feed valuation immediately.
+    """
+    base = doc_research_base_criteria(opp)
+    if not base.get("eligible"):
+        raw = _raw(opp)
+        raw["doc_capture"] = {
+            "at": _utc(),
+            "status": "skipped_not_product_or_out_of_scope",
+            "blockers": base.get("blockers") or [],
+        }
+        opp.raw_evidence = raw
+        return {"ok": True, "action": ACTION_DOC_CAPTURE, "skipped": True}
+
+    raw = _raw(opp)
+    pr = raw.get("package_retrieval") or {}
+    if not (pr.get("ok") and int(pr.get("downloaded_count") or 0) > 0):
+        pkg_res = _step_package(db, opp)
+        if not pkg_res.get("ok"):
+            # Budget-blocked or retrieval failure: stay queued, reason kept.
+            raw = _raw(opp)
+            cap = dict(raw.get("doc_capture") or {})
+            cap.update(
+                {
+                    "at": _utc(),
+                    "status": "queued_retrieval_pending",
+                    "reason": str(pkg_res.get("error") or "package_failed")[:200],
+                }
+            )
+            raw["doc_capture"] = cap
+            opp.raw_evidence = raw
+            return {
+                "ok": False,
+                "action": ACTION_DOC_CAPTURE,
+                "queued": True,
+                "error": cap["reason"],
+            }
+        raw = _raw(opp)
+
+    extracted = _extract_package_text(db, opp)
+    from m3.research.extract_fields import extract_identity_fields, extract_quantity_fields
+    from m3.research.valuation import extract_published_estimates
+
+    text = extracted.get("text") or ""
+    qty = extract_quantity_fields(text, title=str(opp.title or "")) if text else {}
+    ident = extract_identity_fields(text) if text else {}
+    estimates = (
+        extract_published_estimates(text, source="solicitation_documents") if text else []
+    )
+    capture: dict[str, Any] = {
+        "at": _utc(),
+        "status": "researched" if extracted.get("ok") else "researched_no_extractable_text",
+        "downloaded_count": extracted.get("downloaded_count"),
+        "identified_count": extracted.get("identified_count"),
+        "text_chars": len(text),
+        "documents": extracted.get("docs") or [],
+        "failure_reason": None if extracted.get("ok") else extracted.get("reason"),
+        "quantity": qty.get("quantity_extracted"),
+        "quantity_unit": qty.get("quantity_unit"),
+        "quantity_kind": qty.get("quantity_kind"),
+        "quantity_semantic": qty.get("quantity_semantic"),
+        "line_items": (qty.get("line_items") or [])[:40],
+        "manufacturer_part_number": ident.get("manufacturer_part_number"),
+        "nsn": ident.get("nsn"),
+        "submission_instructions": ident.get("submission_instructions_extracted"),
+        "set_aside_extracted": ident.get("set_aside_extracted"),
+        "delivery_location": ident.get("delivery_location_extracted"),
+        "published_estimates": estimates,
+    }
+    raw = _raw(opp)
+    raw["doc_capture"] = capture
+    if estimates:
+        raw["published_estimates"] = estimates
+    # Bridge a verified single quantity onto the opportunity (never
+    # overwrite an existing quantity, never collapse multi-line buys).
+    if (
+        qty.get("quantity_extracted")
+        and qty.get("quantity_is_ordered")
+        and not (opp.quantity or "").strip()
+    ):
+        opp.quantity = str(qty["quantity_extracted"])[:120]
+    opp.raw_evidence = raw
+    _refresh_display_title(opp)
+    _step_value_research(opp)
+    return {
+        "ok": True,
+        "action": ACTION_DOC_CAPTURE,
+        "status": capture["status"],
+        "text_chars": len(text),
+        "quantity": capture["quantity"],
+        "published_estimates": len(estimates),
+    }
 
 
 def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
@@ -1610,6 +1822,23 @@ def advance_one(
                 raw.pop("worth_reviewing_at", None)
             opp.raw_evidence = raw
             result = {"ok": True, "action": ACTION_WORTH_GATE, "decision": decision}
+        elif action == ACTION_DOC_CAPTURE:
+            result = _step_doc_capture(db, opp)
+            if result.get("queued"):
+                # Retrieval pending (e.g. SAM PDF budget): stay outstanding.
+                state["outstanding"] = list(
+                    set(state.get("outstanding") or []) | {ACTION_DOC_CAPTURE}
+                )
+                save_pipeline_state(opp, state)
+                db.add(opp)
+                return {
+                    "ok": True,
+                    "opportunity_id": str(opp.id),
+                    "action": action,
+                    "advanced": True,
+                    "queued": True,
+                    "result": result,
+                }
         elif action == ACTION_PACKAGE:
             result = _step_package(db, opp)
         elif action == ACTION_DUAL_PASS:

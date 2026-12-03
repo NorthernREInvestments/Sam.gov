@@ -25,6 +25,12 @@ INITIAL_FINANCING_LANE_ID = "initial_trade_finance"
 # Owner lowered from $350,000 on 2026-12-02: ballpark-valued deals at or
 # above five figures are worth sourcing; the financing lane follows.
 INITIAL_MIN_COMMITTED_AWARD_USD = _decimal_env("M3_INITIAL_MIN_COMMITTED_AWARD_USD", "10000")
+# Preliminary bidding / prioritization target (owner, 2026-12-02): contracts
+# at or above this ballpark are pursuit priorities, subject to confirmation
+# of actual financing requirements. INDEPENDENT of the $10,000 discovery /
+# retention threshold above — smaller opportunities are kept, never
+# discarded, because financing capability changes over time. No upper limit.
+PRELIMINARY_PURSUIT_TARGET_USD = _decimal_env("M3_PRELIMINARY_PURSUIT_TARGET_USD", "100000")
 GROSS_MARGIN_MIN_BEFORE_FINANCING = _decimal_env("M3_GROSS_MARGIN_MIN", "0.20")
 # Ballpark aging assumption: historical unit prices are escalated to today's
 # dollars at this annual rate before averaging (prices generally rise; a

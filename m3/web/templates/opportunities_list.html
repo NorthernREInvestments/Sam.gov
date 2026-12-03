@@ -21,11 +21,14 @@
 <div class="panel" style="margin-bottom:1rem;padding:.75rem 1rem">
   <label for="minValueSlider" style="display:block;font-weight:600">Minimum ballpark value: <span id="minValueLabel">$10,000</span></label>
   <input type="range" id="minValueSlider" min="0" max="1000" value="0" step="1" style="width:100%" aria-label="Minimum ballpark value">
-  <div style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin-top:.35rem">
-    <label class="muted"><input type="checkbox" id="showUnknownValues"> Show value-unknown contracts</label>
+  <div style="display:flex;gap:1.25rem;align-items:center;flex-wrap:wrap;margin-top:.35rem">
+    <span class="badge">Known ≥ threshold: <strong id="countAbove">0</strong></span>
+    <span class="badge warn">Known &lt; threshold: <strong id="countBelow">0</strong></span>
+    <label><input type="checkbox" id="showPartialValues" checked> Partial valuation: <strong>{{ value_state_counts.partial }}</strong></label>
+    <label><input type="checkbox" id="showUnknownValues" checked> Value unknown: <strong>{{ value_state_counts.unknown }}</strong></label>
     <span id="valueFilterCount" class="muted" role="status"></span>
   </div>
-  <p class="muted" style="margin:.35rem 0 0">Ballpark = quantity × historical government unit price (past winner's price — a floor, since prices rise). Filters instantly; your saved committed-award threshold is $10,000.</p>
+  <p class="muted" style="margin:.35rem 0 0">Ballpark = quantity × sourced unit price (historical, catalog, commercial, or buyer-published — source shown on the detail page). Value-unknown contracts stay visible for research; hiding them is your choice, never the default. Retention threshold $10,000 · pursuit target $100,000+.</p>
 </div>
 <div class="table-wrap">
 <table class="result-table">
@@ -36,13 +39,13 @@
   </thead>
   <tbody>
   {% for row in rows %}
-    <tr data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}">
+    <tr data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}" data-state="{{ row.value_state }}">
       <td class="title">{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</td>
       <td>{{ row.display.solicitation_number }}</td>
       <td>{{ row.display.jurisdiction }}</td>
       <td>{{ row.display.buyer }}<br><span class="muted">{{ row.display.city }}, {{ row.display.state }}</span></td>
       <td>{{ row.display.closes }}</td>
-      <td>{{ row.display.value }}</td>
+      <td>{{ row.display.value }}{% if row.value_state == 'partial' %} <span class="badge warn">partial</span>{% elif row.value_state == 'unknown' %} <span class="badge warn">{{ 'researched — no price found' if row.value_researched else 'not yet fully researched' }}</span>{% endif %}</td>
       <td>{{ row.display.product_category }}</td>
       <td class="actions-cell">
         <a class="btn secondary small" href="/opportunities/{{ row.saved_id }}">View Details</a>
@@ -55,7 +58,7 @@
 </div>
 <div class="result-cards">
   {% for row in rows %}
-  <article class="result-card" data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}">
+  <article class="result-card" data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}" data-state="{{ row.value_state }}">
     <h3>{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</h3>
     <dl class="kv">
       <dt>Solicitation #</dt><dd>{{ row.display.solicitation_number }}</dd>
@@ -82,7 +85,10 @@
   if (!slider) return;
   var label = document.getElementById('minValueLabel');
   var unk = document.getElementById('showUnknownValues');
+  var part = document.getElementById('showPartialValues');
   var count = document.getElementById('valueFilterCount');
+  var cAbove = document.getElementById('countAbove');
+  var cBelow = document.getElementById('countBelow');
   function threshold() {
     // Log scale: $10,000 (left) to $5,000,000 (right).
     return Math.round(10000 * Math.pow(500, slider.value / 1000));
@@ -93,20 +99,31 @@
     label.textContent = fmt(t);
     var els = document.querySelectorAll('[data-estimate]');
     var tableRows = document.querySelectorAll('tr[data-estimate]');
-    var shown = 0;
+    var shown = 0, above = 0, below = 0;
     els.forEach(function (r) {
       var raw = r.getAttribute('data-estimate');
+      var state = r.getAttribute('data-state');
       var vis;
-      if (raw === '' || raw === null) { vis = unk.checked; }
+      if (state === 'unknown' || raw === '' || raw === null) { vis = unk.checked; }
+      else if (state === 'partial') { vis = part.checked && parseFloat(raw) >= 0; }
       else { vis = parseFloat(raw) >= t; }
       r.style.display = vis ? '' : 'none';
     });
     var countEls = tableRows.length ? tableRows : els;
-    countEls.forEach(function (r) { if (r.style.display !== 'none') shown++; });
-    count.textContent = 'Showing ' + shown + ' of ' + countEls.length + ' contracts at ' + fmt(t) + ' or above';
+    countEls.forEach(function (r) {
+      if (r.style.display !== 'none') shown++;
+      var raw = r.getAttribute('data-estimate');
+      if (r.getAttribute('data-state') === 'known' && raw !== '' && raw !== null) {
+        if (parseFloat(raw) >= t) above++; else below++;
+      }
+    });
+    if (cAbove) cAbove.textContent = above;
+    if (cBelow) cBelow.textContent = below;
+    count.textContent = 'Showing ' + shown + ' of ' + countEls.length + ' contracts (threshold ' + fmt(t) + ')';
   }
   slider.addEventListener('input', apply);
   unk.addEventListener('change', apply);
+  if (part) part.addEventListener('change', apply);
   apply();
 })();
 </script>

@@ -183,6 +183,54 @@ def parse_title_quantity(display_title: Any) -> float | None:
         return None
 
 
+# --- Purchasing-type classification -------------------------------------------
+
+_OPEN_ENDED_RE = re.compile(
+    r"(?i)(IDIQ|indefinite[\s-]delivery|blanket\s+purchase|BPA\b|"
+    r"requirements\s+contract|open[\s-]ended|no\s+(?:guaranteed\s+)?minimum|"
+    r"without\s+a?\s*guaranteed\s+minimum|ordering\s+agreement|"
+    r"basic\s+ordering\s+agreement|BOA\b|master\s+(?:agreement|contract))"
+)
+_ESTIMATED_DEMAND_RE = re.compile(
+    r"(?i)(estimated\s+(?:annual\s+)?(?:quantit|demand|usage|volume)|"
+    r"projected\s+(?:quantit|demand|usage)|anticipated\s+(?:quantit|demand)|"
+    r"historical\s+usage|annual\s+requirements?\s+contract)"
+)
+_MINIMUM_RE = re.compile(
+    r"(?i)(?:guaranteed\s+minimum|minimum\s+(?:guaranteed\s+)?(?:commitment|amount|order))"
+    r"\s*(?:of|:|is)?\s*\$?\s*([\d][\d,]*)"
+)
+
+
+def classify_purchasing_type(text: Any) -> dict[str, Any]:
+    """firm_purchase | estimated_demand | open_ended_agreement | unknown.
+
+    Open-ended agreements (IDIQ/BPA/requirements) are never valued at their
+    ceiling: expected revenue is only the guaranteed minimum when one is
+    stated, otherwise uncommitted. Estimated demand keeps its quantities,
+    labeled estimates. Nothing here excludes a contract from pursuit.
+    """
+    s = str(text or "")
+    if not s.strip():
+        return {"type": "unknown", "guaranteed_minimum": None}
+    minimum = None
+    m = _MINIMUM_RE.search(s)
+    if m and m.group(1):
+        try:
+            minimum = float(m.group(1).replace(",", ""))
+        except Exception:
+            minimum = None
+    if _OPEN_ENDED_RE.search(s):
+        return {
+            "type": "open_ended_agreement",
+            "guaranteed_minimum": minimum,
+            "note": "Purchasing ceiling is not expected revenue; only a stated guaranteed minimum is committed.",
+        }
+    if _ESTIMATED_DEMAND_RE.search(s) or classify_quantity_basis(s) == "estimated":
+        return {"type": "estimated_demand", "guaranteed_minimum": minimum}
+    return {"type": "firm_purchase", "guaranteed_minimum": minimum}
+
+
 # --- Ballpark assembly --------------------------------------------------------
 
 # Chosen-ballpark preference: most specific evidence for THIS buy first.
