@@ -308,8 +308,12 @@ def fulfillment_workspace(
     filter_key = (filter_key or "").strip().lower()
     min_v = _parse_optional_float(min_value)
     max_v = _parse_optional_float(max_value)
+    from m3.policy.qualification import INITIAL_MIN_COMMITTED_AWARD_USD
+
     settings = load_owner_settings()
-    policy_floor = float(settings.get("min_committed_award_usd") or 350000)
+    policy_floor = float(
+        settings.get("min_committed_award_usd") or INITIAL_MIN_COMMITTED_AWARD_USD
+    )
 
     base = db.query(Opportunity).filter(~Opportunity.status.in_(["archived", "not_interested"]))
 

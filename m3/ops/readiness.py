@@ -1,6 +1,6 @@
 """Opportunity readiness stages — quote-worthy ≠ bid-ready ≠ owner-approved ≠ submitted.
 
-Quote-worthy (Sam sourcing queue eligible when also >$350k supported / financeable lane):
+Quote-worthy (Sam sourcing queue eligible when also above the committed-award threshold / financeable lane):
   open live solicitation, tangible product verified, solicitation package sufficient to source,
   firm quantities / purchase structure verified, no known disqualifying obligation.
   A firm supplier quote is NOT required for quote-worthy or Sam sourcing priority.

@@ -89,7 +89,7 @@ TOOL_REGISTRY: list[dict[str, Any]] = [
     {
         "name": "qualification_policy",
         "module": "m3.policy.qualification",
-        "provides": "Financing lanes, $350k exclusive gate, 20% GM floor",
+        "provides": "Financing lanes, $10k exclusive gate, 20% GM floor",
         "when": "Any commercial or queue decision",
         "authoritative": "YES — AI must not override",
         "human_review": "lane activation / lender threshold confirmation",

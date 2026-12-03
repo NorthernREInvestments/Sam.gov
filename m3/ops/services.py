@@ -656,6 +656,11 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
                 "owner_pursuit_review": commercial,
                 "value_class": value.get("class"),
                 "value_amount": value.get("amount"),
+                "value_display": (
+                    f"~${float(value['amount']):,.0f} ballpark"
+                    if value.get("amount")
+                    else None
+                ),
                 "award_basis": ((raw.get("dual_pass") or {}).get("award_basis") or {}).get("type"),
                 "line_item_count": len((raw.get("dual_pass") or {}).get("line_items") or []),
                 "shipping_fob": (

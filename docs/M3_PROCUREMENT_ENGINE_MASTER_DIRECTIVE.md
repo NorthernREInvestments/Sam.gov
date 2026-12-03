@@ -21,7 +21,8 @@ There is no arbitrary maximum number of opportunities to discover. Never manufac
 - Paid = kept: every metered NextBid (or other paid) response must be durably stored before use; persist failure is a hard stop; never re-buy a kept response; downloaded document bytes must be saved locally.
 - Zero metered NextBid calls while the emergency lock is engaged.
 - SAM.gov is owner-unlocked when `SAM_FEDERAL_DISCOVERY_ENABLED` + `SAM_GOV_API_KEY` are set; search vs PDF budgets are separate (`SAM_DAILY_API_BUDGET` / `SAM_PDF_DOWNLOAD_BUDGET`). SAM discovery is a broad paged sweep with **no NAICS gate and no per-slot call cap** — the daily SAM search budget is the only ceiling; NAICS/PSC classify after listing. Authenticated DIBBS/PIEE remain deferred; public DLA sources may be wired pending owner allowlist activation.
-- Qualification policy is canonical in `m3/policy/qualification.py` (initial financing lane: committed award **strictly > $350,000**, ≥20% gross margin before financing, $0 owner cash, no PG / personal credit). Smaller deals stay discoverable but off Sam priority until another lane applies.
+- Qualification policy is canonical in `m3/policy/qualification.py` (initial financing lane: committed award **strictly > $10,000** — owner lowered from $350,000 on 2026-12-02 — ≥20% gross margin before financing, $0 owner cash, no PG / personal credit). Smaller deals stay discoverable but off Sam priority until another lane applies.
+- **Valuation model (owner ballpark):** estimated contract value = quantity × historical government unit price (past winner's awarded total ÷ their quantity), computed per line item once documents are read. Historical prices are a floor (prices rise), never a verified current value. Each priced line also carries a max buy price per unit (historical price minus the 20% margin floor) as Sam's sourcing target. The Opportunities UI has a minimum-ballpark slider ($10,000–$5,000,000, instant filter) over these estimates.
 - **No automatic bid submission** — ever. Owner reviews, signs, and submits manually. Material changes invalidate prior package approval.
 - OpenAI daily ceiling $1.00; per-job ceiling $0.50 unless owner authorizes a one-time change.
 - No paid OpenAI web searches unless owner-authorized.
@@ -109,7 +110,7 @@ Production AI path: `m3/research/ai_document_analysis.py` → `analyze_solicitat
 - Currently open solicitation
 - Tangible product purchase
 - Verified firm quantities and purchase structure
-- Supported potential individual award **> $350,000** (for initial financing lane / Sam priority)
+- Supported potential individual award **> $10,000** (for initial financing lane / Sam priority)
 - Sufficient solicitation and eligibility evidence to justify sourcing
 - No known disqualifying obligation
 

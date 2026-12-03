@@ -13,11 +13,11 @@ from m3.policy.qualification import (
 )
 
 
-def test_350k_threshold_is_exclusive():
-    assert meets_initial_committed_award_threshold(350_000)["ok"] is False
-    assert meets_initial_committed_award_threshold(350_000.01)["ok"] is True
+def test_10k_threshold_is_exclusive():
+    assert meets_initial_committed_award_threshold(10_000)["ok"] is False
+    assert meets_initial_committed_award_threshold(10_000.01)["ok"] is True
     assert meets_initial_committed_award_threshold(None)["unknown"] is True
-    assert INITIAL_MIN_COMMITTED_AWARD_USD == Decimal("350000")
+    assert INITIAL_MIN_COMMITTED_AWARD_USD == Decimal("10000")
 
 
 def test_gross_margin_20_percent_requires_125_pct_price():
@@ -98,7 +98,7 @@ def test_readiness_small_deal_not_on_sam_priority():
         solicitation_complete=True,
         eligibility_verified=None,
         open_live=True,
-        committed_award_value=100_000,
+        committed_award_value=5_000,
         has_firm_supplier_quote=False,
         quote_expired=False,
         availability_confirmed=False,

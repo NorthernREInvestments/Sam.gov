@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from m3.models import Opportunity, Task, User
 from m3.policy.qualification import (
+    GROSS_MARGIN_MIN_BEFORE_FINANCING,
     INITIAL_MIN_COMMITTED_AWARD_USD,
     meets_initial_committed_award_threshold,
 )
@@ -105,6 +106,97 @@ def _parse_qty(value: Any) -> float | None:
         return None
 
 
+_TOKEN_STOP = {
+    "the", "and", "for", "with", "each", "item", "items", "per", "of", "a", "an",
+    "to", "in", "on", "ea", "unit", "units", "qty", "quantity", "new", "set",
+    "kit", "incl", "including",
+}
+
+
+def _desc_tokens(text: Any) -> set[str]:
+    import re
+
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]+", str(text or "").lower())
+        if len(w) > 2 and w not in _TOKEN_STOP
+    }
+
+
+def _line_item_value_estimates(
+    opp: Opportunity, hist: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Owner ballpark model, per line item: line quantity × historical
+    government unit price (the past winner's awarded price for that product).
+
+    Prices generally have risen since those awards, so this is a ballpark
+    floor — never presented as a verified current value. Each priced line
+    also gets the max buy price per unit that still clears the gross-margin
+    floor at the historical price — Sam's sourcing target.
+    """
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    lines = dual.get("line_items") or []
+    if not lines or not hist:
+        return []
+    awards: list[tuple[dict[str, Any], float]] = []
+    for a in hist.get("awards") or []:
+        up = a.get("unit_price")
+        if up in (None, "", "UNKNOWN"):
+            continue
+        if str(a.get("relevance") or "").upper() in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}:
+            continue
+        try:
+            price = float(str(up).replace(",", "").replace("$", ""))
+        except Exception:
+            continue
+        awards.append((a, price))
+    profile = hist.get("pricing_profile") or {}
+    fallback_unit = profile.get("median_unit_price") or profile.get("representative_unit_price")
+    if fallback_unit is None and awards:
+        fallback_unit = awards[0][1]
+    margin = float(GROSS_MARGIN_MIN_BEFORE_FINANCING)
+    out: list[dict[str, Any]] = []
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        desc = str(line.get("description") or "")
+        qty = _parse_qty(line.get("quantity"))
+        unit: float | None = None
+        source: str | None = None
+        ltokens = _desc_tokens(desc)
+        best_score, best_price, best_award = 0.0, None, None
+        for a, price in awards:
+            atokens = _desc_tokens(
+                a.get("product") or a.get("description") or a.get("title") or ""
+            )
+            score = (len(ltokens & atokens) / max(1, len(ltokens))) if ltokens else 0.0
+            if score > best_score:
+                best_score, best_price, best_award = score, price, a
+        if best_price is not None and best_score > 0:
+            unit = best_price
+            source = f"historical_award:{str((best_award or {}).get('awardee') or 'prior winner')}"[:90]
+        elif len(lines) == 1 and fallback_unit is not None:
+            try:
+                unit = float(fallback_unit)
+                source = "historical_pricing_profile"
+            except Exception:
+                unit = None
+        out.append(
+            {
+                "description": desc[:160],
+                "quantity": qty,
+                "quantity_text": str(line.get("quantity") or ""),
+                "uom": line.get("uom"),
+                "unit_price": round(unit, 4) if unit is not None else None,
+                "line_total": round(qty * unit, 2) if (qty and unit) else None,
+                "max_buy_unit_price": round(unit * (1 - margin), 2) if unit else None,
+                "price_source": source,
+            }
+        )
+    return out
+
+
 def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = None) -> dict[str, Any]:
     """Classify contract value without inventing numbers."""
     raw = _raw(opp)
@@ -135,6 +227,36 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
                         break
                     except Exception:
                         continue
+
+    # Per-line-item ballpark (owner model): each line quantity × the
+    # historical government unit price for that product, summed.
+    line_estimates = _line_item_value_estimates(opp, hist)
+    priced_lines = [e for e in line_estimates if e.get("line_total") is not None]
+    if priced_lines:
+        total = round(sum(float(e["line_total"]) for e in priced_lines), 2)
+        gate = meets_initial_committed_award_threshold(total)
+        return {
+            "class": "supported_preliminary_estimate"
+            if gate.get("ok")
+            else (
+                "confirmed_below_threshold"
+                if total <= float(INITIAL_MIN_COMMITTED_AWARD_USD)
+                else "potentially_above_insufficient"
+            ),
+            "amount": total,
+            "gate": gate,
+            "source": "line_items_x_historical_unit_prices",
+            "line_item_estimates": line_estimates,
+            "estimate_partial": len(priced_lines) < len(line_estimates),
+            "unpriced_line_count": len(line_estimates) - len(priced_lines),
+            "margin_floor": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
+            "usable_unit_prices": usable,
+            "note": (
+                "Ballpark only: line quantity × historical government unit price "
+                "(past winner's awarded price). Prices generally rise — a floor, "
+                "not a verified current value."
+            ),
+        }
 
     if qty and unit:
         est = float(qty) * float(unit)
@@ -958,6 +1080,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             rec["at"] = _utc()
             raw["dual_pass"] = rec
             opp.raw_evidence = raw
+            _step_value_research(opp)
             _refresh_display_title(opp)
             return {
                 "ok": True,
@@ -1004,6 +1127,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             dual_record["queued_for_budget"] = True
         raw["dual_pass"] = dual_record
         opp.raw_evidence = raw
+        _step_value_research(opp)
         _refresh_display_title(opp)
         return {
             "ok": True,

@@ -21,8 +21,10 @@ def _decimal_env(name: str, default: str) -> Decimal:
 
 # --- Initial financing lane (TradeCap-oriented; basis subject to lender confirmation) ---
 INITIAL_FINANCING_LANE_ID = "initial_trade_finance"
-# Strictly greater than this amount (exactly $350,000 does NOT qualify)
-INITIAL_MIN_COMMITTED_AWARD_USD = _decimal_env("M3_INITIAL_MIN_COMMITTED_AWARD_USD", "350000")
+# Strictly greater than this amount (exactly $10,000 does NOT qualify).
+# Owner lowered from $350,000 on 2026-12-02: ballpark-valued deals at or
+# above five figures are worth sourcing; the financing lane follows.
+INITIAL_MIN_COMMITTED_AWARD_USD = _decimal_env("M3_INITIAL_MIN_COMMITTED_AWARD_USD", "10000")
 GROSS_MARGIN_MIN_BEFORE_FINANCING = _decimal_env("M3_GROSS_MARGIN_MIN", "0.20")
 # After-financing projected profit floor — configurable; default $0 means "must be > 0 profit"
 # Owner must approve any mandatory percentage beyond this.
@@ -155,7 +157,7 @@ def financing_lane(lane_id: str) -> dict[str, Any] | None:
 def meets_initial_committed_award_threshold(
     committed_award_value: Decimal | float | int | None,
 ) -> dict[str, Any]:
-    """Hard gate for initial financing lane — strictly greater than $350,000."""
+    """Hard gate for initial financing lane — strictly greater than $10,000."""
     if committed_award_value is None:
         return {
             "ok": False,

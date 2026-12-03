@@ -210,6 +210,25 @@
       <dt>Method</dt><dd>{{ display.value_method }}</dd>
     </dl>
     <p class="muted">Estimated contract value is not profitability. Unknown values remain eligible for discovery.</p>
+    {% if value_profile is defined and value_profile.line_item_estimates %}
+    <h3 style="margin-top:1rem;font-size:1rem">Ballpark by line item — quantity × historical government unit price</h3>
+    <table class="data" style="margin-top:.5rem">
+      <thead><tr><th>Line</th><th>Qty</th><th>Hist. unit price</th><th>Ballpark</th><th>Max buy/unit (20% margin)</th></tr></thead>
+      <tbody>
+      {% for e in value_profile.line_item_estimates %}
+        <tr>
+          <td>{{ e.description }}</td>
+          <td>{{ e.quantity_text or e.quantity or '—' }}{% if e.uom %} {{ e.uom }}{% endif %}</td>
+          <td>{% if e.unit_price is not none %}${{ '{:,.2f}'.format(e.unit_price) }}{% else %}—{% endif %}</td>
+          <td>{% if e.line_total is not none %}${{ '{:,.0f}'.format(e.line_total) }}{% else %}—{% endif %}</td>
+          <td>{% if e.max_buy_unit_price is not none %}${{ '{:,.2f}'.format(e.max_buy_unit_price) }}{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if value_profile.amount %}<p style="margin:.4rem 0 0"><strong>Total ballpark: ${{ '{:,.0f}'.format(value_profile.amount) }}</strong>{% if value_profile.estimate_partial %} <span class="badge warn">partial — some lines unpriced</span>{% endif %}</p>{% endif %}
+    <p class="muted">Historical unit prices are past winners' awarded prices (their markup included); prices generally rise, so treat this as a floor, not a verified current value. Max buy/unit = historical price minus the 20% gross-margin floor — source at or below it and the line can make money at historical pricing.</p>
+    {% endif %}
   </section>
 
   <section>

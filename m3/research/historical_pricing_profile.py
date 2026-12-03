@@ -175,8 +175,12 @@ def build_historical_pricing_profile(
             "limitation": "comparable_not_exact",
         }
 
+    from m3.policy.qualification import INITIAL_MIN_COMMITTED_AWARD_USD
+
     settings = load_owner_settings()
-    threshold = float(settings.get("min_committed_award_usd") or 350000)
+    threshold = float(
+        settings.get("min_committed_award_usd") or INITIAL_MIN_COMMITTED_AWARD_USD
+    )
     exclusive = bool(settings.get("min_committed_award_exclusive", True))
     financing_lane_candidate = False
     value_research_priority = False

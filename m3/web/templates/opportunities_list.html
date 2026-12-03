@@ -18,6 +18,15 @@
   <a href="/opportunities?status={{ status_filter }}&scope={{ scope_filter|default('all') }}&priority=pursuit" class="{% if priority_filter=='pursuit' %}active{% endif %}">Worth reviewing</a>
 </nav>
 {% if rows %}
+<div class="panel" style="margin-bottom:1rem;padding:.75rem 1rem">
+  <label for="minValueSlider" style="display:block;font-weight:600">Minimum ballpark value: <span id="minValueLabel">$10,000</span></label>
+  <input type="range" id="minValueSlider" min="0" max="1000" value="0" step="1" style="width:100%" aria-label="Minimum ballpark value">
+  <div style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap;margin-top:.35rem">
+    <label class="muted"><input type="checkbox" id="showUnknownValues"> Show value-unknown contracts</label>
+    <span id="valueFilterCount" class="muted" role="status"></span>
+  </div>
+  <p class="muted" style="margin:.35rem 0 0">Ballpark = quantity × historical government unit price (past winner's price — a floor, since prices rise). Filters instantly; your saved committed-award threshold is $10,000.</p>
+</div>
 <div class="table-wrap">
 <table class="result-table">
   <thead>
@@ -27,7 +36,7 @@
   </thead>
   <tbody>
   {% for row in rows %}
-    <tr>
+    <tr data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}">
       <td class="title">{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</td>
       <td>{{ row.display.solicitation_number }}</td>
       <td>{{ row.display.jurisdiction }}</td>
@@ -46,7 +55,7 @@
 </div>
 <div class="result-cards">
   {% for row in rows %}
-  <article class="result-card">
+  <article class="result-card" data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}">
     <h3>{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</h3>
     <dl class="kv">
       <dt>Solicitation #</dt><dd>{{ row.display.solicitation_number }}</dd>
@@ -67,4 +76,38 @@
 {% else %}
 <div class="empty">No saved opportunities yet. Use Filter to find contracts and save what matters.</div>
 {% endif %}
+<script>
+(function () {
+  var slider = document.getElementById('minValueSlider');
+  if (!slider) return;
+  var label = document.getElementById('minValueLabel');
+  var unk = document.getElementById('showUnknownValues');
+  var count = document.getElementById('valueFilterCount');
+  function threshold() {
+    // Log scale: $10,000 (left) to $5,000,000 (right).
+    return Math.round(10000 * Math.pow(500, slider.value / 1000));
+  }
+  function fmt(n) { return '$' + n.toLocaleString('en-US'); }
+  function apply() {
+    var t = threshold();
+    label.textContent = fmt(t);
+    var els = document.querySelectorAll('[data-estimate]');
+    var tableRows = document.querySelectorAll('tr[data-estimate]');
+    var shown = 0;
+    els.forEach(function (r) {
+      var raw = r.getAttribute('data-estimate');
+      var vis;
+      if (raw === '' || raw === null) { vis = unk.checked; }
+      else { vis = parseFloat(raw) >= t; }
+      r.style.display = vis ? '' : 'none';
+    });
+    var countEls = tableRows.length ? tableRows : els;
+    countEls.forEach(function (r) { if (r.style.display !== 'none') shown++; });
+    count.textContent = 'Showing ' + shown + ' of ' + countEls.length + ' contracts at ' + fmt(t) + ' or above';
+  }
+  slider.addEventListener('input', apply);
+  unk.addEventListener('change', apply);
+  apply();
+})();
+</script>
 {% endblock %}

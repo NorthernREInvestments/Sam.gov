@@ -276,6 +276,40 @@ def test_unknown_award_basis_and_shipping_block_worth_reviewing():
     assert "line_items_not_accounted" not in d["blockers"]
 
 
+def test_line_item_ballpark_uses_historical_unit_prices():
+    # Owner model: 30 Chromebooks at the historical $500 winner price,
+    # 14 servers at $1,200 — keyboard line has no history yet (partial).
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [
+                    {"description": "Chromebook laptops", "quantity": "30", "uom": "EA"},
+                    {"description": "Rack servers", "quantity": "14", "uom": "EA"},
+                    {"description": "Wireless keyboards", "quantity": "80", "uom": "EA"},
+                ]
+            }
+        }
+    )
+    hist = {
+        "usable_unit_prices": 2,
+        "pricing_profile": {},
+        "awards": [
+            {"product": "Chromebook laptops 14 inch", "unit_price": 500, "awardee": "ACME", "relevance": "EXACT"},
+            {"product": "Rack servers 2U", "unit_price": 1200, "awardee": "BETA", "relevance": "EXACT"},
+        ],
+    }
+    v = _value_class_from_evidence(opp, hist)
+    assert v["source"] == "line_items_x_historical_unit_prices"
+    assert v["amount"] == 30 * 500 + 14 * 1200
+    assert v["estimate_partial"] is True
+    assert v["unpriced_line_count"] == 1
+    # 20% gross-margin floor: $500 hist price -> max buy $400/unit.
+    assert v["line_item_estimates"][0]["max_buy_unit_price"] == 400.0
+    assert v["class"] == "supported_preliminary_estimate"  # $31,800 > $10k
+
+
 def test_expired_contract_is_never_worth_reviewing():
     from datetime import datetime, timedelta, timezone
 

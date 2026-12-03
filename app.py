@@ -724,6 +724,11 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         if scope_filter == "state_local" and jurisdiction != "state_local":
             continue
         row = enrich_discovery_item(item, saved=True, catalog_matches=_catalog_match_count(db, item))
+        _ev_amt = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        _amt = ((_ev_amt.get("value_research") or {}).get("amount"))
+        if _amt is None:
+            _amt = o.estimated_value_max if o.estimated_value_max is not None else o.estimated_value_min
+        row["estimate_amount"] = float(_amt) if _amt is not None else None
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
         row["status_label"] = label(o.status)
@@ -1180,6 +1185,15 @@ def opportunity_detail(
     pkg_view = _package_view(db, item, opportunity_id=opp.id, action_base=f"/opportunities/{opp.id}")
     ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
     _dual_ev = ev.get("dual_pass") if isinstance(ev.get("dual_pass"), dict) else {}
+    _vr_ev = ev.get("value_research") if isinstance(ev.get("value_research"), dict) else {}
+    value_profile = {
+        "amount": _vr_ev.get("amount"),
+        "cls": _vr_ev.get("class"),
+        "source": _vr_ev.get("source"),
+        "line_item_estimates": _vr_ev.get("line_item_estimates") or [],
+        "estimate_partial": bool(_vr_ev.get("estimate_partial")),
+        "margin_floor": _vr_ev.get("margin_floor"),
+    }
     doc_profile = {
         "review_complete": bool(_dual_ev.get("review_complete")),
         "line_items": _dual_ev.get("line_items") or [],
@@ -1237,6 +1251,7 @@ def opportunity_detail(
             opp_tab="saved",
             openai_pursuit=openai_pursuit,
             doc_profile=doc_profile,
+            value_profile=value_profile,
             **pkg_view,
         ),
     )
@@ -2849,7 +2864,7 @@ def settings_company_policy(
 
 @app.post("/settings/company-policy")
 def settings_company_policy_update(
-    min_committed_award_usd: str = Form("350000"),
+    min_committed_award_usd: str = Form("10000"),
     min_committed_award_exclusive: str = Form("0"),
     max_committed_award_usd: str = Form(""),
     gross_margin_min_before_financing: str = Form("0.20"),
@@ -2884,7 +2899,7 @@ def settings_company_policy_update(
 
     updated = save_owner_settings(
         {
-            "min_committed_award_usd": max(0.0, _f(min_committed_award_usd, 350000)),
+            "min_committed_award_usd": max(0.0, _f(min_committed_award_usd, 10000)),
             "min_committed_award_exclusive": min_committed_award_exclusive == "1",
             "max_committed_award_usd": max_val,
             "gross_margin_min_before_financing": min(0.99, max(0.0, _f(gross_margin_min_before_financing, 0.20))),

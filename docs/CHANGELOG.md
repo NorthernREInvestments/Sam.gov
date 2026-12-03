@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — $10k threshold, per-line ballpark valuation, value slider
+
+- Committed-award threshold lowered $350,000 → **$10,000** (still strictly-greater) across qualification policy, settings defaults, fulfillment, and historical pricing.
+- Valuation is now per line item (owner ballpark model): each line's quantity × the historical government unit price for that product, summed; labeled a floor, never a verified value. Each priced line carries a max buy price per unit at the 20% margin floor — Sam's sourcing target — shown on the opportunity page.
+- Opportunities list gains a minimum-ballpark slider ($10,000–$5,000,000, log scale, instant client-side filter, value-unknown toggle) fed by those estimates; Worth rows show the ballpark badge.
+
 ## 2026-12-02 — Titles show NUMBER + PRODUCT; audit pass
 
 - One UI title everywhere (`ui_list_title`): quantity + product, line-item based after the document read ("30 EA — Chromebooks + 3 more lines"); stored display titles refresh when quantities/line items land.
