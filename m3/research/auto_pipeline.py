@@ -1198,6 +1198,17 @@ def _extract_package_text(db: Session, opp: Opportunity) -> dict[str, Any]:
             "download_status": d.download_status,
             "format": d.file_format,
         }
+        excerpt = str(d.extracted_excerpt or "").strip()
+        if excerpt:
+            # Acquisition already extracted text (the same source dual-pass
+            # reads first). Use it before touching the file volume.
+            entry["extraction"] = "ok_excerpt"
+            entry["chars"] = len(excerpt)
+            if total_chars < 240_000:
+                parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{excerpt[:80_000]}")
+                total_chars += len(excerpt)
+            doc_status.append(entry)
+            continue
         if d.download_status != "downloaded" or not d.storage_path:
             entry["extraction"] = "not_downloaded"
             doc_status.append(entry)
