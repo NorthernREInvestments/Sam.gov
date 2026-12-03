@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Supplier directory separation + full-pool valuation pass
+
+- Financing-only organizations (TradeCap, Riviera, SouthStar) no longer appear in supplier lists/counts on the top-nav Suppliers page, follow-ups, or Home widgets — supplier directory semantics everywhere (Sam Operations already filtered correctly). They remain under Financing, where they belong.
+- Every active funnel contract (1,252) was run through the new multi-source valuation using stored evidence + free portal text only (zero SAM.gov API calls, per owner instruction). Sourced ballparks resulted for 5 contracts; the rest are honestly value-unknown with the checked sources recorded. Going forward the funnel applies the same valuation continuously as evidence arrives (documents read, catalogs added, historical research), and SAM descriptions are only fetched through the existing budgeted triage flow.
+
 ## 2026-12-02 — Multi-source ballpark valuation (owner expansion)
 
 - Owner rule: historical award pricing must not be the sole source of a contract's estimated value. New canonical `m3/research/valuation.py` assembles labeled signals — committed value, buyer-published estimate/budget/ceiling (deterministically extracted from solicitation text with quoted evidence; ranges use the low end; ceilings labeled), line items × sourced unit price (historical awarded → catalog published → recorded commercial/manufacturer), whole quantity × sourced unit price — and picks the headline ballpark by specificity. Quantities are classified firm vs estimated (IDIQ/up-to/option volumes) and labeled; no source means no number, and "value unknown" now records which sources were checked (exhaustion is auditable). The funnel's single value step consumes this; the dual-pass deterministically captures buyer-published estimates from document text; listing enrichment scans body text for published budgets. Detail page shows the ballpark, its source, evidence quote, alternate signals, and per-line price sources. Historical research (winners, bidder counts, trends) continues independently.
