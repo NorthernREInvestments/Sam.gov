@@ -5,6 +5,7 @@ Concise running log of material product changes. Prefer updating this file over 
 ## 2026-12-02 — One-time historical refresh queue
 
 - Owner-approved one-time refresh: a `historical_refresh` flag on an opportunity makes the existing funnel drain re-run its historical step (free USAspending + source quantity lookup + derived pricing) even though the step was previously completed, and the drain prioritizes flagged contracts. The flag clears itself when the step re-runs; expired solicitations still get no spend.
+- Outcome (same night): 162 of 737 flagged contracts re-researched, then the remaining flags were cleared. Verified live: SAM's solicitation-number search works for active notices but cannot reach archived solicitations (2019–2025 originals all return not-found), and only ~1 in 5 exact-match awards even carries a solicitation number — so no derived prices resulted. The derivation code stays live for future research (record-carried quantities + still-active notices); the queue was stopped rather than spend SAM search budget and funnel priority re-checking sources that cannot answer.
 
 ## 2026-12-02 — Not a warehouse: source-on-demand + no-note record cleanup
 
