@@ -7,12 +7,12 @@ Owner model: unit price = award total ÷ that verified quantity.
 Channels, in trust order (first hit wins; every hit is labeled):
 1. Quantity already carried on the award record with its source named
    (bid tabulations, award notices, contract documents found in research).
-2. The original solicitation already captured in our own system — matched by
-   solicitation number from the USAspending award detail (free, no spend;
-   caller supplies the lookup, e.g. against stored opportunities).
-3. SAM.gov notice lookup by solicitation number (budgeted + persisted by
-   `m3.research.sam_client`; caller supplies the lookup). SAM's search API
-   only returns active notices, so this mainly covers recent awards.
+2. Go back to the source when needed: SAM.gov notice lookup by the
+   solicitation number from the USAspending award detail (budgeted +
+   persisted by `m3.research.sam_client`; caller supplies the lookup).
+   SAM's search API only returns active notices, so this mainly covers
+   recent awards. M3 deliberately does NOT stockpile expired solicitations
+   to answer this — knowing where to find it beats keeping everything.
 
 Nothing here invents a quantity: a quantity counts only when it was seen in
 a source, and derivation (in `historical_match`) additionally requires a

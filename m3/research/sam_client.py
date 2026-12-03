@@ -429,12 +429,6 @@ def search_opportunities(
     }
 
 
-def _originals_dir() -> Path:
-    p = get_settings().data_root() / "sam_keep" / "originals"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
 def find_notice_by_solicitation_number(
     solicitation_number: str,
     *,
@@ -444,21 +438,14 @@ def find_notice_by_solicitation_number(
 
     SAM's search API only returns active notices and caps the posted window
     at 1 year, so this mainly finds recent originals — archived ones live in
-    SAM Data Services files, not this API. Every live call is budgeted +
-    persisted; results (hit or miss) are cached durably by solicitation
-    number and re-read first — never re-bought.
+    SAM Data Services files, not this API. Asked at research time, on
+    purpose: M3 does not stockpile expired solicitations to answer this
+    later. The underlying search call stays budgeted + persisted by
+    `search_opportunities`; no second solicitation store is kept here.
     """
     sol = re.sub(r"[^A-Za-z0-9_-]+", "_", str(solicitation_number or "").strip())[:120]
     if not sol:
         return {"ok": False, "found": False, "error": "missing_solicitation_number"}
-    cache = _originals_dir() / f"{sol}.json"
-    if cache.exists():
-        try:
-            cached = json.loads(cache.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and "found" in cached:
-                return {**cached, "reused": True}
-        except Exception:
-            pass
 
     end: date | None = None
     if award_date:
@@ -511,10 +498,6 @@ def find_notice_by_solicitation_number(
     except (SamBudgetExhausted, SamUnauthorized, SamConfigError) as exc:
         result = {"ok": False, "found": False, "error": f"{type(exc).__name__}:{exc}"}
         return result
-    try:
-        cache.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    except Exception:
-        pass
     return result
 
 

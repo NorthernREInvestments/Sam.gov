@@ -647,70 +647,18 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
 
 
 def _original_contract_quantity_lookups(opp: Opportunity) -> list:
-    """Quantity lookups for historical awards: find the ORIGINAL contract.
+    """Quantity lookups for historical awards: go back to the SOURCE.
 
-    1) Our own captured solicitation with the same solicitation number —
-       free, durable, already in the DB (single-line buys only).
-    2) SAM.gov notice by solicitation number (budgeted + persisted; SAM
-       only returns active notices, so mainly recent awards). Capped.
+    M3 is not a solicitation warehouse — expired solicitations are not kept
+    to answer tomorrow's questions. When a historical award needs its
+    quantity, USAspending's solicitation number tells us where the original
+    contract lives and we ask the source (SAM.gov) at research time.
+    Budgeted + persisted by the SAM client; capped per opportunity.
     """
-    from sqlalchemy.orm import object_session
-
-    from m3.research.historical_match import parse_quantity_value
+    _ = opp
     from m3.research.historical_quantity import solicitation_id_of
 
-    db = object_session(opp)
     sam_attempts = {"n": 0}
-
-    def db_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
-        sol = solicitation_id_of(award)
-        if not sol or db is None:
-            return None
-        target = (
-            db.query(Opportunity)
-            .filter(Opportunity.solicitation_number == sol)
-            .first()
-        )
-        if target is None:
-            target = (
-                db.query(Opportunity)
-                .filter(Opportunity.solicitation_number.ilike(sol))
-                .first()
-            )
-        if target is None or target.id == opp.id:
-            return None
-        traw = target.raw_evidence if isinstance(target.raw_evidence, dict) else {}
-        dual = traw.get("dual_pass") if isinstance(traw.get("dual_pass"), dict) else {}
-        lines = dual.get("line_items") if isinstance(dual.get("line_items"), list) else []
-        if lines:
-            if len(lines) != 1:
-                return None  # multi-line original: never divide its total
-            line = lines[0] or {}
-            qty = parse_quantity_value(line.get("quantity"))
-            if qty is None:
-                return None
-            return {
-                "quantity": qty,
-                "unit_of_measure": line.get("uom") or line.get("unit_of_measure"),
-                "quantity_source": "m3_original_solicitation_record",
-                "quantity_evidence": (
-                    f"Original solicitation {sol} captured in M3 — single line "
-                    f"item: {str(line.get('description') or '')[:80]}"
-                ),
-                "single_product": True,
-                "solicitation_id": sol,
-            }
-        qty = parse_quantity_value(target.quantity)
-        if qty is None:
-            return None
-        return {
-            "quantity": qty,
-            "unit_of_measure": None,
-            "quantity_source": "m3_original_solicitation_record",
-            "quantity_evidence": f"Original solicitation {sol} captured in M3 (stored quantity).",
-            "single_product": True,
-            "solicitation_id": sol,
-        }
 
     def sam_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
         if sam_attempts["n"] >= 2:
@@ -744,7 +692,7 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
             "solicitation_id": sol,
         }
 
-    return [db_lookup, sam_lookup]
+    return [sam_lookup]
 
 
 def _step_historical(opp: Opportunity) -> dict[str, Any]:

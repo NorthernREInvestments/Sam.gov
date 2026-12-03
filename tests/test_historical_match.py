@@ -229,7 +229,7 @@ def test_attach_verified_quantities_uses_lookup_only_for_candidates():
         return {
             "quantity": 10,
             "unit_of_measure": "EA",
-            "quantity_source": "m3_original_solicitation_record",
+            "quantity_source": "sam_original_notice",
             "single_product": True,
             "solicitation_id": "SOL-1",
         }

@@ -175,10 +175,8 @@ def init_database() -> None:
             _seed_supplier_categories(db)
         except Exception:
             pass
-        try:
-            _seed_financing_orgs(db)
-        except Exception:
-            pass
+        # No starter financing companies are seeded: Sam creates financing
+        # providers from the template and only real, noted records are kept.
         try:
             from m3.ops.company_profile import ensure_profile
 
@@ -187,48 +185,3 @@ def init_database() -> None:
             pass
     finally:
         db.close()
-
-
-def _seed_financing_orgs(db) -> None:
-    """Starter financing providers + programs — not approvals. Never overwrite existing."""
-    from m3.ops.constants import SEED_FINANCING_ORGS
-    from m3.models import FinancingProgram, Supplier
-    from m3.services import normalize_supplier_key
-
-    for spec in SEED_FINANCING_ORGS:
-        name = spec["name"]
-        key = normalize_supplier_key(name, spec.get("website"))
-        existing = db.query(Supplier).filter(
-            (Supplier.normalized_key == key) | (Supplier.name.ilike(name))
-        ).first()
-        if existing:
-            if existing.organization_kind == "supplier":
-                existing.organization_kind = "both"
-                db.add(existing)
-            continue
-        org = Supplier(
-            name=name,
-            website=spec.get("website"),
-            organization_kind=spec.get("organization_kind") or "financing",
-            company_description=spec.get("company_description"),
-            normalized_key=key,
-            data_origin="ops_seed",
-            record_status="active",
-            relationship_status="lead",
-            personal_guarantee_required="unknown",
-            personal_credit_required="unknown",
-        )
-        db.add(org)
-        db.flush()
-        for p in spec.get("programs") or []:
-            db.add(
-                FinancingProgram(
-                    provider_id=org.id,
-                    name=p["name"],
-                    financing_type=p.get("financing_type") or "other",
-                    description=p.get("description"),
-                    terms=p.get("terms") or {},
-                    relationship_meta=p.get("relationship") or {"contact_status": "not_contacted"},
-                )
-            )
-    db.commit()

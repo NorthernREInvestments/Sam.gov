@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Not a warehouse: source-on-demand + no-note record cleanup
+
+- Owner correction: M3 does not stockpile solicitations (expired solicitations follow the existing close+30-day soft-retention path) and does not seed starter company lists. Historical quantities are found at the source when needed — USAspending's solicitation number → SAM/source lookup — not from captured solicitations kept in M3; the stored-solicitation lookup channel and the extra SAM "originals" stockpile cache were removed.
+- Startup no longer seeds starter financing companies; Sam creates suppliers/financing companies from templates. Supplier/financing records with no user-added notes were deleted from production (41 records); records with Sam's notes stayed (6).
+
 ## 2026-12-02 — Derived per-unit prices from original contracts + create-from-template setup
 
 - **Per-unit prices (owner model):** USAspending returns award totals, never quantities (verified against its award detail/transaction payloads), so the funnel now locates the ORIGINAL contract behind each exact-match award and pulls its verified quantity: (1) quantity carried on the award record with its source named, (2) the original solicitation already captured in M3 by solicitation number (single-line buys only), (3) SAM.gov notice lookup by solicitation number (budgeted, persisted, durably cached — SAM's API only returns active notices, so this covers recent awards). Per-unit price = award total ÷ verified quantity, labeled `derived` with its source on the opportunity page; multi-product totals are never divided, and unverified quantities still yield no price. Derived prices feed the existing age-adjusted averaging, ballpark, and slider.
