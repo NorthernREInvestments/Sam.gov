@@ -280,8 +280,8 @@
         <p class="muted">{{ a.buyer or 'Buyer unknown' }} · {{ a.award_date or 'date unknown' }} · {{ a.awardee or 'awardee unknown' }}</p>
         <p><strong>Why it matches:</strong> {{ a.match_reason or 'No explanation returned — review before bidding.' }}</p>
         <dl class="kv">
-          <dt>Unit price</dt><dd>{{ a.unit_price or 'UNKNOWN' }}</dd>
-          <dt>Pricing type</dt><dd>{{ a.pricing_type or 'unknown_pricing_type' }}</dd>
+          <dt>Unit price</dt><dd>{{ a.unit_price or 'UNKNOWN' }}{% if a.unit_price_derived %} <span class="badge">derived: award total ÷ verified quantity{% if a.quantity_source %} ({{ a.quantity_source }}){% endif %}</span>{% endif %}</dd>
+          <dt>Pricing type</dt><dd>{{ a.pricing_type or 'unknown_pricing_type' }}{% if a.pricing_type_original %} (from {{ a.pricing_type_original }}){% endif %}</dd>
           <dt>Relevance</dt><dd>{{ a.relevance or 'UNKNOWN' }}</dd>
           <dt>Quantity</dt><dd>{{ a.quantity or 'Unknown' }}{% if a.unit_of_measure %} {{ a.unit_of_measure }}{% endif %}</dd>
           <dt>Total award</dt><dd>{{ a.total_award_value or 'Unknown' }}</dd>

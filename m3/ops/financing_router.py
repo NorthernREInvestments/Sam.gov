@@ -160,6 +160,31 @@ def financing_create(
     company_description: str = Form(""),
     general_phone: str = Form(""),
     general_email: str = Form(""),
+    business_address: str = Form(""),
+    # First financing program (optional — add more later on the record)
+    program_name: str = Form(""),
+    financing_type: str = Form("other"),
+    program_description: str = Form(""),
+    personal_guarantee_required: str = Form("unknown"),
+    personal_credit_check_required: str = Form("unknown"),
+    personal_indemnity_required: str = Form("unknown"),
+    upfront_owner_cash_required: str = Form("unknown"),
+    owner_cash_collateral_required: str = Form("unknown"),
+    startup_companies_accepted: str = Form("unknown"),
+    direct_supplier_payment_supported: str = Form("unknown"),
+    m3_application_approved: str = Form("unknown"),
+    minimum_financing_amount: str = Form(""),
+    maximum_financing_amount: str = Form(""),
+    minimum_gross_margin_pct: str = Form(""),
+    minimum_months_in_business: str = Form(""),
+    minimum_annual_revenue: str = Form(""),
+    # Primary contact (optional)
+    contact_name: str = Form(""),
+    contact_role: str = Form(""),
+    contact_phone: str = Form(""),
+    contact_email: str = Form(""),
+    contact_preferred_method: str = Form(""),
+    contact_notes: str = Form(""),
     force: str = Form(""),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
@@ -168,6 +193,37 @@ def financing_create(
         return _login()
     if not _can_ops(user):
         return _redir("/ops/financing", "Permission denied.", "err")
+    form = {
+        "name": name,
+        "website": website,
+        "organization_kind": organization_kind,
+        "company_description": company_description,
+        "general_phone": general_phone,
+        "general_email": general_email,
+        "business_address": business_address,
+        "program_name": program_name,
+        "financing_type": financing_type,
+        "program_description": program_description,
+        "personal_guarantee_required": personal_guarantee_required,
+        "personal_credit_check_required": personal_credit_check_required,
+        "personal_indemnity_required": personal_indemnity_required,
+        "upfront_owner_cash_required": upfront_owner_cash_required,
+        "owner_cash_collateral_required": owner_cash_collateral_required,
+        "startup_companies_accepted": startup_companies_accepted,
+        "direct_supplier_payment_supported": direct_supplier_payment_supported,
+        "m3_application_approved": m3_application_approved,
+        "minimum_financing_amount": minimum_financing_amount,
+        "maximum_financing_amount": maximum_financing_amount,
+        "minimum_gross_margin_pct": minimum_gross_margin_pct,
+        "minimum_months_in_business": minimum_months_in_business,
+        "minimum_annual_revenue": minimum_annual_revenue,
+        "contact_name": contact_name,
+        "contact_role": contact_role,
+        "contact_phone": contact_phone,
+        "contact_email": contact_email,
+        "contact_preferred_method": contact_preferred_method,
+        "contact_notes": contact_notes,
+    }
     org, dups = fsvc.create_financing_org(
         db,
         actor=user,
@@ -177,6 +233,7 @@ def financing_create(
         company_description=company_description or None,
         general_phone=general_phone or None,
         general_email=general_email or None,
+        business_address=business_address or None,
         force=force == "1",
     )
     if dups and force != "1":
@@ -186,17 +243,62 @@ def financing_create(
                 request,
                 user,
                 ops_nav="financing",
-                form={
-                    "name": name,
-                    "website": website,
-                    "organization_kind": organization_kind,
-                    "company_description": company_description,
-                    "general_phone": general_phone,
-                    "general_email": general_email,
-                },
+                form=form,
                 duplicates=dups,
                 flash={"message": "Possible duplicate — open existing or Create anyway.", "kind": "err"},
             ),
+        )
+    # Template sections beyond company basics — the same program terms and
+    # contact fields the detail page edits later.
+    program_terms = {
+        "personal_guarantee_required": _yn(personal_guarantee_required),
+        "personal_credit_check_required": _yn(personal_credit_check_required),
+        "personal_indemnity_required": _yn(personal_indemnity_required),
+        "upfront_owner_cash_required": _yn(upfront_owner_cash_required),
+        "owner_cash_collateral_required": _yn(owner_cash_collateral_required),
+        "startup_companies_accepted": _yn(startup_companies_accepted),
+        "direct_supplier_payment_supported": _yn(direct_supplier_payment_supported),
+        "m3_application_approved": _yn(m3_application_approved),
+        "minimum_financing_amount": _f(minimum_financing_amount),
+        "maximum_financing_amount": _f(maximum_financing_amount),
+        "minimum_gross_margin_pct": _f(minimum_gross_margin_pct),
+        "minimum_months_in_business": _f(minimum_months_in_business),
+        "minimum_annual_revenue": _f(minimum_annual_revenue),
+    }
+    terms_touched = any(
+        v not in ("unknown", None) for v in program_terms.values()
+    )
+    if program_name.strip() or program_description.strip() or terms_touched:
+        prog = fsvc.add_program(
+            db,
+            provider=org,
+            actor=user,
+            name=program_name.strip() or "Primary financing program",
+            financing_type=financing_type,
+            description=program_description or None,
+            terms=program_terms,
+        )
+        _ = prog
+    if any(
+        [
+            contact_name.strip(),
+            contact_role.strip(),
+            contact_phone.strip(),
+            contact_email.strip(),
+            contact_notes.strip(),
+        ]
+    ):
+        ops.add_contact(
+            db,
+            supplier=org,
+            actor=user,
+            name=contact_name,
+            role=contact_role or None,
+            phone=contact_phone or None,
+            email=contact_email or None,
+            preferred_method=contact_preferred_method or None,
+            notes=contact_notes or None,
+            is_primary=True,
         )
     return _redir(f"/ops/financing/{org.id}", f"Saved “{org.name}”.")
 
@@ -261,6 +363,45 @@ def financing_detail(
     )
 
 
+@router.post("/financing/{org_id}/profile")
+def financing_update_profile(
+    org_id: uuid.UUID,
+    name: str = Form(...),
+    website: str = Form(""),
+    organization_kind: str = Form("financing"),
+    company_description: str = Form(""),
+    general_phone: str = Form(""),
+    general_email: str = Form(""),
+    business_address: str = Form(""),
+    relationship_status: str = Form("lead"),
+    return_tab: str = Form("overview"),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not _can_ops(user):
+        return _login() if not user else _redir(f"/ops/financing/{org_id}", "Permission denied.", "err")
+    org = db.get(Supplier, org_id)
+    if not org:
+        return _redir("/ops/financing", "Not found.", "err")
+    ops.update_supplier_profile(
+        db,
+        supplier=org,
+        actor=user,
+        name=name,
+        website=website,
+        general_phone=general_phone,
+        general_email=general_email,
+        business_address=business_address,
+        company_description=company_description,
+        organization_kind=organization_kind,
+        relationship_status=relationship_status,
+    )
+    return _redir(
+        _with_tab(f"/ops/financing/{org_id}", return_tab or "overview"),
+        "Company information saved. Edit anytime as things change.",
+    )
+
+
 @router.post("/financing/{org_id}/programs")
 def financing_add_program(
     org_id: uuid.UUID,
@@ -297,6 +438,7 @@ def financing_update_program_terms(
     minimum_months_in_business: str = Form(""),
     minimum_annual_revenue: str = Form(""),
     m3_application_approved: str = Form("unknown"),
+    program_name: str = Form(""),
     financing_type: str = Form("other"),
     description: str = Form(""),
     return_tab: str = Form("requirements"),
@@ -312,6 +454,7 @@ def financing_update_program_terms(
         db,
         program=prog,
         actor=user,
+        name=program_name or None,
         financing_type=financing_type,
         description=description,
         terms_patch={

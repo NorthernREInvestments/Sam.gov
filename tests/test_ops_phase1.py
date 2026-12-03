@@ -448,3 +448,219 @@ def test_ops_routes_registered():
     assert "/ops" in paths or any(p and p.startswith("/ops") for p in paths)
     assert any(p == "/ops/suppliers" or (p or "").startswith("/ops/suppliers") for p in paths)
     assert any("/ops/tasks" in (p or "") for p in paths)
+
+
+def _sam_client(db):
+    """TestClient logged in as a fresh supplier_manager (Sam's role)."""
+    from app import app
+    from m3.config import get_settings
+    from m3.security import issue_session_token
+    from m3.services import create_user, find_user_by_email
+
+    email = f"sam.template.{uuid.uuid4().hex[:8]}@example.invalid"
+    sam = find_user_by_email(db, email) or create_user(
+        db,
+        email=email,
+        full_name="Sam Template Test",
+        password="Phase1-Test-Password-OK",
+        role="supplier_manager",
+        actor=None,
+    )
+    client = TestClient(app)
+    client.cookies.set(
+        get_settings().session_cookie,
+        issue_session_token(str(sam.id), getattr(sam, "session_version", 1) or 1),
+    )
+    return client
+
+
+def test_supplier_template_create_stores_all_sections(db_ready):
+    from m3.db import SessionLocal
+    from m3.models import Supplier, SupplierContact
+
+    db = SessionLocal()
+    try:
+        _cleanup_synthetic(db)
+        client = _sam_client(db)
+        unique = uuid.uuid4().hex[:8]
+        create = client.post(
+            "/ops/suppliers/new",
+            data={
+                "name": f"TEMPLATE SYNTH Supply {unique}",
+                "website": f"https://template-{unique}.example.invalid",
+                "general_phone": "555-0300",
+                "general_email": f"hi-{unique}@example.invalid",
+                "geo_coverage": "Nationwide",
+                "brands": "Acme, Globex",
+                "force": "1",
+                # Primary contact section
+                "contact_name": "Pat Buyer",
+                "contact_role": "Purchasing",
+                "contact_phone": "555-0301",
+                "contact_email": f"pat-{unique}@example.invalid",
+                "contact_preferred_method": "email",
+                # Credit & payment terms section
+                "net30_available": "yes",
+                "net45_available": "unknown",
+                "personal_guarantee_required": "no",
+                "personal_credit_required": "no",
+                "accepts_lender_direct_pay": "yes",
+                "payment_terms": "Net 30",
+                "approved_credit_limit": "2500",
+                "minimum_order": "$100",
+                "freight_arrangements": "Prepaid over $500",
+            },
+            follow_redirects=False,
+        )
+        assert create.status_code == 303
+        supplier_id = create.headers["location"].split("/ops/suppliers/")[1].split("?")[0]
+        row = db.get(Supplier, uuid.UUID(supplier_id))
+        assert row is not None
+        row.data_origin = "phase1_synthetic"
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        # Every template section landed on the stored record
+        assert row.geo_coverage == "Nationwide"
+        assert row.brands == ["Acme", "Globex"]
+        assert row.net30_available == "yes"
+        assert row.personal_guarantee_required == "no"
+        assert row.accepts_lender_direct_pay == "yes"
+        assert row.payment_terms == "Net 30"
+        assert row.approved_credit_limit == 2500.0
+        assert row.minimum_order == "$100"
+        assert row.freight_arrangements == "Prepaid over $500"
+        contact = (
+            db.query(SupplierContact)
+            .filter_by(supplier_id=row.id, is_primary=True)
+            .one_or_none()
+        )
+        assert contact is not None
+        assert contact.name == "Pat Buyer"
+        assert contact.email == f"pat-{unique}@example.invalid"
+        # ...and the record opens/edits on its detail page as before
+        detail = client.get(f"/ops/suppliers/{supplier_id}")
+        assert detail.status_code == 200
+        assert b"Pat Buyer" in detail.content
+        assert b"Net 30" in detail.content
+    finally:
+        try:
+            _cleanup_synthetic(db)
+        except Exception:
+            pass
+        db.close()
+
+
+def test_financing_template_create_and_profile_edit(db_ready):
+    from m3.db import SessionLocal
+    from m3.models import FinancingProgram, Supplier, SupplierContact
+
+    db = SessionLocal()
+    try:
+        _cleanup_synthetic(db)
+        client = _sam_client(db)
+        unique = uuid.uuid4().hex[:8]
+        create = client.post(
+            "/ops/financing/new",
+            data={
+                "name": f"TEMPLATE SYNTH Capital {unique}",
+                "website": f"https://fin-{unique}.example.invalid",
+                "organization_kind": "financing",
+                "general_phone": "555-0400",
+                "general_email": f"loans-{unique}@example.invalid",
+                "company_description": "PO financing for resellers",
+                "business_address": "1 Main St",
+                "force": "1",
+                # First program + terms section
+                "program_name": "PO financing for resellers",
+                "financing_type": "po_financing",
+                "personal_guarantee_required": "no",
+                "personal_credit_check_required": "unknown",
+                "startup_companies_accepted": "yes",
+                "direct_supplier_payment_supported": "yes",
+                "minimum_financing_amount": "5000",
+                "maximum_financing_amount": "250000",
+                "minimum_gross_margin_pct": "20",
+                # Primary contact
+                "contact_name": "Lee Lender",
+                "contact_phone": "555-0401",
+            },
+            follow_redirects=False,
+        )
+        assert create.status_code == 303
+        org_id = create.headers["location"].split("/ops/financing/")[1].split("?")[0]
+        org = db.get(Supplier, uuid.UUID(org_id))
+        assert org is not None
+        org.data_origin = "phase1_synthetic"
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+        assert org.business_address == "1 Main St"
+        assert org.company_description == "PO financing for resellers"
+        prog = db.query(FinancingProgram).filter_by(provider_id=org.id).one_or_none()
+        assert prog is not None
+        assert prog.name == "PO financing for resellers"
+        assert prog.financing_type == "po_financing"
+        assert prog.terms["personal_guarantee_required"] == "no"
+        assert prog.terms["startup_companies_accepted"] == "yes"
+        assert prog.terms["direct_supplier_payment_supported"] == "yes"
+        assert prog.terms["minimum_financing_amount"] == 5000.0
+        contact = (
+            db.query(SupplierContact).filter_by(supplier_id=org.id, is_primary=True).one_or_none()
+        )
+        assert contact is not None and contact.name == "Lee Lender"
+
+        # Editable afterward: company info + program name/terms saves
+        upd = client.post(
+            f"/ops/financing/{org_id}/profile",
+            data={
+                "name": org.name,
+                "website": org.website or "",
+                "organization_kind": "financing",
+                "company_description": "Updated description",
+                "general_phone": "555-0499",
+                "general_email": org.general_email or "",
+                "business_address": "2 Oak Ave",
+                "relationship_status": "contacted",
+            },
+            follow_redirects=False,
+        )
+        assert upd.status_code == 303
+        db.refresh(org)
+        assert org.general_phone == "555-0499"
+        assert org.company_description == "Updated description"
+        assert org.business_address == "2 Oak Ave"
+        assert org.relationship_status == "contacted"
+
+        terms = client.post(
+            f"/ops/financing/{org_id}/programs/{prog.id}/terms",
+            data={
+                "program_name": "PO financing (renamed)",
+                "personal_guarantee_required": "no",
+                "personal_credit_check_required": "no",
+                "startup_companies_accepted": "yes",
+            },
+            follow_redirects=False,
+        )
+        assert terms.status_code == 303
+        db.refresh(prog)
+        assert prog.name == "PO financing (renamed)"
+
+        detail = client.get(f"/ops/financing/{org_id}")
+        assert detail.status_code == 200
+        assert b"555-0499" in detail.content
+        assert b"Lee Lender" in detail.content
+    finally:
+        try:
+            from m3.models import FinancingProgram as _FP
+
+            db.query(_FP).filter(
+                _FP.provider_id.in_(
+                    db.query(Supplier.id).filter(Supplier.data_origin == "phase1_synthetic")
+                )
+            ).delete(synchronize_session=False)
+            db.commit()
+            _cleanup_synthetic(db)
+        except Exception:
+            pass
+        db.close()

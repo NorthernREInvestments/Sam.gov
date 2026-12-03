@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-02 — Derived per-unit prices from original contracts + create-from-template setup
+
+- **Per-unit prices (owner model):** USAspending returns award totals, never quantities (verified against its award detail/transaction payloads), so the funnel now locates the ORIGINAL contract behind each exact-match award and pulls its verified quantity: (1) quantity carried on the award record with its source named, (2) the original solicitation already captured in M3 by solicitation number (single-line buys only), (3) SAM.gov notice lookup by solicitation number (budgeted, persisted, durably cached — SAM's API only returns active notices, so this covers recent awards). Per-unit price = award total ÷ verified quantity, labeled `derived` with its source on the opportunity page; multi-product totals are never divided, and unverified quantities still yield no price. Derived prices feed the existing age-adjusted averaging, ballpark, and slider.
+- **Finance & supplier setup:** Sam now creates suppliers and financing companies from full templates (company info + primary contact + all credit/program terms + categories) instead of thin name-only forms; records are stored in the software and remain fully editable on their detail pages (financing orgs gained the company-info edit form they were missing; program names are editable too). Applied in Sam Operations and the top-nav supplier pages, sharing the same services/records.
+
 ## 2026-12-02 — Age-adjusted averaging for historical ballparks
 
 - Multiple historical prices are averaged only after escalating each to today's dollars (+4%/yr default, `M3_HISTORICAL_PRICE_ESCALATION_PCT`, age capped at 10y) — old prices no longer drag the ballpark down raw. Applies to the pricing profile's representative price (also fixing a dead `representative_unit_price`/`median_unit_price` lookup), whole-contract estimates, and per-line estimates.

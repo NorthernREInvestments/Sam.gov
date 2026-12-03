@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -332,6 +333,7 @@ def search_opportunities(
     title: str | None = None,
     state: str | None = None,
     ptype: str | None = None,
+    solnum: str | None = None,
 ) -> dict[str, Any]:
     """One budgeted Opportunities v2 search. Persists raw body before return."""
     if not budget.sam_live_authorized():
@@ -361,6 +363,8 @@ def search_opportunities(
     }
     if naics_code:
         params["ncode"] = str(naics_code).strip()
+    if solnum:
+        params["solnum"] = str(solnum).strip()[:100]
     if title:
         params["title"] = str(title).strip()[:100]
     if state:
@@ -423,6 +427,95 @@ def search_opportunities(
         "store_path": str(store_path),
         "budget": budget.search_snapshot(),
     }
+
+
+def _originals_dir() -> Path:
+    p = get_settings().data_root() / "sam_keep" / "originals"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def find_notice_by_solicitation_number(
+    solicitation_number: str,
+    *,
+    award_date: Any = None,
+) -> dict[str, Any]:
+    """Locate the ORIGINAL notice for a solicitation number (historical qty hunt).
+
+    SAM's search API only returns active notices and caps the posted window
+    at 1 year, so this mainly finds recent originals — archived ones live in
+    SAM Data Services files, not this API. Every live call is budgeted +
+    persisted; results (hit or miss) are cached durably by solicitation
+    number and re-read first — never re-bought.
+    """
+    sol = re.sub(r"[^A-Za-z0-9_-]+", "_", str(solicitation_number or "").strip())[:120]
+    if not sol:
+        return {"ok": False, "found": False, "error": "missing_solicitation_number"}
+    cache = _originals_dir() / f"{sol}.json"
+    if cache.exists():
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and "found" in cached:
+                return {**cached, "reused": True}
+        except Exception:
+            pass
+
+    end: date | None = None
+    if award_date:
+        if isinstance(award_date, datetime):
+            end = award_date.date()
+        elif isinstance(award_date, date):
+            end = award_date
+        else:
+            for fmt in ("%Y-%m-%d", "%m/%d/%Y"):
+                try:
+                    end = datetime.strptime(str(award_date)[:10], fmt).date()
+                    break
+                except Exception:
+                    continue
+            if end is None:
+                try:
+                    end = datetime.fromisoformat(str(award_date).replace("Z", "+00:00")).date()
+                except Exception:
+                    end = None
+    end = end or datetime.now(timezone.utc).date()
+    start = end - timedelta(days=364)
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "found": False,
+        "solicitation_number": solicitation_number,
+        "window": {"posted_from": start.isoformat(), "posted_to": end.isoformat()},
+    }
+    try:
+        res = search_opportunities(
+            posted_from=start,
+            posted_to=end,
+            limit=10,
+            solnum=str(solicitation_number).strip(),
+            ptype="o,k,a",
+        )
+        items = res.get("items") or []
+        if items:
+            item = items[0]
+            result.update(
+                {
+                    "found": True,
+                    "notice": item,
+                    "notice_id": item.get("notice_id"),
+                    "description_text": item.get("description_text"),
+                    "description_url": item.get("description_url"),
+                    "official_url": item.get("official_url"),
+                }
+            )
+    except (SamBudgetExhausted, SamUnauthorized, SamConfigError) as exc:
+        result = {"ok": False, "found": False, "error": f"{type(exc).__name__}:{exc}"}
+        return result
+    try:
+        cache.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+    return result
 
 
 def default_naics_codes() -> list[str]:

@@ -115,6 +115,180 @@ def test_normalize_awards_list_and_schema_prompt_importable():
     assert out[0]["unit_price"] is None
 
 
+def test_derived_unit_price_from_verified_quantity():
+    """Owner model: $5,000 award for a verified quantity of 10 laptops = $500/unit."""
+    row = normalize_award_record(
+        {
+            "product": "LAPTOP",
+            "match_class": "EXACT_VERIFIED_PRODUCT_IDENTIFIER_MATCH",
+            "match_reason": "Same product on award",
+            "pricing_type": "awarded_extended_price",
+            "total_award_value": 5000,
+            "quantity": "10",
+            "quantity_source": "original_solicitation_36C26126Q0651",
+            "single_product": True,
+        }
+    )
+    assert row["unit_price"] == 500.0
+    assert row["unit_price_derived"] is True
+    assert row["pricing_type"] == PRICING_AWARDED_UNIT
+    assert row["pricing_type_original"] == "awarded_extended_price"
+    assert row["unit_price_derivation"]["method"] == "award_total_divided_by_verified_quantity"
+    assert row["unit_price_derivation"]["quantity"] == 10.0
+    assert row["relevance"] == RELEVANCE_VERIFIED
+
+
+def test_no_derivation_without_verified_quantity():
+    # Quantity present but no source named — a claim, not evidence.
+    row = normalize_award_record(
+        {
+            "match_class": "EXACT_VERIFIED_PRODUCT_IDENTIFIER_MATCH",
+            "pricing_type": "total_contract_award_amount",
+            "total_award_value": 5000,
+            "quantity": "10",
+            "single_product": True,
+        }
+    )
+    assert row.get("unit_price") is None
+    assert row["pricing_type"] == PRICING_CONTRACT_TOTAL
+    assert not row.get("unit_price_derived")
+
+
+def test_no_derivation_for_market_context_or_multiproduct():
+    market = normalize_award_record(
+        {
+            "match_class": MATCH_MARKET,
+            "pricing_type": "total_contract_award_amount",
+            "total_award_value": 5000,
+            "quantity": "10",
+            "quantity_source": "bid_tab",
+            "single_product": True,
+        }
+    )
+    assert market.get("unit_price") is None
+    multi = normalize_award_record(
+        {
+            "match_class": "EXACT_NSN_MATCH",
+            "pricing_type": "awarded_extended_price",
+            "total_award_value": 5000,
+            "quantity": "10",
+            "quantity_source": "original_solicitation",
+            "single_product": False,
+        }
+    )
+    assert multi.get("unit_price") is None
+
+
+def test_derivation_converts_cases_with_verified_pack_qty():
+    row = normalize_award_record(
+        {
+            "match_class": "EXACT_NSN_MATCH",
+            "pricing_type": "awarded_extended_price",
+            "total_award_value": 9000,
+            "quantity": "3",
+            "unit_of_measure": "case",
+            "pack_quantity_if_known": "12",
+            "quantity_source": "bid_tabulation",
+            "single_product": True,
+        }
+    )
+    assert row["unit_price"] == 250.0  # 9000 / (3 cases x 12)
+    # Without verified pack qty, a per-case price must not pose as per-each.
+    row2 = normalize_award_record(
+        {
+            "match_class": "EXACT_NSN_MATCH",
+            "pricing_type": "awarded_extended_price",
+            "total_award_value": 9000,
+            "quantity": "3",
+            "unit_of_measure": "case",
+            "quantity_source": "bid_tabulation",
+            "single_product": True,
+        }
+    )
+    assert row2.get("unit_price") is None
+
+
+def test_extract_single_quantity_from_text():
+    from m3.research.historical_quantity import extract_single_quantity_from_text
+
+    one = extract_single_quantity_from_text("The VA requires Quantity: 250 EA of widgets.")
+    assert one and one["quantity"] == 250.0
+    # Two distinct quantities = multi-line buy — refuse.
+    assert extract_single_quantity_from_text("Buy 500 EA cables, plus 200 EA adapters") is None
+    assert extract_single_quantity_from_text("No quantities mentioned here.") is None
+    assert extract_single_quantity_from_text("") is None
+
+
+def test_attach_verified_quantities_uses_lookup_only_for_candidates():
+    from m3.research.historical_quantity import attach_verified_quantities
+
+    calls = []
+
+    def fake_lookup(award):
+        calls.append(award.get("award_id"))
+        return {
+            "quantity": 10,
+            "unit_of_measure": "EA",
+            "quantity_source": "m3_original_solicitation_record",
+            "single_product": True,
+            "solicitation_id": "SOL-1",
+        }
+
+    awards = [
+        {
+            "award_id": "A1",
+            "match_class": "EXACT_NSN_MATCH",
+            "pricing_type": "awarded_extended_price",
+            "total_award_value": 5000,
+        },
+        {
+            "award_id": "A2",
+            "match_class": MATCH_MARKET,
+            "pricing_type": "total_contract_award_amount",
+            "total_award_value": 5000,
+        },
+    ]
+    stats = attach_verified_quantities(awards, lookups=[fake_lookup])
+    assert calls == ["A1"]  # market-context row never spends a lookup
+    assert stats["resolved"] == 1
+    assert awards[0]["quantity"] == 10
+    assert awards[0]["quantity_verified"] is True
+    row = normalize_award_record(awards[0])
+    assert row["unit_price"] == 500.0
+
+
+def test_research_historical_derives_unit_prices_with_lookup():
+    from m3.research.historical_intelligence import research_historical_for_item
+
+    def fake_lookup(award):
+        return {
+            "quantity": 10,
+            "quantity_source": "sam_original_notice",
+            "single_product": True,
+        }
+
+    out = research_historical_for_item(
+        {"title": "LAPTOP", "quantity": 30},
+        fixture_awards=[
+            {
+                "award_id": "F1",
+                "product": "LAPTOP",
+                "match_class": "EXACT_VERIFIED_PRODUCT_IDENTIFIER_MATCH",
+                "match_reason": "Same product",
+                "pricing_type": "awarded_extended_price",
+                "total_award_value": 5000,
+                "single_product": True,
+            }
+        ],
+        quantity_lookups=[fake_lookup],
+    )
+    assert out["derived_unit_prices"] == 1
+    assert out["usable_unit_prices"] == 1
+    assert out["quantity_resolution"]["resolved"] == 1
+    # 30 current units x $500 age-adjusted historical unit price
+    assert out["pricing_profile"]["representative_unit_price"] == 500.0
+
+
 def test_usaspending_helper_shapes_context_only(monkeypatch):
     from m3.research import historical_usaspending as hus
 

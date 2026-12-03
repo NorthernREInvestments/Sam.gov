@@ -206,6 +206,117 @@ def classify_identifier_match(
     return MATCH_NONE, "Insufficient identifiers to classify an exact match."
 
 
+def parse_quantity_value(raw: Any) -> float | None:
+    """Parse a quantity shown in a source document ('1,200', '30 EA', 30).
+
+    Returns None when no plain positive number is present — never guesses.
+    """
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        return v if v > 0 else None
+    s = str(raw).strip().replace(",", "")
+    m = re.search(r"\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        v = float(m.group(0))
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+# Match classes strong enough that an award total may be divided by a verified
+# quantity to derive the government's per-unit price (owner model). Market /
+# no-match rows never derive.
+_DERIVABLE_MATCH_CLASSES = frozenset(
+    {
+        MATCH_EXACT_NSN,
+        MATCH_EXACT_MPN,
+        MATCH_EXACT_ID,
+        MATCH_BRAND_OR_EQUAL,
+        MATCH_SPEC,
+    }
+)
+
+
+def derive_unit_price_from_verified_quantity(
+    a: dict[str, Any],
+    *,
+    match_class: str,
+    pricing_type: str,
+) -> dict[str, Any] | None:
+    """Owner model: historical unit price = award total ÷ verified quantity.
+
+    Only when ALL hold — otherwise returns None and the caller keeps the
+    total-only treatment (no invented prices):
+    - no unit price already on the record
+    - pricing is an awarded total/extended price (not ceiling/estimate/intent)
+    - product match is exact/verified (never market context)
+    - quantity was actually seen in a source (`quantity_verified` /
+      `quantity_source`) and the award is single-product (or one matched line)
+    - unit-of-measure conversion, if needed, uses a verified pack quantity
+    """
+    if a.get("unit_price") not in (None, "", "null"):
+        return None
+    if pricing_type not in {PRICING_AWARDED_EXTENDED, PRICING_CONTRACT_TOTAL}:
+        return None
+    if match_class not in _DERIVABLE_MATCH_CLASSES:
+        return None
+    qty = parse_quantity_value(a.get("quantity"))
+    if qty is None:
+        return None
+    if not (a.get("quantity_verified") or str(a.get("quantity_source") or "").strip()):
+        return None
+    if not (a.get("single_product") or a.get("line_matched")):
+        return None
+    total_raw = a.get("total_award_value")
+    if total_raw in (None, "", "null"):
+        total_raw = a.get("total") or a.get("award_amount")
+    try:
+        total = float(str(total_raw).replace(",", "").replace("$", ""))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    uom = str(a.get("unit_of_measure") or a.get("uom") or "").strip() or None
+    pack_qty = parse_quantity_value(a.get("pack_quantity_if_known"))
+    effective_qty = qty
+    conversion_note = None
+    if uom and uom.lower() in {"case", "box", "pack", "carton", "cs", "bx", "pk"}:
+        ok, why = packaging_conversion_supported(
+            historical_unit=uom, historical_pack_qty=pack_qty, target_unit="each"
+        )
+        if not ok:
+            return None
+        effective_qty = qty * float(pack_qty or 1)
+        conversion_note = why
+    unit = round(total / effective_qty, 4)
+    if unit <= 0:
+        return None
+    return {
+        "unit_price": unit,
+        "method": "award_total_divided_by_verified_quantity",
+        "total_award_value": total,
+        "quantity": qty,
+        "effective_quantity": effective_qty,
+        "unit_of_measure": uom,
+        "quantity_source": str(a.get("quantity_source") or "record"),
+        "quantity_evidence": a.get("quantity_evidence"),
+        "solicitation_id": a.get("solicitation_id")
+        or (a.get("award_detail") or {}).get("solicitation_identifier")
+        if isinstance(a.get("award_detail"), dict)
+        else a.get("solicitation_id"),
+        "conversion": conversion_note,
+        "note": (
+            "Derived per owner model: award total ÷ quantity verified from the "
+            "original solicitation / award source. Winner's markup included; "
+            "not a verified current price."
+        ),
+    }
+
+
 def packaging_conversion_supported(
     *,
     historical_unit: str | None,
@@ -265,6 +376,25 @@ def normalize_award_record(
     pricing_type = normalize_pricing_type(
         a.get("pricing_type") or a.get("price_type") or a.get("historical_pricing_type")
     )
+    # Owner model: award total ÷ VERIFIED quantity from the original
+    # solicitation/award source = the government's historical unit price.
+    # Strictly gated (exact/verified match, single product, quantity actually
+    # seen in a source) — see derive_unit_price_from_verified_quantity.
+    derivation = derive_unit_price_from_verified_quantity(
+        a, match_class=match_class, pricing_type=pricing_type
+    )
+    if derivation:
+        a["unit_price"] = derivation["unit_price"]
+        a["pricing_type_original"] = pricing_type
+        pricing_type = PRICING_AWARDED_UNIT
+        a["unit_price_derived"] = True
+        a["unit_price_derivation"] = derivation
+        a["notes"] = (
+            str(a.get("notes") or "")
+            + f" Unit price derived: ${derivation['total_award_value']:,.2f} ÷ "
+            f"{derivation['effective_quantity']:g} = ${derivation['unit_price']:,.2f} "
+            f"(quantity source: {derivation['quantity_source']})."
+        ).strip()
     # Guard: contract totals must not masquerade as unit prices
     unit_price = a.get("unit_price")
     if pricing_type == PRICING_CONTRACT_TOTAL and unit_price not in (None, "", "null"):
@@ -290,6 +420,9 @@ def normalize_award_record(
         RELEVANCE_CONTEXT,
         RELEVANCE_UNUSABLE,
     }:
+        relevance = relevance_for_match(match_class, pricing_type)
+    if derivation and relevance in {RELEVANCE_CONTEXT, RELEVANCE_UNUSABLE}:
+        # Verified-quantity derivation upgrades a stale context-only label.
         relevance = relevance_for_match(match_class, pricing_type)
 
     a["match_class"] = match_class
@@ -336,6 +469,8 @@ HISTORICAL_AWARD_JSON_SCHEMA = (
     '"award_date":"",'
     '"awardee":"",'
     '"quantity":"",'
+    '"quantity_source":"",'
+    '"single_product":"",'
     '"unit_of_measure":"",'
     '"pack_quantity_if_known":"",'
     '"unit_price":"",'
@@ -369,7 +504,11 @@ def historical_award_prompt(
         "(same NSN/MPN/spec differences, packaging, configuration). "
         "Use NO_RELIABLE_MATCH when evidence is unrelated. "
         "Distinguish pricing_type carefully: never treat a multi-line contract total or ceiling "
-        "as an awarded_unit_price. Do not invent unit prices by dividing award totals. "
+        "as an awarded_unit_price. Never compute or guess a unit price yourself. "
+        "BUT always report quantity + unit_of_measure exactly as shown in the source document, "
+        "set quantity_source to the document you saw it in, and set single_product to true/false "
+        "for whether the award covers one product. The system derives the per-unit price itself "
+        "by dividing the award total by a verified single-product quantity. "
         "If no reliable historical pricing exists, return {\"awards\":[]}. "
         "Cite source URLs. Return JSON only."
     )

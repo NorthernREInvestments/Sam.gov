@@ -80,6 +80,7 @@ def research_historical_for_item(
     commercial_prices: list[dict[str, Any]] | None = None,
     limit: int = 10,
     proposed_bid_value: float | None = None,
+    quantity_lookups: list | None = None,
 ) -> dict[str, Any]:
     """Return normalized historical evidence + multi-angle pricing profile.
 
@@ -158,7 +159,8 @@ def research_historical_for_item(
         }
 
     pricing_note = locals().get("pricing_note") or (
-        "Award totals are not unit prices unless separately verified."
+        "Award totals become per-unit prices only as total ÷ quantity verified "
+        "from the original solicitation (single-product awards, labeled derived)."
     )
 
     current = {
@@ -168,6 +170,17 @@ def research_historical_for_item(
         "buyer": item.get("buyer") or item.get("buyer_name") or item.get("agency"),
         "quantity": item.get("quantity") or item.get("firm_quantity"),
     }
+    # Locate the original contract behind each promising award and pull its
+    # verified quantity — normalize then derives unit = total ÷ quantity.
+    quantity_resolution: dict[str, Any] = {"resolved": 0, "external_lookups": 0, "by_source": {}}
+    try:
+        from m3.research.historical_quantity import attach_verified_quantities
+
+        quantity_resolution = attach_verified_quantities(
+            raw_items, lookups=quantity_lookups
+        )
+    except Exception:
+        pass
     awards: list[dict[str, Any]] = []
     for row in raw_items:
         awards.append(
@@ -213,12 +226,15 @@ def research_historical_for_item(
     if bid is not None:
         sourcing = max_supplier_merchandise_cost(proposed_bid_value=float(bid))
 
+    derived = sum(1 for a in awards if a.get("unit_price_derived"))
     return {
         "ok": True,
         "mode": source,
         "keywords": keywords,
         "awards": awards,
         "usable_unit_prices": usable,
+        "derived_unit_prices": derived,
+        "quantity_resolution": quantity_resolution,
         "market_context_only": context_only,
         "errors": errors,
         "pricing_note": pricing_note,

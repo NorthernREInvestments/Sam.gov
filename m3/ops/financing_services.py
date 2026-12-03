@@ -43,6 +43,7 @@ def create_financing_org(
     company_description: str | None = None,
     general_phone: str | None = None,
     general_email: str | None = None,
+    business_address: str | None = None,
     force: bool = False,
 ) -> tuple[Supplier, list[Supplier]]:
     kind = organization_kind if organization_kind in {"financing", "both", "supplier"} else "financing"
@@ -55,6 +56,7 @@ def create_financing_org(
         company_description=company_description,
         general_phone=general_phone,
         general_email=general_email,
+        business_address=business_address,
         force=force,
     )
 
@@ -69,6 +71,7 @@ def _create_org(
     company_description: str | None,
     general_phone: str | None,
     general_email: str | None,
+    business_address: str | None = None,
     force: bool,
 ) -> tuple[Supplier, list[Supplier]]:
     from m3.ops.services import find_supplier_duplicates, ensure_current_application, log_activity
@@ -90,6 +93,7 @@ def _create_org(
         website=website or None,
         organization_kind=organization_kind,
         company_description=company_description or None,
+        business_address=business_address or None,
         general_phone=general_phone or None,
         general_email=general_email or None,
         normalized_key=key,

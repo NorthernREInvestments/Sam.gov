@@ -858,9 +858,15 @@ def update_supplier_profile(
     internal_notes: str | None = None,
     relationship_status: str | None = None,
     category_ids: list[uuid.UUID] | None = None,
+    company_description: str | None = None,
+    organization_kind: str | None = None,
 ) -> Supplier:
     if name is not None and name.strip():
         supplier.name = name.strip()
+    if company_description is not None:
+        supplier.company_description = company_description.strip() or None
+    if organization_kind is not None and organization_kind in {"supplier", "financing", "both"}:
+        supplier.organization_kind = organization_kind
     if website is not None:
         supplier.website = website.strip() or None
     if general_phone is not None:

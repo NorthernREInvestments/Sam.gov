@@ -1,8 +1,11 @@
 """On-demand USAspending.gov queries — free API, no historical warehouse.
 
-Contract-level award amounts are NOT product unit prices. Callers must treat
-results as leads for further document/comprehension research unless line-item
-evidence is separately retrieved and verified.
+Contract-level award amounts are NOT product unit prices by themselves.
+The award detail's solicitation_identifier points at the ORIGINAL contract;
+when that solicitation's quantity is verified (single-product award), the
+per-unit price is derived as award total ÷ verified quantity
+(`m3.research.historical_match`). Without a verified quantity, results are
+leads only — never divided, never invented.
 """
 
 from __future__ import annotations
@@ -103,6 +106,12 @@ def search_awards_by_keyword(
             continue
         d = detail.get("data") or {}
         latest = d.get("latest_transaction_contract_data") or {}
+        # The solicitation number is the key to the ORIGINAL contract — its
+        # documents carry the quantity USAspending never returns.
+        if latest.get("solicitation_identifier"):
+            item["solicitation_id"] = latest.get("solicitation_identifier")
+        if d.get("date_signed"):
+            item["award_date_signed"] = d.get("date_signed")
         item["award_detail"] = {
             "total_obligation": d.get("total_obligation"),
             "base_and_all_options": d.get("base_and_all_options"),
@@ -128,9 +137,9 @@ def search_awards_by_keyword(
         "docs": USASPENDING_DOCS,
         "verified_at": _utc(),
         "pricing_note": (
-            "Award Amount is a contract/obligation total. Do not divide across products "
-            "to invent unit prices. Exact single-product descriptions may support "
-            "awarded_extended_price evidence with documented limitations."
+            "Award Amount is a contract/obligation total. Per-unit price is derived "
+            "only as total ÷ quantity verified from the original solicitation "
+            "(single-product awards). Multi-product totals are never divided."
         ),
         "status": status,
         "rows_returned": len(items),
@@ -186,7 +195,9 @@ def _normalize_spending_row(row: dict[str, Any], *, keywords: list[str]) -> dict
             "psc": row.get("PSC Code"),
             "mpn": matched_kw,
             "pricing_type": "awarded_extended_price",
-            # Unit price unknown without verified historical quantity — do not invent
+            # Short single-line description = single-product award; unit price
+            # is derived only after the original contract's quantity is verified.
+            "single_product": True,
             "unit_price": None,
             "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH"
             if matched_kw and any(c.isalpha() for c in str(matched_kw))

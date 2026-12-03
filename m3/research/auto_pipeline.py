@@ -646,6 +646,107 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
     return {"ok": True, "action": ACTION_VALUE, "result": classification}
 
 
+def _original_contract_quantity_lookups(opp: Opportunity) -> list:
+    """Quantity lookups for historical awards: find the ORIGINAL contract.
+
+    1) Our own captured solicitation with the same solicitation number —
+       free, durable, already in the DB (single-line buys only).
+    2) SAM.gov notice by solicitation number (budgeted + persisted; SAM
+       only returns active notices, so mainly recent awards). Capped.
+    """
+    from sqlalchemy.orm import object_session
+
+    from m3.research.historical_match import parse_quantity_value
+    from m3.research.historical_quantity import solicitation_id_of
+
+    db = object_session(opp)
+    sam_attempts = {"n": 0}
+
+    def db_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
+        sol = solicitation_id_of(award)
+        if not sol or db is None:
+            return None
+        target = (
+            db.query(Opportunity)
+            .filter(Opportunity.solicitation_number == sol)
+            .first()
+        )
+        if target is None:
+            target = (
+                db.query(Opportunity)
+                .filter(Opportunity.solicitation_number.ilike(sol))
+                .first()
+            )
+        if target is None or target.id == opp.id:
+            return None
+        traw = target.raw_evidence if isinstance(target.raw_evidence, dict) else {}
+        dual = traw.get("dual_pass") if isinstance(traw.get("dual_pass"), dict) else {}
+        lines = dual.get("line_items") if isinstance(dual.get("line_items"), list) else []
+        if lines:
+            if len(lines) != 1:
+                return None  # multi-line original: never divide its total
+            line = lines[0] or {}
+            qty = parse_quantity_value(line.get("quantity"))
+            if qty is None:
+                return None
+            return {
+                "quantity": qty,
+                "unit_of_measure": line.get("uom") or line.get("unit_of_measure"),
+                "quantity_source": "m3_original_solicitation_record",
+                "quantity_evidence": (
+                    f"Original solicitation {sol} captured in M3 — single line "
+                    f"item: {str(line.get('description') or '')[:80]}"
+                ),
+                "single_product": True,
+                "solicitation_id": sol,
+            }
+        qty = parse_quantity_value(target.quantity)
+        if qty is None:
+            return None
+        return {
+            "quantity": qty,
+            "unit_of_measure": None,
+            "quantity_source": "m3_original_solicitation_record",
+            "quantity_evidence": f"Original solicitation {sol} captured in M3 (stored quantity).",
+            "single_product": True,
+            "solicitation_id": sol,
+        }
+
+    def sam_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
+        if sam_attempts["n"] >= 2:
+            return None
+        sol = solicitation_id_of(award)
+        if not sol:
+            return None
+        sam_attempts["n"] += 1
+        from m3.research.historical_quantity import extract_single_quantity_from_text
+        from m3.research.sam_client import (
+            fetch_notice_description,
+            find_notice_by_solicitation_number,
+        )
+
+        res = find_notice_by_solicitation_number(
+            sol, award_date=award.get("award_date") or award.get("award_date_signed")
+        )
+        if not res.get("found"):
+            return None
+        text = res.get("description_text")
+        if not text and res.get("notice_id"):
+            desc = fetch_notice_description(str(res["notice_id"]), res.get("description_url"))
+            text = desc.get("text") if desc.get("ok") else None
+        found = extract_single_quantity_from_text(text)
+        if not found:
+            return None
+        return {
+            **found,
+            "quantity_source": "sam_original_notice",
+            "single_product": True,
+            "solicitation_id": sol,
+        }
+
+    return [db_lookup, sam_lookup]
+
+
 def _step_historical(opp: Opportunity) -> dict[str, Any]:
     from m3.research.historical_intelligence import research_historical_for_item
 
@@ -658,11 +759,18 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         "mpn": (_raw(opp).get("mpn") or _raw(opp).get("part_number")),
         "solicitation_number": opp.solicitation_number,
     }
-    hist = research_historical_for_item(item, live_usaspending=True, limit=15)
+    hist = research_historical_for_item(
+        item,
+        live_usaspending=True,
+        limit=15,
+        quantity_lookups=_original_contract_quantity_lookups(opp),
+    )
     raw = _raw(opp)
     raw["historical_research"] = {
         "ok": hist.get("ok"),
         "usable_unit_prices": hist.get("usable_unit_prices"),
+        "derived_unit_prices": hist.get("derived_unit_prices"),
+        "quantity_resolution": hist.get("quantity_resolution"),
         "market_context_only": hist.get("market_context_only"),
         "awards": (hist.get("awards") or [])[:12],
         "pricing_profile": hist.get("pricing_profile"),

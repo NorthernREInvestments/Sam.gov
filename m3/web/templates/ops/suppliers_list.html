@@ -4,10 +4,10 @@
 {% include "ops/_subnav.html" %}
 <h1>Suppliers</h1>
 <p class="lead">
-  Search, filter, and open supplier records.
-  <a href="/ops/suppliers/new">Add supplier</a> ·
+  Every supplier Sam creates from the template is stored here — open any record to keep editing it as you learn more.
   <a href="/ops/categories">Manage categories</a>
 </p>
+<p><a class="btn" href="/ops/suppliers/new">＋ Create new supplier from template</a></p>
 
 <form method="get" class="panel form-grid cols-3">
   <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}" placeholder="Name, email, phone, website"></label>
@@ -50,6 +50,6 @@
   {% endfor %}
 </div>
 {% else %}
-<div class="empty">No suppliers match. <a href="/ops/suppliers/new">Add the first one</a>.</div>
+<div class="empty">No suppliers yet. <a href="/ops/suppliers/new">Create the first one from the template</a> — only the company name is required to start.</div>
 {% endif %}
 {% endblock %}

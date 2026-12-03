@@ -3,13 +3,15 @@
 {% block content %}
 {% include "ops/_subnav.html" %}
 <h1>Financing providers</h1>
-<p class="lead">Starter records and outreach — <strong>not</strong> approved credit. Unknown stays unknown.</p>
+<p class="lead">Every provider Sam creates from the template is stored here — open any record to keep editing it as you learn more. Records are <strong>not</strong> approved credit. Unknown stays unknown.</p>
+<p>
+  <a class="btn" href="/ops/financing/new">＋ Create new financing company from template</a>
+  <a class="btn secondary" href="/ops/arrangements">Arrangements</a>
+</p>
 <form method="get" class="panel form-grid cols-2">
   <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}"></label>
   <div class="form-actions">
     <button type="submit">Search</button>
-    <a class="btn" href="/ops/financing/new">Add financing company</a>
-    <a class="btn secondary" href="/ops/arrangements">Arrangements</a>
   </div>
 </form>
 {% if rows %}
@@ -29,6 +31,6 @@
   {% endfor %}
 </div>
 {% else %}
-<div class="empty">No financing companies yet. <a href="/ops/financing/new">Add one</a>.</div>
+<div class="empty">No financing companies yet. <a href="/ops/financing/new">Create the first one from the template</a> — only the company name is required to start.</div>
 {% endif %}
 {% endblock %}

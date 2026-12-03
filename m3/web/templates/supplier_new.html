@@ -1,12 +1,118 @@
 {% extends "base.html" %}
 {% block title %}Add supplier · M3{% endblock %}
 {% block content %}
-<h1>Add supplier</h1>
-<form method="post" class="panel form-grid cols-2">
-  <label class="field"><span>Name</span><input type="text" name="name" required></label>
-  <label class="field"><span>Website</span><input type="url" name="website" placeholder="https://"></label>
-  <label class="field"><span>Type</span><input type="text" name="supplier_type" placeholder="distributor / wholesaler"></label>
-  <label class="field"><span>Categories</span><input type="text" name="product_categories" placeholder="mro, tools"></label>
-  <div class="form-actions form-span-all"><button type="submit">Create</button></div>
+<h1>Add supplier — create from template</h1>
+<p class="lead">Fill in what you know now — only the company name is required. Everything is stored on the supplier's record and stays editable later, exactly as it appears here. Leave the rest blank or Unknown and finish after your calls.</p>
+
+<form method="post" class="form-grid cols-2" data-warn-unsaved>
+
+  <section class="panel form-span-all form-grid cols-2">
+    <h2 class="form-span-all" style="margin:0">1 · Company information</h2>
+    <label class="field form-span-all"><span>Company name *</span><input type="text" name="name" required autofocus></label>
+    <label class="field"><span>Website</span><input type="url" name="website" placeholder="https://"></label>
+    <label class="field"><span>Type</span><input type="text" name="supplier_type" placeholder="distributor / wholesaler"></label>
+    <label class="field"><span>Main telephone</span><input type="tel" name="general_phone"></label>
+    <label class="field"><span>General email</span><input type="email" name="general_email"></label>
+    <label class="field"><span>Geographic service area</span><input type="text" name="geo_coverage"></label>
+    <label class="field"><span>Relationship status</span>
+      <select name="relationship_status">
+        {% for v in ['lead','contacted','applied','approved','denied','inactive'] %}
+        <option value="{{ v }}">{{ v }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field form-span-all"><span>Address</span><textarea name="business_address" rows="2"></textarea></label>
+    <label class="field"><span>Categories</span><input type="text" name="product_categories" placeholder="mro, tools"></label>
+    <label class="field"><span>Products / brands carried</span><input type="text" name="brands" placeholder="Comma-separated"></label>
+  </section>
+
+  <section class="panel form-span-all form-grid cols-2">
+    <h2 class="form-span-all" style="margin:0">2 · Primary contact <span class="muted">(optional)</span></h2>
+    <p class="muted form-span-all" style="margin:0">The person you talk to. Name optional if you have a phone or email — you can name them later.</p>
+    <label class="field"><span>Name</span><input type="text" name="contact_name" placeholder="Optional for now"></label>
+    <label class="field"><span>Job title</span><input type="text" name="contact_role" placeholder="Sales, Credit, Purchasing…"></label>
+    <label class="field"><span>Telephone</span><input type="tel" name="contact_phone"></label>
+    <label class="field"><span>Email</span><input type="email" name="contact_email"></label>
+    <label class="field"><span>Preferred method</span>
+      <select name="contact_preferred_method">
+        <option value="">—</option>
+        <option value="phone">Phone</option>
+        <option value="email">Email</option>
+        <option value="either">Either</option>
+      </select>
+    </label>
+    <label class="field form-span-all"><span>Contact notes</span><textarea name="contact_notes" rows="2"></textarea></label>
+  </section>
+
+  <section class="panel form-span-all form-grid cols-3">
+    <h2 class="form-span-all" style="margin:0">3 · Credit &amp; payment terms <span class="muted">(optional)</span></h2>
+    <p class="muted form-span-all" style="margin:0">Save anytime. Unknown means unknown — never assume “no.” Come back when you learn more.</p>
+    <label class="field"><span>Personal guarantee required</span>
+      <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Personal credit check required</span>
+      <select name="personal_credit_required">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Willing to reconsider</span>
+      <select name="willing_to_reconsider">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Net-30</span>
+      <select name="net30_available">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Net-45</span>
+      <select name="net45_available">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Net-60</span>
+      <select name="net60_available">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Approved credit terms</span><input type="text" name="payment_terms"></label>
+    <label class="field"><span>Credit limit (recorded)</span><input type="number" step="0.01" name="approved_credit_limit"></label>
+    <label class="field"><span>Minimum order</span><input type="text" name="minimum_order"></label>
+    <label class="field"><span>Gov / reseller pricing</span>
+      <select name="gov_reseller_pricing">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Drop-ship</span>
+      <select name="dropship_capability">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Blind / unmarked ship</span>
+      <select name="blind_shipping">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>GPC / credit card</span>
+      <select name="gpc_accepted">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Accepts lender direct pay</span>
+      <select name="accepts_lender_direct_pay">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Accepts factoring remit</span>
+      <select name="accepts_factoring_remit">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Ship after lender pay</span>
+      <select name="ship_after_lender_pay">{% for v,l in yn_options %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Last verified</span><input type="date" name="terms_last_verified_on"></label>
+    <label class="field form-span-all"><span>Freight arrangements</span><textarea name="freight_arrangements" rows="2"></textarea></label>
+    <label class="field form-span-all"><span>Lead times</span><textarea name="lead_time_notes" rows="2"></textarea></label>
+    <label class="field form-span-all"><span>Return policy</span><textarea name="return_policy" rows="2"></textarea></label>
+    <label class="field form-span-all"><span>Restocking fees</span><textarea name="restocking_fees" rows="2"></textarea></label>
+    <label class="field form-span-all"><span>Denial reason (if denied)</span><textarea name="denial_reason" rows="2"></textarea></label>
+    <fieldset class="form-span-all">
+      <legend>Business documents requested / supplied (flags only)</legend>
+      <div class="chip-grid">
+        {% for key, label in doc_keys %}
+        <label class="chip"><input type="checkbox" name="docs_checked" value="{{ key }}"> {{ label }}</label>
+        {% endfor %}
+      </div>
+    </fieldset>
+  </section>
+
+  <section class="panel form-span-all form-grid cols-2">
+    <h2 class="form-span-all" style="margin:0">4 · Notes</h2>
+    <label class="field form-span-all"><span>Internal notes</span><textarea name="internal_notes" rows="3"></textarea></label>
+  </section>
+
+  <div class="form-actions form-span-all">
+    <button type="submit">Save supplier</button>
+    <a class="btn secondary" href="/suppliers">Cancel</a>
+  </div>
 </form>
 {% endblock %}

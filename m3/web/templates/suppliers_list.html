@@ -2,11 +2,12 @@
 {% block title %}My suppliers · M3{% endblock %}
 {% block content %}
 <h1>My suppliers</h1>
-<p class="lead">
-  <a href="/suppliers/find">Find new</a> ·
-  <a href="/suppliers/follow-ups">Follow-ups</a> ·
-  <a href="/suppliers/catalogs">Catalogs</a> ·
-  <a href="/suppliers/new">Add manually</a>
+<p class="lead">Every supplier Sam creates from the template is stored here — open any record to keep editing it as you learn more.</p>
+<p>
+  <a class="btn" href="/suppliers/new">＋ Create new supplier from template</a>
+  <a class="btn secondary" href="/suppliers/find">Find new</a>
+  <a class="btn secondary" href="/suppliers/follow-ups">Follow-ups</a>
+  <a class="btn secondary" href="/suppliers/catalogs">Catalogs</a>
 </p>
 <form method="get" class="panel form-grid cols-2">
   <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}" placeholder="Name, brand, category"></label>
@@ -27,6 +28,6 @@
   {% endfor %}
 </div>
 {% else %}
-<div class="empty">No suppliers yet. Find distributors or add one manually.</div>
+<div class="empty">No suppliers yet. <a href="/suppliers/new">Create the first one from the template</a> — only the company name is required to start.</div>
 {% endif %}
 {% endblock %}

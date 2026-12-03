@@ -2,26 +2,90 @@
 {% block title %}Add financing company · Sam Operations{% endblock %}
 {% block content %}
 {% include "ops/_subnav.html" %}
-<h1>Add financing company</h1>
+<h1>Add financing company — create from template</h1>
+<p class="lead">Fill in what you know now — only the company name is required. Everything is stored on the company's record and stays editable later, exactly as it appears here. Leave the rest blank or Unknown and finish after your calls. A saved program is <strong>not</strong> approved credit.</p>
 {% if duplicates %}
 <div class="flash err">Possible duplicates:
   <ul>{% for d in duplicates %}<li><a href="/ops/financing/{{ d.id }}">{{ d.name }}</a></li>{% endfor %}</ul>
 </div>
 {% endif %}
-<form method="post" action="/ops/financing/new" class="panel form-grid cols-2">
-  <label class="field form-span-all"><span>Company name *</span><input name="name" required value="{{ form.name or '' }}"></label>
-  <label class="field"><span>Website</span><input name="website" value="{{ form.website or '' }}"></label>
-  <label class="field"><span>Type</span>
-    <select name="organization_kind">
-      {% for v,l in org_kinds %}<option value="{{ v }}" {% if (form.organization_kind or 'financing')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}
-    </select>
-  </label>
-  <label class="field"><span>Phone</span><input name="general_phone" value="{{ form.general_phone or '' }}"></label>
-  <label class="field"><span>Email</span><input name="general_email" value="{{ form.general_email or '' }}"></label>
-  <label class="field form-span-all"><span>Description</span><textarea name="company_description" rows="3">{{ form.company_description or '' }}</textarea></label>
+<form method="post" action="/ops/financing/new" class="form-grid cols-2" data-warn-unsaved>
+
+  <section class="panel form-span-all form-grid cols-2">
+    <h2 class="form-span-all" style="margin:0">1 · Company information</h2>
+    <label class="field form-span-all"><span>Company name *</span><input name="name" required value="{{ form.name or '' }}" autofocus></label>
+    <label class="field"><span>Website</span><input name="website" value="{{ form.website or '' }}" placeholder="https://"></label>
+    <label class="field"><span>Type</span>
+      <select name="organization_kind">
+        {% for v,l in org_kinds %}<option value="{{ v }}" {% if (form.organization_kind or 'financing')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="field"><span>Phone</span><input name="general_phone" value="{{ form.general_phone or '' }}"></label>
+    <label class="field"><span>Email</span><input name="general_email" value="{{ form.general_email or '' }}"></label>
+    <label class="field form-span-all"><span>Address</span><textarea name="business_address" rows="2">{{ form.business_address or '' }}</textarea></label>
+    <label class="field form-span-all"><span>Description</span><textarea name="company_description" rows="3">{{ form.company_description or '' }}</textarea></label>
+  </section>
+
+  <section class="panel form-span-all form-grid cols-3">
+    <h2 class="form-span-all" style="margin:0">2 · First financing program <span class="muted">(optional)</span></h2>
+    <p class="muted form-span-all" style="margin:0">PO financing, factoring, receivables — keep each program separate. You can add more programs later on the record. Fill only what you learned; leave the rest Unknown.</p>
+    <label class="field"><span>Program name</span><input name="program_name" value="{{ form.program_name or '' }}" placeholder="PO financing for resellers"></label>
+    <label class="field"><span>Program type</span>
+      <select name="financing_type">{% for v,l in financing_types %}<option value="{{ v }}" {% if (form.financing_type or 'other')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Personal guarantee</span>
+      <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.personal_guarantee_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Personal credit check</span>
+      <select name="personal_credit_check_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.personal_credit_check_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Personal indemnity</span>
+      <select name="personal_indemnity_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.personal_indemnity_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Owner cash upfront</span>
+      <select name="upfront_owner_cash_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.upfront_owner_cash_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Owner cash collateral</span>
+      <select name="owner_cash_collateral_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.owner_cash_collateral_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Startups accepted</span>
+      <select name="startup_companies_accepted">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.startup_companies_accepted or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Direct supplier pay</span>
+      <select name="direct_supplier_payment_supported">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.direct_supplier_payment_supported or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>M3 approved? (not program max)</span>
+      <select name="m3_application_approved">{% for v,l in yn_options %}<option value="{{ v }}" {% if (form.m3_application_approved or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+    </label>
+    <label class="field"><span>Min financing $</span><input name="minimum_financing_amount" value="{{ form.minimum_financing_amount or '' }}"></label>
+    <label class="field"><span>Max financing $</span><input name="maximum_financing_amount" value="{{ form.maximum_financing_amount or '' }}"></label>
+    <label class="field"><span>Min gross margin %</span><input name="minimum_gross_margin_pct" value="{{ form.minimum_gross_margin_pct or '' }}"></label>
+    <label class="field"><span>Min months in business</span><input name="minimum_months_in_business" value="{{ form.minimum_months_in_business or '' }}"></label>
+    <label class="field"><span>Min annual revenue $</span><input name="minimum_annual_revenue" value="{{ form.minimum_annual_revenue or '' }}"></label>
+    <label class="field form-span-all"><span>Program description</span><textarea name="program_description" rows="2">{{ form.program_description or '' }}</textarea></label>
+  </section>
+
+  <section class="panel form-span-all form-grid cols-2">
+    <h2 class="form-span-all" style="margin:0">3 · Primary contact <span class="muted">(optional)</span></h2>
+    <p class="muted form-span-all" style="margin:0">The person you talk to. Name optional if you have a phone or email — you can name them later.</p>
+    <label class="field"><span>Name</span><input type="text" name="contact_name" value="{{ form.contact_name or '' }}" placeholder="Optional for now"></label>
+    <label class="field"><span>Job title</span><input type="text" name="contact_role" value="{{ form.contact_role or '' }}" placeholder="Lending officer…"></label>
+    <label class="field"><span>Telephone</span><input type="tel" name="contact_phone" value="{{ form.contact_phone or '' }}"></label>
+    <label class="field"><span>Email</span><input type="email" name="contact_email" value="{{ form.contact_email or '' }}"></label>
+    <label class="field"><span>Preferred method</span>
+      <select name="contact_preferred_method">
+        <option value="">—</option>
+        <option value="phone" {% if form.contact_preferred_method=='phone' %}selected{% endif %}>Phone</option>
+        <option value="email" {% if form.contact_preferred_method=='email' %}selected{% endif %}>Email</option>
+        <option value="either" {% if form.contact_preferred_method=='either' %}selected{% endif %}>Either</option>
+      </select>
+    </label>
+    <label class="field form-span-all"><span>Contact notes</span><textarea name="contact_notes" rows="2">{{ form.contact_notes or '' }}</textarea></label>
+  </section>
+
   {% if duplicates %}<input type="hidden" name="force" value="1">{% endif %}
   <div class="form-actions form-span-all">
-    <button type="submit">{% if duplicates %}Create anyway{% else %}Save{% endif %}</button>
+    <button type="submit">{% if duplicates %}Create anyway{% else %}Save financing company{% endif %}</button>
     <a class="btn secondary" href="/ops/financing">Cancel</a>
   </div>
 </form>

@@ -2000,30 +2000,55 @@ async def suppliers_save_discovery(request: Request, db: Session = Depends(get_d
 def supplier_new_form(request: Request, user: User | None = Depends(current_user)):
     if not user:
         return _login_redirect()
-    return TEMPLATES.TemplateResponse("supplier_new.html", _ctx(request, user, "suppliers"))
+    from m3.ops import constants as _ops_constants
+
+    return TEMPLATES.TemplateResponse(
+        "supplier_new.html",
+        _ctx(
+            request,
+            user,
+            "suppliers",
+            yn_options=_ops_constants.YN_UNKNOWN,
+            doc_keys=_ops_constants.DOC_CHECKLIST_KEYS,
+        ),
+    )
 
 
 @app.post("/suppliers/new")
-def supplier_new_submit(
+async def supplier_new_submit(
     request: Request,
-    name: str = Form(...),
-    website: str = Form(""),
-    supplier_type: str = Form(""),
-    product_categories: str = Form(""),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
     if not user or not has_perm(user.role, user.extra_permissions, "suppliers.write"):
         return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+
+    def _s(key: str) -> str:
+        return str(form.get(key) or "").strip()
+
+    name = _s("name")
+    if not name:
+        return RedirectResponse("/suppliers/new", status_code=303)
+    website = _s("website")
     key = normalize_supplier_key(name, website or None)
     if db.query(Supplier).filter_by(normalized_key=key).one_or_none():
         return RedirectResponse("/suppliers", status_code=303)
     sup = Supplier(
-        name=name.strip(),
+        name=name,
         website=website or None,
         normalized_key=key,
-        supplier_type=supplier_type or None,
-        product_categories=[c.strip() for c in product_categories.split(",") if c.strip()],
+        supplier_type=_s("supplier_type") or None,
+        product_categories=[c.strip() for c in _s("product_categories").split(",") if c.strip()],
+        general_phone=_s("general_phone") or None,
+        general_email=_s("general_email") or None,
+        business_address=_s("business_address") or None,
+        geo_coverage=_s("geo_coverage") or None,
+        brands=[b.strip() for b in _s("brands").split(",") if b.strip()],
+        internal_notes=_s("internal_notes") or None,
+        relationship_status=_s("relationship_status") or "lead",
+        organization_kind="supplier",
+        record_status="active",
         created_by=user.id,
         assigned_to=user.id,
     )
@@ -2039,6 +2064,74 @@ def supplier_new_submit(
         after={"name": name},
     )
     db.commit()
+    # Same template sections as Sam Operations — saved on the same record and
+    # editable later from either supplier page.
+    from datetime import date as _date_cls
+
+    from m3.ops import constants as _ops_constants
+    from m3.ops.services import add_contact as _ops_add_contact
+    from m3.ops.services import update_supplier_terms as _ops_update_terms
+
+    def _yn(key: str) -> str:
+        v = _s(key).lower()
+        return v if v in {"yes", "no", "unknown"} else "unknown"
+
+    def _d(key: str):
+        raw = _s(key)
+        if not raw:
+            return None
+        try:
+            return _date_cls.fromisoformat(raw[:10])
+        except ValueError:
+            return None
+
+    checked = set(form.getlist("docs_checked"))
+    _ops_update_terms(
+        db,
+        supplier=sup,
+        actor=user,
+        fields={
+            "net30_available": _yn("net30_available"),
+            "net45_available": _yn("net45_available"),
+            "net60_available": _yn("net60_available"),
+            "willing_to_reconsider": _yn("willing_to_reconsider"),
+            "gov_reseller_pricing": _yn("gov_reseller_pricing"),
+            "dropship_capability": _yn("dropship_capability"),
+            "blind_shipping": _yn("blind_shipping"),
+            "gpc_accepted": _yn("gpc_accepted"),
+            "personal_guarantee_required": _yn("personal_guarantee_required"),
+            "personal_credit_required": _yn("personal_credit_required"),
+            "accepts_lender_direct_pay": _yn("accepts_lender_direct_pay"),
+            "accepts_factoring_remit": _yn("accepts_factoring_remit"),
+            "ship_after_lender_pay": _yn("ship_after_lender_pay"),
+            "payment_terms": _s("payment_terms"),
+            "approved_credit_limit": _s("approved_credit_limit"),
+            "minimum_order": _s("minimum_order"),
+            "freight_arrangements": _s("freight_arrangements"),
+            "lead_time_notes": _s("lead_time_notes"),
+            "return_policy": _s("return_policy"),
+            "restocking_fees": _s("restocking_fees"),
+            "denial_reason": _s("denial_reason"),
+            "terms_last_verified_on": _d("terms_last_verified_on"),
+            "docs_checklist": {k: (k in checked) for k, _ in _ops_constants.DOC_CHECKLIST_KEYS},
+        },
+    )
+    if any(
+        _s(k)
+        for k in ("contact_name", "contact_role", "contact_phone", "contact_email", "contact_notes")
+    ):
+        _ops_add_contact(
+            db,
+            supplier=sup,
+            actor=user,
+            name=_s("contact_name"),
+            role=_s("contact_role") or None,
+            phone=_s("contact_phone") or None,
+            email=_s("contact_email") or None,
+            preferred_method=_s("contact_preferred_method") or None,
+            notes=_s("contact_notes") or None,
+            is_primary=True,
+        )
     return RedirectResponse(f"/suppliers/{sup.id}", status_code=303)
 
 

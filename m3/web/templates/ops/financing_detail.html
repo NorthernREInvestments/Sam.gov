@@ -53,6 +53,29 @@
       </dl>
       <p class="muted">Published program maximums are <strong>not</strong> M3 available credit.</p>
     </div>
+    <form method="post" action="/ops/financing/{{ org.id }}/profile" class="panel form-grid cols-2" style="margin-bottom:1rem" data-warn-unsaved>
+      <h2 class="form-span-all" style="margin:0">Company information</h2>
+      <input type="hidden" name="return_tab" value="overview">
+      <label class="field form-span-all"><span>Company name *</span><input type="text" name="name" required value="{{ org.name }}"></label>
+      <label class="field"><span>Website</span><input type="url" name="website" value="{{ org.website or '' }}"></label>
+      <label class="field"><span>Type</span>
+        <select name="organization_kind">
+          {% for v,l in org_kinds %}<option value="{{ v }}" {% if org.organization_kind==v %}selected{% endif %}>{{ l }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field"><span>Phone</span><input type="tel" name="general_phone" value="{{ org.general_phone or '' }}"></label>
+      <label class="field"><span>Email</span><input type="email" name="general_email" value="{{ org.general_email or '' }}"></label>
+      <label class="field"><span>Relationship status</span>
+        <select name="relationship_status">
+          {% for v in ['lead','contacted','applied','approved','denied','inactive'] %}
+          <option value="{{ v }}" {% if org.relationship_status==v %}selected{% endif %}>{{ v }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field form-span-all"><span>Address</span><textarea name="business_address" rows="2">{{ org.business_address or '' }}</textarea></label>
+      <label class="field form-span-all"><span>Description</span><textarea name="company_description" rows="3">{{ org.company_description or '' }}</textarea></label>
+      <div class="form-actions form-span-all"><button type="submit">Save company info</button></div>
+    </form>
     <section class="panel" style="margin-bottom:1rem">
       <h2 style="margin-top:0">Quick log call / note</h2>
       {% include "ops/_partial_save_hint.html" %}
@@ -126,6 +149,7 @@
       <h2 class="form-span-all" style="margin:0">{{ p.name }} — requirements &amp; costs</h2>
       <p class="muted form-span-all">Fill only what you learned. Leave the rest Unknown and save.</p>
       <input type="hidden" name="return_tab" value="requirements">
+      <label class="field"><span>Program name</span><input name="program_name" value="{{ p.name }}"></label>
       <label class="field"><span>Personal guarantee</span>
         <select name="personal_guarantee_required">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.personal_guarantee_required or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
       </label>
