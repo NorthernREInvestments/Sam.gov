@@ -560,7 +560,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
     open_tasks = db.query(Task).filter(Task.assigned_to == user.id, Task.status == "open").count()
     # Only count follow-ups / apps that operators actually recorded
     followups = (
-        db.query(Supplier)
+        _supplier_directory(db.query(Supplier))
         .filter(
             Supplier.follow_up_on != None,  # noqa: E711
             Supplier.follow_up_on <= date.today(),
@@ -570,7 +570,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
     )
     saved_opps = active.count()
     supplier_count = (
-        db.query(Supplier)
+        _supplier_directory(db.query(Supplier))
         .filter(or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"))
         .count()
     )
@@ -588,7 +588,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
         .all()
     )
     overdue_suppliers = (
-        db.query(Supplier)
+        _supplier_directory(db.query(Supplier))
         .filter(
             Supplier.follow_up_on != None,  # noqa: E711
             Supplier.follow_up_on <= date.today(),
@@ -599,7 +599,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
         .all()
     )
     app_suppliers = (
-        db.query(Supplier)
+        _supplier_directory(db.query(Supplier))
         .filter(
             or_(
                 Supplier.reseller_application_status.in_(["submitted", "pending", "in_progress"]),
@@ -612,7 +612,7 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
         .all()
     )
     recent_suppliers = (
-        db.query(Supplier)
+        _supplier_directory(db.query(Supplier))
         .filter(or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"))
         .order_by(Supplier.created_at.desc())
         .limit(8)
@@ -1882,12 +1882,23 @@ def opportunity_notes(
 
 
 # ---- Suppliers ----
+def _supplier_directory(query):
+    """Supplier directory semantics: financing-only organizations live under
+    Financing, never in supplier lists/counts (owner rule)."""
+    return query.filter(
+        or_(
+            Supplier.organization_kind.is_(None),
+            Supplier.organization_kind.in_(["supplier", "both"]),
+        )
+    )
+
+
 @app.get("/suppliers", response_class=HTMLResponse)
 def suppliers_list(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):
     if not user:
         return _login_redirect()
     q = (request.query_params.get("q") or "").strip()
-    query = db.query(Supplier)
+    query = _supplier_directory(db.query(Supplier))
     if q:
         like = f"%{q}%"
         query = query.filter(or_(Supplier.name.ilike(like), Supplier.website.ilike(like)))
@@ -2146,7 +2157,7 @@ def supplier_followups(request: Request, db: Session = Depends(get_db), user: Us
     if not user:
         return _login_redirect()
     items = (
-        db.query(Supplier)
+        _supplier_directory(db.query(Supplier))
         .filter(Supplier.follow_up_on != None)  # noqa: E711
         .order_by(Supplier.follow_up_on.asc())
         .limit(100)
