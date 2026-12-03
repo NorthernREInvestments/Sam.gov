@@ -1,0 +1,247 @@
+"""Multi-source ballpark valuation — every price carries its source.
+
+Owner model (2026-12-02 expansion): historical award pricing is valuable but
+must NOT be the sole source of a contract's estimated value. A ballpark may
+come from any verifiable source, each labeled:
+
+1. committed/stated award value (the buyer's own committed figure)
+2. buyer-published estimate / budget / ceiling (extracted from solicitation
+   text with the quoted evidence retained)
+3. line items x unit price, where the unit price itself is sourced
+   (historical awarded, catalog published, or recorded commercial /
+   manufacturer pricing)
+4. whole quantity x a sourced unit price (same price sources)
+
+Rules that never bend:
+- No source -> no number. Nothing is fabricated or "assigned".
+- Guaranteed (firm) quantities are distinguished from estimated purchasing
+  volumes (IDIQ estimates, "up to", option-year quantities); a ballpark built
+  on estimated quantities is labeled as such, never presented as firm.
+- Contract ceilings / not-to-exceed figures are labeled ceilings, not values.
+- "Value unknown" is only correct after every reachable source was checked;
+  the result records which sources were checked so exhaustion is auditable.
+- A ballpark prioritizes pursuit. It is NOT a bid price and NOT profitability
+  (that waits for firm supplier pricing, per the master directive).
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# --- Buyer-published value extraction (deterministic, evidence-quoted) ------
+
+_CTX_VALUE = (
+    r"(?:estimated\s+(?:contract\s+)?(?:value|cost|amount|price)|"
+    r"contract\s+(?:value|ceiling)|estimated\s+budget|budget(?:ed)?\s+(?:amount|of)?|"
+    r"not[\s-]to[\s-]exceed|NTE|ceiling\s+(?:price|amount|value)|"
+    r"maximum\s+(?:contract\s+)?(?:value|amount)|anticipated\s+(?:contract\s+)?value|"
+    r"independent\s+government\s+(?:cost\s+)?estimate|IGCE|government\s+estimate|"
+    r"total\s+estimated)"
+)
+_MONEY = r"\$?\s*([\d][\d,]*(?:\.\d{1,2})?)\s*(k|m|mm|thousand|million)?"
+
+_RANGE_RE = re.compile(
+    rf"(?i){_CTX_VALUE}[^$\d]{{0,40}}{_MONEY}\s*(?:-|–|to|through)\s*{_MONEY}"
+)
+_SINGLE_RE = re.compile(rf"(?i){_CTX_VALUE}[^$\d]{{0,40}}{_MONEY}")
+
+
+def _money_value(num: str, suffix: str | None) -> float | None:
+    try:
+        v = float(str(num).replace(",", ""))
+    except Exception:
+        return None
+    s = (suffix or "").lower()
+    if s in {"k", "thousand"}:
+        v *= 1_000
+    elif s in {"m", "mm", "million"}:
+        v *= 1_000_000
+    return v if v > 0 else None
+
+
+def extract_published_estimates(
+    text: str | None, *, source: str = "solicitation_text"
+) -> list[dict[str, Any]]:
+    """Buyer-published budget / estimate / ceiling figures in solicitation text.
+
+    Conservative by construction: a money figure counts only when an
+    estimate/budget/ceiling phrase sits immediately before it, and the exact
+    matched phrase is kept as evidence. Ceilings are labeled ceilings.
+    """
+    body = str(text or "")
+    if not body.strip():
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[float, float | None]] = set()
+
+    def _evidence(m: re.Match[str]) -> str:
+        start = max(0, m.start() - 20)
+        end = min(len(body), m.end() + 20)
+        return re.sub(r"\s+", " ", body[start:end]).strip()[:220]
+
+    def _kind(m: re.Match[str]) -> str:
+        head = m.group(0).lower()
+        if "not" in head and "exceed" in head or "nte" in head or "ceiling" in head or "maximum" in head:
+            return "contract_ceiling"
+        if "budget" in head:
+            return "buyer_published_budget"
+        return "buyer_published_estimate"
+
+    for m in _RANGE_RE.finditer(body):
+        lo = _money_value(m.group(1), m.group(2))
+        hi = _money_value(m.group(3), m.group(4))
+        if lo is None or hi is None:
+            continue
+        if hi < lo:
+            lo, hi = hi, lo
+        key = (lo, hi)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "amount_min": lo,
+                "amount_max": hi,
+                "kind": _kind(m),
+                "source": source,
+                "evidence": _evidence(m),
+            }
+        )
+    for m in _SINGLE_RE.finditer(body):
+        v = _money_value(m.group(1), m.group(2))
+        if v is None or (v, None) in seen or any(o["amount_min"] == v for o in out):
+            continue
+        seen.add((v, None))
+        out.append(
+            {
+                "amount_min": v,
+                "amount_max": v,
+                "kind": _kind(m),
+                "source": source,
+                "evidence": _evidence(m),
+            }
+        )
+    return out[:6]
+
+
+# --- Quantity basis: guaranteed vs estimated volumes -------------------------
+
+_ESTIMATED_QTY_RE = re.compile(
+    r"(?i)(est\.?\s*qty|estimated\s+quantit|estimated\s+annual|IDIQ|"
+    r"indefinite\s+(?:delivery|quantity)|up\s+to\s+\d|not[\s-]to[\s-]exceed\s+quantit|"
+    r"maximum\s+(?:order\s+)?quantit|option\s+(?:year|period)s?\s+quantit|"
+    r"anticipated\s+quantit|projected\s+quantit)"
+)
+
+
+def classify_quantity_basis(text: Any) -> str:
+    """firm | estimated | unknown — from the quantity's own wording.
+
+    Plain stated quantities on a priced line are the buyer's firm schedule;
+    estimated/IDIQ/up-to wording means purchasing volume, not a guarantee.
+    """
+    s = str(text or "")
+    if not s.strip():
+        return "unknown"
+    if _ESTIMATED_QTY_RE.search(s):
+        return "estimated"
+    return "firm"
+
+
+_TITLE_QTY_RE = re.compile(
+    r"^\s*([\d][\d,]*(?:\.\d+)?)\s*(?:EA|Each|EACH|units?|pcs?|sets?|kits?)?\s*[—–-]\s+"
+)
+
+
+def parse_title_quantity(display_title: Any) -> float | None:
+    """Leading '10 EA — Product' display-title quantity, when present."""
+    m = _TITLE_QTY_RE.match(str(display_title or ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", ""))
+    except Exception:
+        return None
+
+
+# --- Ballpark assembly --------------------------------------------------------
+
+# Chosen-ballpark preference: most specific evidence for THIS buy first.
+_SIGNAL_RANK = {
+    "committed_award_value": 0,
+    "line_items_x_sourced_unit_prices": 1,
+    "buyer_published": 2,
+    "quantity_x_sourced_unit_price": 3,
+}
+
+ALL_SOURCES = [
+    "committed_award_value",
+    "buyer_published_estimate",
+    "historical_awarded_unit_price",
+    "catalog_published_price",
+    "commercial_or_manufacturer_price",
+    "line_item_quantities",
+    "solicitation_quantities",
+]
+
+
+def choose_ballpark(signals: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the headline ballpark from labeled signals; never invent one."""
+    usable = [s for s in signals if s.get("amount") is not None]
+    if not usable:
+        return None
+    usable.sort(key=lambda s: _SIGNAL_RANK.get(str(s.get("kind")), 9))
+    return usable[0]
+
+
+def build_value_result(
+    *,
+    signals: list[dict[str, Any]],
+    sources_checked: list[dict[str, Any]],
+    quantity_basis: str = "unknown",
+) -> dict[str, Any]:
+    """Assemble the value_research payload from signals + audit of sources.
+
+    `exhausted` is true only when every source channel was checked and no
+    signal produced a number — the single legitimate path to value_unknown.
+    """
+    checked_names = {
+        str(c.get("source"))
+        for c in sources_checked
+        if c.get("status") != "not_searched_yet"
+    }
+    exhausted = all(name in checked_names for name in ALL_SOURCES)
+    chosen = choose_ballpark(signals)
+    if chosen is None:
+        return {
+            "class": "value_unknown",
+            "amount": None,
+            "reason": "all_pricing_sources_exhausted" if exhausted else "pricing_sources_incomplete",
+            "signals": [],
+            "sources_checked": sources_checked,
+            "sources_exhausted": exhausted,
+            "quantity_basis": quantity_basis,
+            "needs": ["historical_unit_price", "buyer_published_estimate", "catalog_or_market_price"],
+        }
+    amount = float(chosen["amount"])
+    return {
+        "class": "supported_preliminary_estimate",
+        "amount": amount,
+        "source": chosen.get("source"),
+        "ballpark": {
+            "amount": amount,
+            "kind": chosen.get("kind"),
+            "source": chosen.get("source"),
+            "evidence": chosen.get("evidence"),
+            "quantity_basis": chosen.get("quantity_basis", quantity_basis),
+            "note": (
+                "Ballpark for prioritization only — not a bid price and not "
+                "profitability. Every figure traces to its labeled source."
+            ),
+        },
+        "signals": signals,
+        "sources_checked": sources_checked,
+        "sources_exhausted": exhausted,
+        "quantity_basis": quantity_basis,
+    }

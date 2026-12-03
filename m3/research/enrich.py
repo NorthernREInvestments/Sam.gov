@@ -232,6 +232,11 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
                 out.get("value_evidence"),
                 evidence.get("category_raw"),
                 evidence.get("status"),
+                # Buyer-published budgets/estimates usually live in the body.
+                out.get("description"),
+                out.get("body_text"),
+                out.get("description_text"),
+                out.get("summary"),
             )
             if x
         )

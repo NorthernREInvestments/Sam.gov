@@ -1197,6 +1197,12 @@ def opportunity_detail(
         "line_item_estimates": _vr_ev.get("line_item_estimates") or [],
         "estimate_partial": bool(_vr_ev.get("estimate_partial")),
         "margin_floor": _vr_ev.get("margin_floor"),
+        "ballpark": _vr_ev.get("ballpark") or {},
+        "signals": _vr_ev.get("signals") or [],
+        "sources_checked": _vr_ev.get("sources_checked") or [],
+        "sources_exhausted": bool(_vr_ev.get("sources_exhausted")),
+        "quantity_basis": _vr_ev.get("quantity_basis"),
+        "published_estimates": _vr_ev.get("published_estimates") or [],
     }
     doc_profile = {
         "review_complete": bool(_dual_ev.get("review_complete")),

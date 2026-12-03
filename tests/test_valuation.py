@@ -1,0 +1,212 @@
+"""Multi-source ballpark valuation (offline, no network).
+
+Owner rules under test: every price carries a source; historical pricing is
+one source among several; estimated quantities are labeled, never treated as
+guaranteed; value stays unknown only when all sources were checked.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from m3.research.valuation import (
+    build_value_result,
+    classify_quantity_basis,
+    extract_published_estimates,
+    parse_title_quantity,
+)
+
+
+def _opp(**kwargs):
+    raw = kwargs.pop("raw_evidence", {})
+    return SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000002",
+        title=kwargs.get("title", "Test widgets"),
+        display_title=kwargs.get("display_title", kwargs.get("title", "Test widgets")),
+        quantity=kwargs.get("quantity"),
+        committed_award_value=kwargs.get("committed_award_value"),
+        raw_evidence=raw,
+        estimated_value_min=kwargs.get("estimated_value_min"),
+        estimated_value_max=kwargs.get("estimated_value_max"),
+        estimated_value_unknown=True,
+        value_estimate_method=kwargs.get("value_estimate_method"),
+        value_evidence=kwargs.get("value_evidence"),
+    )
+
+
+# --- extraction ---------------------------------------------------------------
+
+def test_extract_published_estimate_single_and_range():
+    text = (
+        "The estimated contract value is $85,000 for the base year. "
+        "Total estimated value: $250,000 - $300,000 including options."
+    )
+    out = extract_published_estimates(text)
+    amounts = sorted((e["amount_min"], e["amount_max"]) for e in out)
+    assert (85000.0, 85000.0) in amounts
+    assert (250000.0, 300000.0) in amounts
+    assert all(e["evidence"] for e in out)
+
+
+def test_extract_ceiling_labeled_and_suffixes():
+    out = extract_published_estimates("Not to exceed $1.2M over the period of performance.")
+    assert out and out[0]["kind"] == "contract_ceiling"
+    assert out[0]["amount_min"] == 1_200_000.0
+    out2 = extract_published_estimates("The budget is 45k for this purchase.")
+    assert out2 and out2[0]["amount_min"] == 45_000.0
+
+
+def test_extract_requires_estimate_context():
+    # Bare money with no estimate/budget context is not a published estimate.
+    assert extract_published_estimates("Unit price $500 each, delivery in 30 days.") == []
+    assert extract_published_estimates("") == []
+
+
+def test_quantity_basis_distinguishes_estimated_volumes():
+    assert classify_quantity_basis("100 EA") == "firm"
+    assert classify_quantity_basis("Estimated quantity: 100 EA (IDIQ)") == "estimated"
+    assert classify_quantity_basis("up to 500 units") == "estimated"
+    assert classify_quantity_basis("") == "unknown"
+
+
+def test_title_quantity():
+    assert parse_title_quantity("10 EA — Motor, Alternating Current") == 10.0
+    assert parse_title_quantity("Motor, Alternating Current") is None
+
+
+# --- assembly -------------------------------------------------------------------
+
+def test_unknown_only_after_all_sources_checked():
+    checked = [{"source": s, "found": False} for s in (
+        "committed_award_value", "buyer_published_estimate",
+        "historical_awarded_unit_price", "catalog_published_price",
+        "commercial_or_manufacturer_price", "line_item_quantities",
+        "solicitation_quantities",
+    )]
+    r = build_value_result(signals=[], sources_checked=checked)
+    assert r["class"] == "value_unknown"
+    assert r["sources_exhausted"] is True
+    r2 = build_value_result(signals=[], sources_checked=checked[:2])
+    assert r2["sources_exhausted"] is False
+
+
+# --- funnel integration ---------------------------------------------------------
+
+def test_ballpark_from_buyer_published_without_any_history():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        estimated_value_min=40_000.0,
+        estimated_value_max=60_000.0,
+        value_estimate_method="published_estimate",
+        value_evidence="estimated contract value $40,000 - $60,000",
+    )
+    v = _value_class_from_evidence(opp, None)
+    assert v["class"] == "supported_preliminary_estimate"
+    assert v["amount"] == 40_000.0  # conservative low end
+    assert v["ballpark"]["kind"] == "buyer_published"
+
+
+def test_ballpark_from_catalog_price_and_quantity():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        quantity="100",
+        raw_evidence={
+            "supplier_research": {
+                "catalog_matches": [
+                    {"mpn": "ABC-1", "description": "Widget", "published_price": 250.0,
+                     "price_basis": "distributor_list"}
+                ]
+            }
+        },
+    )
+    v = _value_class_from_evidence(opp, {"usable_unit_prices": 0, "awards": [], "pricing_profile": {}})
+    assert v["amount"] == 25_000.0
+    assert v["ballpark"]["quantity_basis"] == "firm"
+
+
+def test_line_items_priced_from_catalog_when_no_history():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [
+                    {"description": "Chromebook laptops", "quantity": "30", "uom": "EA", "mpn": "CB-14"}
+                ]
+            },
+            "supplier_research": {
+                "catalog_matches": [
+                    {"mpn": "CB-14", "description": "Chromebook 14", "published_price": 400.0,
+                     "price_basis": "catalog_list_price"}
+                ]
+            },
+        }
+    )
+    v = _value_class_from_evidence(opp, {"usable_unit_prices": 0, "awards": [], "pricing_profile": {}})
+    assert v["amount"] == 12_000.0
+    line = v["line_item_estimates"][0]
+    assert line["price_source"].startswith("catalog_published_price")
+    # Catalog price is acquisition-side evidence; no max-buy target implied.
+    assert line["max_buy_unit_price"] is None
+
+
+def test_estimated_quantity_ballpark_is_labeled_estimated():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        quantity="Estimated quantity 200 EA",
+        raw_evidence={
+            "supplier_research": {
+                "catalog_matches": [
+                    {"mpn": "X", "description": "Gadget", "published_price": 100.0, "price_basis": "list"}
+                ]
+            }
+        },
+    )
+    v = _value_class_from_evidence(opp, {"usable_unit_prices": 0, "awards": [], "pricing_profile": {}})
+    assert v["amount"] == 20_000.0
+    assert v["ballpark"]["quantity_basis"] == "estimated"
+
+
+def test_no_sources_no_fabricated_value():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(quantity="50")
+    v = _value_class_from_evidence(opp, None)
+    assert v["class"] == "value_unknown"
+    assert v["amount"] is None
+    assert v["sources_exhausted"] is False  # research steps have not all run
+    names = {c["source"] for c in v["sources_checked"]}
+    assert "historical_awarded_unit_price" in names
+    assert "buyer_published_estimate" in names
+
+
+def test_published_estimate_in_documents_beats_quantity_math():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        quantity="10",
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [],
+                "published_estimates": [
+                    {"amount_min": 90_000.0, "amount_max": 90_000.0,
+                     "kind": "buyer_published_estimate", "source": "solicitation_documents",
+                     "evidence": "estimated contract value $90,000"}
+                ],
+            },
+            "supplier_research": {
+                "catalog_matches": [
+                    {"mpn": "X", "description": "Gadget", "published_price": 100.0, "price_basis": "list"}
+                ]
+            },
+        },
+    )
+    v = _value_class_from_evidence(opp, {"usable_unit_prices": 0, "awards": [], "pricing_profile": {}})
+    # Line items outrank published estimates, but there are none here, and a
+    # published estimate outranks whole-quantity x unit math ($1,000).
+    assert v["amount"] == 90_000.0
+    assert v["ballpark"]["kind"] == "buyer_published"
+    assert len(v["signals"]) >= 2

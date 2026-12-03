@@ -25,6 +25,7 @@ from m3.research.document_coverage import (
     segment_pages,
 )
 from m3.research.openai_client import _extract_usage, _output_text, require_json_object
+from m3.research.valuation import extract_published_estimates
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -561,6 +562,10 @@ def _run_dual_pass_on_text_pages_inner(
         "unknowns": unknowns,
         "clarifications": clarifications,
         "line_items": line_items,
+        "published_estimates": extract_published_estimates(
+            "\n".join(str(pages_text.get(p) or "") for p in sorted(pages_text)),
+            source="solicitation_documents",
+        ),
         "line_items_complete": bool(
             not ledger.get("budget_paused")
             and segments

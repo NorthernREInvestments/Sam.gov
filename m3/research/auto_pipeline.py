@@ -126,19 +126,22 @@ def _desc_tokens(text: Any) -> set[str]:
 def _line_item_value_estimates(
     opp: Opportunity, hist: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
-    """Owner ballpark model, per line item: line quantity × historical
-    government unit price (the past winner's awarded price for that product).
+    """Owner ballpark model, per line item: line quantity x best sourced
+    unit price — historical government price first (past winner's awarded
+    price, age-escalated), then catalog published price, then recorded
+    commercial/manufacturer pricing. Every price keeps its source label.
 
-    Prices generally have risen since those awards, so this is a ballpark
-    floor — never presented as a verified current value. Each priced line
-    also gets the max buy price per unit that still clears the gross-margin
-    floor at the historical price — Sam's sourcing target.
+    Historical prices generally lag today's market, so treat them as a
+    ballpark floor — never a verified current value. Historical lines also
+    get the max buy price per unit that clears the gross-margin floor at
+    the historical price — Sam's sourcing target.
     """
     raw = _raw(opp)
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     lines = dual.get("line_items") or []
-    if not lines or not hist:
+    if not lines:
         return []
+    hist = hist or {}
     awards: list[tuple[dict[str, Any], float]] = []
     for a in hist.get("awards") or []:
         up = a.get("unit_price")
@@ -155,6 +158,20 @@ def _line_item_value_estimates(
     fallback_unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
     if fallback_unit is None and awards:
         fallback_unit = awards[0][1]
+    # Non-historical price sources (owner multi-source valuation): catalog
+    # published prices matched at the supplier step, and commercial /
+    # manufacturer prices recorded in the pricing profile with sources.
+    suppliers = raw.get("supplier_research") or {}
+    catalog_matches = [
+        m
+        for m in (suppliers.get("catalog_matches") or [])
+        if isinstance(m, dict) and m.get("published_price") not in (None, "")
+    ]
+    commercial_prices = [
+        c
+        for c in (profile.get("commercial_prices") or [])
+        if isinstance(c, dict) and (c.get("unit_price") or c.get("price"))
+    ]
     margin = float(GROSS_MARGIN_MIN_BEFORE_FINANCING)
     out: list[dict[str, Any]] = []
     for line in lines:
@@ -191,19 +208,95 @@ def _line_item_value_estimates(
                 source = "historical_pricing_profile"
             except Exception:
                 unit = None
+        if unit is None:
+            # Catalog published price (supplier step) — MPN match first,
+            # then shared description tokens. Labeled, never a firm quote.
+            line_mpn = str(line.get("mpn") or "").strip().lower()
+            for m in catalog_matches:
+                m_mpn = str(m.get("mpn") or "").strip().lower()
+                if line_mpn and m_mpn and line_mpn == m_mpn:
+                    unit = float(m["published_price"])
+                    source = f"catalog_published_price:{m.get('price_basis') or 'list'}"
+                    break
+            if unit is None:
+                for m in catalog_matches:
+                    mtokens = _desc_tokens(m.get("description"))
+                    if ltokens and (ltokens & mtokens):
+                        unit = float(m["published_price"])
+                        source = f"catalog_published_price:{m.get('price_basis') or 'list'}"
+                        break
+        if unit is None:
+            # Recorded commercial / manufacturer pricing (profile tier-5).
+            for c in commercial_prices:
+                ctokens = _desc_tokens(
+                    c.get("product") or c.get("description") or c.get("title") or ""
+                )
+                if ltokens and (ltokens & ctokens):
+                    unit = float(c.get("unit_price") or c.get("price"))
+                    source = (
+                        f"commercial_price:{c.get('pricing_type') or 'commercial'}"
+                    )[:110]
+                    break
+        from m3.research.valuation import classify_quantity_basis
+
         out.append(
             {
                 "description": desc[:160],
                 "quantity": qty,
                 "quantity_text": str(line.get("quantity") or ""),
                 "uom": line.get("uom"),
+                "quantity_basis": classify_quantity_basis(
+                    f"{line.get('quantity') or ''} {desc}"
+                ),
                 "unit_price": round(unit, 4) if unit is not None else None,
                 "line_total": round(qty * unit, 2) if (qty and unit) else None,
-                "max_buy_unit_price": round(unit * (1 - margin), 2) if unit else None,
+                "max_buy_unit_price": round(unit * (1 - margin), 2)
+                if unit and str(source or "").startswith("historical")
+                else None,
                 "price_source": source,
             }
         )
     return out
+
+
+def _gather_published_estimates(opp: Opportunity, raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Buyer-published budget/estimate/ceiling signals from stored evidence."""
+    from m3.research.valuation import extract_published_estimates
+
+    out: list[dict[str, Any]] = []
+    if opp.estimated_value_min is not None or opp.estimated_value_max is not None:
+        out.append(
+            {
+                "amount_min": float(opp.estimated_value_min or opp.estimated_value_max),
+                "amount_max": float(opp.estimated_value_max or opp.estimated_value_min),
+                "kind": "buyer_published_estimate",
+                "source": str(opp.value_estimate_method or "published_estimate"),
+                "evidence": str(opp.value_evidence or "")[:220],
+            }
+        )
+    for key in ("published_estimates",):
+        for est in raw.get(key) or []:
+            if isinstance(est, dict) and est.get("amount_min") is not None:
+                out.append(est)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    for est in dual.get("published_estimates") or []:
+        if isinstance(est, dict) and est.get("amount_min") is not None:
+            out.append(est)
+    texts = " ".join(
+        str(x or "")
+        for x in (opp.title, raw.get("what_they_want"), raw.get("value_evidence"))
+    )
+    out.extend(extract_published_estimates(texts, source="listing_text"))
+    # De-dupe identical figures.
+    seen: set[tuple[float, float]] = set()
+    uniq: list[dict[str, Any]] = []
+    for est in out:
+        k = (float(est["amount_min"]), float(est.get("amount_max") or est["amount_min"]))
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(est)
+    return uniq[:6]
 
 
 def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -221,13 +314,25 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             "source": "opportunity.committed_award_value",
         }
 
+    from m3.research.valuation import (
+        build_value_result,
+        classify_quantity_basis,
+        parse_title_quantity,
+    )
+
     qty = _parse_qty(opp.quantity or raw.get("quantity") or raw.get("what_they_want"))
+    if qty is None:
+        qty = parse_title_quantity(opp.display_title or raw.get("display_title"))
     unit = None
+    unit_source = None
     usable = 0
+    profile: dict[str, Any] = {}
     if hist:
         usable = int(hist.get("usable_unit_prices") or 0)
         profile = hist.get("pricing_profile") or {}
         unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
+        if unit is not None:
+            unit_source = "historical_awarded_unit_price"
         if unit is None:
             # Average all usable historical prices, age-escalated (owner model).
             from m3.research.historical_pricing_profile import age_adjusted_unit_average
@@ -242,73 +347,142 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             adj = age_adjusted_unit_average(usable_awards)
             if adj:
                 unit = float(adj["average_unit_price"])
+                unit_source = "historical_awarded_unit_price"
 
-    # Per-line-item ballpark (owner model): each line quantity × the
-    # historical government unit price for that product, summed.
+    # Per-line-item ballpark (owner model): each line quantity x the best
+    # sourced unit price for that product (historical, catalog, commercial).
     line_estimates = _line_item_value_estimates(opp, hist)
     priced_lines = [e for e in line_estimates if e.get("line_total") is not None]
+
+    signals: list[dict[str, Any]] = []
+    published = _gather_published_estimates(opp, raw)
+    for est in published:
+        signals.append(
+            {
+                "kind": "buyer_published",
+                # Conservative: the low end of a published range is the floor.
+                "amount": float(est["amount_min"]),
+                "amount_max": float(est.get("amount_max") or est["amount_min"]),
+                "source": f"{est.get('kind') or 'buyer_published_estimate'}:{est.get('source')}",
+                "evidence": est.get("evidence"),
+                "quantity_basis": "unknown",
+            }
+        )
     if priced_lines:
         total = round(sum(float(e["line_total"]) for e in priced_lines), 2)
-        gate = meets_initial_committed_award_threshold(total)
-        return {
-            "class": "supported_preliminary_estimate"
-            if gate.get("ok")
-            else (
-                "confirmed_below_threshold"
-                if total <= float(INITIAL_MIN_COMMITTED_AWARD_USD)
-                else "potentially_above_insufficient"
-            ),
-            "amount": total,
-            "gate": gate,
-            "source": "line_items_x_historical_unit_prices",
-            "line_item_estimates": line_estimates,
-            "estimate_partial": len(priced_lines) < len(line_estimates),
-            "unpriced_line_count": len(line_estimates) - len(priced_lines),
-            "margin_floor": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
-            "usable_unit_prices": usable,
-            "note": (
-                "Ballpark only: line quantity × historical government unit price "
-                "(past winners' awarded prices, each escalated to today's dollars "
-                "at 4%/yr then averaged). A floor, not a verified current value."
-            ),
-        }
-
+        sources = {str(e.get("price_source") or "") for e in priced_lines}
+        all_hist = all(s.startswith("historical") for s in sources)
+        signals.append(
+            {
+                "kind": "line_items_x_sourced_unit_prices",
+                "amount": total,
+                "source": (
+                    "line_items_x_historical_unit_prices"
+                    if all_hist
+                    else "line_items_x_sourced_unit_prices"
+                ),
+                "quantity_basis": (
+                    "estimated"
+                    if any(e.get("quantity_basis") == "estimated" for e in priced_lines)
+                    else "firm"
+                ),
+            }
+        )
+    # Whole-quantity fallback unit sources: catalog, then commercial profile.
+    if unit is None:
+        suppliers = raw.get("supplier_research") or {}
+        for m in suppliers.get("catalog_matches") or []:
+            if isinstance(m, dict) and m.get("published_price") not in (None, ""):
+                unit = float(m["published_price"])
+                unit_source = "catalog_published_price"
+                break
+    if unit is None:
+        for c in profile.get("commercial_prices") or []:
+            if isinstance(c, dict) and (c.get("unit_price") or c.get("price")):
+                unit = float(c.get("unit_price") or c.get("price"))
+                unit_source = "commercial_or_manufacturer_price"
+                break
     if qty and unit:
-        est = float(qty) * float(unit)
-        gate = meets_initial_committed_award_threshold(est)
-        return {
-            "class": "supported_preliminary_estimate"
-            if gate.get("ok")
-            else (
-                "confirmed_below_threshold"
-                if est <= float(INITIAL_MIN_COMMITTED_AWARD_USD)
-                else "potentially_above_insufficient"
+        signals.append(
+            {
+                "kind": "quantity_x_sourced_unit_price",
+                "amount": round(float(qty) * float(unit), 2),
+                "source": (
+                    "qty_x_historical_or_commercial_unit"
+                    if unit_source in {"historical_awarded_unit_price", "commercial_or_manufacturer_price"}
+                    else f"quantity_x_{unit_source}"
+                ),
+                "quantity_basis": classify_quantity_basis(opp.quantity or raw.get("quantity")),
+                "quantity": qty,
+                "unit_price": float(unit),
+                "unit_price_source": unit_source,
+            }
+        )
+
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    sources_checked = [
+        {"source": "committed_award_value", "found": False},
+        {"source": "buyer_published_estimate", "found": bool(published)},
+        {
+            "source": "historical_awarded_unit_price",
+            "found": usable > 0,
+            "status": "searched" if hist else "not_searched_yet",
+        },
+        {
+            "source": "catalog_published_price",
+            "found": any(s.get("unit_price_source") == "catalog_published_price" for s in signals)
+            or any(
+                str(e.get("price_source") or "").startswith("catalog")
+                for e in priced_lines
             ),
-            "amount": est,
-            "quantity": qty,
-            "unit_price": float(unit),
-            "usable_unit_prices": usable,
-            "gate": gate,
-            "source": "qty_x_historical_or_commercial_unit",
-            "note": "Estimate only — not verified current committed award value.",
-        }
-
-    if qty and not unit:
-        return {
-            "class": "value_unknown",
-            "amount": None,
-            "quantity": qty,
-            "reason": "firm_qty_present_unit_price_missing",
-            "needs": ["historical_unit_price", "document_pricing_schedule"],
-        }
-
-    return {
-        "class": "value_unknown",
-        "amount": None,
-        "reason": "quantity_or_price_missing",
-        "needs": ["firm_quantities", "historical_or_document_pricing"],
-        "usable_unit_prices": usable,
-    }
+            "status": "searched" if raw.get("supplier_research") else "not_searched_yet",
+        },
+        {
+            "source": "commercial_or_manufacturer_price",
+            "found": bool(profile.get("commercial_prices")),
+            "status": "searched" if hist else "not_searched_yet",
+        },
+        {"source": "line_item_quantities", "found": bool(line_estimates)},
+        {"source": "solicitation_quantities", "found": qty is not None},
+    ]
+    qbasis = classify_quantity_basis(opp.quantity or raw.get("quantity"))
+    if priced_lines:
+        qbasis = (
+            "estimated"
+            if any(e.get("quantity_basis") == "estimated" for e in priced_lines)
+            else "firm"
+        )
+    result = build_value_result(
+        signals=signals, sources_checked=sources_checked, quantity_basis=qbasis
+    )
+    result["usable_unit_prices"] = usable
+    result["line_item_estimates"] = line_estimates
+    result["estimate_partial"] = len(priced_lines) < len(line_estimates)
+    result["unpriced_line_count"] = len(line_estimates) - len(priced_lines)
+    result["margin_floor"] = float(GROSS_MARGIN_MIN_BEFORE_FINANCING)
+    result["published_estimates"] = published
+    if qty is not None:
+        result["quantity"] = qty
+    if result.get("amount") is not None:
+        amount = float(result["amount"])
+        gate = meets_initial_committed_award_threshold(amount)
+        result["gate"] = gate
+        if not gate.get("ok"):
+            result["class"] = (
+                "confirmed_below_threshold"
+                if amount <= float(INITIAL_MIN_COMMITTED_AWARD_USD)
+                else "potentially_above_insufficient"
+            )
+        chosen = next(
+            (s for s in signals if s.get("amount") == amount), signals[0] if signals else {}
+        )
+        if chosen.get("kind") == "quantity_x_sourced_unit_price":
+            result["unit_price"] = chosen.get("unit_price")
+        result["note"] = (
+            "Ballpark only, from labeled sources (see signals). Not a bid "
+            "price and not profitability — firm supplier pricing decides that."
+        )
+    return result
 
 
 def _dual_review_complete(dual: dict[str, Any]) -> bool:
@@ -657,17 +831,32 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
     classification = _value_class_from_evidence(opp, hist if isinstance(hist, dict) else None)
     raw["value_research"] = {**classification, "at": _utc()}
     # Mirror supported estimate onto opportunity fields when we have one.
+    # Auto-generated mirrors may refresh as better sources land; operator /
+    # published figures already on the record are never overwritten.
+    _AUTO_METHODS = (
+        "line_items_x_", "qty_x_", "quantity_x_", "buyer_published",
+        "catalog_published_price", "commercial_price", "auto_pipeline",
+        "historical_pricing_profile", "qty_x_historical_or_commercial_unit",
+    )
     if classification.get("amount") is not None and classification.get("class") in {
         "supported_preliminary_estimate",
         "verified_current_committed",
     }:
         amt = float(classification["amount"])
-        if opp.estimated_value_min is None:
+        method = str(opp.value_estimate_method or "")
+        refreshable = opp.estimated_value_min is None or method.startswith(_AUTO_METHODS)
+        if refreshable:
             opp.estimated_value_min = amt
-        if opp.estimated_value_max is None:
-            opp.estimated_value_max = amt
+            # Keep a published range's high end when the ballpark came from it.
+            ballpark = classification.get("ballpark") or {}
+            hi = None
+            for s in classification.get("signals") or []:
+                if s.get("kind") == "buyer_published" and s.get("amount") == amt:
+                    hi = s.get("amount_max")
+                    break
+            opp.estimated_value_max = float(hi) if hi else amt
+            opp.value_estimate_method = str(classification.get("source") or "auto_pipeline")[:128]
         opp.estimated_value_unknown = False
-        opp.value_estimate_method = str(classification.get("source") or "auto_pipeline")
     opp.raw_evidence = raw
     return {"ok": True, "action": ACTION_VALUE, "result": classification}
 
