@@ -33,6 +33,104 @@ def list_financing_orgs(db: Session, *, q: str = "", limit: int = 200) -> list[S
     return query.order_by(Supplier.name.asc()).limit(limit).all()
 
 
+def build_financing_capability_profile(db: Session) -> dict[str, Any]:
+    """What M3 can actually finance today — from confirmed program facts only.
+
+    Multiple companies/programs stay separate; capacities are never summed
+    into a fake combined purchasing power. Unverified leads are counted as
+    research pipeline, never as available financing.
+    """
+    orgs = list_financing_orgs(db, limit=500)
+    programs_out: list[dict[str, Any]] = []
+    confirmed_min_funding: float | None = None
+    confirmed_max_funding: float | None = None
+    counts = {"leads_unverified": 0, "programs": 0, "m3_approved_programs": 0}
+    for org in orgs:
+        if (org.relationship_status or "") == "lead" and not org.financing_programs:
+            counts["leads_unverified"] += 1
+        for prog in org.financing_programs or []:
+            if (prog.record_status or "active") != "active":
+                continue
+            counts["programs"] += 1
+            terms = dict(prog.terms or {})
+            ev = evaluate_program_for_m3({**terms, "financing_type": prog.financing_type})
+            approved = str(terms.get("m3_application_approved") or "unknown") == "yes"
+            if approved:
+                counts["m3_approved_programs"] += 1
+                lo = terms.get("minimum_financing_amount")
+                hi = terms.get("maximum_financing_amount")
+                if isinstance(lo, (int, float)):
+                    confirmed_min_funding = lo if confirmed_min_funding is None else min(confirmed_min_funding, float(lo))
+                if isinstance(hi, (int, float)):
+                    confirmed_max_funding = hi if confirmed_max_funding is None else max(confirmed_max_funding, float(hi))
+            programs_out.append(
+                {
+                    "org": org.name,
+                    "org_id": str(org.id),
+                    "program": prog.name,
+                    "program_id": str(prog.id),
+                    "financing_type": prog.financing_type,
+                    "owner_state": ev.get("owner_state"),
+                    "classification": ev.get("classification"),
+                    "minimum_financing_amount": terms.get("minimum_financing_amount"),
+                    "maximum_financing_amount": terms.get("maximum_financing_amount"),
+                    "minimum_contract_value": terms.get("minimum_contract_value"),
+                    "maximum_contract_value": terms.get("maximum_contract_value"),
+                    "m3_approved": approved,
+                    "verification": terms.get("verification") or {"status": "unverified"},
+                }
+            )
+    return {
+        "programs": programs_out,
+        "counts": counts,
+        "lowest_confirmed_minimum_funding": confirmed_min_funding,
+        "highest_confirmed_maximum_funding": confirmed_max_funding,
+        "note": (
+            "Only M3-approved programs with recorded terms count as confirmed capacity. "
+            "Capacities across lenders are never added together."
+        ),
+    }
+
+
+def evaluate_opportunity_financing(
+    db: Session,
+    *,
+    contract_value: float | None,
+    fulfillment_cost: float | None,
+    gross_margin_pct: float | None = None,
+) -> list[dict[str, Any]]:
+    """Per-program compatibility for one contract, funding math done right.
+
+    financing_amount = fulfillment cost (what must actually be financed),
+    never the contract revenue. Unknown fulfillment cost -> the funding
+    gates report 'additional information required', not a pass.
+    """
+    out: list[dict[str, Any]] = []
+    for org in list_financing_orgs(db, limit=500):
+        for prog in org.financing_programs or []:
+            if (prog.record_status or "active") != "active":
+                continue
+            terms = dict(prog.terms or {})
+            ev = evaluate_program_for_m3(
+                {**terms, "financing_type": prog.financing_type},
+                contract_amount=contract_value,
+                financing_amount=fulfillment_cost,
+                gross_margin_pct=gross_margin_pct,
+                needs_pre_delivery_funding=True,
+            )
+            out.append(
+                {
+                    "org": org.name,
+                    "program": prog.name,
+                    "owner_state": ev.get("owner_state"),
+                    "classification": ev.get("classification"),
+                    "reasons": ev.get("reasons") or [],
+                    "missing": ev.get("missing") or [],
+                }
+            )
+    return out
+
+
 def create_financing_org(
     db: Session,
     *,

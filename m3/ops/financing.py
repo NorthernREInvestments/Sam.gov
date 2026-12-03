@@ -138,6 +138,7 @@ def evaluate_program_for_m3(
     program: dict[str, Any],
     *,
     contract_amount: float | None = None,
+    financing_amount: float | None = None,
     gross_margin_pct: float | None = None,
     supplier_accepts_lender_pay: str = "unknown",
     needs_pre_delivery_funding: bool = False,
@@ -185,18 +186,40 @@ def evaluate_program_for_m3(
     elif min_rev is not None and m3_annual_revenue is None:
         missing.append("M3 trailing-12-month revenue vs program minimum (currently UNKNOWN)")
 
-    # Amount / margin gates
+    # Amount / margin gates. FUNDING amount (fulfillment cost to be financed)
+    # is compared to financing minimums/maximums; CONTRACT value is compared
+    # to contract minimums/maximums. They are different figures (owner rule):
+    # a $100k contract needing only $80k of funding fails a $100k funding min.
     amt = _num(contract_amount)
+    fin_amt = _num(financing_amount)
     min_fin = _num(program.get("minimum_financing_amount"))
     max_fin = _num(program.get("maximum_financing_amount"))
-    if amt is not None and min_fin is not None and amt < min_fin:
-        reasons.append(f"Contract ${amt:,.0f} below program minimum financing ${min_fin:,.0f}.")
+    if fin_amt is not None and min_fin is not None and fin_amt < min_fin:
+        reasons.append(
+            f"Required funding ${fin_amt:,.0f} below program minimum funding ${min_fin:,.0f}."
+        )
+        classification = CLASS_BLOCKED if classification != CLASS_FUTURE else classification
         if classification == CLASS_POTENTIALLY:
-            classification = CLASS_MORE_INFO
-    if amt is not None and max_fin is not None and amt > max_fin:
-        reasons.append(f"Contract ${amt:,.0f} above published program maximum ${max_fin:,.0f}.")
+            classification = CLASS_BLOCKED
+    elif min_fin is not None and fin_amt is None and amt is not None:
+        missing.append(
+            "Required funding amount (fulfillment cost) vs program minimum funding — "
+            "contract value alone cannot satisfy a funding minimum"
+        )
+    if fin_amt is not None and max_fin is not None and fin_amt > max_fin:
+        reasons.append(f"Required funding ${fin_amt:,.0f} above program maximum funding ${max_fin:,.0f}.")
         if classification == CLASS_POTENTIALLY:
-            classification = CLASS_MORE_INFO
+            classification = CLASS_BLOCKED
+    min_con = _num(program.get("minimum_contract_value"))
+    max_con = _num(program.get("maximum_contract_value"))
+    if amt is not None and min_con is not None and amt < min_con:
+        reasons.append(f"Contract ${amt:,.0f} below program minimum contract value ${min_con:,.0f}.")
+        if classification == CLASS_POTENTIALLY:
+            classification = CLASS_BLOCKED
+    if amt is not None and max_con is not None and amt > max_con:
+        reasons.append(f"Contract ${amt:,.0f} above program maximum contract value ${max_con:,.0f}.")
+        if classification == CLASS_POTENTIALLY:
+            classification = CLASS_BLOCKED
 
     min_margin = _num(program.get("minimum_gross_margin_pct"))
     if min_margin is not None and gross_margin_pct is not None and gross_margin_pct < min_margin:
@@ -259,8 +282,20 @@ def evaluate_program_for_m3(
     if missing:
         reasons.append("More information needed: " + "; ".join(missing))
 
+    owner_state = {
+        CLASS_POTENTIALLY: "potential_financing_match",
+        CLASS_CONDITIONAL: "confirmed_requirements_appear_satisfied",
+        CLASS_CONFIRMED: "transaction_specific_financing_approval",
+        CLASS_MORE_INFO: "additional_information_required",
+        CLASS_BLOCKED: "incompatible",
+        CLASS_FUTURE: "future_financing_option",
+    }.get(classification, "additional_information_required")
+    if classification == CLASS_CONDITIONAL and _yn(program.get("m3_application_approved")) != "yes":
+        # Conditional on published terms only — not an M3 approval.
+        owner_state = "potential_financing_match"
     return {
         "classification": classification,
+        "owner_state": owner_state,
         "reasons": reasons,
         "missing": missing,
         "is_current_use_eligible": classification

@@ -177,8 +177,25 @@
       <label class="field"><span>Type</span>
         <select name="financing_type">{% for v,l in financing_types %}<option value="{{ v }}" {% if p.financing_type==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
       </label>
-      <label class="field"><span>Min financing $</span><input name="minimum_financing_amount" value="{{ p.terms.minimum_financing_amount or '' }}"></label>
-      <label class="field"><span>Max financing $</span><input name="maximum_financing_amount" value="{{ p.terms.maximum_financing_amount or '' }}"></label>
+      <label class="field"><span>Min financing $ (funding amount)</span><input name="minimum_financing_amount" value="{{ p.terms.minimum_financing_amount or '' }}"></label>
+      <label class="field"><span>Max financing $ (funding amount)</span><input name="maximum_financing_amount" value="{{ p.terms.maximum_financing_amount or '' }}"></label>
+      <label class="field"><span>Min contract value $ (≠ funding)</span><input name="minimum_contract_value" value="{{ p.terms.minimum_contract_value or '' }}"></label>
+      <label class="field"><span>Max contract value $</span><input name="maximum_contract_value" value="{{ p.terms.maximum_contract_value or '' }}"></label>
+      <label class="field"><span>Max combined exposure $</span><input name="maximum_combined_exposure" value="{{ p.terms.maximum_combined_exposure or '' }}"></label>
+      <label class="field"><span>% of fulfillment costs covered</span><input name="pct_fulfillment_costs_covered" value="{{ p.terms.pct_fulfillment_costs_covered or '' }}"></label>
+      <label class="field"><span>Financing fees (describe)</span><input name="financing_fees" value="{{ p.terms.financing_fees or '' }}"></label>
+      <label class="field"><span>Max duration (months)</span><input name="maximum_duration_months" value="{{ p.terms.maximum_duration_months or '' }}"></label>
+      <label class="field"><span>Multiple simultaneous contracts?</span>
+        <select name="multiple_simultaneous_allowed">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.multiple_simultaneous_allowed or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Supplier credit terms compatible?</span>
+        <select name="supplier_credit_terms_compatible">{% for v,l in yn_options %}<option value="{{ v }}" {% if (p.terms.supplier_credit_terms_compatible or 'unknown')==v %}selected{% endif %}>{{ l }}</option>{% endfor %}</select>
+      </label>
+      <label class="field"><span>Supplier payment requirements</span><input name="supplier_payment_requirements" value="{{ p.terms.supplier_payment_requirements or '' }}"></label>
+      <label class="field"><span>Eligible buyer types</span><input name="eligible_buyer_types" value="{{ p.terms.eligible_buyer_types or '' }}"></label>
+      <label class="field"><span>Eligible product categories</span><input name="eligible_product_categories" value="{{ p.terms.eligible_product_categories or '' }}"></label>
+      <label class="field"><span>Terms source (who/where confirmed)</span><input name="terms_source" value="{{ (p.terms.verification or {}).source or '' }}"></label>
+      <label class="field"><span>Terms confirmed on (date)</span><input name="terms_confirmed_on" value="{{ (p.terms.verification or {}).confirmed_on or '' }}"></label>
       <label class="field"><span>Min gross margin %</span><input name="minimum_gross_margin_pct" value="{{ p.terms.minimum_gross_margin_pct or '' }}"></label>
       <label class="field"><span>Min months in business</span><input name="minimum_months_in_business" value="{{ p.terms.minimum_months_in_business or '' }}"></label>
       <label class="field"><span>Min annual revenue $</span><input name="minimum_annual_revenue" value="{{ p.terms.minimum_annual_revenue or '' }}"></label>

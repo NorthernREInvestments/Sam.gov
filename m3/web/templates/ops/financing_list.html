@@ -8,6 +8,18 @@
   <a class="btn" href="/ops/financing/new">＋ Create new financing company from template</a>
   <a class="btn secondary" href="/ops/arrangements">Arrangements</a>
 </p>
+{% if capability %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Financing capability (confirmed facts only)</h2>
+  <p class="muted" style="margin:.25rem 0">
+    {{ capability.counts.programs }} program(s) recorded · {{ capability.counts.m3_approved_programs }} M3-approved ·
+    {{ capability.counts.leads_unverified }} unverified research lead(s) — leads are not available financing and never count as capacity.
+    {% if capability.lowest_confirmed_minimum_funding is not none %}Lowest confirmed minimum funding: ${{ '{:,.0f}'.format(capability.lowest_confirmed_minimum_funding) }}.{% endif %}
+    {% if capability.highest_confirmed_maximum_funding is not none %}Highest confirmed maximum funding (single program): ${{ '{:,.0f}'.format(capability.highest_confirmed_maximum_funding) }}.{% endif %}
+  </p>
+  <p class="muted" style="margin:.25rem 0">{{ capability.note }}</p>
+</section>
+{% endif %}
 <form method="get" class="panel form-grid cols-2">
   <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}"></label>
   <div class="form-actions">
@@ -21,6 +33,7 @@
     <h3><a href="/ops/financing/{{ row.org.id }}">{{ row.org.name }}</a></h3>
     <div class="meta">
       <span class="badge">{{ row.org.organization_kind }}</span>
+      {% if row.org.relationship_status == 'lead' %}<span class="badge warn">unverified research lead</span>{% endif %}
       <span>{{ row.programs|length }} program(s)</span>
       {% if row.org.website %}<a href="{{ row.org.website }}" target="_blank" rel="noopener">Website</a>{% endif %}
     </div>

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Outreach guides · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Outreach guides</h1>
+<p class="lead">Practical guides for Sam's supplier and financing conversations — what to ask, and <strong>why it matters</strong>. Openings are starting points, not scripts to read word-for-word. Record answers on the company or program record the same day; never send anything automatically. No daily call quotas — work the follow-ups that are due.</p>
+{% for g in guides %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">{{ g.title }}</h2>
+  <p><strong>Why this matters:</strong> {{ g.purpose }}</p>
+  <p><strong>Suggested opening:</strong></p>
+  <blockquote class="panel" style="padding:.6rem 1rem;margin:.25rem 0"><p style="margin:0">{{ g.opening }}</p></blockquote>
+  <button type="button" class="btn secondary small" onclick="navigator.clipboard.writeText(this.nextElementSibling.value)">Copy opening</button>
+  <textarea hidden readonly>{{ g.opening }}</textarea>
+  <ol>
+    {% for q, why in g.questions %}
+    <li style="margin-bottom:.6rem"><div>{{ q }}</div><div class="muted">Why: {{ why }}</div></li>
+    {% endfor %}
+  </ol>
+  <p><strong>Suggested close:</strong></p>
+  <blockquote class="panel" style="padding:.6rem 1rem;margin:.25rem 0"><p style="margin:0">{{ g.close }}</p></blockquote>
+  <button type="button" class="btn secondary small" onclick="navigator.clipboard.writeText(this.nextElementSibling.value)">Copy close</button>
+  <textarea hidden readonly>{{ g.close }}</textarea>
+</section>
+{% endfor %}
+<p class="muted">Answers go straight into the structured fields: supplier records (terms, credit, fulfillment), financing program records (funding &amp; contract minimums, fees, guarantee/credit requirements, verification source and date). Advertised terms are never approved terms; unknown stays unknown.</p>
+{% endblock %}

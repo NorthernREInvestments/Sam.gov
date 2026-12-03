@@ -26,6 +26,7 @@ from m3.models import (
     User,
 )
 from m3.ops import constants as C
+from m3.ops import guides as guides_mod
 from m3.ops import services as ops
 from m3.security import has_perm
 from m3.web.deps import current_user
@@ -139,6 +140,18 @@ def _get_supplier(db: Session, supplier_id: uuid.UUID) -> Supplier | None:
 
 
 # ── Dashboard ──────────────────────────────────────────────────────────────
+
+
+@router.get("/guides", response_class=HTMLResponse)
+def ops_guides(request: Request, user: User | None = Depends(current_user)):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return RedirectResponse("/", status_code=303)
+    return TEMPLATES.TemplateResponse(
+        "ops/guides.html",
+        _ctx(request, user, ops_nav="guides", guides=guides_mod.get_guides()),
+    )
 
 
 @router.get("", response_class=HTMLResponse)
