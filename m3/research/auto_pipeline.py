@@ -841,6 +841,10 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
     if classification.get("amount") is not None and classification.get("class") in {
         "supported_preliminary_estimate",
         "verified_current_committed",
+        # A sourced ballpark below the pursuit threshold is still a real
+        # estimate — the slider and list must show it, labeled by class.
+        "confirmed_below_threshold",
+        "potentially_above_insufficient",
     }:
         amt = float(classification["amount"])
         method = str(opp.value_estimate_method or "")
