@@ -26,11 +26,22 @@ def extract_html_text(html: str) -> str:
     return _clean(text)
 
 
-def extract_pdf_text(data: bytes, *, allow_ocr: bool = True) -> dict[str, Any]:
+def _pdf_text_any(data: bytes) -> str:
+    """PDF text via pdfminer when present, else pypdf (both pure extractors)."""
     try:
         from pdfminer.high_level import extract_text as pdf_extract
 
-        text = pdf_extract(io.BytesIO(data)) or ""
+        return pdf_extract(io.BytesIO(data)) or ""
+    except ImportError:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        return "\n".join((page.extract_text() or "") for page in reader.pages)
+
+
+def extract_pdf_text(data: bytes, *, allow_ocr: bool = True) -> dict[str, Any]:
+    try:
+        text = _pdf_text_any(data)
         cleaned = _clean(text)
         if len(cleaned) >= 40:
             return {"ok": True, "text": cleaned, "format": "pdf", "reason": None, "method": "pdfminer"}
