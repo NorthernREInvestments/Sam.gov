@@ -1,8 +1,12 @@
-"""SAM.gov daily budgets — search/API calls vs document/PDF downloads.
+"""SAM.gov daily budgets — search/API calls vs attachment credits.
 
 Owner configures ceilings via Railway/env. No hidden hard cap of 10.
-Search and PDF credits are tracked separately so PDF spend cannot silently
-consume the whole search budget (and vice versa).
+Owner model (2026-12-03): of 1,000 total daily SAM calls, 900 go to
+attachment work (listing a notice's attachments + downloading files,
+tracked as KIND_PDF) and 100 are reserved for searches, description
+fetches, and manual/night work (KIND_SEARCH). Pools are tracked
+separately so neither can silently consume the other. Spend counters
+are never reset to evade ceilings — owner changes ceilings only.
 """
 
 from __future__ import annotations
@@ -89,7 +93,8 @@ def search_daily_budget() -> int:
 
 
 def pdf_daily_budget() -> int:
-    """Max document/PDF download credits per operational day (owner: 250)."""
+    """Max attachment credits per operational day (owner: 900 of 1,000;
+    listing + downloads share this pool; 100 reserved for search/manual)."""
     return _int_env("SAM_PDF_DOWNLOAD_BUDGET", default=0)
 
 

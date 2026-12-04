@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-03 — SAM.gov budget split 900 attachments / 100 reserve (owner-directed)
+
+- Owner reallocation of the same 1,000/day total (not an increase): `SAM_PDF_DOWNLOAD_BUDGET` 250 → **900**, `SAM_DAILY_API_BUDGET` 1000 → **100**. Spend counters untouched (no reset).
+- Attachment *listing* (`list_resources`) now draws from the attachment pool instead of the search pool — listing is part of retrieving attachments; otherwise the 100-call search reserve would have throttled attachment throughput below the old 250/day pace. Searches, description fetches, and manual/night work draw from the 100 reserve.
+
 ## 2026-12-03 — SAM.gov spreadsheet import (owner-directed)
 
 - New `m3/research/sam_sheet.py`: owner uploads the full SAM.gov active-notices export (.xlsx/.csv) under Settings → Research spending. Discovery from the file costs **0 SAM search calls**; rows are normalized to the standard SAM item shape and enter the existing shared steps in metadata-only mode (deterministic screen, no OpenAI, no PDF credits), then the normal funnel investigates shortlisted contracts by Notice ID. Also fixes the >90-day-posted still-open blind spot of the sweep.

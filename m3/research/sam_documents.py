@@ -35,18 +35,25 @@ def _doc_dir(notice_id: str) -> Path:
 
 
 def list_resources(notice_id: str) -> dict[str, Any]:
-    """List attachment resources for a notice. Costs 1 search credit (API call)."""
+    """List attachment resources for a notice. Costs 1 attachment credit.
+
+    Owner budget model (2026-12-03): of 1,000 daily SAM calls, 900 belong
+    to attachment work (listing + downloads share that pool) and 100 are
+    reserved for searches/descriptions/manual work. Listing attachments
+    is part of retrieving them, so it draws from the attachment pool —
+    not the search reserve.
+    """
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for document listing.")
-    ceiling = budget.search_daily_budget()
-    if not budget.can_spend(budget.KIND_SEARCH, 1, ceiling=ceiling):
-        raise SamBudgetExhausted("SAM search budget exhausted — cannot list resources.")
+    ceiling = budget.pdf_daily_budget()
+    if not budget.can_spend(budget.KIND_PDF, 1, ceiling=ceiling):
+        raise SamBudgetExhausted("SAM attachment budget exhausted — cannot list resources.")
     api_key = budget.sam_api_key()
     url = SAM_RESOURCES_URL.format(notice_id=notice_id)
     with httpx.Client(timeout=60.0) as client:
         resp = client.get(url, params={"api_key": api_key})
         budget.record_spend(
-            budget.KIND_SEARCH, 1, meta={"endpoint": "resources", "notice_id": notice_id}
+            budget.KIND_PDF, 1, meta={"endpoint": "resources", "notice_id": notice_id}
         )
         raw = resp.text
         try:
@@ -287,7 +294,7 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
     resource_ids: list[tuple[str, str | None]] = []
 
     if not urls and not local_docs:
-        # Last resort — list resources (1 search credit)
+        # Last resort — list resources (1 attachment credit)
         try:
             listed = list_resources(notice_id)
             for res in listed.get("resources") or []:
