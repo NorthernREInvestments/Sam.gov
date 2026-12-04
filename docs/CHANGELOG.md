@@ -6,7 +6,7 @@ Concise running log of material product changes. Prefer updating this file over 
 
 - Owner audit: ≥5 shipping blanks and ≥5 award blanks vs real attachments. Root causes taught: FREE ON BOARD (FOB) DESTINATION, FOB DESTINA- wraps, F.O.B. delivered / point of destination / named cities, all-or-none / item-by-item / lump-sum phrases. Expanded `buying_profile_extract` + dual-pass PROFILE_RULES.
 - Legacy bug: every dual-pass requirement was stored `not_yet_reviewed`, so unresolved==identified on nearly every row and looked like 65 Sam questions — requirements now mark `identified_in_source`; research-complete no longer hard-blocks on that ledger artifact.
-- Dual-pass step applies free deterministic recovery **before** any OpenAI retry. New job `buying-profile-backfill` + funnel requeue for overnight Worth Reviewing / Hunt population.
+- Dual-pass step applies free deterministic recovery **before** any OpenAI retry. New job `buying-profile-backfill` / `buying-profile-requeue` + overnight funnel re-entry. Prefer full local PDF (100k) over truncated ~8k excerpts. FOB token no longer matches “of obtaining”.
 
 ## 2026-12-04 — Teach FOB/award extraction from real attachments (owner)
 
