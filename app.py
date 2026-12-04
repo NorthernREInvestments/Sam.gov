@@ -352,9 +352,13 @@ def _startup() -> None:
         # SAM.gov: separate 05:00 / 12:00 / 17:00 weekdays
         start_sam_daily_scheduler()
         # Funnel drain: new UI-ready keeps → commercial pipeline → Manual next steps / Worth reviewing
-        start_auto_pipeline_scheduler()
-    except Exception:
-        pass
+        started_drain = start_auto_pipeline_scheduler()
+        print(
+            f"startup auto_pipeline_scheduler started={started_drain}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
 
 
 def _flash(request: Request, message: str, kind: str = "ok") -> None:
@@ -372,7 +376,24 @@ def _login_redirect() -> RedirectResponse:
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "build": BUILD_ID}
+    from m3.research.nextbid_schedule import auto_pipeline_scheduler_status
+
+    st = auto_pipeline_scheduler_status()
+    return {
+        "ok": True,
+        "build": BUILD_ID,
+        "auto_pipeline": {
+            "started": st.get("started"),
+            "paused": st.get("paused"),
+            "interval_sec": st.get("interval_sec"),
+            "enabled": (st.get("config") or {}).get("enabled"),
+            "last_ok": st.get("last_ok"),
+            "finished_at": (st.get("last_result") or {}).get("finished_at")
+            or st.get("finished_at"),
+            "advanced_steps_total": (st.get("last_result") or {}).get("advanced_steps_total"),
+            "last_error": st.get("last_error"),
+        },
+    }
 
 
 @app.get("/api/m3/procurement/queues")

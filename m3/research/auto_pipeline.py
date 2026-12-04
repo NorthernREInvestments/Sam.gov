@@ -2320,12 +2320,15 @@ def run_auto_pipeline_pass(
         outstanding = set(pipe.get("outstanding") or [])
         # Owner-queued one-time historical refreshes go first.
         refresh = 0 if _historical_refresh_pending(o) else 1
-        # Prefer budget-paused dual-pass / researching queue over brand-new discovery noise.
+        # Prefer dual-pass resumes that can still move. Budget-paused dual-pass
+        # must NOT outrank free value/historical work — that starved ~14k rows
+        # overnight while focus slots spun on OpenAI-gated no-ops.
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        dual_waiting_budget = bool(dual.get("queued_for_budget"))
         resume = 0 if (
-            (o.status or "") == "researching"
+            ((o.status or "") == "researching" and not dual_waiting_budget)
             or raw.get("queued_for_openai_resume")
-            or ACTION_DUAL_PASS in outstanding
-            or raw.get("dual_pass", {}).get("queued_for_budget")
+            or (ACTION_DUAL_PASS in outstanding and not dual_waiting_budget)
         ) else 1
         worth = 0 if (
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
@@ -2387,6 +2390,10 @@ def run_auto_pipeline_pass(
         # slots re-confirming that; contracts behind it with free steps
         # keep advancing ("API exhausted ≠ everything stops").
         first_action = decide_next_action(opp)
+        # Free rounds: never spend a focus slot on OpenAI-only dual-pass.
+        # (Previously focused+=1 then immediately broke — overnight no-op.)
+        if first_action == ACTION_DUAL_PASS and not allow_openai:
+            continue
         if first_action == ACTION_DOC_CAPTURE:
             try:
                 from m3.research import sam_budget as _sb
@@ -2414,10 +2421,16 @@ def run_auto_pipeline_pass(
         if len(details) >= limit * max_steps_per_opp:
             break
     db.commit()
+    print(
+        f"auto_pipeline_pass advanced_steps={advanced} details={len(details)} "
+        f"focused={focused} allow_openai={allow_openai}",
+        flush=True,
+    )
     return {
         "ok": True,
         "advanced_steps": advanced,
         "detail_count": len(details),
+        "focused": focused,
         "sample": details[:40],
         "allow_openai": allow_openai,
         "include_all_active": include_all_active,

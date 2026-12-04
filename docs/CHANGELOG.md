@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Funnel drain was spinning on OpenAI-gated dual-pass (owner)
+
+- Overnight drain *was* alive, but free cycles burned the 25-contract focus on dual-pass rows that cannot move without OpenAI, then broke — ~14k free `value_research` rows never got a turn. Free rounds now skip OpenAI-only dual-pass without consuming focus; budget-paused dual-pass no longer outranks free work. Drain progress logs + `/healthz.auto_pipeline` status added.
+
 ## 2026-12-04 — Mobile top nav collapses on scroll down
 
 - Sticky header hides while scrolling down on phone (half-screen menu was blocking content) and returns on scroll up / near top of page.

@@ -841,6 +841,11 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     result = _run_post_acquisition_auto_pipeline(
         rounds=3, limit=150, max_steps_per_opp=12, allow_openai=True, focus_limit=25
     )
+    print(
+        f"auto_pipeline_drain ok={result.get('ok')} advanced={result.get('advanced_steps_total')} "
+        f"rounds={result.get('rounds')} forced={force}",
+        flush=True,
+    )
     _auto_pipe_last_result = {
         **result,
         "forced": force,
