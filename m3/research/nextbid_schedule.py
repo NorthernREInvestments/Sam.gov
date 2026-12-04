@@ -816,12 +816,18 @@ def auto_pipeline_scheduler_status() -> dict[str, Any]:
 
 
 def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
-    """Weekday drain: advance enqueued UI-ready opportunities between discovery slots."""
+    """Funnel drain: advance enqueued UI-ready opportunities between discovery slots.
+
+    Runs every interval, all 7 days when M3_FUNNEL_DRAIN_ALL_DAYS is on
+    (owner rule: deadlines don't pause on weekends); otherwise Mon–Fri.
+    Daily budgets remain hard caps, so all-days draining never raises
+    total spend — it only spends the same capped budget sooner.
+    """
     global _auto_pipe_last_result
-    from m3.research.schedule_policy import is_acquisition_weekday
+    from m3.research.schedule_policy import funnel_drain_all_days, is_acquisition_weekday
 
     now_local = local_now()
-    if not force and not is_acquisition_weekday(now_local):
+    if not force and not funnel_drain_all_days() and not is_acquisition_weekday(now_local):
         return {"ok": True, "skipped": "weekend", "at": datetime.now(timezone.utc).isoformat()}
     if not force and not (free_scheduler_enabled() or sam_scheduler_enabled()):
         return {"ok": True, "skipped": "schedulers_disabled"}

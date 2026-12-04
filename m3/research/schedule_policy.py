@@ -27,6 +27,23 @@ def is_acquisition_weekday(now_local: datetime) -> bool:
     return now_local.weekday() < 5  # 0=Mon … 4=Fri
 
 
+def funnel_drain_all_days() -> bool:
+    """Owner rule (2026-12-03): the funnel drain works 7 days — deadlines
+    don't pause on weekends. Discovery *pulls* stay weekday-slotted; the
+    drain only advances what's already in the pool, and every daily
+    budget (SAM calls, OpenAI $) remains a hard cap regardless of hour,
+    so all-days draining shifts timing, never total spend."""
+    raw = (os.getenv("M3_FUNNEL_DRAIN_ALL_DAYS") or "").strip().lower()
+    if raw:
+        return raw in {"1", "true", "yes", "on"}
+    try:
+        from m3.config import get_settings
+
+        return bool(getattr(get_settings(), "m3_funnel_drain_all_days", False))
+    except Exception:
+        return False
+
+
 def _parse_hhmm(token: str) -> tuple[int, int] | None:
     m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", token or "")
     if not m:

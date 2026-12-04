@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from m3.research.schedule_policy import (
     due_free_slots,
     due_sam_slots,
+    funnel_drain_all_days,
     is_acquisition_weekday,
     next_slot_after,
     paid_due,
@@ -16,6 +17,13 @@ from m3.research.schedule_policy import (
     slot_key,
     startup_discovery_disabled,
 )
+
+
+def test_funnel_drain_all_days_env(monkeypatch):
+    monkeypatch.setenv("M3_FUNNEL_DRAIN_ALL_DAYS", "1")
+    assert funnel_drain_all_days() is True
+    monkeypatch.setenv("M3_FUNNEL_DRAIN_ALL_DAYS", "0")
+    assert funnel_drain_all_days() is False
 
 
 def test_default_free_slots_8_and_15(monkeypatch):

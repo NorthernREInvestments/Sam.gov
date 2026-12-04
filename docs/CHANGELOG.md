@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-03 — Funnel drain runs 7 days (owner-directed)
+
+- Correction of an earlier misstatement: the funnel drain already ran overnight on weekdays (every ~15 min); only discovery pulls are daytime-slotted and the drain paused on weekends. Owner rule: deadlines don't pause on weekends, so `M3_FUNNEL_DRAIN_ALL_DAYS=1` (Railway) now lets `run_auto_pipeline_drain` advance the pool Sat/Sun too. Discovery pull slots remain weekday-only. Daily budgets (SAM 900/100, OpenAI caps) are hard ceilings regardless of hour — all-days draining shifts when budget is spent, never how much.
+
 ## 2026-12-03 — SAM.gov budget split 900 attachments / 100 reserve (owner-directed)
 
 - Owner reallocation of the same 1,000/day total (not an increase): `SAM_PDF_DOWNLOAD_BUDGET` 250 → **900**, `SAM_DAILY_API_BUDGET` 1000 → **100**. Spend counters untouched (no reset).
