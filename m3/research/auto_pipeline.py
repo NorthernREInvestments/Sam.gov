@@ -1588,7 +1588,12 @@ def _apply_free_deterministic_profile(
 def backfill_deterministic_buying_profiles(
     db: Session, *, limit: int = 500
 ) -> dict[str, Any]:
-    """Owner overnight: re-read local docs and fill blank buying profiles for free."""
+    """Owner overnight: fill blank buying profiles from local text; requeue the rest.
+
+    Always resets burned profile_retry stamps on incomplete rows so the live
+    funnel drain re-enters dual_pass (where free deterministic recovery +
+    bounded OpenAI retry run against the /data volume).
+    """
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
@@ -1600,6 +1605,7 @@ def backfill_deterministic_buying_profiles(
     improved = 0
     already_ok = 0
     no_text = 0
+    requeued = 0
     samples: list[dict[str, Any]] = []
     for opp in rows:
         scanned += 1
@@ -1610,40 +1616,56 @@ def backfill_deterministic_buying_profiles(
         lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
         if lines_ok and award_ok and ship_ok:
             already_ok += 1
+            # Still settle Worth Reviewing under the corrected gates.
+            apply_worth_reviewing_flag(opp)
+            db.add(opp)
             continue
+
+        updated = dict(existing)
         _pkg, pages = _load_package_pages(db, opp)
-        if not pages:
+        if pages:
+            updated = _apply_free_deterministic_profile(opp, pages, existing)
+        else:
             no_text += 1
-            continue
-        updated = _apply_free_deterministic_profile(opp, pages, existing)
+
+        # Reset retry stamps so production dual_pass re-runs with new extractors.
+        updated.pop("line_item_profile_attempted_at", None)
+        updated["profile_retry_count"] = 0
+        updated["profile_retry_reason"] = "owner_audit_extractor_reteach_requeue"
+        updated["profile_requeue_at"] = _utc()
+
         n_ok, a_ok, s_ok = _profile_fields_ok(updated)
-        changed = (
-            (n_ok and not lines_ok)
-            or (a_ok and not award_ok)
-            or (s_ok and not ship_ok)
-            or updated.get("deterministic_buying_profile")
-            != existing.get("deterministic_buying_profile")
-        )
-        if changed:
-            raw = _raw(opp)
-            raw["dual_pass"] = updated
-            opp.raw_evidence = raw
+        raw = _raw(opp)
+        raw["dual_pass"] = updated
+        opp.raw_evidence = raw
+
+        state = pipeline_state(opp)
+        completed = [a for a in (state.get("completed") or []) if a != ACTION_DUAL_PASS]
+        state["completed"] = completed
+        outstanding = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
+        state["outstanding"] = outstanding
+        state["next_action"] = ACTION_DUAL_PASS
+        save_pipeline_state(opp, state)
+
+        if n_ok and a_ok and s_ok:
             _step_value_research(opp)
             apply_worth_reviewing_flag(opp)
-            enqueue_auto_pipeline(opp, reason="deterministic_profile_backfill")
-            db.add(opp)
             improved += 1
-            if len(samples) < 25:
-                samples.append(
-                    {
-                        "id": str(opp.id),
-                        "title": (opp.title or "")[:80],
-                        "lines": n_ok,
-                        "award": a_ok,
-                        "shipping": s_ok,
-                        "det": updated.get("deterministic_buying_profile"),
-                    }
-                )
+        enqueue_auto_pipeline(opp, reason="deterministic_profile_backfill")
+        db.add(opp)
+        requeued += 1
+        if len(samples) < 25:
+            samples.append(
+                {
+                    "id": str(opp.id),
+                    "title": (opp.title or "")[:80],
+                    "lines": n_ok,
+                    "award": a_ok,
+                    "shipping": s_ok,
+                    "had_text": bool(pages),
+                    "det": updated.get("deterministic_buying_profile"),
+                }
+            )
     db.commit()
     return {
         "ok": True,
@@ -1651,6 +1673,7 @@ def backfill_deterministic_buying_profiles(
         "improved": improved,
         "already_ok": already_ok,
         "no_text": no_text,
+        "requeued": requeued,
         "samples": samples,
     }
 
