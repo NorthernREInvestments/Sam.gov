@@ -3989,6 +3989,14 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill.add_argument("--limit", type=int, default=150)
     p_backfill.add_argument("--steps", type=int, default=4)
     p_backfill.add_argument("--no-openai", action="store_true")
+    p_det_bf = sub.add_parser(
+        "buying-profile-backfill",
+        help=(
+            "Free: re-read local solicitation text and fill blank shipping/award/line "
+            "profiles with taught deterministic extractors (no OpenAI)."
+        ),
+    )
+    p_det_bf.add_argument("--limit", type=int, default=500)
     p_retention30 = sub.add_parser(
         "closed-retention-30d",
         help=(
@@ -4746,6 +4754,13 @@ def main(argv: list[str] | None = None) -> int:
                 limit=int(args.limit or 150),
                 max_steps_per_opp=int(args.steps or 4),
                 allow_openai=not bool(args.no_openai),
+            )
+            print(json.dumps(report, default=str), flush=True)
+        elif args.cmd == "buying-profile-backfill":
+            from m3.research.auto_pipeline import backfill_deterministic_buying_profiles
+
+            report = backfill_deterministic_buying_profiles(
+                db, limit=int(getattr(args, "limit", 500) or 500)
             )
             print(json.dumps(report, default=str), flush=True)
         elif args.cmd == "change-watch-scan":

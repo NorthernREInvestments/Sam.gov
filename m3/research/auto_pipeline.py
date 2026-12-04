@@ -1471,59 +1471,9 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
         return {"ok": False, "action": ACTION_PACKAGE, "error": str(exc)[:200]}
 
 
-def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dict[str, Any]:
-    _bridge_package_quantity(db, opp)
-    existing = _raw(opp).get("dual_pass")
-    existing = existing if isinstance(existing, dict) else {}
-    review_done = _dual_review_complete(existing)
-    # Usable lines required — line_items_complete=True with an empty list is a lie
-    # (seen in production) and must not short-circuit retries.
-    _lines = existing.get("line_items") if isinstance(existing.get("line_items"), list) else []
-    _usable_lines = [
-        it
-        for it in _lines
-        if isinstance(it, dict)
-        and str(it.get("description") or "").strip()
-        and str(it.get("quantity") or "").strip()
-    ]
-    _award = existing.get("award_basis") if isinstance(existing.get("award_basis"), dict) else {}
-    _ship = (
-        existing.get("shipping_delivery")
-        if isinstance(existing.get("shipping_delivery"), dict)
-        else {}
-    )
-    _award_ok = str(_award.get("type") or "unknown") not in {"", "unknown"}
-    _ship_ok = str(_ship.get("fob") or "unknown") != "unknown" and str(
-        _ship.get("freight_paid_by") or "unknown"
-    ) != "unknown"
-    profile_done = bool(_usable_lines) and _award_ok and _ship_ok
-    if review_done and profile_done:
-        # Already pushed through OpenAI with a real buying profile — never re-buy.
-        return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
-    # Extraction failed after a prior attempt: clear the one-shot stamp so we retry
-    # (bounded). Blanks are dual-pass failure, not Sam outreach.
-    retry_count = int(existing.get("profile_retry_count") or 0)
-    if review_done and not profile_done and retry_count < 2:
-        existing = dict(existing)
-        existing.pop("line_item_profile_attempted_at", None)
-        existing["profile_retry_count"] = retry_count + 1
-        existing["profile_retry_reason"] = "extraction_failed_answers_likely_in_docs"
-        raw_fix = _raw(opp)
-        raw_fix["dual_pass"] = existing
-        opp.raw_evidence = raw_fix
-        existing = raw_fix["dual_pass"]
-    if not allow_openai:
-        return {
-            "ok": True,
-            "action": ACTION_DUAL_PASS,
-            "skipped": "openai_disabled",
-            "queued": True,
-        }
+def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, str]]:
+    """Load local package text (excerpts + PDF/DOCX up to 100k) for dual-pass / det extract."""
     from m3.models import PackageDocument, SolicitationPackage
-    from m3.research.dual_pass_analysis import (
-        extract_line_item_profile,
-        run_dual_pass_on_text_pages,
-    )
 
     pkg = (
         db.query(SolicitationPackage)
@@ -1532,20 +1482,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         .first()
     )
     if not pkg:
-        return {"ok": False, "action": ACTION_DUAL_PASS, "error": "package_missing"}
-    # One profile extraction per package version: unknowns stay unknown
-    # (clarifications for humans) instead of burning spend re-asking.
-    attempted_at = str(existing.get("line_item_profile_attempted_at") or "")
-    pkg_stamp = pkg.updated_at.isoformat() if getattr(pkg, "updated_at", None) else ""
-    if review_done and attempted_at and attempted_at >= pkg_stamp:
-        return {
-            "ok": True,
-            "action": ACTION_DUAL_PASS,
-            "complete": True,
-            "reused": True,
-            "profile_attempted": True,
-        }
-
+        return None, {}
     pages: dict[int, str] = {}
     docs = (
         db.query(PackageDocument)
@@ -1577,7 +1514,6 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 text = ""
         if not text:
             continue
-        # Chunk long docs into page-like segments for the dual-pass API.
         chunk = 3500
         for i in range(0, min(len(text), chunk * 8), chunk):
             pages[idx] = text[i : i + chunk]
@@ -1586,6 +1522,213 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 break
         if idx > 40:
             break
+    return pkg, pages
+
+
+def _profile_fields_ok(dual: dict[str, Any]) -> tuple[bool, bool, bool]:
+    lines = dual.get("line_items") if isinstance(dual.get("line_items"), list) else []
+    usable = [
+        it
+        for it in lines
+        if isinstance(it, dict)
+        and str(it.get("description") or "").strip()
+        and str(it.get("quantity") or "").strip()
+    ]
+    award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
+    ship = (
+        dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
+    )
+    award_ok = str(award.get("type") or "unknown") not in {"", "unknown"}
+    ship_ok = str(ship.get("fob") or "unknown") != "unknown" and str(
+        ship.get("freight_paid_by") or "unknown"
+    ) != "unknown"
+    return bool(usable), award_ok, ship_ok
+
+
+def _apply_free_deterministic_profile(
+    opp: Opportunity, pages: dict[int, str], existing: dict[str, Any]
+) -> dict[str, Any]:
+    """Fill blank shipping/award/lines from local text — no OpenAI spend."""
+    from m3.research.dual_pass_analysis import apply_deterministic_buying_profile
+
+    if not pages:
+        return existing
+    full_text = "\n".join(str(pages.get(p) or "") for p in sorted(pages))
+    if not full_text.strip():
+        return existing
+    lines = existing.get("line_items") if isinstance(existing.get("line_items"), list) else []
+    award = existing.get("award_basis") if isinstance(existing.get("award_basis"), dict) else {}
+    ship = (
+        existing.get("shipping_delivery")
+        if isinstance(existing.get("shipping_delivery"), dict)
+        else {}
+    )
+    det = apply_deterministic_buying_profile(
+        text=full_text,
+        line_items=list(lines),
+        award_basis=dict(award),
+        shipping_delivery=dict(ship),
+    )
+    out = dict(existing)
+    out["line_items"] = det.get("line_items") or lines
+    out["award_basis"] = det.get("award_basis") or award
+    out["shipping_delivery"] = det.get("shipping_delivery") or ship
+    out["deterministic_buying_profile"] = det.get("deterministic") or {}
+    out["deterministic_applied_at"] = _utc()
+    lines_ok, award_ok, ship_ok = _profile_fields_ok(out)
+    if lines_ok:
+        out["line_items_complete"] = True
+    if lines_ok and award_ok and ship_ok:
+        # Free recovery succeeded — do not burn a paid retry stamp.
+        out["line_item_profile_attempted_at"] = out.get("line_item_profile_attempted_at") or _utc()
+        out["profile_recovered_deterministic"] = True
+    return out
+
+
+def backfill_deterministic_buying_profiles(
+    db: Session, *, limit: int = 500
+) -> dict[str, Any]:
+    """Owner overnight: re-read local docs and fill blank buying profiles for free."""
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.updated_at.desc())
+        .limit(max(1, int(limit)))
+        .all()
+    )
+    scanned = 0
+    improved = 0
+    already_ok = 0
+    no_text = 0
+    samples: list[dict[str, Any]] = []
+    for opp in rows:
+        scanned += 1
+        existing = _raw(opp).get("dual_pass")
+        existing = existing if isinstance(existing, dict) else {}
+        if not existing:
+            continue
+        lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
+        if lines_ok and award_ok and ship_ok:
+            already_ok += 1
+            continue
+        _pkg, pages = _load_package_pages(db, opp)
+        if not pages:
+            no_text += 1
+            continue
+        updated = _apply_free_deterministic_profile(opp, pages, existing)
+        n_ok, a_ok, s_ok = _profile_fields_ok(updated)
+        changed = (
+            (n_ok and not lines_ok)
+            or (a_ok and not award_ok)
+            or (s_ok and not ship_ok)
+            or updated.get("deterministic_buying_profile")
+            != existing.get("deterministic_buying_profile")
+        )
+        if changed:
+            raw = _raw(opp)
+            raw["dual_pass"] = updated
+            opp.raw_evidence = raw
+            _step_value_research(opp)
+            apply_worth_reviewing_flag(opp)
+            enqueue_auto_pipeline(opp, reason="deterministic_profile_backfill")
+            db.add(opp)
+            improved += 1
+            if len(samples) < 25:
+                samples.append(
+                    {
+                        "id": str(opp.id),
+                        "title": (opp.title or "")[:80],
+                        "lines": n_ok,
+                        "award": a_ok,
+                        "shipping": s_ok,
+                        "det": updated.get("deterministic_buying_profile"),
+                    }
+                )
+    db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "improved": improved,
+        "already_ok": already_ok,
+        "no_text": no_text,
+        "samples": samples,
+    }
+
+
+def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dict[str, Any]:
+    _bridge_package_quantity(db, opp)
+    existing = _raw(opp).get("dual_pass")
+    existing = existing if isinstance(existing, dict) else {}
+    review_done = _dual_review_complete(existing)
+    lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
+    profile_done = lines_ok and award_ok and ship_ok
+    if review_done and profile_done:
+        # Already pushed through OpenAI with a real buying profile — never re-buy.
+        return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
+
+    pkg, pages = _load_package_pages(db, opp)
+    if not pkg:
+        return {"ok": False, "action": ACTION_DUAL_PASS, "error": "package_missing"}
+
+    # Free first: teachings from real FOB/award/qty text fill blanks without spend.
+    if pages and (not profile_done):
+        existing = _apply_free_deterministic_profile(opp, pages, existing)
+        raw_det = _raw(opp)
+        raw_det["dual_pass"] = existing
+        opp.raw_evidence = raw_det
+        lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
+        profile_done = lines_ok and award_ok and ship_ok
+        if review_done and profile_done:
+            _step_value_research(opp)
+            _refresh_display_title(opp)
+            return {
+                "ok": True,
+                "action": ACTION_DUAL_PASS,
+                "complete": True,
+                "deterministic_recovered": True,
+            }
+
+    # Extraction failed after a prior attempt: clear the one-shot stamp so we retry
+    # (bounded). Blanks are dual-pass failure, not Sam outreach.
+    retry_count = int(existing.get("profile_retry_count") or 0)
+    if review_done and not profile_done and retry_count < 2:
+        existing = dict(existing)
+        existing.pop("line_item_profile_attempted_at", None)
+        existing["profile_retry_count"] = retry_count + 1
+        existing["profile_retry_reason"] = "extraction_failed_answers_likely_in_docs"
+        raw_fix = _raw(opp)
+        raw_fix["dual_pass"] = existing
+        opp.raw_evidence = raw_fix
+        existing = raw_fix["dual_pass"]
+    if not allow_openai:
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "skipped": "openai_disabled",
+            "queued": True,
+            "deterministic_applied": bool(existing.get("deterministic_applied_at")),
+        }
+    from m3.research.dual_pass_analysis import (
+        extract_line_item_profile,
+        run_dual_pass_on_text_pages,
+    )
+
+    # One profile extraction per package version: unknowns stay unknown
+    # (clarifications for humans) instead of burning spend re-asking.
+    attempted_at = str(existing.get("line_item_profile_attempted_at") or "")
+    pkg_stamp = pkg.updated_at.isoformat() if getattr(pkg, "updated_at", None) else ""
+    if review_done and attempted_at and attempted_at >= pkg_stamp and not profile_done:
+        # Stamp present but profile still blank after free recovery — do not
+        # pretend complete; leave queued for a bounded OpenAI retry next pass.
+        if retry_count >= 2:
+            return {
+                "ok": True,
+                "action": ACTION_DUAL_PASS,
+                "complete": False,
+                "reused": True,
+                "profile_attempted": True,
+                "needs_manual_doc_check": True,
+            }
 
     if not pages:
         if review_done:

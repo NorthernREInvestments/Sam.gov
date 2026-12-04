@@ -103,8 +103,8 @@ def test_full_channels_exhausted_is_research_complete():
     assert "no_supplier_or_catalog_match_yet" in c["exhausted_incomplete"]
 
 
-def test_all_requirements_unresolved_is_extraction_failure_not_sam_todo():
-    """N/N unresolved = dual-pass verification failed, not owner questions."""
+def test_legacy_unresolved_equals_identified_is_not_owner_todo():
+    """Legacy not_yet_reviewed ledger ≠ Sam outreach; buying profile still gates."""
     dual = {
         "ok": True,
         "complete": False,
@@ -123,11 +123,11 @@ def test_all_requirements_unresolved_is_extraction_failure_not_sam_todo():
     }
     c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
     assert c["documents_read"] is True
-    assert c["research_complete"] is False
-    assert c["needs_profile_retry"] is True
-    assert "dual_pass_requirement_verification_failed" in c["blockers"]
-    assert "extraction_failures" in c
-    assert "requirement_verification" in c["extraction_failures"]
+    # Buying profile present → research can complete; ledger N/N is an artifact.
+    assert c["research_complete"] is True
+    assert "dual_pass_requirement_verification_failed" not in c["blockers"]
+    assert "requirement_verification" not in (c.get("extraction_failures") or [])
+    assert c["checks"]["mandatory_requirements"]["legacy_unresolved_equals_identified"] is True
 
 
 def test_blank_shipping_after_dual_pass_is_extraction_failure():

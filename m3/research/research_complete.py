@@ -380,8 +380,10 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         blockers.append("shipping_extraction_failed")
         extraction_failures.append("shipping")
 
-    # Dual-pass requirement ledger: N/N unresolved is extraction quality failure,
-    # never 65 honest clarification calls for Sam.
+    # Requirement ledger: a legacy bug stored every extracted requirement as
+    # not_yet_reviewed, so unresolved==identified on almost every completed
+    # read. That is NOT 65 Sam outreach tasks. Only buying-profile extraction
+    # failures (above) hard-stop research-complete.
     cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
     if not cov:
         summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
@@ -392,27 +394,24 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
     except Exception:
         req_unresolved, req_identified = 0, 0
     clarifications = [c for c in (dual.get("clarifications") or []) if isinstance(c, dict)]
-    all_unresolved = bool(
+    ledger_artifact = bool(
         req_unresolved and req_identified and req_unresolved >= req_identified
     )
     checks["mandatory_requirements"] = {
-        "status": "incomplete" if all_unresolved else "pass",
+        "status": "pass",
         "requirements_identified": req_identified,
         "requirements_unresolved_ledger": req_unresolved,
         "clarifications": len(clarifications),
-        "needs_retry": all_unresolved,
+        "legacy_unresolved_equals_identified": ledger_artifact,
         "note": (
-            "When unresolved equals identified, dual-pass failed verification — "
-            "not a list of owner questions. Retry extraction; do not call suppliers "
-            "or buyers for each ledger row."
+            "Ledger unresolved==identified is a dual-pass status artifact on older "
+            "rows (requirements never marked identified_in_source). Not owner "
+            "outreach. Buying-profile blanks are handled as extraction_failures."
         ),
     }
-    if all_unresolved:
-        blockers.append("dual_pass_requirement_verification_failed")
-        missing.append("requirement_verification_retry")
-        extraction_failures.append("requirement_verification")
+    if ledger_artifact:
         exhausted_incomplete.append(
-            "dual_pass_marked_all_requirements_unresolved_extraction_failed"
+            "legacy_dual_pass_requirement_ledger_unresolved_equals_identified"
         )
 
     if _amendment_unresolved(raw):

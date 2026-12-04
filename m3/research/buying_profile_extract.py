@@ -1,12 +1,19 @@
 """Deterministic buying-profile extraction taught from real solicitation text.
 
-Owner finding (2026-12-04): dual-pass often returned unknown shipping / award basis
-when the PDF already stated the answer (e.g. Tennessee Tech RFQ with
-``F.O.B. Cookeville, TN 38505`` and ``will not be awarded by individual item``).
-Government docs do not usually "forget" FOB — our extractors failed.
+Owner audits (2026-12-04): dual-pass often returned unknown shipping / award basis
+when the PDF already stated the answer. Examples taught here:
 
-This module is a safety net that runs on full solicitation text (not AI
-confidence). OpenAI still runs; known deterministic hits win over ``unknown``.
+- Tennessee Tech: ``F.O.B. Cookeville, TN 38505`` + shipping included in bid price
+- SAM SF1449: ``FREE ON BOARD (FOB) DESTINATION`` / ``FOB DESTINA- TION`` (hyphen wrap)
+- Louisiana: ``Prices shall be FOB SWBNO Central Yard, … New Orleans, LA``
+- Chrysler parts ITB: ``F.O.B. delivered to the place designated``
+- Delaware: ``F.O.B. point of destination``
+- Alaska ITB: ``F.O.B. POINT … Mekoryuk, Alaska``
+- Award: ``will not be awarded by individual item``, ``All or None``,
+  ``ONLY ONE AWARD``, ``item-by-item or lump sum``
+
+Government docs do not usually "forget" FOB — our extractors failed.
+OpenAI still runs; known deterministic hits win over ``unknown``.
 """
 
 from __future__ import annotations
@@ -17,27 +24,40 @@ from typing import Any
 # --- Shipping / FOB ---------------------------------------------------------
 
 _FOB_DEST_WORD = re.compile(
-    r"\bF\.?\s*O\.?\s*B\.?\b[\s:\-]*(Destination)\b",
-    re.I,
+    r"(?i)(?:free\s+on\s+board|f\.?\s*o\.?\s*b\.?)[\s\-()]*"
+    r"(?:fob[\s\-()]*)?(destination|destina[\-\s]*tion)\b"
 )
 _FOB_ORIGIN_WORD = re.compile(
-    r"\bF\.?\s*O\.?\s*B\.?\b[\s:\-]*(Origin)\b",
-    re.I,
+    r"(?i)(?:free\s+on\s+board|f\.?\s*o\.?\s*b\.?)[\s\-()]*"
+    r"(?:fob[\s\-()]*)?(origin)\b"
 )
-# "F.O.B. Cookeville, TN 38505" / "FOB: Fort Worth, TX"
+_FOB_DELIVERED = re.compile(
+    r"(?i)\bF\.?\s*O\.?\s*B\.?\s+delivered\b"
+)
+_FOB_POINT_DEST = re.compile(
+    r"(?i)\bF\.?\s*O\.?\s*B\.?\s+(?:point(?:\s+of)?\s+destination|point)\b"
+)
+# "F.O.B. Cookeville, TN 38505" / "FOB SWBNO Central Yard, 2900 Peoples Avenue, New Orleans, LA"
+# / "F.O.B. Tulsa, Oklahoma" / "F.O.B. POINT … Mekoryuk, Alaska"
 _FOB_PLACE = re.compile(
-    r"\bF\.?\s*O\.?\s*B\.?(?:\s*\.)?[\s:\-]*([A-Za-z0-9 .#'\-]+,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?)",
-    re.I,
+    r"(?i)\bF\.?\s*O\.?\s*B\.?(?:\s*\.)?[\s:\-]+"
+    r"(?:point(?:\s+of\s+destination)?[\s:\-]+|delivered\s+to\s+(?:the\s+place\s+designated[^\.]{0,80})?|"
+    r"destination[\s\-]*(?:title\s+passing[^\.]{0,40})?[\s:\-]*)?"
+    r"([A-Z][A-Za-z0-9 .#'\-/]{2,80}(?:,\s*[A-Za-z .]{2,40})?(?:\s+\d{5}(?:-\d{4})?)?)"
 )
 _FREIGHT_IN_PRICE = re.compile(
     r"(?i)("
     r"total bid price shall include[^\.]{0,120}(shipping|freight|delivery)|"
-    r"prices?\s+include\s+(shipping|freight|delivery)|"
+    r"prices?\s+(shall\s+be\s+)?(complete,\s+)?including\s+(transportation|freight|shipping|delivery)|"
+    r"prices?\s+include\s+(shipping|freight|delivery|transportation)|"
     r"shipping[,\s]+handling[,\s]+delivery|"
     r"freight\s+(is\s+)?included|"
+    r"transportation/freight\s+charges\s+prepaid|"
+    r"freight\s+charges\s+prepaid\s+by\s+the\s+bidder|"
     r"delivered\s+price|"
-    r"contractor[^\.]{0,40}(bear|pay|include)[^\.]{0,40}(freight|shipping)|"
-    r"FOB\s+destination[^\.]{0,80}(include|inclusive)"
+    r"title\s+passing\s+upon\s+receipt|"
+    r"contractor[^\.]{0,40}(bear|pay|include|prepaid)[^\.]{0,40}(freight|shipping|transportation)|"
+    r"FOB\s+destination[^\.]{0,80}(include|inclusive|title)"
     r")"
 )
 _GOV_PAYS_FREIGHT = re.compile(
@@ -59,33 +79,38 @@ _ALL_OR_NONE = re.compile(
     r"award will be made (to|as) a single|"
     r"complete (equipment )?package and will not be awarded|"
     r"must (bid|provide|offer) (on )?all (items|lines|CLINS|quantities)|"
-    r"bidders must provide all equipment and quantities"
+    r"bidders must provide all equipment and quantities|"
+    r"offers?\s+must\s+be\s+submitted\s+for\s+the\s+total\s+quantity"
     r")"
 )
 _PER_LINE = re.compile(
     r"(?i)("
-    r"award(ed|s)?\s+(will be|may be)?\s*(made\s+)?(on a\s+)?(line[\s\-]?item|per[\s\-]?item|per[\s\-]?CLIN)|"
+    r"award(ed|s)?\s+(will be|may be)?\s*(made\s+)?(on a\s+)?(line[\s\-]?item|per[\s\-]?item|per[\s\-]?CLIN|item[\s\-]?by[\s\-]?item)|"
     r"separately\s+priced\s+line|"
     r"each\s+item\s+will\s+be\s+awarded|"
-    r"awards?\s+may\s+be\s+made\s+by\s+line"
+    r"awards?\s+may\s+be\s+made\s+by\s+line|"
+    r"item[\s\-]?by[\s\-]?item\s+or\s+lump\s+sum|"
+    r"on\s+an\s+item[\s\-]?by[\s\-]?item"
     r")"
 )
 _LOT = re.compile(
     r"(?i)("
-    r"award(ed|s)?\s+(by|on)\s+(lot|group)|"
+    r"award(ed|s)?\s+(by|on)\s+(lot|group|zone)|"
     r"priced\s+by\s+lot|"
-    r"each\s+lot\s+will\s+be\s+awarded"
+    r"each\s+lot\s+will\s+be\s+awarded|"
+    r"zone[\s\-]?by[\s\-]?zone"
     r")"
 )
 _SINGLE_TOTAL = re.compile(
     r"(?i)("
-    r"single\s+(lump[\s\-]?sum|total)\s+(price|award)|"
+    r"single\s+(annual\s+)?(lump[\s\-]?sum|total)\s+(price|award|per\s+year)|"
     r"one\s+total\s+price\s+for\s+(all|the\s+entire)|"
-    r"lump[\s\-]?sum\s+(bid|price|award)"
+    r"lump[\s\-]?sum\s+(bid|price|award|total)|"
+    r"lump\s+sum\s+total"
     r")"
 )
 
-# --- Simple quantity bullets (TN Tech style) --------------------------------
+# --- Simple quantity bullets / schedule lines --------------------------------
 
 _QTY_PAREN = re.compile(
     r"(?i)(?:^|\n|\u2022|\-|•)\s*(?:Item\s*\d+[:.\)]\s*)?"
@@ -96,6 +121,19 @@ _QTY_PAREN = re.compile(
 _QTY_LABEL = re.compile(
     r"(?i)Quantity\s*:\s*([\d,]+)\s*(?:_____|\s{2,})?\s*([^\n]{5,120})"
 )
+_CLIN_LINE = re.compile(
+    r"(?i)(?:^|\n)\s*(?:CLIN|Item\s*No\.?|Line\s*Item)\s*[:#]?\s*([A-Z0-9\-]+)\s+"
+    r"(?:.*?)\b(?:QTY|Quantity|Qty)\b\s*[:#]?\s*([\d,]+)\s+"
+    r"([^\n]{5,120})"
+)
+
+
+def _normalize_wraps(text: str) -> str:
+    """Fix PDF wrap artifacts like ``DESTINA- TION`` / ``FOB DESTINA-\\nTION``."""
+    body = text or ""
+    body = re.sub(r"(\w)-\s+(\w)", r"\1\2", body)
+    body = re.sub(r"[ \t]+", " ", body)
+    return body
 
 
 def _snip(text: str, start: int, end: int) -> str:
@@ -103,7 +141,7 @@ def _snip(text: str, start: int, end: int) -> str:
 
 
 def extract_shipping_delivery(text: str) -> dict[str, Any] | None:
-    body = text or ""
+    body = _normalize_wraps(text or "")
     if not body.strip():
         return None
     fob = "unknown"
@@ -120,21 +158,31 @@ def extract_shipping_delivery(text: str) -> dict[str, Any] | None:
     if m and fob == "unknown":
         fob = "origin"
         evidence = _snip(body, m.start() - 40, m.end() + 80)
+    if _FOB_DELIVERED.search(body) or _FOB_POINT_DEST.search(body):
+        if fob == "unknown":
+            fob = "destination"
+        mm = _FOB_DELIVERED.search(body) or _FOB_POINT_DEST.search(body)
+        evidence = evidence or (_snip(body, mm.start() - 40, mm.end() + 80) if mm else evidence)
 
     m = _FOB_PLACE.search(body)
     if m:
-        destination = m.group(1).strip(" .")
-        # A named delivery place with F.O.B. is destination FOB in practice.
-        if fob == "unknown":
-            fob = "destination"
-        evidence = evidence or _snip(body, m.start() - 40, m.end() + 100)
+        dest = (m.group(1) or "").strip(" .")
+        # Reject garbage captures that are clearly instructions, not places.
+        bad = re.search(
+            r"(?i)^(point|destination|title|delivered|unless|block|see schedule|as indicated)",
+            dest or "",
+        )
+        if dest and not bad and len(dest) >= 3:
+            destination = dest[:120]
+            if fob == "unknown":
+                fob = "destination"
+            evidence = evidence or _snip(body, m.start() - 40, m.end() + 100)
 
     if _FREIGHT_IN_PRICE.search(body):
         freight = "contractor_prices_include_delivery"
         if not evidence:
             mm = _FREIGHT_IN_PRICE.search(body)
             evidence = _snip(body, mm.start() - 20, mm.end() + 80) if mm else evidence
-        # "include shipping ... F.O.B. City" implies destination.
         if fob == "unknown" and destination:
             fob = "destination"
     elif _GOV_PAYS_FREIGHT.search(body):
@@ -142,8 +190,7 @@ def extract_shipping_delivery(text: str) -> dict[str, Any] | None:
         mm = _GOV_PAYS_FREIGHT.search(body)
         evidence = evidence or (_snip(body, mm.start() - 20, mm.end() + 80) if mm else None)
 
-    # FOB destination without explicit freight clause still usually means
-    # contractor includes delivery — label it that way with evidence.
+    # FOB destination / delivered / named place → contractor typically includes delivery.
     if fob == "destination" and freight == "unknown":
         freight = "contractor_prices_include_delivery"
 
@@ -162,9 +209,10 @@ def extract_shipping_delivery(text: str) -> dict[str, Any] | None:
 
 
 def extract_award_basis(text: str) -> dict[str, Any] | None:
-    body = text or ""
+    body = _normalize_wraps(text or "")
     if not body.strip():
         return None
+    # Prefer explicit all-or-none / per-line before generic lump-sum.
     for rx, kind in (
         (_ALL_OR_NONE, "all_or_none"),
         (_PER_LINE, "per_line_item"),
@@ -183,36 +231,44 @@ def extract_award_basis(text: str) -> dict[str, Any] | None:
 
 
 def extract_quantity_bullets(text: str, *, limit: int = 40) -> list[dict[str, Any]]:
-    """TN Tech-style 'Eighty (80) Disposable…' and 'Quantity: 80 _____ …' lines."""
-    body = text or ""
+    """TN Tech-style bullets, Quantity: labels, and CLIN/qty schedule lines."""
+    body = _normalize_wraps(text or "")
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+
+    def _add(qty: str, desc: str, *, line_ref: str | None = None) -> None:
+        qty = (qty or "").replace(",", "").strip()
+        desc = re.sub(r"\s+", " ", desc or "").strip(" .-_:")
+        if not qty or not desc or len(desc) < 4:
+            return
+        key = f"{line_ref or ''}|{qty}|{desc.lower()[:60]}"
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(
+            {
+                "line_ref": line_ref,
+                "description": desc[:300],
+                "quantity": qty,
+                "uom": "EA",
+                "specs": None,
+                "nsn": None,
+                "mpn": None,
+                "manufacturer": None,
+                "page_ref": "deterministic",
+                "source": "deterministic_buying_profile",
+            }
+        )
+
     for rx in (_QTY_PAREN, _QTY_LABEL):
         for m in rx.finditer(body):
-            qty = m.group(1).replace(",", "")
-            desc = re.sub(r"\s+", " ", m.group(2)).strip(" .-_:")
-            if not desc or len(desc) < 4:
-                continue
-            key = f"{qty}|{desc.lower()[:60]}"
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(
-                {
-                    "line_ref": None,
-                    "description": desc[:300],
-                    "quantity": qty,
-                    "uom": "EA",
-                    "specs": None,
-                    "nsn": None,
-                    "mpn": None,
-                    "manufacturer": None,
-                    "page_ref": "deterministic",
-                    "source": "deterministic_buying_profile",
-                }
-            )
+            _add(m.group(1), m.group(2))
             if len(out) >= limit:
                 return out
+    for m in _CLIN_LINE.finditer(body):
+        _add(m.group(2), m.group(3), line_ref=str(m.group(1)))
+        if len(out) >= limit:
+            return out
     return out
 
 

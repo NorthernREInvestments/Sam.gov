@@ -90,16 +90,23 @@ Real phrases that mean all_or_none (do NOT return unknown for these):
 - "All or None" / "ALL OR NONE"
 - "ONLY ONE AWARD WILL BE MADE AS A RESULT OF THIS SOLICITATION"
 - "Bidders must provide all equipment and quantities specified"
+- "Offers must be submitted for the total quantity"
+Real phrases that mean per_line_item: "item-by-item", "award by line item", "separately priced".
+Real phrases that mean single_total_price: "lump sum total", "single annual lump sum".
 SHIPPING: extract FOB terms (destination/origin), who pays freight, delivery destination,
-and required delivery days after award. Recognize dotted forms: "F.O.B.", "F.O.B", "FOB".
-"F.O.B. Cookeville, TN 38505" (or any City, ST ZIP after FOB) = fob=destination and
-destination=<that place>. If the total/bid price "shall include … shipping, handling,
-delivery" (or "prices include shipping/freight/delivery"), set
+and required delivery days after award. Recognize dotted forms and wraps:
+"F.O.B.", "F.O.B", "FOB", "FREE ON BOARD (FOB) DESTINATION", "FOB DESTINA- TION"
+(hyphen line-wrap), "F.O.B. Destination-title passing", "F.O.B. delivered to the place
+designated", "F.O.B. point of destination", "Prices shall be FOB <place>".
+"F.O.B. Cookeville, TN 38505" / "FOB … New Orleans, LA" / "F.O.B. Tulsa, Oklahoma" /
+"F.O.B. POINT … Mekoryuk, Alaska" = fob=destination and destination=<that place>.
+If bid/prices include shipping, handling, delivery, transportation/freight prepaid, set
 freight_paid_by=contractor_prices_include_delivery. FOB destination normally means the
 contractor's prices include delivery.
 The government usually states FOB/freight somewhere in the package — search instructions,
-terms, pricing, and footnotes before saying unknown. Use "unknown" only after you checked
-and the excerpt truly lacks it — never because the phrasing used periods in F.O.B."""
+terms, pricing, SF1449 blocks, and footnotes before saying unknown. Use "unknown" only
+after you checked and the excerpt truly lacks it — never because of F.O.B. periods,
+hyphen wraps, or "FREE ON BOARD" wording."""
 
 PASS1_PROMPT = """You are analyzing a federal/state solicitation package for a tangible-product reseller.
 Extract EVERY mandatory requirement, quantity, delivery, eligibility, insurance, bonding,
@@ -479,7 +486,10 @@ def _run_dual_pass_on_text_pages_inner(
                     page_ref=str(req.get("page_ref") or f"p{seg['page_start']}-{seg['page_end']}"),
                     category=str(req.get("category") or "general"),
                     mandatory=bool(req.get("mandatory", True)),
-                    verification_status="not_yet_reviewed",
+                    # Found in the solicitation text — not an open Sam question.
+                    # (Legacy bug stored these as not_yet_reviewed forever, which
+                    # made requirements_unresolved == requirements_identified.)
+                    verification_status="identified_in_source",
                 )
                 pass1_reqs += 1
             for u in p1_data.get("unknowns") or []:
@@ -529,7 +539,7 @@ def _run_dual_pass_on_text_pages_inner(
                     page_ref=str(req.get("page_ref") or f"p{seg['page_start']}-{seg['page_end']}"),
                     category=str(req.get("category") or "pass2_additional"),
                     mandatory=bool(req.get("mandatory", True)),
-                    verification_status="not_yet_reviewed",
+                    verification_status="identified_in_source",
                 )
                 pass2_extra += 1
             for d in p2_data.get("discrepancies") or []:

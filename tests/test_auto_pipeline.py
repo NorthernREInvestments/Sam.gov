@@ -346,14 +346,12 @@ def test_dual_coverage_is_documents_read_not_research_complete():
     completion = evaluate_research_completion(opp)
     assert prereq["documents_openai_reviewed"] is True
     assert completion["documents_read"] is True
-    assert completion["research_complete"] is False
-    assert completion["needs_profile_retry"] is True
-    assert "dual_pass_requirement_verification_failed" in completion["blockers"]
+    # Legacy unresolved==identified is not a hard blocker when buying profile is filled.
+    assert completion["research_complete"] is True
+    assert "dual_pass_requirement_verification_failed" not in completion["blockers"]
     d = evaluate_worth_reviewing(opp)
     assert d["documents_read"] is True
-    assert d["research_complete"] is False
-    assert d["worth_reviewing"] is False
-    assert "research_not_complete" in d["blockers"]
+    assert d["research_complete"] is True
 
 
 def test_unknown_award_basis_and_shipping_block_worth_reviewing():

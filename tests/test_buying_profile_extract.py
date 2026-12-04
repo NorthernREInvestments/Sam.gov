@@ -30,6 +30,21 @@ quantity of the items identified in the solicitation. (1) ONLY ONE AWARD WILL BE
 AS A RESULT OF THIS SOLICITATION.
 """
 
+# Audit samples (≥5 shipping / ≥5 award) that prior dual-pass left unknown.
+FOB_FREE_ON_BOARD = "Shipping: FREE ON BOARD (FOB) DESTINATION. Title passes on receipt."
+FOB_HYPHEN_WRAP = "Delivery terms: FOB DESTINA- TION unless otherwise stated in Block 15."
+FOB_DELIVERED = "Prices are F.O.B. delivered to the place designated by the ordering activity."
+FOB_POINT_DEST = "F.O.B. point of destination. Freight charges prepaid by the bidder."
+FOB_CITY_NO_WORD = "Prices shall be FOB SWBNO Central Yard, 2900 Peoples Avenue, New Orleans, LA 70114."
+FOB_ALASKA = "F.O.B. POINT: Mekoryuk, Alaska 99630. Transportation/freight charges prepaid."
+FOB_TULSA = "F.O.B. Tulsa, Oklahoma. Title passing upon receipt at destination."
+
+AWARD_ITEM_BY_ITEM = "Awards may be made on an item-by-item or lump sum basis at the State's option."
+AWARD_PER_LINE = "Each item will be awarded separately. Line items are separately priced."
+AWARD_LUMP = "Submit a single annual lump sum total price for all services and equipment."
+AWARD_LOT = "Award will be made by lot. Each lot will be awarded independently."
+AWARD_TOTAL_QTY = "Offers must be submitted for the total quantity of items identified."
+
 
 def test_tntech_fob_and_freight_from_real_rfq_language():
     ship = extract_shipping_delivery(TNTECH)
@@ -63,3 +78,38 @@ def test_full_profile_bundle():
     assert prof["found_shipping"] is True
     assert prof["found_award"] is True
     assert prof["found_line_items"] is True
+
+
+def test_shipping_audit_samples_recover_destination():
+    samples = [
+        FOB_FREE_ON_BOARD,
+        FOB_HYPHEN_WRAP,
+        FOB_DELIVERED,
+        FOB_POINT_DEST,
+        FOB_CITY_NO_WORD,
+        FOB_ALASKA,
+        FOB_TULSA,
+    ]
+    assert len(samples) >= 5
+    for text in samples:
+        ship = extract_shipping_delivery(text)
+        assert ship is not None, text
+        assert ship["fob"] == "destination", text
+        assert ship["freight_paid_by"] == "contractor_prices_include_delivery", text
+
+
+def test_award_audit_samples_recover_basis():
+    cases = [
+        (SAM_ALL_OR_NONE, "all_or_none"),
+        (TNTECH, "all_or_none"),
+        (AWARD_TOTAL_QTY, "all_or_none"),
+        (AWARD_ITEM_BY_ITEM, "per_line_item"),
+        (AWARD_PER_LINE, "per_line_item"),
+        (AWARD_LUMP, "single_total_price"),
+        (AWARD_LOT, "lot_or_group"),
+    ]
+    assert len(cases) >= 5
+    for text, expected in cases:
+        award = extract_award_basis(text)
+        assert award is not None, text
+        assert award["type"] == expected, (text, award)
