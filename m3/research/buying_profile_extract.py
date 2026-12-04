@@ -23,24 +23,26 @@ from typing import Any
 
 # --- Shipping / FOB ---------------------------------------------------------
 
+# IMPORTANT: never use f\s*o\s*b without periods — that matches "of obtaining".
+_FOB_TOKEN = r"(?:free\s+on\s+board|f\.o\.b\.?|\bfob\b)"
 _FOB_DEST_WORD = re.compile(
-    r"(?i)(?:free\s+on\s+board|f\.?\s*o\.?\s*b\.?)[\s\-()]*"
-    r"(?:fob[\s\-()]*)?(destination|destina[\-\s]*tion)\b"
+    rf"(?i){_FOB_TOKEN}[\s\-()]*"
+    r"(?:\(fob\)[\s\-()]*)?(destination|destina[\-\s]*tion)\b"
 )
 _FOB_ORIGIN_WORD = re.compile(
-    r"(?i)(?:free\s+on\s+board|f\.?\s*o\.?\s*b\.?)[\s\-()]*"
-    r"(?:fob[\s\-()]*)?(origin)\b"
+    rf"(?i){_FOB_TOKEN}[\s\-()]*"
+    r"(?:\(fob\)[\s\-()]*)?(origin)\b"
 )
 _FOB_DELIVERED = re.compile(
-    r"(?i)\bF\.?\s*O\.?\s*B\.?\s+delivered\b"
+    r"(?i)\b(?:F\.O\.B\.?|FOB)\s+delivered\b"
 )
 _FOB_POINT_DEST = re.compile(
-    r"(?i)\bF\.?\s*O\.?\s*B\.?\s+(?:point(?:\s+of)?\s+destination|point)\b"
+    r"(?i)\b(?:F\.O\.B\.?|FOB)\s+(?:point(?:\s+of)?\s+destination|point)\b"
 )
 # "F.O.B. Cookeville, TN 38505" / "FOB SWBNO Central Yard, 2900 Peoples Avenue, New Orleans, LA"
 # / "F.O.B. Tulsa, Oklahoma" / "F.O.B. POINT … Mekoryuk, Alaska"
 _FOB_PLACE = re.compile(
-    r"(?i)\bF\.?\s*O\.?\s*B\.?(?:\s*\.)?[\s:\-]+"
+    r"(?i)\b(?:F\.O\.B\.?|FOB)(?:\s*\.)?[\s:\-]+"
     r"(?:point(?:\s+of\s+destination)?[\s:\-]+|delivered\s+to\s+(?:the\s+place\s+designated[^\.]{0,80})?|"
     r"destination[\s\-]*(?:title\s+passing[^\.]{0,40})?[\s:\-]*)?"
     r"([A-Z][A-Za-z0-9 .#'\-/]{2,80}(?:,\s*[A-Za-z .]{2,40})?(?:\s+\d{5}(?:-\d{4})?)?)"

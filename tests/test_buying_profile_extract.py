@@ -98,6 +98,15 @@ def test_shipping_audit_samples_recover_destination():
         assert ship["freight_paid_by"] == "contractor_prices_include_delivery", text
 
 
+def test_fob_regex_does_not_match_of_obtaining():
+    """Regression: f\\s*o\\s*b matched 'of obtaining' and invented shipping."""
+    ship = extract_shipping_delivery(
+        "Negotiations may be conducted prior to award for the purpose of obtaining "
+        "best and final offers from responsible offerors."
+    )
+    assert ship is None
+
+
 def test_award_audit_samples_recover_basis():
     cases = [
         (SAM_ALL_OR_NONE, "all_or_none"),

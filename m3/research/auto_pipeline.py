@@ -1492,8 +1492,10 @@ def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, s
     )
     idx = 1
     for d in docs:
-        text = (d.extracted_excerpt or "").strip()
-        if not text and d.storage_path:
+        # Prefer full local file over short stored excerpts — classification
+        # excerpts are often capped (~8k) and cut off FOB/award clauses.
+        text = ""
+        if d.storage_path:
             try:
                 from pathlib import Path
 
@@ -1503,8 +1505,6 @@ def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, s
                 if p.is_file():
                     data = p.read_bytes()
                     if p.suffix.lower() == ".pdf":
-                        # Dual-pass needs far more than the 12k classification cap —
-                        # FOB/award clauses often sit past the first pages.
                         text = str(
                             (extract_pdf_text(data, max_chars=100_000) or {}).get("text") or ""
                         )[:100000]
@@ -1512,6 +1512,8 @@ def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, s
                         text = str((extract_docx_text(data) or {}).get("text") or "")[:100000]
             except Exception:
                 text = ""
+        if not text:
+            text = (d.extracted_excerpt or "").strip()
         if not text:
             continue
         chunk = 3500
@@ -1786,7 +1788,14 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         opp.raw_evidence = raw_det
         lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
         profile_done = lines_ok and award_ok and ship_ok
-        if review_done and profile_done:
+        if profile_done:
+            # Buying profile filled from local text — do not burn OpenAI even if
+            # the dual-pass review stamp was incomplete on older rows.
+            if not review_done:
+                existing["review_complete"] = bool(existing.get("review_complete"))
+                existing["ok"] = True
+                raw_det["dual_pass"] = existing
+                opp.raw_evidence = raw_det
             _step_value_research(opp)
             _refresh_display_title(opp)
             return {
@@ -1794,6 +1803,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 "action": ACTION_DUAL_PASS,
                 "complete": True,
                 "deterministic_recovered": True,
+                "review_was_complete": review_done,
             }
 
     # Extraction failed after a prior attempt: clear the one-shot stamp so we retry
