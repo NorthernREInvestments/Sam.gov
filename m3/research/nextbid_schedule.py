@@ -766,13 +766,18 @@ def _run_post_acquisition_auto_pipeline(
             for i in range(max(1, int(rounds))):
                 # First round free/deterministic-heavy; later rounds may use OpenAI.
                 use_ai = bool(allow_openai) and i >= 1
+                # Free rounds must clear the huge value/historical backlog;
+                # OpenAI rounds stay small so a $1/day cap + slow dual-pass
+                # cannot stall the whole 5-minute cycle.
+                base_focus = int(focus_limit) if focus_limit is not None else 25
+                round_focus = max(80, base_focus * 3) if not use_ai else min(12, base_focus)
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
-                        limit=limit,
+                        limit=limit if use_ai else max(limit, 200),
                         max_steps_per_opp=max_steps_per_opp,
                         allow_openai=use_ai,
-                        focus_limit=focus_limit,
+                        focus_limit=round_focus,
                     )
                 )
         finally:

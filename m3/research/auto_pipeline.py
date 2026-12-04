@@ -595,6 +595,13 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     if has_qty and hist.get("awards") and _dual_review_complete(dual):
         reasons.append("docs_verified_firm_qty_historical_demand")
+    # Owner: complete buying profile from the solicitation (firm lines + award +
+    # shipping) is enough commercial structure for Worth Reviewing / Sam quotes.
+    # Historical unit prices help; they are NOT required once the package itself
+    # states what to buy, how it's awarded, and how it ships.
+    lines_ok, award_ok, ship_ok = _profile_fields_ok(dual) if dual else (False, False, False)
+    if lines_ok and award_ok and ship_ok and _dual_review_complete(dual):
+        reasons.append("docs_verified_complete_buying_profile")
     if competitive.get("independent_reseller_signal") or competitive.get("prior_winners"):
         reasons.append("competitive_intel_present")
     if (suppliers.get("match_count") or 0) > 0 or suppliers.get("catalog_matches"):
@@ -615,6 +622,8 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     elif "docs_verified_firm_qty_historical_demand" in reasons and (
         "supplier_leads_present" in reasons or "competitive_intel_present" in reasons
     ):
+        promising = True
+    elif "docs_verified_complete_buying_profile" in reasons:
         promising = True
     else:
         promising = False
@@ -838,8 +847,15 @@ def decide_next_action(opp: Opportunity) -> str:
         if evaluate_research_completion(opp).get("needs_profile_retry"):
             return ACTION_DUAL_PASS
     if not raw.get("worth_reviewing_commercial"):
-        # Docs downloaded + OpenAI-read, but final gate failed: no owner queue.
-        return ACTION_DONE
+        # Late refresh: early commercial_promise ran before docs. A complete
+        # buying profile extracted from attachments can unlock Worth Reviewing.
+        late = evaluate_worth_reviewing(opp)
+        if late.get("worth_reviewing"):
+            apply_worth_reviewing_flag(opp)
+            raw = _raw(opp)
+        else:
+            # Docs downloaded + OpenAI-read, but final gate failed: no owner queue.
+            return ACTION_DONE
     if ACTION_QUOTE_WORTHY not in done:
         return ACTION_QUOTE_WORTHY
     if ACTION_SOURCING not in done and (opp.readiness_stage or "") in {

@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Worth Reviewing from complete buying profiles + faster free drain
+
+- Complete solicitation buying profile (usable line items + award basis + shipping) now counts as commercial evidence for Worth Reviewing — Sam quotes do not require historical unit prices first. Late refresh after dual-pass re-checks that gate so early “insufficient commercial” does not permanently idle the row.
+- Free drain rounds take a much larger focus batch; OpenAI rounds stay small so dual-pass cannot stall the 5-minute cycle. OpenAI prompts reinforced: agencies rarely omit FOB/award — never invent, never miss taught phrases.
+
 ## 2026-12-04 — Funnel drain was spinning on OpenAI-gated dual-pass (owner)
 
 - Overnight drain *was* alive, but free cycles burned the 25-contract focus on dual-pass rows that cannot move without OpenAI, then broke — ~14k free `value_research` rows never got a turn. Free rounds now skip OpenAI-only dual-pass without consuming focus; budget-paused dual-pass no longer outranks free work. Drain progress logs + `/healthz.auto_pipeline` status added.

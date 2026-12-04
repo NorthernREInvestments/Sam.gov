@@ -314,6 +314,46 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
     assert d["worth_reviewing"] is True
 
 
+def test_complete_buying_profile_from_docs_is_commercially_promising():
+    """Owner: firm lines + award + shipping from attachments unlock Worth Reviewing."""
+    coverage = {
+        "pages_total": 2,
+        "pages_analyzed": 2,
+        "pages_independent_review": 2,
+        "pass1_complete": True,
+        "pass2_complete": True,
+        "inventory_complete": True,
+        "budget_paused": False,
+        "requirements_unresolved": 0,
+    }
+    opp = _opp(
+        quantity=None,  # quantity lives on dual-pass lines, not the header
+        raw_evidence={
+            "value_research": {
+                "class": "value_unknown",
+                "amount": None,
+                "sources_exhausted": True,
+                "at": "2026-12-04T00:00:00+00:00",
+            },
+            "historical_research": {"usable_unit_prices": 0, "awards": [], "at": "2026-12-04"},
+            "competitive_intel": {"prior_winners": [], "at": "2026-12-04"},
+            "supplier_research": {"match_count": 0, "at": "2026-12-04"},
+            "prelim_financial": {
+                "ok": True,
+                "hypothetical_target_costs": True,
+                "verified_supplier_quote": False,
+                "at": "2026-12-04",
+            },
+            "package_retrieval": {"ok": True, "downloaded_count": 2, "identified_count": 2},
+            "dual_pass": {"ok": True, "complete": True, "coverage": coverage, **_PROFILE},
+        },
+    )
+    d = evaluate_worth_reviewing(opp)
+    assert "docs_verified_complete_buying_profile" in d["reasons"]
+    assert d["research_complete"] is True
+    assert d["worth_reviewing"] is True
+
+
 def test_dual_coverage_is_documents_read_not_research_complete():
     """P0: documents read ≠ research-complete. N/N unresolved = extraction failure."""
     from m3.research.auto_pipeline import worth_reviewing_prerequisites

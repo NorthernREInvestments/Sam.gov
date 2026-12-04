@@ -106,7 +106,11 @@ contractor's prices include delivery.
 The government usually states FOB/freight somewhere in the package — search instructions,
 terms, pricing, SF1449 blocks, and footnotes before saying unknown. Use "unknown" only
 after you checked and the excerpt truly lacks it — never because of F.O.B. periods,
-hyphen wraps, or "FREE ON BOARD" wording."""
+hyphen wraps, or "FREE ON BOARD" wording.
+CRITICAL OWNER RULE: agencies almost never "forget" award basis or shipping. If this
+excerpt is thin, say what page/section is missing — do NOT invent. But if ANY of the
+phrases above appear, you MUST return the matching structured value, not unknown.
+Never treat "of obtaining" / negotiation boilerplate as FOB."""
 
 PASS1_PROMPT = """You are analyzing a federal/state solicitation package for a tangible-product reseller.
 Extract EVERY mandatory requirement, quantity, delivery, eligibility, insurance, bonding,
