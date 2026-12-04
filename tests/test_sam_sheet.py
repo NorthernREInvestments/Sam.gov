@@ -72,6 +72,29 @@ def test_import_uses_zero_search_calls_and_caps_shortlist(monkeypatch):
     assert captured["kwargs"]["read_docs"] is False
 
 
+def test_expired_rows_rank_last_and_real_format_headers():
+    """Real SAM.gov bulk headers (squashed names) + expired must not eat slots."""
+    csv_text = (
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,NaicsCode,Active,Description\n"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Old expired thing,SOL-OLD,01/01/2020,01/01/2020,541519,Yes,\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Open product buy,SOL-NEW,12/01/2026,12/30/2999,541519,Yes,Full description here\n"
+        "cccccccccccccccccccccccccccccccc,Inactive buy,SOL-OFF,12/01/2026,12/30/2999,541519,No,\n"
+    )
+    headers, rows = sam_sheet.parse_sheet_bytes(csv_text.encode(), "sam_bulk.csv")
+    detected = sam_sheet.detect_mapping(headers, rows)
+    assert detected["NoticeId"]["field"] == "notice_id"
+    assert detected["Sol#"]["field"] == "solicitation_number"
+    assert detected["ResponseDeadLine"]["field"] == "deadline"
+    inv = {v["field"]: h for h, v in detected.items() if v["field"]}
+    items = [sam_sheet.row_to_item(r, inv) for r in rows]
+    ranked = sam_sheet.rank_items(items)
+    assert ranked[0]["solicitation_number"] == "SOL-NEW"  # open first
+    assert ranked[-1]["solicitation_number"] == "SOL-OLD"  # expired last
+    assert ranked[0]["notice_id"] == "b" * 32  # SAM id kept verbatim, not dashed
+    assert ranked[0]["description_text"] == "Full description here"
+    assert sam_sheet._is_active(rows[2], inv) is False
+
+
 def test_csv_fallback_and_legacy_xls_rejected():
     headers, rows = sam_sheet.parse_sheet_bytes(
         b"Notice ID,Title,Current Response Date\nabc-123,Test thing,01/01/2027\n", "synthetic.csv"

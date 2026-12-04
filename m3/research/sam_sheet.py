@@ -8,10 +8,21 @@ rules, and only the ranked shortlist enters the shared free-source steps
 no PDF credits). All later investigation (descriptions, documents,
 valuation) happens in the normal funnel, keyed by Notice ID.
 
+Calibrated 2026-12-03 against the owner's real file (``12-03-26.csv``,
+74,808 rows × 47 columns, ~235 MB): headers ``NoticeId`` (32-hex),
+``Sol#``, ``Department/Ind.Agency``, ``PostedDate``, ``ResponseDeadLine``
+(ISO w/ timezone), ``NaicsCode``, ``SetASide``, ``BaseType``, ``Active``
+(all rows Yes in the active export), ``Description`` (present on ~85% of
+rows — free body text, no description API call needed), ``Link``.
+
 Column mapping is deterministic, never ML: a header alias dictionary,
 content-based detection as backup, and a human-confirmed saved profile.
 The preview screen is where the mapping is taught — once, against the
 real file — and corrected mappings are remembered for daily re-uploads.
+
+Large files are streamed in two passes (skeleton rank pass, then a
+description-attach pass for the shortlist only) so a 235 MB CSV never
+materializes in memory.
 """
 
 from __future__ import annotations
@@ -19,11 +30,11 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
-import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from m3.config import get_settings
 
@@ -41,7 +52,11 @@ TARGET_FIELDS: list[tuple[str, str, bool]] = [
     ("set_aside", "Set-aside", False),
     ("notice_type", "Opportunity type", False),
     ("classification_code", "Classification (PSC/FSC)", False),
-    ("place", "Place of performance", False),
+    ("place", "Place of performance (city)", False),
+    ("geo_state", "Place of performance (state)", False),
+    ("description_text", "Description", False),
+    ("detail_link", "SAM.gov link", False),
+    ("active_flag", "Active", False),
 ]
 
 FIELD_KEYS = [f for f, _, _ in TARGET_FIELDS]
@@ -57,23 +72,29 @@ HEADER_ALIASES: dict[str, str] = {}
 def _alias(field: str, *headers: str) -> None:
     for h in headers:
         HEADER_ALIASES[_norm_header(h)] = field
+        HEADER_ALIASES[_norm_header(h).replace(" ", "")] = field
 
 
 _alias("notice_id", "notice id", "noticeid", "notice id number", "opportunity id")
-_alias("solicitation_number", "solicitation number", "solicitation no", "sol number", "sol no", "solicitation", "solnum")
+_alias("solicitation_number", "solicitation number", "solicitation no", "sol number", "sol no", "solicitation", "solnum", "sol")
 _alias("title", "title", "opportunity title", "notice title", "description title")
 _alias("buyer_name", "department ind agency", "department agency", "department", "agency", "full parent path name", "sub tier", "office", "organization")
-_alias("posted_date", "posted date", "posted", "publish date", "date posted", "original date offers due", "created date")
-_alias("deadline", "current response date", "response date", "response deadline", "deadline", "offers due date", "due date", "close date", "closing date", "archive date")
-_alias("naics", "naics code", "naics code s", "naics", "naics codes")
-_alias("set_aside", "set aside", "set aside type", "type of set aside", "type of set aside description", "setaside")
-_alias("notice_type", "contract opportunity type", "opportunity type", "notice type", "type", "base type")
-_alias("classification_code", "classification code", "psc code", "fsc code", "psc", "classification")
-_alias("place", "place of performance", "place of performance state", "place of performance city", "pop", "location")
+_alias("posted_date", "posted date", "posteddate", "posted", "publish date", "date posted", "created date")
+_alias("deadline", "current response date", "response date", "response deadline", "responsedeadline", "deadline", "offers due date", "due date", "close date", "closing date")
+_alias("naics", "naics code", "naicscode", "naics code s", "naics", "naics codes")
+_alias("set_aside", "set aside", "set aside type", "type of set aside", "type of set aside description", "setaside", "setasidecode")
+_alias("notice_type", "contract opportunity type", "opportunity type", "notice type", "type", "base type", "basetype")
+_alias("classification_code", "classification code", "classificationcode", "psc code", "fsc code", "psc", "classification")
+_alias("place", "place of performance", "place of performance city", "pop city", "popcity")
+_alias("geo_state", "place of performance state", "pop state", "popstate")
+_alias("description_text", "description")
+_alias("detail_link", "link", "additional info link", "additionalinfolink", "ui link", "uilink")
+_alias("active_flag", "active")
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _NAICS_RE = re.compile(r"^\d{6}$")
+_DESCRIPTION_CAP = 12_000
 
 
 def sheet_store_dir() -> Path:
@@ -82,11 +103,38 @@ def sheet_store_dir() -> Path:
     return p
 
 
+def sheet_max_bytes() -> int:
+    try:
+        return int(os.getenv("M3_SAM_SHEET_MAX_BYTES", "") or 350 * 1024 * 1024)
+    except ValueError:
+        return 350 * 1024 * 1024
+
+
 def save_upload(content: bytes, filename: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(filename or "upload.xlsx").name)[:80]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = sheet_store_dir() / "inbox" / f"{stamp}_{safe}"
     path.write_bytes(content)
+    return path
+
+
+def save_upload_stream(fileobj, filename: str) -> Path:
+    """Stream a large upload to disk in chunks (never whole-file in RAM)."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(filename or "upload.csv").name)[:80]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = sheet_store_dir() / "inbox" / f"{stamp}_{safe}"
+    total = 0
+    with path.open("wb") as out:
+        while True:
+            chunk = fileobj.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > sheet_max_bytes():
+                out.close()
+                path.unlink(missing_ok=True)
+                raise ValueError("sheet_too_large")
+            out.write(chunk)
     return path
 
 
@@ -126,10 +174,15 @@ def load_last_import() -> dict[str, Any] | None:
         return None
 
 
+# ---------------------------------------------------------------- parsing
+
+def _is_csv(filename: str) -> bool:
+    return (filename or "").lower().endswith((".csv", ".txt"))
+
+
 def parse_sheet_bytes(content: bytes, filename: str) -> tuple[list[str], list[dict[str, Any]]]:
-    """Return (headers, rows) for .csv/.xlsx. Legacy .xls is not supported."""
-    name = (filename or "").lower()
-    if name.endswith(".csv") or name.endswith(".txt"):
+    """Return (headers, rows) for small .csv/.xlsx files (tests/preview fallback)."""
+    if _is_csv(filename):
         text = content.decode("utf-8-sig", errors="replace")
         reader = csv.reader(io.StringIO(text))
         all_rows = [r for r in reader if any(str(c).strip() for c in r)]
@@ -141,7 +194,7 @@ def parse_sheet_bytes(content: bytes, filename: str) -> tuple[list[str], list[di
             for r in all_rows[1:]
         ]
         return headers, rows
-    if name.endswith(".xls") and not name.endswith(".xlsx"):
+    if (filename or "").lower().endswith(".xls"):
         raise ValueError("legacy_xls_not_supported_save_as_xlsx_or_csv")
     import openpyxl
 
@@ -161,6 +214,47 @@ def parse_sheet_bytes(content: bytes, filename: str) -> tuple[list[str], list[di
     return headers, rows
 
 
+def iter_file_rows(path: Path) -> Iterator[dict[str, Any]]:
+    """Stream rows from a saved upload (CSV or XLSX) without full load."""
+    if _is_csv(path.name):
+        with path.open(newline="", encoding="utf-8-sig", errors="replace") as fh:
+            yield from csv.DictReader(fh)
+        return
+    if path.name.lower().endswith(".xls"):
+        raise ValueError("legacy_xls_not_supported_save_as_xlsx_or_csv")
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    ws = wb.active
+    rows_iter = ws.iter_rows(values_only=True)
+    try:
+        header_row = next(rows_iter)
+    except StopIteration:
+        return
+    headers = [str(c).strip() if c is not None else "" for c in header_row]
+    for raw in rows_iter:
+        if raw is None or not any(c is not None and str(c).strip() for c in raw):
+            continue
+        yield {headers[i]: (raw[i] if i < len(raw) else None) for i in range(len(headers))}
+
+
+def preview_from_saved(path: Path, sample_count: int = 25) -> dict[str, Any]:
+    headers: list[str] | None = None
+    samples: list[dict[str, Any]] = []
+    row_count = 0
+    for row in iter_file_rows(path):
+        if headers is None:
+            headers = list(row.keys())
+        row_count += 1
+        if len(samples) < sample_count:
+            samples.append(row)
+    if headers is None:
+        raise ValueError("empty_sheet")
+    return {"headers": headers, "samples": samples, "row_count": row_count}
+
+
+# ---------------------------------------------------------------- mapping
+
 def _parse_date(value: Any) -> datetime | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
@@ -169,7 +263,12 @@ def _parse_date(value: Any) -> datetime | None:
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     text = str(value).strip()
-    for fmt in ("%m/%d/%Y", "%m/%d/%Y %I:%M %p", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%m-%d-%Y", "%b %d, %Y", "%B %d, %Y", "%Y/%m/%d"):
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y", "%m/%d/%Y %I:%M %p", "%Y-%m-%d", "%m-%d-%Y", "%b %d, %Y", "%B %d, %Y", "%Y/%m/%d"):
         try:
             return datetime.strptime(text[:26], fmt).replace(tzinfo=timezone.utc)
         except ValueError:
@@ -182,18 +281,12 @@ def _parse_date(value: Any) -> datetime | None:
     ):
         m = re.search(pattern, text)
         if m:
-            try:
-                return datetime.strptime(m.group(0), fmt).replace(tzinfo=timezone.utc)
-            except ValueError:
+            for f2 in (fmt, "%B %d, %Y"):
                 try:
-                    return datetime.strptime(m.group(0), "%B %d, %Y").replace(tzinfo=timezone.utc)
+                    return datetime.strptime(m.group(0), f2).replace(tzinfo=timezone.utc)
                 except ValueError:
                     continue
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    return None
 
 
 def detect_mapping(headers: list[str], sample_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -211,8 +304,10 @@ def detect_mapping(headers: list[str], sample_rows: list[dict[str, Any]]) -> dic
         via = None
         if profile.get(h) in FIELD_KEYS:
             field, via = profile[h], "saved_profile"
-        elif _norm_header(h) in HEADER_ALIASES:
-            field, via = HEADER_ALIASES[_norm_header(h)], "header_name"
+        else:
+            norm = _norm_header(h)
+            field = HEADER_ALIASES.get(norm) or HEADER_ALIASES.get(norm.replace(" ", ""))
+            via = "header_name" if field else None
         if field and field not in taken:
             result[h] = {"field": field, "confidence": "high", "via": via, "samples": samples[h]}
             taken.add(field)
@@ -226,13 +321,14 @@ def detect_mapping(headers: list[str], sample_rows: list[dict[str, Any]]) -> dic
             uuidish = sum(1 for v in vals if _UUID_RE.match(v) or _HEX32_RE.match(v))
             naicsish = sum(1 for v in vals if _NAICS_RE.match(v.split(" ")[0]))
             dateish = sum(1 for v in vals if _parse_date(v) is not None)
-            if "notice_id" not in taken and uuidish >= max(1, len(vals) // 2):
+            need = max(1, len(vals) // 2)
+            if "notice_id" not in taken and uuidish >= need:
                 field = "notice_id"
-            elif "naics" not in taken and naicsish >= max(1, len(vals) // 2):
+            elif "naics" not in taken and naicsish >= need:
                 field = "naics"
-            elif "deadline" not in taken and dateish >= max(1, len(vals) // 2):
+            elif "deadline" not in taken and dateish >= need:
                 field = "deadline"
-            elif "posted_date" not in taken and dateish >= max(1, len(vals) // 2):
+            elif "posted_date" not in taken and dateish >= need:
                 field = "posted_date"
         if field:
             result[h] = {"field": field, "confidence": "low", "via": "content_guess", "samples": vals}
@@ -260,6 +356,8 @@ def mapping_warnings(mapping: dict[str, dict[str, Any]]) -> list[str]:
     return warnings
 
 
+# ---------------------------------------------------------------- items
+
 def _cell(row: dict[str, Any], inv: dict[str, str], field: str) -> str:
     header = inv.get(field)
     if not header:
@@ -268,10 +366,8 @@ def _cell(row: dict[str, Any], inv: dict[str, str], field: str) -> str:
     return "" if v is None else str(v).strip()
 
 
-def row_to_item(row: dict[str, Any], inv: dict[str, str]) -> dict[str, Any]:
-    notice_id = _cell(row, inv, "notice_id")
-    if notice_id and (_HEX32_RE.match(notice_id) and not _UUID_RE.match(notice_id)):
-        notice_id = str(uuid.UUID(notice_id)) if len(notice_id) == 32 else notice_id
+def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description: bool = True) -> dict[str, Any]:
+    notice_id = _cell(row, inv, "notice_id")  # keep SAM's id verbatim (32-hex or UUID)
     sol = _cell(row, inv, "solicitation_number") or notice_id
     title = _cell(row, inv, "title") or "Untitled"
     buyer = _cell(row, inv, "buyer_name")
@@ -279,6 +375,9 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str]) -> dict[str, Any]:
     posted_raw = _cell(row, inv, "posted_date")
     posted = _parse_date(posted_raw)
     naics = _cell(row, inv, "naics").split(" ")[0]
+    desc = _cell(row, inv, "description_text") if include_description else ""
+    desc = desc[:_DESCRIPTION_CAP] if desc else ""
+    place_bits = [p for p in (_cell(row, inv, "place"), _cell(row, inv, "geo_state")) if p]
     body_parts = [
         title,
         f"Agency: {buyer}" if buyer else "",
@@ -286,21 +385,23 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str]) -> dict[str, Any]:
         f"Type: {_cell(row, inv, 'notice_type')}" if _cell(row, inv, "notice_type") else "",
         f"Set-aside: {_cell(row, inv, 'set_aside')}" if _cell(row, inv, "set_aside") else "",
         f"Classification: {_cell(row, inv, 'classification_code')}" if _cell(row, inv, "classification_code") else "",
-        f"Place: {_cell(row, inv, 'place')}" if _cell(row, inv, "place") else "",
+        f"Place: {', '.join(place_bits)}" if place_bits else "",
         f"Posted: {posted_raw}" if posted_raw else "",
         f"Due: {_cell(row, inv, 'deadline')}" if _cell(row, inv, "deadline") else "",
+        desc,
     ]
+    link = _cell(row, inv, "detail_link")
     return {
         "external_key": f"sam:{notice_id}" if notice_id else (f"sam:{sol}" if sol else None),
         "notice_id": notice_id or None,
         "title": title,
         "solicitation_number": sol or None,
         "buyer_name": buyer or None,
-        "geo_state": None,
-        "geo_location": _cell(row, inv, "place") or None,
+        "geo_state": (_cell(row, inv, "geo_state")[:8] or None),
+        "geo_location": ", ".join(place_bits) or None,
         "deadline_at": deadline.isoformat() if deadline else None,
         "posted_at": posted.isoformat() if posted else (posted_raw or None),
-        "official_url": f"https://sam.gov/opp/{notice_id}/view" if notice_id else None,
+        "official_url": (f"https://sam.gov/opp/{notice_id}/view" if notice_id else (link or None)),
         "source_key": SOURCE_KEY,
         "set_aside": _cell(row, inv, "set_aside") or None,
         "product_category": naics or None,
@@ -308,42 +409,91 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str]) -> dict[str, Any]:
         "documents_available": "unknown",
         "document_urls": [],
         "description_url": None,
-        "description_text": None,
+        "description_text": desc or None,
         "body_text": "\n".join(p for p in body_parts if p),
         "import_source": "sam_sheet",
     }
 
 
+def _is_active(row: dict[str, Any], inv: dict[str, str]) -> bool:
+    if "active_flag" not in inv:
+        return True
+    return _cell(row, inv, "active_flag").lower() in {"yes", "true", "1", "y", "active"}
+
+
 def rank_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Soonest deadline first (urgency); undated last; newest posted wins ties."""
+    """Open notices first, soonest deadline first; expired/undated last.
+
+    The real SAM.gov export carries tens of thousands of past-deadline
+    rows still flagged Active — they must never consume shortlist slots
+    (the Stage-2 screen trashes them anyway).
+    """
     now = datetime.now(timezone.utc)
 
     def key(it: dict[str, Any]):
         dl = _parse_date(it.get("deadline_at"))
-        days = (dl - now).days if dl else 10_000
-        return (days,)
+        if dl is None:
+            return (2, 0)
+        days = (dl - now).days
+        return (0, days) if days >= 0 else (1, -days)
 
     return sorted(items, key=key)
 
 
-def run_sheet_import(
-    content: bytes,
+# ---------------------------------------------------------------- import
+
+def _resolve_mapping(path_or_headers, sample_rows, mapping_override):
+    headers = path_or_headers
+    detected = detect_mapping(headers, sample_rows)
+    mapping = {h: (mapping_override or {}).get(h, detected[h]["field"]) for h in headers}
+    mapping = {h: f for h, f in mapping.items() if f}
+    inv = {f: h for h, f in mapping.items()}
+    return mapping, inv
+
+
+def run_sheet_import_file(
+    path: Path,
     filename: str,
     *,
     mapping_override: dict[str, str] | None = None,
     max_new: int = 500,
 ) -> dict[str, Any]:
-    """Parse -> normalize -> rank -> shared steps (metadata-only, zero API)."""
-    headers, rows = parse_sheet_bytes(content, filename)
-    detected = detect_mapping(headers, rows[:25])
-    mapping = {h: (mapping_override or {}).get(h, detected[h]["field"]) for h in headers}
-    mapping = {h: f for h, f in mapping.items() if f}
-    inv = {f: h for h, f in mapping.items()}
-    items = [row_to_item(r, inv) for r in rows]
-    items = [it for it in items if it.get("external_key")]
-    ranked = rank_items(items)
+    """Streaming two-pass import of a saved upload. Zero SAM API calls."""
+    preview = preview_from_saved(path)
+    mapping, inv = _resolve_mapping(preview["headers"], preview["samples"], mapping_override)
+
+    # Pass 1: skeletons only (no description bodies) -> rank -> shortlist.
+    total = inactive = keyed = 0
+    skeletons: list[dict[str, Any]] = []
+    for row in iter_file_rows(path):
+        total += 1
+        if not _is_active(row, inv):
+            inactive += 1
+            continue
+        item = row_to_item(row, inv, include_description=False)
+        if item.get("external_key"):
+            keyed += 1
+            skeletons.append(item)
+    ranked = rank_items(skeletons)
     cap = max(1, int(max_new))
     shortlist, deferred = ranked[:cap], ranked[cap:]
+
+    # Pass 2: attach descriptions/links for the shortlist only.
+    wanted = {str(it.get("notice_id")) for it in shortlist if it.get("notice_id")}
+    if wanted and "description_text" in inv:
+        by_notice: dict[str, dict[str, Any]] = {}
+        for row in iter_file_rows(path):
+            nid = _cell(row, inv, "notice_id")
+            if nid in wanted and nid not in by_notice:
+                by_notice[nid] = row
+                if len(by_notice) >= len(wanted):
+                    break
+        for it in shortlist:
+            row = by_notice.get(str(it.get("notice_id") or ""))
+            if row:
+                full = row_to_item(row, inv, include_description=True)
+                it["description_text"] = full["description_text"]
+                it["body_text"] = full["body_text"]
 
     from m3.research.free_source_step_pipeline import continue_free_source_steps_after_list
 
@@ -355,8 +505,9 @@ def run_sheet_import(
         list_meta={
             "strategy": "owner_uploaded_sam_sheet",
             "file": filename,
-            "rows_in_file": len(rows),
-            "rows_with_key": len(items),
+            "rows_in_file": total,
+            "inactive_skipped": inactive,
+            "rows_with_key": keyed,
             "shortlisted": len(shortlist),
             "deferred_low_priority": len(deferred),
             "sam_search_calls_used": 0,
@@ -366,16 +517,28 @@ def run_sheet_import(
         "ok": True,
         "file": filename,
         "imported_at": datetime.now(timezone.utc).isoformat(),
-        "rows_in_file": len(rows),
-        "rows_with_key": len(items),
+        "rows_in_file": total,
+        "inactive_skipped": inactive,
+        "rows_with_key": keyed,
         "shortlisted": len(shortlist),
         "deferred_low_priority": len(deferred),
         "kept_count": pipeline.get("kept_count"),
         "trashed_count": pipeline.get("trashed_count"),
-        "ui_promote": (pipeline.get("steps") or [{}])[-1].get("ui_promote"),
         "steps": pipeline.get("steps"),
         "sam_search_calls_used": 0,
         "mapping": mapping,
     }
     last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     return summary
+
+
+def run_sheet_import(
+    content: bytes,
+    filename: str,
+    *,
+    mapping_override: dict[str, str] | None = None,
+    max_new: int = 500,
+) -> dict[str, Any]:
+    """Bytes-based import for small files (kept for tests/callers)."""
+    saved = save_upload(content, filename)
+    return run_sheet_import_file(saved, filename, mapping_override=mapping_override, max_new=max_new)

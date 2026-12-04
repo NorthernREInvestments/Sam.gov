@@ -3125,24 +3125,23 @@ async def sam_sheet_upload(
 ):
     if not user or not is_primary_owner(user):
         return RedirectResponse("/settings", status_code=303)
-    raw = await file.read()
-    if len(raw) > get_settings().upload_max_bytes:
-        return RedirectResponse("/settings/research", status_code=303)
-    name = file.filename or "sam_export.xlsx"
+    name = file.filename or "sam_export.csv"
     if not name.lower().endswith((".csv", ".xlsx", ".txt")):
         return RedirectResponse("/settings/research", status_code=303)
     from m3.research import sam_sheet as sheet
 
     try:
-        headers, rows = sheet.parse_sheet_bytes(raw, name)
+        # Stream to disk in chunks — real SAM.gov exports run ~235 MB,
+        # far beyond the normal 15 MB upload ceiling.
+        saved = sheet.save_upload_stream(file.file, name)
+        preview = sheet.preview_from_saved(saved)
     except Exception as exc:
         return TEMPLATES.TemplateResponse(
             "sam_sheet_preview.html",
             _ctx(request, user, "settings", parse_error=str(exc), filename=name),
             status_code=400,
         )
-    saved = sheet.save_upload(raw, name)
-    detected = sheet.detect_mapping(headers, rows[:25])
+    detected = sheet.detect_mapping(preview["headers"], preview["samples"])
     return TEMPLATES.TemplateResponse(
         "sam_sheet_preview.html",
         _ctx(
@@ -3151,11 +3150,11 @@ async def sam_sheet_upload(
             "settings",
             filename=name,
             stored_file=saved.name,
-            headers=headers,
+            headers=preview["headers"],
             mapping=detected,
             fields=sheet.TARGET_FIELDS,
             warnings=sheet.mapping_warnings(detected),
-            row_count=len(rows),
+            row_count=preview["row_count"],
         ),
     )
 
@@ -3186,8 +3185,7 @@ async def sam_sheet_import(
     override = {h: f for h, f in override.items() if f}
     if override:
         sheet.save_mapping_profile(override)
-    content = path.read_bytes()
-    sheet.run_sheet_import(content, path.name, mapping_override=override or None, max_new=max(1, min(int(max_new or 500), 5000)))
+    sheet.run_sheet_import_file(path, path.name, mapping_override=override or None, max_new=max(1, min(int(max_new or 500), 5000)))
     return RedirectResponse("/settings/research?sam_sheet=ok", status_code=303)
 
 
