@@ -50,6 +50,7 @@ TARGET_FIELDS: list[tuple[str, str, bool]] = [
     ("deadline", "Response deadline", True),
     ("naics", "NAICS code", False),
     ("set_aside", "Set-aside", False),
+    ("set_aside_code", "Set-aside code", False),
     ("notice_type", "Opportunity type", False),
     ("classification_code", "Classification (PSC/FSC)", False),
     ("place", "Place of performance (city)", False),
@@ -82,7 +83,8 @@ _alias("buyer_name", "department ind agency", "department agency", "department",
 _alias("posted_date", "posted date", "posteddate", "posted", "publish date", "date posted", "created date")
 _alias("deadline", "current response date", "response date", "response deadline", "responsedeadline", "deadline", "offers due date", "due date", "close date", "closing date")
 _alias("naics", "naics code", "naicscode", "naics code s", "naics", "naics codes")
-_alias("set_aside", "set aside", "set aside type", "type of set aside", "type of set aside description", "setaside", "setasidecode")
+_alias("set_aside", "set aside", "set aside type", "type of set aside", "type of set aside description", "setaside")
+_alias("set_aside_code", "set aside code", "setasidecode", "set aside type code")
 _alias("notice_type", "contract opportunity type", "opportunity type", "notice type", "type", "base type", "basetype")
 _alias("classification_code", "classification code", "classificationcode", "psc code", "fsc code", "psc", "classification")
 _alias("place", "place of performance", "place of performance city", "pop city", "popcity")
@@ -384,6 +386,7 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         f"NAICS: {naics}" if naics else "",
         f"Type: {_cell(row, inv, 'notice_type')}" if _cell(row, inv, "notice_type") else "",
         f"Set-aside: {_cell(row, inv, 'set_aside')}" if _cell(row, inv, "set_aside") else "",
+        f"Set-aside code: {_cell(row, inv, 'set_aside_code')}" if _cell(row, inv, "set_aside_code") else "",
         f"Classification: {_cell(row, inv, 'classification_code')}" if _cell(row, inv, "classification_code") else "",
         f"Place: {', '.join(place_bits)}" if place_bits else "",
         f"Posted: {posted_raw}" if posted_raw else "",
@@ -403,7 +406,8 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         "posted_at": posted.isoformat() if posted else (posted_raw or None),
         "official_url": (f"https://sam.gov/opp/{notice_id}/view" if notice_id else (link or None)),
         "source_key": SOURCE_KEY,
-        "set_aside": _cell(row, inv, "set_aside") or None,
+        "set_aside": _cell(row, inv, "set_aside") or _cell(row, inv, "set_aside_code") or None,
+        "set_aside_code": _cell(row, inv, "set_aside_code") or None,
         "product_category": naics or None,
         "procurement_type": _cell(row, inv, "notice_type") or None,
         "documents_available": "unknown",

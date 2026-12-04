@@ -75,16 +75,19 @@ def test_import_uses_zero_search_calls_and_caps_shortlist(monkeypatch):
 def test_expired_rows_rank_last_and_real_format_headers():
     """Real SAM.gov bulk headers (squashed names) + expired must not eat slots."""
     csv_text = (
-        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,NaicsCode,Active,Description\n"
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Old expired thing,SOL-OLD,01/01/2020,01/01/2020,541519,Yes,\n"
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Open product buy,SOL-NEW,12/01/2026,12/30/2999,541519,Yes,Full description here\n"
-        "cccccccccccccccccccccccccccccccc,Inactive buy,SOL-OFF,12/01/2026,12/30/2999,541519,No,\n"
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,NaicsCode,Active,Description,SetASideCode,SetASide\n"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Old expired thing,SOL-OLD,01/01/2020,01/01/2020,541519,Yes,,NONE,No Set aside used\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Open product buy,SOL-NEW,12/01/2026,12/30/2999,541519,Yes,Full description here,SBA,Total Small Business Set-Aside\n"
+        "cccccccccccccccccccccccccccccccc,Inactive buy,SOL-OFF,12/01/2026,12/30/2999,541519,No,,NONE,No Set aside used\n"
     )
     headers, rows = sam_sheet.parse_sheet_bytes(csv_text.encode(), "sam_bulk.csv")
     detected = sam_sheet.detect_mapping(headers, rows)
     assert detected["NoticeId"]["field"] == "notice_id"
     assert detected["Sol#"]["field"] == "solicitation_number"
     assert detected["ResponseDeadLine"]["field"] == "deadline"
+    # Both SAM set-aside columns captured separately — code vs description.
+    assert detected["SetASideCode"]["field"] == "set_aside_code"
+    assert detected["SetASide"]["field"] == "set_aside"
     inv = {v["field"]: h for h, v in detected.items() if v["field"]}
     items = [sam_sheet.row_to_item(r, inv) for r in rows]
     ranked = sam_sheet.rank_items(items)
@@ -92,6 +95,8 @@ def test_expired_rows_rank_last_and_real_format_headers():
     assert ranked[-1]["solicitation_number"] == "SOL-OLD"  # expired last
     assert ranked[0]["notice_id"] == "b" * 32  # SAM id kept verbatim, not dashed
     assert ranked[0]["description_text"] == "Full description here"
+    assert ranked[0]["set_aside"] == "Total Small Business Set-Aside"  # description preferred
+    assert ranked[0]["set_aside_code"] == "SBA"
     assert sam_sheet._is_active(rows[2], inv) is False
 
 
