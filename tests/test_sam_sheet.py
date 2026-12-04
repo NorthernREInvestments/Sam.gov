@@ -103,6 +103,34 @@ def test_expired_rows_rank_last_and_real_format_headers():
     assert sam_sheet._is_active(rows[2], inv) is False
 
 
+def test_awarded_rows_become_intel_not_bids(tmp_path, monkeypatch):
+    """Awarded notices (winner/amount) are ledgered as intel, never shortlisted."""
+    monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    captured = {}
+
+    def fake_pipeline(items, **kwargs):
+        captured["items"] = items
+        return {"kept_count": len(items), "trashed_count": 0, "steps": []}
+
+    monkeypatch.setattr(
+        "m3.research.free_source_step_pipeline.continue_free_source_steps_after_list",
+        fake_pipeline,
+    )
+    csv_text = (
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,NaicsCode,Active,Award$,Awardee,AwardDate\n"
+        "dddddddddddddddddddddddddddddddd,Won contract,SOL-WON,12/01/2026,12/30/2999,541519,Yes,1760095.85,ACME INC,2026-12-01\n"
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee,Open buy,SOL-OPEN,12/01/2026,12/30/2999,541519,Yes,,,\n"
+    )
+    target = tmp_path / "synthetic_awards.csv"
+    target.write_bytes(csv_text.encode())
+    summary = sam_sheet.run_sheet_import_file(target, target.name, max_new=10)
+    assert summary["award_records_kept"] == 1
+    assert summary["award_ledger_total"] == 1
+    assert [i["solicitation_number"] for i in captured["items"]] == ["SOL-OPEN"]
+    ledger = (tmp_path / "award_intel.jsonl").read_text(encoding="utf-8")
+    assert "ACME INC" in ledger and "1760095.85" in ledger
+
+
 def test_csv_fallback_and_legacy_xls_rejected():
     headers, rows = sam_sheet.parse_sheet_bytes(
         b"Notice ID,Title,Current Response Date\nabc-123,Test thing,01/01/2027\n", "synthetic.csv"

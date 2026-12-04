@@ -60,6 +60,10 @@ TARGET_FIELDS: list[tuple[str, str, bool]] = [
     ("contact_name", "Buyer contact (name)", False),
     ("contact_email", "Buyer contact (email)", False),
     ("contact_phone", "Buyer contact (phone)", False),
+    ("award_number", "Award number", False),
+    ("award_date", "Award date", False),
+    ("award_amount", "Award amount ($)", False),
+    ("awardee", "Awardee (winner)", False),
     ("description_text", "Description", False),
     ("detail_link", "SAM.gov link", False),
     ("active_flag", "Active", False),
@@ -99,6 +103,10 @@ _alias("pop_zip", "pop zip", "popzip", "place of performance zip", "place of per
 _alias("contact_name", "primary contact fullname", "primarycontactfullname", "contact name", "primary contact name")
 _alias("contact_email", "primary contact email", "primarycontactemail", "contact email")
 _alias("contact_phone", "primary contact phone", "primarycontactphone", "contact phone")
+_alias("award_number", "award number", "awardnumber", "award no")
+_alias("award_date", "award date", "awarddate")
+_alias("award_amount", "award", "award amount", "award value", "awardamount")
+_alias("awardee", "awardee", "awardee name", "winner")
 _alias("description_text", "description")
 _alias("detail_link", "link", "additional info link", "additionalinfolink", "ui link", "uilink")
 _alias("active_flag", "active")
@@ -415,6 +423,9 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         f"Posted: {posted_raw}" if posted_raw else "",
         f"Due: {_cell(row, inv, 'deadline')}" if _cell(row, inv, "deadline") else "",
         f"Contacts: {' / '.join(contact_bits)}" if contact_bits else "",
+        f"Award: {_cell(row, inv, 'awardee')} {_cell(row, inv, 'award_amount')} {_cell(row, inv, 'award_date')}".strip()
+        if (_cell(row, inv, "awardee") or _cell(row, inv, "award_amount"))
+        else "",
         desc,
     ]
     link = _cell(row, inv, "detail_link")
@@ -431,6 +442,10 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         "contact_name": _cell(row, inv, "contact_name") or None,
         "contact_email": _cell(row, inv, "contact_email") or None,
         "contact_phone": _cell(row, inv, "contact_phone") or None,
+        "award_number": _cell(row, inv, "award_number") or None,
+        "award_date": _cell(row, inv, "award_date") or None,
+        "award_amount": _cell(row, inv, "award_amount") or None,
+        "awardee": _cell(row, inv, "awardee") or None,
         "deadline_at": deadline.isoformat() if deadline else None,
         "posted_at": posted.isoformat() if posted else (posted_raw or None),
         "official_url": (f"https://sam.gov/opp/{notice_id}/view" if notice_id else (link or None)),
@@ -446,6 +461,58 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         "body_text": "\n".join(p for p in body_parts if p),
         "import_source": "sam_sheet",
     }
+
+
+def _award_record(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Rows already awarded (winner/amount present) are intel, not bids."""
+    if not (item.get("awardee") or item.get("award_amount")):
+        return None
+    amount_raw = str(item.get("award_amount") or "").replace("$", "").replace(",", "").strip()
+    try:
+        amount: float | None = float(amount_raw)
+    except ValueError:
+        amount = None
+    return {
+        "notice_id": item.get("notice_id"),
+        "solicitation_number": item.get("solicitation_number"),
+        "title": item.get("title"),
+        "buyer_name": item.get("buyer_name"),
+        "naics": item.get("product_category"),
+        "award_number": item.get("award_number"),
+        "award_date": item.get("award_date"),
+        "award_amount": amount,
+        "award_amount_raw": item.get("award_amount"),
+        "awardee": item.get("awardee"),
+    }
+
+
+def award_ledger_path() -> Path:
+    return sheet_store_dir() / "award_intel.jsonl"
+
+
+def _append_award_ledger(records: list[dict[str, Any]]) -> int:
+    """Dedupe by notice_id into the small award-evidence ledger (not a warehouse:
+    key facts only, used for on-demand matching later)."""
+    if not records:
+        return 0
+    path = award_ledger_path()
+    by_id: dict[str, dict[str, Any]] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+                if rec.get("notice_id"):
+                    by_id[str(rec["notice_id"])] = rec
+            except Exception:
+                continue
+    for rec in records:
+        if rec.get("notice_id"):
+            by_id[str(rec["notice_id"])] = rec
+    path.write_text(
+        "".join(json.dumps(r, default=str) + "\n" for r in by_id.values()),
+        encoding="utf-8",
+    )
+    return len(by_id)
 
 
 def _is_active(row: dict[str, Any], inv: dict[str, str]) -> bool:
@@ -496,17 +563,24 @@ def run_sheet_import_file(
     mapping, inv = _resolve_mapping(preview["headers"], preview["samples"], mapping_override)
 
     # Pass 1: skeletons only (no description bodies) -> rank -> shortlist.
+    # Already-awarded rows are evidence, not bid candidates: ledger them.
     total = inactive = keyed = 0
     skeletons: list[dict[str, Any]] = []
+    award_records: list[dict[str, Any]] = []
     for row in iter_file_rows(path):
         total += 1
         if not _is_active(row, inv):
             inactive += 1
             continue
         item = row_to_item(row, inv, include_description=False)
+        award = _award_record(item)
+        if award:
+            award_records.append(award)
+            continue
         if item.get("external_key"):
             keyed += 1
             skeletons.append(item)
+    award_ledger_total = _append_award_ledger(award_records)
     ranked = rank_items(skeletons)
     cap = max(1, int(max_new))
     shortlist, deferred = ranked[:cap], ranked[cap:]
@@ -540,6 +614,7 @@ def run_sheet_import_file(
             "file": filename,
             "rows_in_file": total,
             "inactive_skipped": inactive,
+            "award_records_kept": len(award_records),
             "rows_with_key": keyed,
             "shortlisted": len(shortlist),
             "deferred_low_priority": len(deferred),
@@ -552,6 +627,8 @@ def run_sheet_import_file(
         "imported_at": datetime.now(timezone.utc).isoformat(),
         "rows_in_file": total,
         "inactive_skipped": inactive,
+        "award_records_kept": len(award_records),
+        "award_ledger_total": award_ledger_total,
         "rows_with_key": keyed,
         "shortlisted": len(shortlist),
         "deferred_low_priority": len(deferred),
