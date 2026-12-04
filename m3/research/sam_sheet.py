@@ -55,6 +55,11 @@ TARGET_FIELDS: list[tuple[str, str, bool]] = [
     ("classification_code", "Classification (PSC/FSC)", False),
     ("place", "Place of performance (city)", False),
     ("geo_state", "Place of performance (state)", False),
+    ("pop_street", "Place of performance (street address)", False),
+    ("pop_zip", "Place of performance (ZIP)", False),
+    ("contact_name", "Buyer contact (name)", False),
+    ("contact_email", "Buyer contact (email)", False),
+    ("contact_phone", "Buyer contact (phone)", False),
     ("description_text", "Description", False),
     ("detail_link", "SAM.gov link", False),
     ("active_flag", "Active", False),
@@ -89,6 +94,11 @@ _alias("notice_type", "contract opportunity type", "opportunity type", "notice t
 _alias("classification_code", "classification code", "classificationcode", "psc code", "fsc code", "psc", "classification")
 _alias("place", "place of performance", "place of performance city", "pop city", "popcity")
 _alias("geo_state", "place of performance state", "pop state", "popstate")
+_alias("pop_street", "pop street address", "popstreetaddress", "place of performance street", "place of performance street address", "street address")
+_alias("pop_zip", "pop zip", "popzip", "place of performance zip", "place of performance zipcode")
+_alias("contact_name", "primary contact fullname", "primarycontactfullname", "contact name", "primary contact name")
+_alias("contact_email", "primary contact email", "primarycontactemail", "contact email")
+_alias("contact_phone", "primary contact phone", "primarycontactphone", "contact phone")
 _alias("description_text", "description")
 _alias("detail_link", "link", "additional info link", "additionalinfolink", "ui link", "uilink")
 _alias("active_flag", "active")
@@ -379,7 +389,20 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
     naics = _cell(row, inv, "naics").split(" ")[0]
     desc = _cell(row, inv, "description_text") if include_description else ""
     desc = desc[:_DESCRIPTION_CAP] if desc else ""
-    place_bits = [p for p in (_cell(row, inv, "place"), _cell(row, inv, "geo_state")) if p]
+    street = _cell(row, inv, "pop_street")
+    city = _cell(row, inv, "place")
+    state = _cell(row, inv, "geo_state")
+    zipc = _cell(row, inv, "pop_zip")
+    place_bits = [p for p in (street, city, " ".join(p for p in (state, zipc) if p)) if p]
+    contact_bits = [
+        p
+        for p in (
+            _cell(row, inv, "contact_name"),
+            _cell(row, inv, "contact_email"),
+            _cell(row, inv, "contact_phone"),
+        )
+        if p
+    ]
     body_parts = [
         title,
         f"Agency: {buyer}" if buyer else "",
@@ -391,6 +414,7 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         f"Place: {', '.join(place_bits)}" if place_bits else "",
         f"Posted: {posted_raw}" if posted_raw else "",
         f"Due: {_cell(row, inv, 'deadline')}" if _cell(row, inv, "deadline") else "",
+        f"Contacts: {' / '.join(contact_bits)}" if contact_bits else "",
         desc,
     ]
     link = _cell(row, inv, "detail_link")
@@ -402,6 +426,11 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         "buyer_name": buyer or None,
         "geo_state": (_cell(row, inv, "geo_state")[:8] or None),
         "geo_location": ", ".join(place_bits) or None,
+        "pop_street": street or None,
+        "pop_zip": zipc or None,
+        "contact_name": _cell(row, inv, "contact_name") or None,
+        "contact_email": _cell(row, inv, "contact_email") or None,
+        "contact_phone": _cell(row, inv, "contact_phone") or None,
         "deadline_at": deadline.isoformat() if deadline else None,
         "posted_at": posted.isoformat() if posted else (posted_raw or None),
         "official_url": (f"https://sam.gov/opp/{notice_id}/view" if notice_id else (link or None)),
