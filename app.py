@@ -2415,6 +2415,18 @@ async def supplier_upload_catalog(
     return RedirectResponse("/suppliers/catalogs", status_code=303)
 
 
+@app.get("/hunt", response_class=HTMLResponse)
+def hunt_page(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):
+    if not user:
+        return _login_redirect()
+    from m3.research.hunt_list import build_hunt_list
+
+    return TEMPLATES.TemplateResponse(
+        "hunt.html",
+        _ctx(request, user, "hunt", hunt=build_hunt_list(db)),
+    )
+
+
 # ---- Tasks ----
 @app.get("/tasks", response_class=HTMLResponse)
 def tasks_page(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):

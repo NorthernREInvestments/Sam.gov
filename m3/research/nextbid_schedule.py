@@ -67,7 +67,7 @@ _auto_pipe_scheduler_lock = threading.Lock()
 _auto_pipe_scheduler_started = False
 _auto_pipe_stop_event = threading.Event()
 _auto_pipe_last_result: dict[str, Any] | None = None
-_AUTO_PIPE_INTERVAL_SEC = 15 * 60
+_AUTO_PIPE_INTERVAL_SEC = 5 * 60  # owner (2026-12-03): faster cycle; budgets still hard-cap spend
 
 
 def _status_path() -> Path:
@@ -753,6 +753,7 @@ def _run_post_acquisition_auto_pipeline(
     limit: int = 80,
     max_steps_per_opp: int = 4,
     allow_openai: bool = True,
+    focus_limit: int | None = None,
 ) -> dict[str, Any]:
     """Drain the commercial funnel after a discovery slot so new keeps hit the UI."""
     from m3.db import SessionLocal as _SL
@@ -771,6 +772,7 @@ def _run_post_acquisition_auto_pipeline(
                         limit=limit,
                         max_steps_per_opp=max_steps_per_opp,
                         allow_openai=use_ai,
+                        focus_limit=focus_limit,
                     )
                 )
         finally:
@@ -833,8 +835,11 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         return {"ok": True, "skipped": "schedulers_disabled"}
 
     # Prefer free steps always; OpenAI only when budget allows (gated inside advance_one).
+    # Owner (2026-12-03): depth over dabbling — one contract should be able
+    # to run its free steps end-to-end in a single visit (up to 12 steps)
+    # until it hits a genuinely gated step, instead of 4 steps per cycle.
     result = _run_post_acquisition_auto_pipeline(
-        rounds=2, limit=60, max_steps_per_opp=4, allow_openai=True
+        rounds=3, limit=150, max_steps_per_opp=12, allow_openai=True, focus_limit=25
     )
     _auto_pipe_last_result = {
         **result,

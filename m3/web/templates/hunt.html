@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Morning hunt list · M3{% endblock %}
+{% block content %}
+<h1>Morning hunt list</h1>
+<p class="lead">What Sam is hunting, in deadline order: the product, the quantity, the buyer, and how long we have. <strong>{{ hunt.total }}</strong> actionable contract(s) · <strong>{{ hunt.research_complete }}</strong> research-complete (documents fully read) · <strong>{{ hunt.awaiting_quote }}</strong> awaiting Sam's supplier quote · <strong>{{ hunt.needs_supplier }}</strong> still need a supplier found. Research-complete is not bid-ready: bid-ready still requires Sam's firm quote, financing confirmation, and owner approval. No supplier is ever listed here unless the system actually matched one — "no supplier yet" is the honest hunt.</p>
+{% if hunt.by_category %}
+<p class="muted">By category: {% for cat, n in hunt.by_category.items() %}<span class="badge">{{ cat }}: {{ n }}</span> {% endfor %}</p>
+{% endif %}
+{% if hunt.rows %}
+<div class="list">
+  {% for r in hunt.rows %}
+  <article class="item">
+    <h3>
+      {% for line in r.lines %}<div>{{ line }}</div>{% endfor %}
+    </h3>
+    <div class="meta">
+      <span>{{ r.buyer }}</span>
+      {% if r.days_left is not none %}<span class="badge {% if r.days_left <= 3 %}warn{% endif %}">{{ r.days_left }} day(s) left · due {{ r.deadline.strftime('%b %d') if r.deadline }}</span>{% endif %}
+      {% if r.value_amount %}<span>≈ ${{ '{:,.0f}'.format(r.value_amount) }} ({{ r.value_class }})</span>{% endif %}
+      {% if r.needs_supplier %}<span class="badge warn">NO SUPPLIER YET — hunt needed</span>{% else %}<span class="badge">{{ r.supplier_matches }} supplier match(es) known</span>{% endif %}
+    </div>
+    <p class="muted" style="margin:.4rem 0">{{ r.title }}</p>
+    <p style="margin:.25rem 0">
+      <a class="btn small" href="/opportunities/{{ r.id }}">Open contract</a>
+      {% if r.official_url %}<a class="btn secondary small" href="{{ r.official_url }}" target="_blank" rel="noopener">SAM.gov solicitation</a>{% endif %}
+      {% if r.task_id %}<a class="btn secondary small" href="/tasks">Sourcing task</a>{% endif %}
+    </p>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">Nothing is quote-worthy yet. As contracts finish their document reads and pass the worth gate, they land here automatically — product, quantity, buyer, deadline — ready for Sam's morning calls.</div>
+{% endif %}
+<p class="muted">Generated {{ hunt.generated_at.strftime('%Y-%m-%d %H:%M UTC') }}. Quantities come from the dual-pass solicitation read; when no supplier cost exists yet, profitability is deliberately not estimated — that waits for Sam's firm quote.</p>
+{% endblock %}

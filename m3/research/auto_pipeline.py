@@ -2000,12 +2000,15 @@ def run_auto_pipeline_pass(
     allow_openai: bool = True,
     only_worth_deep: bool = False,
     include_all_active: bool = False,
+    focus_limit: int | None = None,
 ) -> dict[str, Any]:
     """Advance queued Active opportunities. Free steps first; OpenAI gated per step."""
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
-        .order_by(Opportunity.updated_at.desc())
+        # Deadline-ordered window: the most urgent contracts are always in
+        # the candidate set, never starved behind recently-touched rows.
+        .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
         .limit(5000)
         .all()
     )
@@ -2028,12 +2031,34 @@ def run_auto_pipeline_pass(
         ) else 1
         promise = raw.get("commercial_promise") or {}
         promising = 0 if (worth == 0 or promise.get("promising")) else 1
-        return (refresh, resume, promising, -(o.updated_at.timestamp() if o.updated_at else 0))
+        # Owner rule (2026-12-03): deadlines drive the queue — soonest
+        # deadline first within each tier, so contracts are fully worked
+        # before they expire instead of expiring mid-funnel.
+        dl = getattr(o, "deadline_at", None)
+        if dl is not None:
+            if dl.tzinfo is None:
+                dl = dl.replace(tzinfo=timezone.utc)
+            deadline_rank = (dl - datetime.now(timezone.utc)).total_seconds()
+        else:
+            deadline_rank = 1e12
+        return (
+            refresh,
+            resume,
+            promising,
+            deadline_rank,
+            -(o.updated_at.timestamp() if o.updated_at else 0),
+        )
 
     rows = sorted(rows, key=_priority)
     advanced = 0
     details: list[dict[str, Any]] = []
+    focused = 0
     for opp in rows:
+        # Completion-first (owner, 2026-12-03): a pass works a focused
+        # batch of contracts to a gated/terminal state before touching
+        # new ones — 20 finished packages beat 5,000 partial ones.
+        if focus_limit is not None and focused >= max(1, int(focus_limit)):
+            break
         raw = _raw(opp)
         state = raw.get(PIPELINE_KEY)
         eligible = bool(
@@ -2056,7 +2081,21 @@ def run_auto_pipeline_pass(
             next_a = decide_next_action(opp)
             if next_a in {ACTION_PACKAGE, ACTION_DUAL_PASS, ACTION_QUOTE_WORTHY, ACTION_SOURCING}:
                 continue
+        # Polite stall-skip: when the SAM attachment budget is spent, a
+        # contract waiting on doc_capture cannot move — don't burn pass
+        # slots re-confirming that; contracts behind it with free steps
+        # keep advancing ("API exhausted ≠ everything stops").
+        first_action = decide_next_action(opp)
+        if first_action == ACTION_DOC_CAPTURE:
+            try:
+                from m3.research import sam_budget as _sb
+
+                if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
+                    continue
+            except Exception:
+                pass
         steps = 0
+        focused += 1
         while steps < max_steps_per_opp:
             before = decide_next_action(opp)
             if before in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:

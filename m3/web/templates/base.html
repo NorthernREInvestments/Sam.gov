@@ -20,11 +20,13 @@
         <a href="/ops/suppliers" class="{% if ops_nav is defined and ops_nav=='suppliers' %}active{% endif %}">Suppliers</a>
         <a href="/ops/financing" class="{% if ops_nav is defined and ops_nav=='financing' %}active{% endif %}">Financing</a>
         <a href="/ops/fulfillment" class="{% if ops_nav is defined and ops_nav=='fulfillment' %}active{% endif %}">Opportunities</a>
+        <a href="/hunt" class="{% if nav=='hunt' %}active{% endif %}">Hunt list</a>
         <a href="/ops/tasks" class="{% if ops_nav is defined and ops_nav=='tasks' %}active{% endif %}">Follow-ups</a>
         <a href="/settings" class="{% if nav=='settings' %}active{% endif %}">Settings</a>
         {% else %}
         <a href="/" class="{% if nav=='home' %}active{% endif %}">Home</a>
         <a href="/opportunities" class="{% if nav=='opportunities' %}active{% endif %}">Opportunities</a>
+        <a href="/hunt" class="{% if nav=='hunt' %}active{% endif %}">Hunt list</a>
         <a href="/ops" class="{% if nav=='ops' %}active{% endif %}">Operations</a>
         <a href="/suppliers" class="{% if nav=='suppliers' %}active{% endif %}">Suppliers</a>
         <a href="/tasks" class="{% if nav=='tasks' %}active{% endif %}">Tasks</a>

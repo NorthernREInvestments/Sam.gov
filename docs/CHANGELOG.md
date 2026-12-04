@@ -2,6 +2,16 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-03 — Automated SAM discovery OFF; completion-first funnel (owner-confirmed)
+
+- Owner confirmed the GPT strategy note with corrections: **automated SAM.gov discovery is disabled** (`SAM_SCHEDULER_ENABLED=false` on Railway) — daily owner-uploaded files are the SAM discovery channel; SAM API calls serve attachment retrieval (900/day pool) and investigation (100/day reserve). Free state/local portals keep their weekday slots; NextBid remains emergency-locked; owner thresholds ($10k retention / $100k pursuit target) unchanged — GPT's $75k/$50k figures not adopted.
+- Completion-first processing: drain passes now take a **focus batch (25 contracts)** and run each up to 12 steps to a gated/terminal state before spreading — finished research packages over thousands of partial ones. Hunt list (`/hunt`, both navs) is the centralized actionable view with completion metrics: research-complete vs awaiting-quote vs needs-supplier kept distinct; bid-ready still requires firm quote + financing + owner approval.
+
+## 2026-12-03 — Funnel throughput: deadline-first, deep runs, 5-min cycle (owner-directed)
+
+- Root cause of "hours per contract": passes picked contracts most-recently-updated first (deadline-blind), allowed only 4 steps per contract per visit, and cycled every 15 min — an 11-step funnel meant hours per contract and expirations mid-funnel with a 15k pool.
+- Fixed in `run_auto_pipeline_pass`: candidate window and priority are now **deadline-ordered** (soonest deadline first within existing tiers); doc_capture waiting on an exhausted SAM attachment budget is skipped without burning pass slots (API exhaustion never stalls contracts with free steps left); drain now runs **rounds=3, limit=150, max_steps_per_opp=12** every **5 minutes** — a contract can run all its free steps in one visit until a genuinely gated step. Supplier step confirmed machine-only (matching/leads; firm quotes wait at the end via sourcing tasks, never mid-funnel). Politeness unchanged: serial processing, SAM/OpenAI daily hard caps untouched.
+
 ## 2026-12-03 — Funnel drain runs 7 days (owner-directed)
 
 - Correction of an earlier misstatement: the funnel drain already ran overnight on weekdays (every ~15 min); only discovery pulls are daytime-slotted and the drain paused on weekends. Owner rule: deadlines don't pause on weekends, so `M3_FUNNEL_DRAIN_ALL_DAYS=1` (Railway) now lets `run_auto_pipeline_drain` advance the pool Sat/Sun too. Discovery pull slots remain weekday-only. Daily budgets (SAM 900/100, OpenAI caps) are hard ceilings regardless of hour — all-days draining shifts when budget is spent, never how much.
