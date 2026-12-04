@@ -171,10 +171,9 @@ def init_database() -> None:
                     existing.role = "owner"
                     db.add(existing)
                     db.commit()
-        try:
-            _backfill_opportunity_titles(db)
-        except Exception:
-            pass
+        # Soft title backfill is intentionally NOT on the startup path — it
+        # scans the whole opportunity pool and previously hung Railway boots
+        # long enough to fail healthchecks / leave schedulers unstarted.
         try:
             _seed_supplier_categories(db)
         except Exception:
