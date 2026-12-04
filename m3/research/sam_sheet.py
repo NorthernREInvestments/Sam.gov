@@ -66,6 +66,7 @@ TARGET_FIELDS: list[tuple[str, str, bool]] = [
     ("awardee", "Awardee (winner)", False),
     ("description_text", "Description", False),
     ("detail_link", "SAM.gov link", False),
+    ("notice_link", "Direct notice link (Link column)", False),
     ("active_flag", "Active", False),
 ]
 
@@ -108,7 +109,8 @@ _alias("award_date", "award date", "awarddate")
 _alias("award_amount", "award", "award amount", "award value", "awardamount")
 _alias("awardee", "awardee", "awardee name", "winner")
 _alias("description_text", "description")
-_alias("detail_link", "link", "additional info link", "additionalinfolink", "ui link", "uilink")
+_alias("detail_link", "additional info link", "additionalinfolink", "ui link", "uilink")
+_alias("notice_link", "link")
 _alias("active_flag", "active")
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -429,6 +431,12 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         desc,
     ]
     link = _cell(row, inv, "detail_link")
+    notice_link = _cell(row, inv, "notice_link")
+    # SAM's bulk "Link" is the workspace variant; normalize to the public
+    # opportunity URL so records link straight to the solicitation.
+    public_link = notice_link.replace(
+        "sam.gov/workspace/contract/opp/", "sam.gov/opp/"
+    ) if notice_link else ""
     return {
         "external_key": f"sam:{notice_id}" if notice_id else (f"sam:{sol}" if sol else None),
         "notice_id": notice_id or None,
@@ -448,7 +456,11 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
         "awardee": _cell(row, inv, "awardee") or None,
         "deadline_at": deadline.isoformat() if deadline else None,
         "posted_at": posted.isoformat() if posted else (posted_raw or None),
-        "official_url": (f"https://sam.gov/opp/{notice_id}/view" if notice_id else (link or None)),
+        "official_url": (
+            public_link
+            or (f"https://sam.gov/opp/{notice_id}/view" if notice_id else (link or None))
+        ),
+        "additional_info_url": link or None,
         "source_key": SOURCE_KEY,
         "set_aside": _cell(row, inv, "set_aside") or _cell(row, inv, "set_aside_code") or None,
         "set_aside_code": _cell(row, inv, "set_aside_code") or None,

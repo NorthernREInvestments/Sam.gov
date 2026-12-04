@@ -103,6 +103,22 @@ def test_expired_rows_rank_last_and_real_format_headers():
     assert sam_sheet._is_active(rows[2], inv) is False
 
 
+def test_link_column_normalized_to_public_url():
+    csv_text = (
+        "NoticeId,Title,ResponseDeadLine,Active,Link,AdditionalInfoLink\n"
+        "ffffffffffffffffffffffffffffffff,Linked buy,12/30/2999,Yes,"
+        "https://sam.gov/workspace/contract/opp/ffffffffffffffffffffffffffffffff/view,https://agency.example/info\n"
+    )
+    headers, rows = sam_sheet.parse_sheet_bytes(csv_text.encode(), "links.csv")
+    detected = sam_sheet.detect_mapping(headers, rows)
+    assert detected["Link"]["field"] == "notice_link"
+    assert detected["AdditionalInfoLink"]["field"] == "detail_link"
+    inv = {v["field"]: h for h, v in detected.items() if v["field"]}
+    item = sam_sheet.row_to_item(rows[0], inv)
+    assert item["official_url"] == "https://sam.gov/opp/ffffffffffffffffffffffffffffffff/view"
+    assert item["additional_info_url"] == "https://agency.example/info"
+
+
 def test_awarded_rows_become_intel_not_bids(tmp_path, monkeypatch):
     """Awarded notices (winner/amount) are ledgered as intel, never shortlisted."""
     monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
