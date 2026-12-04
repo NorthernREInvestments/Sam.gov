@@ -3997,6 +3997,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_det_bf.add_argument("--limit", type=int, default=500)
+    sub.add_parser(
+        "buying-profile-requeue",
+        help=(
+            "DB-only: reset blank dual_pass buying profiles and enqueue all active "
+            "rows so the live funnel drain re-runs dual_pass overnight."
+        ),
+    )
     p_retention30 = sub.add_parser(
         "closed-retention-30d",
         help=(
@@ -4762,6 +4769,11 @@ def main(argv: list[str] | None = None) -> int:
             report = backfill_deterministic_buying_profiles(
                 db, limit=int(getattr(args, "limit", 500) or 500)
             )
+            print(json.dumps(report, default=str), flush=True)
+        elif args.cmd == "buying-profile-requeue":
+            from m3.research.auto_pipeline import requeue_blank_buying_profiles
+
+            report = requeue_blank_buying_profiles(db)
             print(json.dumps(report, default=str), flush=True)
         elif args.cmd == "change-watch-scan":
             from m3.models import SolicitationPackage
