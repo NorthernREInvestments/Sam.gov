@@ -29,6 +29,19 @@ CHANGE_WATCH_OBJECTIVE = "solicitation_change_watch"
 # Opportunity.status values that mean "we are/were in a bid path"
 BID_PROTECTED_STATUSES = frozenset({"pursuing"})
 
+# Listing diffs that update tracking metadata but do not invalidate a completed
+# research package. Deadline extensions/corrections are routine SAM noise —
+# they must not sticky-block Worth Reviewing behind needs_owner_review.
+NON_MATERIAL_LISTING_REASONS = frozenset({"deadline_changed"})
+
+
+def listing_change_reasons_are_material(reasons: list[Any] | None) -> bool:
+    """True when listing diffs include a real package/amendment risk."""
+    cleaned = [str(r).strip() for r in (reasons or []) if str(r).strip()]
+    if not cleaned:
+        return True
+    return not set(cleaned).issubset(NON_MATERIAL_LISTING_REASONS)
+
 
 def _utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -432,31 +445,44 @@ def apply_listing_metadata_change(
         opportunity.raw_evidence = raw
         return {"status": "baseline_recorded", "changed": False}
     if comparison.get("changed"):
-        watch["change_detected"] = True
-        watch["change_unresolved"] = True
+        reasons = list(comparison.get("reasons") or [])
         watch["last_change_at"] = _utc_iso()
-        watch["last_change_reasons"] = comparison.get("reasons") or []
+        watch["last_change_reasons"] = reasons
         watch["added_document_urls"] = comparison.get("added_document_urls") or []
         watch["added_amendment_refs"] = comparison.get("added_amendment_refs") or []
+        material = listing_change_reasons_are_material(reasons)
+        if material:
+            watch["change_detected"] = True
+            watch["change_unresolved"] = True
+            raw["needs_owner_review"] = True
+            raw["material_change_detected"] = True
+            _append_owner_change_log(raw, kind="listing_metadata", reasons=reasons)
+            # Invalidate readiness that assumed a stable package
+            if (opportunity.readiness_stage or "") in {
+                "commercially_verified",
+                "financeable_candidate",
+                "bid_ready",
+                "owner_approved",
+            }:
+                opportunity.readiness_stage = "discovered"
+            status = "LISTING_CHANGE_DETECTED"
+        else:
+            # Deadline-only (etc.): refresh fingerprint, keep funnel moving.
+            watch["change_detected"] = False
+            watch["change_unresolved"] = False
+            raw["needs_owner_review"] = False
+            raw["material_change_detected"] = False
+            _append_owner_change_log(
+                raw, kind="listing_metadata_non_material", reasons=reasons
+            )
+            status = "LISTING_METADATA_UPDATED"
         raw["listing_change_watch"] = watch
-        raw["needs_owner_review"] = True
-        raw["material_change_detected"] = True
-        _append_owner_change_log(
-            raw, kind="listing_metadata", reasons=comparison.get("reasons") or []
-        )
         opportunity.raw_evidence = raw
-        # Invalidate readiness that assumed a stable package
-        if (opportunity.readiness_stage or "") in {
-            "commercially_verified",
-            "financeable_candidate",
-            "bid_ready",
-            "owner_approved",
-        }:
-            opportunity.readiness_stage = "discovered"
         return {
-            "status": "LISTING_CHANGE_DETECTED",
-            "changed": True,
-            "reasons": comparison.get("reasons"),
+            "status": status,
+            "changed": material,
+            "reasons": reasons,
+            "material": material,
         }
     watch["change_detected"] = bool(watch.get("change_unresolved"))
     raw["listing_change_watch"] = watch

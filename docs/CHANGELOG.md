@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Deadline-only listing diffs are not material (no-slip)
+
+- 248/254 sticky `material_change_detected` flags were only `deadline_changed` — that was hard-blocking research-complete / Worth Reviewing. Deadline updates now refresh the listing fingerprint without owner-review locks; real amendment/doc URL changes still block. OpenAI dual-pass focus raised 12→20 so the remaining daily budget is used. Catalog rematch still waits on Sam’s supplier catalog loads.
+
 ## 2026-12-04 — No-slip drain guards (owner workday)
 
 - Drain writes a running heartbeat to `/healthz` at cycle start so long passes do not look dead. Product-supply rows outrank services/construction in the focus batch so custodial/reno noise cannot starve quoteable product work. Startup stays non-blocking; 2.5h audit loop continues through the workday. Supplier catalog entries Sam adds today feed `supplier_research` matches into the same commercial gate.

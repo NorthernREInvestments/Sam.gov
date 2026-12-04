@@ -8,11 +8,66 @@ from m3.research.change_watch import (
     CLOSED_RETENTION_DAYS,
     acknowledge_change,
     apply_change_event_to_package,
+    apply_listing_metadata_change,
     compare_fingerprints,
+    compare_listing_metadata,
     is_bid_protected,
+    listing_change_reasons_are_material,
+    listing_metadata_fingerprint,
     package_doc_fingerprint,
     retention_30d_decision,
 )
+from m3.research.research_complete import _amendment_unresolved
+
+
+def test_deadline_only_listing_change_is_not_material():
+    assert listing_change_reasons_are_material(["deadline_changed"]) is False
+    assert listing_change_reasons_are_material(["deadline_changed", "amendment_number_changed"]) is True
+    assert listing_change_reasons_are_material(["new_listing_document_urls"]) is True
+
+
+def test_deadline_only_does_not_sticky_block_research():
+    prev = listing_metadata_fingerprint(
+        {"deadline_at": "2026-12-04T21:00:00Z", "title": "Milk", "document_urls": ["https://ex/a.pdf"]}
+    )
+    cur = listing_metadata_fingerprint(
+        {"deadline_at": "2026-12-07T21:00:00Z", "title": "Milk", "document_urls": ["https://ex/a.pdf"]}
+    )
+    cmp = compare_listing_metadata(prev, cur)
+    assert cmp["changed"] is True
+    assert cmp["reasons"] == ["deadline_changed"]
+
+    class _Opp:
+        readiness_stage = "discovered"
+        raw_evidence = {
+            "material_change_detected": True,
+            "needs_owner_review": True,
+            "listing_change_watch": {
+                "change_unresolved": True,
+                "last_change_reasons": ["deadline_changed"],
+            },
+        }
+
+    opp = _Opp()
+    result = apply_listing_metadata_change(opp, cmp, fingerprint=cur)
+    assert result["material"] is False
+    assert result["changed"] is False
+    assert opp.raw_evidence["material_change_detected"] is False
+    assert opp.raw_evidence["needs_owner_review"] is False
+    assert opp.raw_evidence["listing_change_watch"]["change_unresolved"] is False
+    assert _amendment_unresolved(opp.raw_evidence) is False
+
+
+def test_sticky_deadline_only_flags_do_not_block_evaluator():
+    raw = {
+        "material_change_detected": True,
+        "needs_owner_review": True,
+        "listing_change_watch": {
+            "change_unresolved": True,
+            "last_change_reasons": ["deadline_changed"],
+        },
+    }
+    assert _amendment_unresolved(raw) is False
 
 
 def test_fingerprint_and_new_amendment_detected():

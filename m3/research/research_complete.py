@@ -143,9 +143,20 @@ def _line_items_status(dual: dict[str, Any]) -> dict[str, Any]:
 
 
 def _amendment_unresolved(raw: dict[str, Any]) -> bool:
+    listing = _as_dict(raw.get("listing_change_watch"))
+    reasons = list(listing.get("last_change_reasons") or [])
+    try:
+        from m3.research.change_watch import listing_change_reasons_are_material
+    except Exception:  # noqa: BLE001
+        listing_change_reasons_are_material = None  # type: ignore[assignment]
+
+    # Deadline-only listing diffs must not sticky-block research-complete.
+    if reasons and listing_change_reasons_are_material is not None:
+        if not listing_change_reasons_are_material(reasons):
+            return False
+
     if raw.get("material_change_detected") or raw.get("needs_owner_review"):
         return True
-    listing = _as_dict(raw.get("listing_change_watch"))
     if listing.get("change_unresolved"):
         return True
     return False

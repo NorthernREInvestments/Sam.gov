@@ -770,7 +770,9 @@ def _run_post_acquisition_auto_pipeline(
                 # OpenAI rounds stay small so a $1/day cap + slow dual-pass
                 # cannot stall the whole 5-minute cycle.
                 base_focus = int(focus_limit) if focus_limit is not None else 25
-                round_focus = max(80, base_focus * 3) if not use_ai else min(12, base_focus)
+                # OpenAI rounds: keep bounded, but use more of the $1/day cap
+                # when free drain already cleared the cheap work (was stuck at 12).
+                round_focus = max(80, base_focus * 3) if not use_ai else min(20, max(12, base_focus))
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
