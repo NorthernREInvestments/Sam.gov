@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Empty-package dual_pass no longer starves the drain (no-slip)
+
+- Free drain had fallen to `focused=0` / ~40 steps/cycle: sticky `no_extracted_text_yet` dual_pass rows filled the candidate window and OpenAI rounds advanced without spend. Empty packages now reopen doc capture while SAM PDF budget remains; free rounds deprioritize OpenAI-only dual_pass so value/historical work moves again.
+
 ## 2026-12-04 — Deadline-only listing diffs are not material (no-slip)
 
 - 248/254 sticky `material_change_detected` flags were only `deadline_changed` — that was hard-blocking research-complete / Worth Reviewing. Deadline updates now refresh the listing fingerprint without owner-review locks; real amendment/doc URL changes still block. OpenAI dual-pass focus raised 12→20 so the remaining daily budget is used. Catalog rematch still waits on Sam’s supplier catalog loads.

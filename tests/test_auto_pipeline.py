@@ -546,6 +546,38 @@ def test_neither_promising_nor_doc_eligible_stops():
     assert decide_next_action(opp) == ACTION_DONE
 
 
+def test_empty_package_dual_pass_reopens_doc_capture():
+    from m3.research.auto_pipeline import (
+        ACTION_DOC_CAPTURE,
+        ACTION_DUAL_PASS,
+        ACTION_PACKAGE,
+        _reopen_doc_pipeline_for_empty_package,
+        pipeline_state,
+    )
+
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS],
+                "outstanding": [ACTION_DUAL_PASS],
+                "next_action": ACTION_DUAL_PASS,
+            },
+            "dual_pass": {"reason": "no_extracted_text_yet", "complete": False},
+            "package_retrieval": {"ok": True, "downloaded_count": 0},
+        }
+    )
+    out = _reopen_doc_pipeline_for_empty_package(opp)
+    assert out.get("reopened") == ACTION_DOC_CAPTURE
+    state = pipeline_state(opp)
+    assert ACTION_DUAL_PASS not in set(state.get("completed") or [])
+    assert ACTION_PACKAGE not in set(state.get("completed") or [])
+    assert ACTION_DOC_CAPTURE in set(state.get("outstanding") or [])
+    assert ACTION_DUAL_PASS not in set(state.get("outstanding") or [])
+    raw = opp.raw_evidence
+    assert raw["package_retrieval"]["ok"] is False
+    assert raw["dual_pass"]["reopened_for_docs_at"]
+
+
 def test_auto_pipeline_drain_skips_weekend(monkeypatch):
     from datetime import datetime
     from zoneinfo import ZoneInfo

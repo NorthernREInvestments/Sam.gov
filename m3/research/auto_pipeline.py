@@ -1487,6 +1487,66 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
         return {"ok": False, "action": ACTION_PACKAGE, "error": str(exc)[:200]}
 
 
+def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
+    """Send empty-package dual_pass rows back to doc download / capture.
+
+    Sticky ``no_extracted_text_yet`` dual_pass outstanding starved free value
+    work (candidate window filled with OpenAI-only no-ops) and burned OpenAI
+    focus without calling the API. Re-open while SAM PDF credits remain.
+    """
+    state = pipeline_state(opp)
+    state["completed"] = [
+        a
+        for a in (state.get("completed") or [])
+        if a not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS}
+    ]
+    outstanding = {a for a in (state.get("outstanding") or []) if a != ACTION_DUAL_PASS}
+    outstanding.add(ACTION_DOC_CAPTURE)
+    state["outstanding"] = list(outstanding)
+    state["next_action"] = ACTION_DOC_CAPTURE
+    save_pipeline_state(opp, state)
+
+    raw = _raw(opp)
+    dual = dict(raw.get("dual_pass") or {})
+    dual.update(
+        {
+            "ok": False,
+            "reason": "no_extracted_text_yet",
+            "complete": False,
+            "review_complete": False,
+            "reopened_for_docs_at": _utc(),
+            "at": _utc(),
+        }
+    )
+    dual.pop("queued_for_budget", None)
+    raw["dual_pass"] = dual
+    pr = dict(raw.get("package_retrieval") or {})
+    if int(pr.get("downloaded_count") or 0) <= 0:
+        pr["ok"] = False
+        pr["reopen_reason"] = "empty_package_before_dual_pass"
+        pr["at"] = _utc()
+        raw["package_retrieval"] = pr
+    cap = dict(raw.get("doc_capture") or {})
+    if str(cap.get("status") or "").startswith("researched") or not cap:
+        cap.update(
+            {
+                "at": _utc(),
+                "status": "queued_retrieval_pending",
+                "reason": "reopened_empty_package_for_download",
+            }
+        )
+        raw["doc_capture"] = cap
+    opp.raw_evidence = raw
+    return {
+        "ok": True,
+        "action": ACTION_DUAL_PASS,
+        "reopened": ACTION_DOC_CAPTURE,
+        "complete": False,
+        "queued": True,
+        "skipped": "no_extracted_text_reopened_docs",
+    }
+
+
 def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, str]]:
     """Load local package text (excerpts + PDF/DOCX up to 100k) for dual-pass / det extract."""
     from m3.models import PackageDocument, SolicitationPackage
@@ -1868,21 +1928,10 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         if review_done:
             # Stored review stands; without text we cannot add the profile.
             return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
-        raw = _raw(opp)
-        raw["dual_pass"] = {
-            "ok": False,
-            "reason": "no_extracted_text_yet",
-            "at": _utc(),
-            "complete": False,
-        }
-        opp.raw_evidence = raw
-        return {
-            "ok": True,
-            "action": ACTION_DUAL_PASS,
-            "skipped": "no_extracted_text",
-            "complete": False,
-            "queued": True,
-        }
+        # Empty package / no extractable text: do NOT sticky-queue dual_pass.
+        # That filled the focus window with no-ops (free focused=0; OpenAI
+        # advanced without spending) while SAM PDF budget still had room.
+        return _reopen_doc_pipeline_for_empty_package(opp)
 
     try:
         if review_done:
@@ -2171,6 +2220,19 @@ def advance_one(
             result = _step_package(db, opp)
         elif action == ACTION_DUAL_PASS:
             result = _step_dual_pass(db, opp, allow_openai=allow_openai)
+            if result.get("reopened"):
+                # Empty package sent back to doc_capture — do not re-stick
+                # dual_pass outstanding (that starved free drain).
+                db.add(opp)
+                return {
+                    "ok": True,
+                    "opportunity_id": str(opp.id),
+                    "action": action,
+                    "advanced": True,
+                    "queued": True,
+                    "reopened": result.get("reopened"),
+                    "result": result,
+                }
             if result.get("queued") and not result.get("complete", True):
                 # Leave incomplete; retry later when text/budget available.
                 state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
@@ -2341,11 +2403,17 @@ def run_auto_pipeline_pass(
         # overnight while focus slots spun on OpenAI-gated no-ops.
         dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
         dual_waiting_budget = bool(dual.get("queued_for_budget"))
-        resume = 0 if (
-            ((o.status or "") == "researching" and not dual_waiting_budget)
-            or raw.get("queued_for_openai_resume")
-            or (ACTION_DUAL_PASS in outstanding and not dual_waiting_budget)
-        ) else 1
+        dual_needs_openai = ACTION_DUAL_PASS in outstanding and not dual_waiting_budget
+        # Free rounds cannot advance dual_pass — if those rows win resume
+        # priority they fill the 5000-candidate window and free focused=0.
+        if not allow_openai and dual_needs_openai:
+            resume = 1
+        else:
+            resume = 0 if (
+                ((o.status or "") == "researching" and not dual_waiting_budget)
+                or raw.get("queued_for_openai_resume")
+                or dual_needs_openai
+            ) else 1
         worth = 0 if (
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
         ) else 1
@@ -2428,6 +2496,32 @@ def run_auto_pipeline_pass(
         # (Previously focused+=1 then immediately broke — overnight no-op.)
         if first_action == ACTION_DUAL_PASS and not allow_openai:
             continue
+        # OpenAI rounds: empty-package dual_pass cannot call the API — reopen
+        # docs (PDF budget permitting) or skip so real dual_pass gets focus.
+        if first_action == ACTION_DUAL_PASS and allow_openai:
+            dual0 = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+            pr0 = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+            empty_pkg = (
+                dual0.get("reason") == "no_extracted_text_yet"
+                or int(pr0.get("downloaded_count") or 0) <= 0
+            )
+            if empty_pkg:
+                try:
+                    from m3.research import sam_budget as _sb
+
+                    pdf_left = _sb.remaining_today(
+                        _sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()
+                    )
+                except Exception:
+                    pdf_left = 0
+                if pdf_left > 0:
+                    _reopen_doc_pipeline_for_empty_package(opp)
+                    db.add(opp)
+                    first_action = decide_next_action(opp)
+                    if first_action == ACTION_DUAL_PASS:
+                        continue
+                else:
+                    continue
         if first_action == ACTION_DOC_CAPTURE:
             try:
                 from m3.research import sam_budget as _sb
