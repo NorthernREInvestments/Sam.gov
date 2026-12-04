@@ -126,7 +126,28 @@
   </section>
 
   <section class="panel form-span-all form-grid cols-2">
-    <h2 class="form-span-all" style="margin:0">4 · Notes</h2>
+    <h2 class="form-span-all" style="margin:0">4 · Online catalog &amp; pricing access <span class="muted">(optional)</span></h2>
+    <p class="muted form-span-all" style="margin:0">Where Sam can browse this supplier's products and pricing online. The URL becomes a product source for this supplier.</p>
+    <label class="field form-span-all"><span>Catalog URL</span><input type="url" name="catalog_url" value="{{ form.catalog_url or '' }}" placeholder="https://supplier.example.com/catalog"></label>
+    <label class="checks form-span-all"><input type="checkbox" name="catalog_login_required" value="1" id="catalog-login-toggle" {% if form.catalog_login_required %}checked{% endif %}> Catalog requires a login (username &amp; password)</label>
+    <label class="field"><span>Catalog username</span><input type="text" name="catalog_username" id="catalog-username" value="{{ form.catalog_username or '' }}" autocomplete="off" {% if not form.catalog_login_required %}disabled{% endif %}></label>
+    <label class="field"><span>Catalog password</span><input type="text" name="catalog_password" id="catalog-password" value="" autocomplete="off" {% if not form.catalog_login_required %}disabled{% endif %}></label>
+    <script>
+      (function () {
+        var toggle = document.getElementById('catalog-login-toggle');
+        var user = document.getElementById('catalog-username');
+        var pass = document.getElementById('catalog-password');
+        toggle.addEventListener('change', function () {
+          user.disabled = !toggle.checked;
+          pass.disabled = !toggle.checked;
+          if (!toggle.checked) { user.value = ''; pass.value = ''; }
+        });
+      })();
+    </script>
+  </section>
+
+  <section class="panel form-span-all form-grid cols-2">
+    <h2 class="form-span-all" style="margin:0">5 · Notes</h2>
     <label class="field form-span-all"><span>Internal notes</span><textarea name="internal_notes" rows="3">{{ form.internal_notes or '' }}</textarea></label>
   </section>
 

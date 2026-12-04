@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-03 — Supplier catalog URL + optional portal login (owner-directed)
+
+- New supplier form gains a "Online catalog & pricing access" section: **Catalog URL** box (the supplier's product/pricing source, scraping TBD) plus a **"Catalog requires a login" checkbox** — username/password fields enable only when checked and are stored only then. Same fields editable later on the supplier's Products & catalog tab; password shown masked with a Show toggle, blank-on-edit keeps the saved one. New `suppliers` columns via bootstrap (catalog_url, catalog_login_required, catalog_username, catalog_password).
+
 ## 2026-12-03 — Automated SAM discovery OFF; completion-first funnel (owner-confirmed)
 
 - Owner confirmed the GPT strategy note with corrections: **automated SAM.gov discovery is disabled** (`SAM_SCHEDULER_ENABLED=false` on Railway) — daily owner-uploaded files are the SAM discovery channel; SAM API calls serve attachment retrieval (900/day pool) and investigation (100/day reserve). Free state/local portals keep their weekday slots; NextBid remains emergency-locked; owner thresholds ($10k retention / $100k pursuit target) unchanged — GPT's $75k/$50k figures not adopted.

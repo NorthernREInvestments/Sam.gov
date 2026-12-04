@@ -232,6 +232,11 @@ class Supplier(Base):
     dropship_capability: Mapped[str] = mapped_column(String(32), default="unknown")
     discounts_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     catalog_available: Mapped[str] = mapped_column(String(32), default="unknown")
+    # Online catalog access (Sam-entered): URL + optional portal login.
+    catalog_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    catalog_login_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    catalog_username: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    catalog_password: Mapped[str | None] = mapped_column(Text, nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")
     source_urls: Mapped[list] = mapped_column(JSONB, default=list)
     next_action: Mapped[str | None] = mapped_column(Text, nullable=True)

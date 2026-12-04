@@ -169,6 +169,10 @@ def create_supplier(
     category_ids: list[uuid.UUID] | None = None,
     data_origin: str = "operator",
     force: bool = False,
+    catalog_url: str | None = None,
+    catalog_login_required: bool = False,
+    catalog_username: str | None = None,
+    catalog_password: str | None = None,
 ) -> tuple[Supplier, list[Supplier]]:
     name = (name or "").strip()
     if not name:
@@ -191,6 +195,10 @@ def create_supplier(
         geo_coverage=(geo_coverage or None) or None,
         brands=brands or [],
         internal_notes=(internal_notes or None) or None,
+        catalog_url=(catalog_url or "").strip() or None,
+        catalog_login_required=bool(catalog_login_required),
+        catalog_username=((catalog_username or "").strip() or None) if catalog_login_required else None,
+        catalog_password=((catalog_password or "").strip() or None) if catalog_login_required else None,
         normalized_key=key,
         created_by=actor.id,
         assigned_to=actor.id,
@@ -860,6 +868,10 @@ def update_supplier_profile(
     category_ids: list[uuid.UUID] | None = None,
     company_description: str | None = None,
     organization_kind: str | None = None,
+    catalog_url: str | None = None,
+    catalog_login_required: bool | None = None,
+    catalog_username: str | None = None,
+    catalog_password: str | None = None,
 ) -> Supplier:
     if name is not None and name.strip():
         supplier.name = name.strip()
@@ -881,6 +893,18 @@ def update_supplier_profile(
         supplier.brands = brands
     if internal_notes is not None:
         supplier.internal_notes = internal_notes.strip() or None
+    if catalog_url is not None:
+        supplier.catalog_url = catalog_url.strip() or None
+    if catalog_login_required is not None:
+        supplier.catalog_login_required = bool(catalog_login_required)
+        if not catalog_login_required:
+            supplier.catalog_username = None
+            supplier.catalog_password = None
+    if supplier.catalog_login_required:
+        if catalog_username is not None:
+            supplier.catalog_username = catalog_username.strip() or None
+        if catalog_password is not None and catalog_password.strip():
+            supplier.catalog_password = catalog_password.strip()
     if relationship_status is not None and relationship_status.strip():
         supplier.relationship_status = relationship_status.strip()
     if category_ids is not None:

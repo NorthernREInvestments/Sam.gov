@@ -176,6 +176,8 @@
       <h2 style="margin-top:0">Current catalog snapshot</h2>
       <dl class="kv">
         <dt>Brands / products</dt><dd>{{ supplier.brands|join(', ') if supplier.brands else 'Not recorded yet' }}</dd>
+        <dt>Catalog URL</dt><dd>{% if supplier.catalog_url %}<a href="{{ supplier.catalog_url }}" target="_blank" rel="noopener">{{ supplier.catalog_url }}</a>{% else %}Not recorded yet{% endif %}</dd>
+        <dt>Catalog login</dt><dd>{% if supplier.catalog_login_required %}Required{% if supplier.catalog_username %} · user: {{ supplier.catalog_username }}{% endif %}{% if supplier.catalog_password %} · password: <span class="catalog-secret" data-secret="{{ supplier.catalog_password }}">•••••••• <button type="button" class="btn secondary small" onclick="var s=this.parentElement; if(s.dataset.shown){s.firstChild.textContent='•••••••• '; s.dataset.shown=''; this.textContent='Show';} else {s.firstChild.textContent=s.dataset.secret+' '; s.dataset.shown='1'; this.textContent='Hide';}">Show</button></span>{% endif %}{% else %}No login needed{% endif %}</dd>
         <dt>Drop-ship</dt><dd>{{ supplier.dropship_capability or 'unknown' }}</dd>
         <dt>Blind ship</dt><dd>{{ supplier.blind_shipping or 'unknown' }}</dd>
         <dt>Lead times</dt><dd>{{ supplier.lead_time_notes or 'UNKNOWN' }}</dd>
@@ -196,6 +198,22 @@
       <input type="hidden" name="business_address" value="{{ supplier.business_address or '' }}">
       <input type="hidden" name="internal_notes" value="{{ supplier.internal_notes or '' }}">
       <label class="field form-span-all"><span>Products / brands</span><input type="text" name="brands" value="{{ supplier.brands|join(', ') if supplier.brands else '' }}" placeholder="Brand names, product lines"></label>
+      <label class="field form-span-all"><span>Catalog URL</span><input type="url" name="catalog_url" value="{{ supplier.catalog_url or '' }}" placeholder="https://supplier.example.com/catalog"></label>
+      <label class="checks form-span-all"><input type="checkbox" name="catalog_login_required" value="1" id="catalog-login-toggle-d" {% if supplier.catalog_login_required %}checked{% endif %}> Catalog requires a login (username &amp; password)</label>
+      <label class="field"><span>Catalog username</span><input type="text" name="catalog_username" id="catalog-username-d" value="{{ supplier.catalog_username or '' }}" autocomplete="off" {% if not supplier.catalog_login_required %}disabled{% endif %}></label>
+      <label class="field"><span>Catalog password</span><input type="text" name="catalog_password" id="catalog-password-d" value="" placeholder="{% if supplier.catalog_password %}Saved — enter only to change{% endif %}" autocomplete="off" {% if not supplier.catalog_login_required %}disabled{% endif %}></label>
+      <script>
+        (function () {
+          var toggle = document.getElementById('catalog-login-toggle-d');
+          var user = document.getElementById('catalog-username-d');
+          var pass = document.getElementById('catalog-password-d');
+          toggle.addEventListener('change', function () {
+            user.disabled = !toggle.checked;
+            pass.disabled = !toggle.checked;
+            if (!toggle.checked) { user.value = ''; pass.value = ''; }
+          });
+        })();
+      </script>
       <fieldset class="form-span-all">
         <legend>Categories</legend>
         <div class="chip-grid">

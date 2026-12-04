@@ -551,6 +551,71 @@ def test_supplier_template_create_stores_all_sections(db_ready):
         db.close()
 
 
+def test_supplier_catalog_url_and_optional_login(db_ready):
+    """Catalog section: URL always stored; credentials only when checkbox on."""
+    from m3.db import SessionLocal
+    from m3.models import Supplier
+
+    db = SessionLocal()
+    try:
+        _cleanup_synthetic(db)
+        client = _sam_client(db)
+        unique = uuid.uuid4().hex[:8]
+        create = client.post(
+            "/ops/suppliers/new",
+            data={
+                "name": f"CATALOG SYNTH Supply {unique}",
+                "force": "1",
+                "catalog_url": f"https://catalog-{unique}.example.invalid/pricing",
+                "catalog_login_required": "1",
+                "catalog_username": "sam@m3supply.example",
+                "catalog_password": "synthetic-secret",
+            },
+            follow_redirects=False,
+        )
+        assert create.status_code == 303
+        sid = create.headers["location"].split("/ops/suppliers/")[1].split("?")[0]
+        row = db.get(Supplier, uuid.UUID(sid))
+        row.data_origin = "phase1_synthetic"
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        assert row.catalog_url.endswith("/pricing")
+        assert row.catalog_login_required is True
+        assert row.catalog_username == "sam@m3supply.example"
+        assert row.catalog_password == "synthetic-secret"
+
+        unique2 = uuid.uuid4().hex[:8]
+        create2 = client.post(
+            "/ops/suppliers/new",
+            data={
+                "name": f"CATALOG SYNTH NOLOGIN {unique2}",
+                "force": "1",
+                "catalog_url": f"https://open-{unique2}.example.invalid/cat",
+                # checkbox off: stray credential values must not be stored
+                "catalog_username": "should-not-save",
+                "catalog_password": "should-not-save",
+            },
+            follow_redirects=False,
+        )
+        assert create2.status_code == 303
+        sid2 = create2.headers["location"].split("/ops/suppliers/")[1].split("?")[0]
+        row2 = db.get(Supplier, uuid.UUID(sid2))
+        row2.data_origin = "phase1_synthetic"
+        db.add(row2)
+        db.commit()
+        db.refresh(row2)
+        assert row2.catalog_url.endswith("/cat")
+        assert row2.catalog_login_required is False
+        assert row2.catalog_username is None and row2.catalog_password is None
+    finally:
+        try:
+            _cleanup_synthetic(db)
+        except Exception:
+            pass
+        db.close()
+
+
 def test_financing_template_create_and_profile_edit(db_ready):
     from m3.db import SessionLocal
     from m3.models import FinancingProgram, Supplier, SupplierContact

@@ -290,6 +290,10 @@ def ops_supplier_create(
     restocking_fees: str = Form(""),
     denial_reason: str = Form(""),
     terms_last_verified_on: str = Form(""),
+    catalog_url: str = Form(""),
+    catalog_login_required: str = Form(""),
+    catalog_username: str = Form(""),
+    catalog_password: str = Form(""),
     force: str = Form(""),
     docs_checked: Annotated[list[str] | None, Form()] = None,
     category_ids: Annotated[list[str] | None, Form()] = None,
@@ -340,6 +344,9 @@ def ops_supplier_create(
         "restocking_fees": restocking_fees,
         "denial_reason": denial_reason,
         "terms_last_verified_on": terms_last_verified_on,
+        "catalog_url": catalog_url,
+        "catalog_login_required": catalog_login_required,
+        "catalog_username": catalog_username,
     }
     try:
         sup, dups = ops.create_supplier(
@@ -355,6 +362,10 @@ def ops_supplier_create(
             internal_notes=internal_notes or None,
             category_ids=cats or None,
             force=force == "1",
+            catalog_url=catalog_url or None,
+            catalog_login_required=(catalog_login_required == "1"),
+            catalog_username=catalog_username or None,
+            catalog_password=catalog_password or None,
         )
     except ValueError as exc:
         return TEMPLATES.TemplateResponse(
@@ -515,6 +526,10 @@ def ops_supplier_update_profile(
     internal_notes: str = Form(""),
     relationship_status: str = Form("lead"),
     category_ids: Annotated[list[str] | None, Form()] = None,
+    catalog_url: str = Form(""),
+    catalog_login_required: str = Form(""),
+    catalog_username: str = Form(""),
+    catalog_password: str = Form(""),
     return_tab: str = Form(""),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
@@ -541,6 +556,10 @@ def ops_supplier_update_profile(
         internal_notes=internal_notes,
         relationship_status=relationship_status,
         category_ids=_parse_uuid_list(category_ids or []),
+        catalog_url=catalog_url,
+        catalog_login_required=(catalog_login_required == "1"),
+        catalog_username=catalog_username,
+        catalog_password=catalog_password,
     )
     return _redir(
         _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "overview"),
