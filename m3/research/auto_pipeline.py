@@ -2351,6 +2351,10 @@ def run_auto_pipeline_pass(
         ) else 1
         promise = raw.get("commercial_promise") or {}
         promising = 0 if (worth == 0 or promise.get("promising")) else 1
+        # Product supply first — services/construction must not dominate the
+        # focus batch (overnight/daytime audits showed custodial/reno noise).
+        req = (o.requirement_class or "").lower()
+        product_rank = 1 if req in {"services", "service", "construction"} else 0
         # Owner rule (2026-12-03): deadlines drive the queue — soonest
         # deadline first within each tier, so contracts are fully worked
         # before they expire instead of expiring mid-funnel.
@@ -2363,6 +2367,7 @@ def run_auto_pipeline_pass(
             deadline_rank = 1e12
         return (
             refresh,
+            product_rank,
             resume,
             promising,
             deadline_rank,

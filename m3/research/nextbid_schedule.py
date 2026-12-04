@@ -843,6 +843,36 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     # Owner (2026-12-03): depth over dabbling — one contract should be able
     # to run its free steps end-to-end in a single visit (up to 12 steps)
     # until it hits a genuinely gated step, instead of 4 steps per cycle.
+    started_at = datetime.now(timezone.utc).isoformat()
+    # Heartbeat so /healthz shows the cycle is alive even if a long free pass
+    # has not finished yet (otherwise "finished_at: null" looks like a stall).
+    _auto_pipe_last_result = {
+        "ok": None,
+        "running": True,
+        "forced": force,
+        "started_at": started_at,
+        "finished_at": None,
+    }
+    _auto_pipe_status_path().write_text(
+        json.dumps(
+            {
+                "started": _auto_pipe_scheduler_started,
+                "paused": _auto_pipe_stop_event.is_set(),
+                "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+                "last_ok": None,
+                "last_result": _auto_pipe_last_result,
+                "at": started_at,
+                "config": {
+                    "enabled": free_scheduler_enabled() or sam_scheduler_enabled(),
+                    **schedule_summary(),
+                },
+            },
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+    print(f"auto_pipeline_drain starting forced={force} at={started_at}", flush=True)
     result = _run_post_acquisition_auto_pipeline(
         rounds=3, limit=150, max_steps_per_opp=12, allow_openai=True, focus_limit=25
     )
@@ -853,7 +883,9 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     )
     _auto_pipe_last_result = {
         **result,
+        "running": False,
         "forced": force,
+        "started_at": started_at,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
     payload = {

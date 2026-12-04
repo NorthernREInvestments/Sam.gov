@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — No-slip drain guards (owner workday)
+
+- Drain writes a running heartbeat to `/healthz` at cycle start so long passes do not look dead. Product-supply rows outrank services/construction in the focus batch so custodial/reno noise cannot starve quoteable product work. Startup stays non-blocking; 2.5h audit loop continues through the workday. Supplier catalog entries Sam adds today feed `supplier_research` matches into the same commercial gate.
+
 ## 2026-12-04 — Worth Reviewing from complete buying profiles + faster free drain
 
 - Complete solicitation buying profile (usable line items + award basis + shipping) now counts as commercial evidence for Worth Reviewing — Sam quotes do not require historical unit prices first. Late refresh after dual-pass re-checks that gate so early “insufficient commercial” does not permanently idle the row.

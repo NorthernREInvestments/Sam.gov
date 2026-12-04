@@ -386,15 +386,17 @@ def healthz():
         from m3.research.nextbid_schedule import auto_pipeline_scheduler_status
 
         st = auto_pipeline_scheduler_status()
+        last = st.get("last_result") or {}
         auto_pipeline = {
             "started": st.get("started"),
             "paused": st.get("paused"),
             "interval_sec": st.get("interval_sec"),
             "enabled": (st.get("config") or {}).get("enabled"),
             "last_ok": st.get("last_ok"),
-            "finished_at": (st.get("last_result") or {}).get("finished_at")
-            or st.get("finished_at"),
-            "advanced_steps_total": (st.get("last_result") or {}).get("advanced_steps_total"),
+            "running": last.get("running"),
+            "started_at": last.get("started_at"),
+            "finished_at": last.get("finished_at") or st.get("finished_at"),
+            "advanced_steps_total": last.get("advanced_steps_total"),
             "last_error": st.get("last_error"),
         }
     except Exception as exc:  # noqa: BLE001
