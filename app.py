@@ -3134,7 +3134,9 @@ async def sam_sheet_upload(
         # Stream to disk in chunks — real SAM.gov exports run ~235 MB,
         # far beyond the normal 15 MB upload ceiling.
         saved = sheet.save_upload_stream(file.file, name)
-        preview = sheet.preview_from_saved(saved)
+        from fastapi.concurrency import run_in_threadpool
+
+        preview = await run_in_threadpool(sheet.preview_from_saved, saved)
     except Exception as exc:
         return TEMPLATES.TemplateResponse(
             "sam_sheet_preview.html",
@@ -3185,7 +3187,15 @@ async def sam_sheet_import(
     override = {h: f for h, f in override.items() if f}
     if override:
         sheet.save_mapping_profile(override)
-    sheet.run_sheet_import_file(path, path.name, mapping_override=override or None, max_new=max(1, min(int(max_new or 500), 5000)))
+    from fastapi.concurrency import run_in_threadpool
+
+    await run_in_threadpool(
+        sheet.run_sheet_import_file,
+        path,
+        path.name,
+        mapping_override=override or None,
+        max_new=max(1, min(int(max_new or 500), 5000)),
+    )
     return RedirectResponse("/settings/research?sam_sheet=ok", status_code=303)
 
 

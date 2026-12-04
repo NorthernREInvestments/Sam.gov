@@ -8,7 +8,7 @@
 {% else %}
 <p class="lead">File: <strong>{{ filename }}</strong> · {{ row_count }} rows. Below is how the system reads each column — check the sample values, correct anything wrong, then import. Your corrections are remembered, so tomorrow's upload of the same export should need no changes. Importing uses <strong>0 SAM.gov search calls</strong>.</p>
 {% for w in warnings %}<div class="flash err">{{ w }}</div>{% endfor %}
-<form method="post" action="/settings/research/sam-sheet/import">
+<form method="post" action="/settings/research/sam-sheet/import" onsubmit="var b=document.getElementById('sam-import-btn'); b.disabled=true; b.textContent='Importing… server is scanning the file and screening notices (under a minute for the full export). Do not close this tab.';">
   <input type="hidden" name="stored_file" value="{{ stored_file }}">
   <div class="table-wrap panel">
   <table>
@@ -36,7 +36,7 @@
   <p class="muted">* Notice ID, Title, and Response deadline matter most: Notice ID keys every later API investigation call, and undated notices can't be promoted as active. Notices are ranked soonest-deadline-first; only the top group enters the research funnel per import so the queue stays usable — the rest resurface on tomorrow's file.</p>
   <div class="form-grid cols-2 panel">
     <label class="field"><span>Max notices to send into research from this file</span><input type="number" name="max_new" value="500" min="1" max="5000"></label>
-    <div class="form-actions"><button type="submit">Confirm mapping &amp; import</button></div>
+    <div class="form-actions"><button type="submit" id="sam-import-btn">Confirm mapping &amp; import</button></div>
   </div>
 </form>
 {% endif %}

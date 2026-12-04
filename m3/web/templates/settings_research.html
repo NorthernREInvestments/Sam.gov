@@ -45,10 +45,55 @@
 <section class="panel" style="margin-bottom:1rem">
   <h2 style="margin-top:0">SAM.gov spreadsheet import</h2>
   <p class="muted" style="margin:.25rem 0">Download the full active-notices file from SAM.gov and upload it here (daily is fine). Discovery from the file costs <strong>0 SAM.gov search calls</strong> — notices are screened locally, ranked soonest-deadline-first, and the shortlist enters the same research funnel. API calls are then spent only investigating shortlisted contracts. Column mapping is confirmed once and remembered.</p>
-  <form method="post" action="/settings/research/sam-sheet/upload" enctype="multipart/form-data" class="form-grid cols-2" style="margin-top:.75rem">
+  <form id="sam-sheet-form" method="post" action="/settings/research/sam-sheet/upload" enctype="multipart/form-data" class="form-grid cols-2" style="margin-top:.75rem">
     <label class="field"><span>SAM.gov export (.xlsx or .csv)</span><input type="file" name="file" accept=".xlsx,.csv,.txt" required></label>
-    <div class="form-actions"><button type="submit">Upload &amp; check columns</button></div>
+    <div class="form-actions"><button type="submit" id="sam-sheet-btn">Upload &amp; check columns</button></div>
   </form>
+  <div id="sam-sheet-progress" style="display:none;margin-top:.75rem">
+    <div style="background:#e5e7eb;border-radius:6px;height:18px;overflow:hidden"><div id="sam-sheet-bar" style="background:#2563eb;height:100%;width:0%"></div></div>
+    <p class="muted" id="sam-sheet-status" style="margin:.4rem 0">Starting upload…</p>
+  </div>
+  <script>
+  (function () {
+    var form = document.getElementById('sam-sheet-form');
+    form.addEventListener('submit', function (e) {
+      var fileInput = form.querySelector('input[type=file]');
+      if (!fileInput.files.length) return;
+      e.preventDefault();
+      var btn = document.getElementById('sam-sheet-btn');
+      var wrap = document.getElementById('sam-sheet-progress');
+      var bar = document.getElementById('sam-sheet-bar');
+      var status = document.getElementById('sam-sheet-status');
+      btn.disabled = true;
+      wrap.style.display = 'block';
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', form.action);
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable) {
+          var pct = Math.round(ev.loaded / ev.total * 100);
+          bar.style.width = pct + '%';
+          status.textContent = 'Uploading… ' + pct + '% (' + Math.round(ev.loaded / 1048576) + ' of ' + Math.round(ev.total / 1048576) + ' MB). Large SAM.gov files can take several minutes — keep this tab open.';
+        } else {
+          status.textContent = 'Uploading… (' + Math.round(ev.loaded / 1048576) + ' MB sent). Keep this tab open.';
+        }
+      };
+      xhr.upload.onload = function () {
+        bar.style.width = '100%';
+        status.textContent = 'Upload complete. Server is reading the file and detecting columns — this takes under a minute for the full export. Keep this tab open.';
+      };
+      xhr.onload = function () {
+        document.open();
+        document.write(xhr.responseText);
+        document.close();
+      };
+      xhr.onerror = function () {
+        btn.disabled = false;
+        status.textContent = 'Upload failed (connection problem). Check your connection and try again — no data was imported.';
+      };
+      xhr.send(new FormData(form));
+    });
+  })();
+  </script>
   {% if sam_sheet_last %}
   <dl class="kv" style="margin-top:1rem">
     <dt>Last import</dt><dd>{{ sam_sheet_last.imported_at }} · {{ sam_sheet_last.file }}</dd>
