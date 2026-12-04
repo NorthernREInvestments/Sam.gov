@@ -57,4 +57,43 @@
     e.preventDefault();
     e.returnValue = "";
   });
+
+  // Mobile: hide sticky top menu on scroll down so content is usable;
+  // reveal again on scroll up.
+  (function () {
+    var header = document.querySelector("header.topnav");
+    if (!header) return;
+    var lastY = window.scrollY || 0;
+    var ticking = false;
+    var delta = 0;
+    function apply() {
+      ticking = false;
+      var y = window.scrollY || 0;
+      var dy = y - lastY;
+      lastY = y;
+      if (y < 24) {
+        header.classList.remove("is-collapsed");
+        delta = 0;
+        return;
+      }
+      delta += dy;
+      if (delta > 18) {
+        header.classList.add("is-collapsed");
+        delta = 0;
+      } else if (delta < -12) {
+        header.classList.remove("is-collapsed");
+        delta = 0;
+      }
+    }
+    window.addEventListener(
+      "scroll",
+      function () {
+        if (!ticking) {
+          ticking = true;
+          window.requestAnimationFrame(apply);
+        }
+      },
+      { passive: true }
+    );
+  })();
 })();

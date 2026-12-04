@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Mobile top nav collapses on scroll down
+
+- Sticky header hides while scrolling down on phone (half-screen menu was blocking content) and returns on scroll up / near top of page.
+
 ## 2026-12-04 — Audit ≥5 errors/type: teach extractors, free backfill, re-funnel
 
 - Owner audit: ≥5 shipping blanks and ≥5 award blanks vs real attachments. Root causes taught: FREE ON BOARD (FOB) DESTINATION, FOB DESTINA- wraps, F.O.B. delivered / point of destination / named cities, all-or-none / item-by-item / lump-sum phrases. Expanded `buying_profile_extract` + dual-pass PROFILE_RULES.

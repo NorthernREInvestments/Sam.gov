@@ -42,6 +42,13 @@ a:hover { text-decoration: underline; }
   background: rgba(243,241,235,.92);
   border-bottom: 1px solid var(--line);
   padding-top: env(safe-area-inset-top);
+  transition: transform .22s ease, box-shadow .22s ease;
+  will-change: transform;
+}
+.topnav.is-collapsed {
+  transform: translateY(calc(-100% - env(safe-area-inset-top, 0px)));
+  box-shadow: none;
+  pointer-events: none;
 }
 .topnav-inner { display: flex; gap: .75rem; align-items: center; justify-content: space-between; padding: .75rem 0; flex-wrap: wrap; }
 .brand { font-weight: 700; letter-spacing: .02em; color: var(--ink); font-size: 1.1rem; }
