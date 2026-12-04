@@ -2411,6 +2411,19 @@ def run_auto_pipeline_pass(
         # slots re-confirming that; contracts behind it with free steps
         # keep advancing ("API exhausted ≠ everything stops").
         first_action = decide_next_action(opp)
+        # Stale outstanding dual_pass can win priority while decide() already
+        # returns idle — those slots must not consume the focus batch (OpenAI
+        # rounds were logging focused=12 advanced=0).
+        if first_action in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+            state_fix = pipeline_state(opp)
+            if ACTION_DUAL_PASS in set(state_fix.get("outstanding") or []):
+                state_fix["outstanding"] = [
+                    a for a in (state_fix.get("outstanding") or []) if a != ACTION_DUAL_PASS
+                ]
+                state_fix["next_action"] = ACTION_DONE
+                save_pipeline_state(opp, state_fix)
+                db.add(opp)
+            continue
         # Free rounds: never spend a focus slot on OpenAI-only dual-pass.
         # (Previously focused+=1 then immediately broke — overnight no-op.)
         if first_action == ACTION_DUAL_PASS and not allow_openai:
