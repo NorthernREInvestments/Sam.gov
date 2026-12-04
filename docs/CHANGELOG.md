@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Teach FOB/award extraction from real attachments (owner)
+
+- Audited packages where dual-pass left shipping/award blank: Tennessee Tech RFQ already said **F.O.B. Cookeville, TN 38505** and **will not be awarded by individual item**; SAM text had **All or None / ONLY ONE AWARD**. Failures were extraction, not missing government language.
+- Added deterministic buying-profile extractor (`buying_profile_extract.py`) for F.O.B./freight-included, all-or-none phrases, and quantity bullets; merges over AI `unknown`. Hardened dual-pass prompts with those real phrases. Dual-pass PDF read limit raised (12k→100k) so later-page FOB/award clauses are visible. Bounded profile retry remains for failed blanks.
+
+## 2026-12-04 — Dual-pass blanks = extraction failure (retry), not Sam outreach
+
+- Owner correction: blank shipping / award basis / line items after dual-pass means the AI failed to extract answers that are probably in the documents — not 56 outreach tasks. N/N “requirements unresolved” is verification failure, not a clarification list. Research stays incomplete; funnel retries buying-profile extraction up to 2 times; research package says SOFTWARE RETRY REQUIRED instead of inventing buyer calls.
+
 ## 2026-12-04 — P0: research-complete ≠ documents-read; Worth Reviewing package
 
 - Canonical evaluator `m3/research/research_complete.py`: Documents Read (dual-pass coverage) is separate from Research Complete (value, historical, competitive, supplier, prelim financial, package, line items, award basis, shipping, no unresolved mandatory requirements/amendments). Exhausted channels with no findings are recorded, not faked as successes.

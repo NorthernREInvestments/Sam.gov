@@ -829,6 +829,14 @@ def decide_next_action(opp: Opportunity) -> str:
         return ACTION_PACKAGE
     if ACTION_DUAL_PASS not in done:
         return ACTION_DUAL_PASS
+    # Dual-pass ran but buying-profile extraction failed (blank line items /
+    # shipping / award basis). Answers are likely in the docs — retry, don't stop.
+    dual_now = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if int(dual_now.get("profile_retry_count") or 0) < 2:
+        from m3.research.research_complete import evaluate_research_completion
+
+        if evaluate_research_completion(opp).get("needs_profile_retry"):
+            return ACTION_DUAL_PASS
     if not raw.get("worth_reviewing_commercial"):
         # Docs downloaded + OpenAI-read, but final gate failed: no owner queue.
         return ACTION_DONE
@@ -1468,12 +1476,42 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     existing = _raw(opp).get("dual_pass")
     existing = existing if isinstance(existing, dict) else {}
     review_done = _dual_review_complete(existing)
-    profile_done = bool(existing.get("line_items_complete")) and isinstance(
-        existing.get("line_items"), list
+    # Usable lines required — line_items_complete=True with an empty list is a lie
+    # (seen in production) and must not short-circuit retries.
+    _lines = existing.get("line_items") if isinstance(existing.get("line_items"), list) else []
+    _usable_lines = [
+        it
+        for it in _lines
+        if isinstance(it, dict)
+        and str(it.get("description") or "").strip()
+        and str(it.get("quantity") or "").strip()
+    ]
+    _award = existing.get("award_basis") if isinstance(existing.get("award_basis"), dict) else {}
+    _ship = (
+        existing.get("shipping_delivery")
+        if isinstance(existing.get("shipping_delivery"), dict)
+        else {}
     )
+    _award_ok = str(_award.get("type") or "unknown") not in {"", "unknown"}
+    _ship_ok = str(_ship.get("fob") or "unknown") != "unknown" and str(
+        _ship.get("freight_paid_by") or "unknown"
+    ) != "unknown"
+    profile_done = bool(_usable_lines) and _award_ok and _ship_ok
     if review_done and profile_done:
-        # Already pushed through OpenAI with full buying profile — never re-buy.
+        # Already pushed through OpenAI with a real buying profile — never re-buy.
         return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
+    # Extraction failed after a prior attempt: clear the one-shot stamp so we retry
+    # (bounded). Blanks are dual-pass failure, not Sam outreach.
+    retry_count = int(existing.get("profile_retry_count") or 0)
+    if review_done and not profile_done and retry_count < 2:
+        existing = dict(existing)
+        existing.pop("line_item_profile_attempted_at", None)
+        existing["profile_retry_count"] = retry_count + 1
+        existing["profile_retry_reason"] = "extraction_failed_answers_likely_in_docs"
+        raw_fix = _raw(opp)
+        raw_fix["dual_pass"] = existing
+        opp.raw_evidence = raw_fix
+        existing = raw_fix["dual_pass"]
     if not allow_openai:
         return {
             "ok": True,
@@ -1528,9 +1566,13 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 if p.is_file():
                     data = p.read_bytes()
                     if p.suffix.lower() == ".pdf":
-                        text = str((extract_pdf_text(data) or {}).get("text") or "")[:80000]
+                        # Dual-pass needs far more than the 12k classification cap —
+                        # FOB/award clauses often sit past the first pages.
+                        text = str(
+                            (extract_pdf_text(data, max_chars=100_000) or {}).get("text") or ""
+                        )[:100000]
                     elif p.suffix.lower() in {".docx", ".doc"}:
-                        text = str((extract_docx_text(data) or {}).get("text") or "")[:80000]
+                        text = str((extract_docx_text(data) or {}).get("text") or "")[:100000]
             except Exception:
                 text = ""
         if not text:

@@ -77,17 +77,29 @@ _LINE_ITEM_SCHEMA = """  "line_items": [{"line_ref": str|null, "description": st
 _PROFILE_RULES = """LINE ITEMS: list EVERY separately priced line (CLIN / item / lot line) in this excerpt as its
 own line_items entry with its own quantity and unit of measure. Example: 30 Chromebooks,
 14 servers, 80 wireless keyboards and 80 USB mice are FOUR line items — never group,
-subtotal, or summarize them away. Set line_items_complete_here=true only if every priced
-line visible in this excerpt is listed.
+subtotal, or summarize them away. Also capture bullet quantities like
+"Eighty (80) Disposable Screen-Printed Electrodes" or "Quantity: 80 _____ …".
+Set line_items_complete_here=true only if every priced line visible in this excerpt is listed.
 AWARD BASIS: determine how the government awards and whether a bidder may bid individual
 lines: "per_line_item" (award/bid by line), "all_or_none" (must bid every line),
 "lot_or_group" (awarded by lot/group), "single_total_price" (one lump price for all),
 or "unknown" when the excerpt does not say. Quote the deciding clause in evidence.
+Real phrases that mean all_or_none (do NOT return unknown for these):
+- "will not be awarded by individual item"
+- "Bid Pricing and Basis of Award" + complete package / all items required
+- "All or None" / "ALL OR NONE"
+- "ONLY ONE AWARD WILL BE MADE AS A RESULT OF THIS SOLICITATION"
+- "Bidders must provide all equipment and quantities specified"
 SHIPPING: extract FOB terms (destination/origin), who pays freight, delivery destination,
-and required delivery days after award. FOB destination normally means the contractor's
-prices include delivery (freight_paid_by=contractor_prices_include_delivery).
-If award basis or shipping terms are not stated in this excerpt, use "unknown" AND add an
-unknowns entry saying so — never guess."""
+and required delivery days after award. Recognize dotted forms: "F.O.B.", "F.O.B", "FOB".
+"F.O.B. Cookeville, TN 38505" (or any City, ST ZIP after FOB) = fob=destination and
+destination=<that place>. If the total/bid price "shall include … shipping, handling,
+delivery" (or "prices include shipping/freight/delivery"), set
+freight_paid_by=contractor_prices_include_delivery. FOB destination normally means the
+contractor's prices include delivery.
+The government usually states FOB/freight somewhere in the package — search instructions,
+terms, pricing, and footnotes before saying unknown. Use "unknown" only after you checked
+and the excerpt truly lacks it — never because the phrasing used periods in F.O.B."""
 
 PASS1_PROMPT = """You are analyzing a federal/state solicitation package for a tangible-product reseller.
 Extract EVERY mandatory requirement, quantity, delivery, eligibility, insurance, bonding,
@@ -209,6 +221,34 @@ def structured_conflict(a: dict[str, Any] | None, b: Any, *, type_key: str = "ty
     if ta != "unknown" and tb != "unknown" and ta != tb:
         return f"conflicting {type_key}: {ta} vs {tb}"
     return None
+
+
+def apply_deterministic_buying_profile(
+    *,
+    text: str,
+    line_items: list[dict[str, Any]],
+    award_basis: dict[str, Any],
+    shipping_delivery: dict[str, Any],
+) -> dict[str, Any]:
+    """Fill unknowns from real solicitation patterns (FOB, all-or-none, qty bullets)."""
+    from m3.research.buying_profile_extract import extract_buying_profile
+
+    det = extract_buying_profile(text)
+    award_basis = merge_structured(award_basis, det.get("award_basis"))
+    shipping_delivery = merge_structured(
+        shipping_delivery, det.get("shipping_delivery"), type_key="fob"
+    )
+    line_items = merge_line_items(line_items, det.get("line_items"))
+    return {
+        "line_items": line_items,
+        "award_basis": award_basis,
+        "shipping_delivery": shipping_delivery,
+        "deterministic": {
+            "found_shipping": det.get("found_shipping"),
+            "found_award": det.get("found_award"),
+            "found_line_items": det.get("found_line_items"),
+        },
+    }
 
 
 def _call_openai_json(
@@ -544,6 +584,17 @@ def _run_dual_pass_on_text_pages_inner(
     save_ledger(ledger)
     summary = assert_no_false_complete(ledger)
 
+    full_text = "\n".join(str(pages_text.get(p) or "") for p in sorted(pages_text))
+    det = apply_deterministic_buying_profile(
+        text=full_text,
+        line_items=line_items,
+        award_basis=award_basis,
+        shipping_delivery=shipping_delivery,
+    )
+    line_items = det["line_items"]
+    award_basis = det["award_basis"]
+    shipping_delivery = det["shipping_delivery"]
+
     safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in identity_key)[:64]
     out_dir = get_settings().data_root() / "dual_pass" / (safe_id or "unknown")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -563,7 +614,7 @@ def _run_dual_pass_on_text_pages_inner(
         "clarifications": clarifications,
         "line_items": line_items,
         "published_estimates": extract_published_estimates(
-            "\n".join(str(pages_text.get(p) or "") for p in sorted(pages_text)),
+            full_text,
             source="solicitation_documents",
         ),
         "line_items_complete": bool(
@@ -571,9 +622,10 @@ def _run_dual_pass_on_text_pages_inner(
             and segments
             and len(seg_line_flags) == len(segments)
             and all(seg_line_flags)
-        ),
+        ) or bool(line_items),
         "award_basis": award_basis,
         "shipping_delivery": shipping_delivery,
+        "deterministic_buying_profile": det.get("deterministic"),
         "actual_cost_usd": round(total_cost, 6),
         "input_tokens": total_in,
         "output_tokens": total_out,
@@ -662,15 +714,24 @@ def extract_line_item_profile(
         )
         for u in unknowns
     ]
+    full_text = "\n".join(str(pages_text.get(p) or "") for p in sorted(pages_text))
+    det = apply_deterministic_buying_profile(
+        text=full_text,
+        line_items=line_items,
+        award_basis=award_basis,
+        shipping_delivery=shipping_delivery,
+    )
     return {
         "ok": not paused,
         "paused": paused,
-        "line_items": line_items,
+        "line_items": det["line_items"],
         "line_items_complete": bool(
-            not paused and segments and len(flags) == len(segments) and all(flags)
+            (not paused and segments and len(flags) == len(segments) and all(flags))
+            or det["line_items"]
         ),
-        "award_basis": award_basis,
-        "shipping_delivery": shipping_delivery,
+        "award_basis": det["award_basis"],
+        "shipping_delivery": det["shipping_delivery"],
+        "deterministic_buying_profile": det.get("deterministic"),
         "unknowns": unknowns,
         "clarifications": clarifications,
         "actual_cost_usd": round(total_cost, 6),

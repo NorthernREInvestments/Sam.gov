@@ -83,40 +83,63 @@ def _documents_read(dual: dict[str, Any]) -> bool:
     )
 
 
-def _line_items_accounted(dual: dict[str, Any]) -> tuple[bool, str | None]:
+def _usable_line_items(dual: dict[str, Any]) -> list[dict[str, Any]]:
     items = dual.get("line_items")
     if not isinstance(items, list):
-        return False, "line_items_missing"
-    if not dual.get("line_items_complete"):
-        return False, "line_items_not_marked_complete"
-    if not items:
-        return False, "line_items_empty"
+        return []
+    usable: list[dict[str, Any]] = []
     for it in items:
         if not isinstance(it, dict):
-            return False, "line_item_malformed"
+            continue
         if not str(it.get("description") or "").strip():
-            return False, "line_item_missing_description"
+            continue
         if not str(it.get("quantity") or "").strip():
-            return False, "line_item_missing_quantity"
-    return True, None
+            continue
+        usable.append(it)
+    return usable
 
 
-def _unresolved_requirements_block(dual: dict[str, Any]) -> bool:
-    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
-    if not cov:
-        summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
-        cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
-    try:
-        unresolved = int(cov.get("requirements_unresolved") or 0)
-    except Exception:
-        unresolved = 0
-    if unresolved > 0:
+def _profile_attempted(dual: dict[str, Any]) -> bool:
+    if dual.get("line_item_profile_attempted_at"):
         return True
-    # Eligibility-affecting clarifications are mandatory unknowns.
-    for c in dual.get("clarifications") or []:
-        if isinstance(c, dict) and c.get("affects_bid_eligibility") is True:
-            return True
-    return False
+    # Presence of award/shipping objects means the profile pass ran (even if empty/unknown).
+    if dual.get("award_basis") is not None or dual.get("shipping_delivery") is not None:
+        return True
+    return isinstance(dual.get("line_items"), list)
+
+
+def _line_items_status(dual: dict[str, Any]) -> dict[str, Any]:
+    """Line-item extraction — empty after attempt is AI failure, not a Sam phone list.
+
+    Owner correction (2026-12-04): missing line items / shipping / award basis after
+    dual-pass almost certainly means the info is in the documents and extraction
+    failed. That is incomplete research that must be retried — never treated as
+    an honest exhausted gap that dumps outreach on Sam.
+    ``line_items_complete=True`` with zero usable lines is a lie, never success.
+    """
+    usable = _usable_line_items(dual)
+    attempted = _profile_attempted(dual)
+    if usable:
+        return {
+            "status": "pass",
+            "count": len(usable),
+            "marked_complete": bool(dual.get("line_items_complete")),
+        }
+    if not attempted:
+        return {
+            "status": "incomplete",
+            "detail": "line_item_profile_not_attempted",
+            "count": 0,
+            "needs_retry": True,
+        }
+    return {
+        "status": "incomplete",
+        "detail": "line_item_extraction_failed",
+        "count": 0,
+        "needs_retry": True,
+        "marked_complete_lie": bool(dual.get("line_items_complete")),
+        "note": "Likely present in solicitation documents — dual-pass failed to extract.",
+    }
 
 
 def _amendment_unresolved(raw: dict[str, Any]) -> bool:
@@ -296,53 +319,101 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         missing.append("full_solicitation_analysis")
         blockers.append("documents_not_openai_reviewed")
 
-    # --- Line items / award / shipping ---
-    lines_ok, lines_reason = _line_items_accounted(dual)
-    checks["line_items"] = {
-        "status": "pass" if lines_ok else "incomplete",
-        "count": len(dual.get("line_items") or []) if isinstance(dual.get("line_items"), list) else 0,
-        "detail": lines_reason,
-    }
-    if not lines_ok:
-        missing.append("line_item_quantities")
-        blockers.append("line_items_not_accounted")
+    # --- Line items / award / shipping (buying profile) ---
+    # Owner correction: blanks here after dual-pass are extraction failures.
+    # The answers are probably in the documents. Do NOT invent Sam outreach.
+    # Research stays incomplete until extraction is retried successfully.
+    extraction_failures: list[str] = []
+    line_status = _line_items_status(dual)
+    checks["line_items"] = line_status
+    if line_status.get("status") != "pass":
+        missing.append("line_item_extraction")
+        blockers.append(str(line_status.get("detail") or "line_item_extraction_failed"))
+        if line_status.get("needs_retry"):
+            extraction_failures.append("line_items")
 
-    award_type = str(award.get("type") or "unknown")
-    checks["award_basis"] = {
-        "status": "pass" if award_type != "unknown" else "incomplete",
-        "type": award_type,
-    }
-    if award_type == "unknown":
-        missing.append("award_basis")
-        blockers.append("award_basis_unknown")
-        unknowns.append("award_basis")
-
-    fob = str(ship.get("fob") or "unknown")
-    freight = str(ship.get("freight_paid_by") or "unknown")
-    ship_ok = fob != "unknown" and freight != "unknown"
-    checks["shipping"] = {
-        "status": "pass" if ship_ok else "incomplete",
-        "fob": fob,
-        "freight_paid_by": freight,
-        "destination": ship.get("destination"),
-        "delivery_days": ship.get("delivery_days"),
-    }
-    if not ship_ok:
-        missing.append("delivery_and_freight_terms")
-        blockers.append("shipping_terms_unknown")
-        unknowns.append("shipping_terms")
-
-    # --- Mandatory unknowns / amendments ---
-    if _unresolved_requirements_block(dual):
-        checks["mandatory_requirements"] = {
-            "status": "blocked",
-            "detail": "unresolved_or_eligibility_affecting_requirements",
-            "clarifications": len(dual.get("clarifications") or []),
-        }
-        blockers.append("unresolved_mandatory_requirements")
-        unknowns.append("mandatory_solicitation_requirements")
+    award_type = str(award.get("type") or "unknown") if award else "unknown"
+    if award_type not in {"", "unknown"}:
+        checks["award_basis"] = {"status": "pass", "type": award_type}
     else:
-        checks["mandatory_requirements"] = {"status": "pass"}
+        checks["award_basis"] = {
+            "status": "incomplete",
+            "type": "unknown",
+            "detail": "award_basis_extraction_failed",
+            "needs_retry": True,
+            "note": (
+                "Award basis = how the buyer awards (per line item, all-or-none, "
+                "lot/group, or single total). Unknown after dual-pass is extraction "
+                "failure — usually stated in the solicitation."
+            ),
+        }
+        missing.append("award_basis_extraction")
+        blockers.append("award_basis_extraction_failed")
+        extraction_failures.append("award_basis")
+
+    fob = str(ship.get("fob") or "unknown") if ship else "unknown"
+    freight = str(ship.get("freight_paid_by") or "unknown") if ship else "unknown"
+    ship_ok = fob != "unknown" and freight != "unknown"
+    if ship_ok:
+        checks["shipping"] = {
+            "status": "pass",
+            "fob": fob,
+            "freight_paid_by": freight,
+            "destination": ship.get("destination"),
+            "delivery_days": ship.get("delivery_days"),
+        }
+    else:
+        checks["shipping"] = {
+            "status": "incomplete",
+            "fob": fob,
+            "freight_paid_by": freight,
+            "destination": ship.get("destination") if ship else None,
+            "delivery_days": ship.get("delivery_days") if ship else None,
+            "detail": "shipping_extraction_failed",
+            "needs_retry": True,
+            "note": (
+                "Shipping/FOB is usually in the solicitation. Dual-pass failed to "
+                "extract it — not an automatic Sam outreach task."
+            ),
+        }
+        missing.append("shipping_extraction")
+        blockers.append("shipping_extraction_failed")
+        extraction_failures.append("shipping")
+
+    # Dual-pass requirement ledger: N/N unresolved is extraction quality failure,
+    # never 65 honest clarification calls for Sam.
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if not cov:
+        summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
+        cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
+    try:
+        req_unresolved = int((cov or {}).get("requirements_unresolved") or 0)
+        req_identified = int((cov or {}).get("requirements_identified") or 0)
+    except Exception:
+        req_unresolved, req_identified = 0, 0
+    clarifications = [c for c in (dual.get("clarifications") or []) if isinstance(c, dict)]
+    all_unresolved = bool(
+        req_unresolved and req_identified and req_unresolved >= req_identified
+    )
+    checks["mandatory_requirements"] = {
+        "status": "incomplete" if all_unresolved else "pass",
+        "requirements_identified": req_identified,
+        "requirements_unresolved_ledger": req_unresolved,
+        "clarifications": len(clarifications),
+        "needs_retry": all_unresolved,
+        "note": (
+            "When unresolved equals identified, dual-pass failed verification — "
+            "not a list of owner questions. Retry extraction; do not call suppliers "
+            "or buyers for each ledger row."
+        ),
+    }
+    if all_unresolved:
+        blockers.append("dual_pass_requirement_verification_failed")
+        missing.append("requirement_verification_retry")
+        extraction_failures.append("requirement_verification")
+        exhausted_incomplete.append(
+            "dual_pass_marked_all_requirements_unresolved_extraction_failed"
+        )
 
     if _amendment_unresolved(raw):
         checks["amendments"] = {"status": "blocked", "detail": "unresolved_government_change"}
@@ -372,9 +443,13 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         "unknowns": sorted(set(unknowns)),
         "missing": sorted(set(missing)),
         "exhausted_incomplete": sorted(set(exhausted_incomplete)),
+        "extraction_failures": sorted(set(extraction_failures)),
+        "needs_profile_retry": bool(extraction_failures),
         "note": (
-            "Research-complete means practical automated research is exhausted. "
-            "Documents read is only the solicitation analysis component."
+            "Research-complete means practical automated research succeeded. "
+            "Documents read is only page coverage. Blank line items / shipping / "
+            "award basis after dual-pass means extraction failed — retry, do not "
+            "hand Sam a fake clarification list."
         ),
     }
 
@@ -405,19 +480,35 @@ def build_research_package(opp: Opportunity) -> dict[str, Any]:
         c for c in (dual.get("clarifications") or []) if isinstance(c, dict)
     ]
     manual_actions: list[str] = []
+    if completion.get("needs_profile_retry") or completion.get("extraction_failures"):
+        fails = ", ".join(completion.get("extraction_failures") or []) or "buying profile"
+        manual_actions.append(
+            f"SOFTWARE RETRY REQUIRED — dual-pass extraction failed ({fails}). "
+            "Answers are likely in the solicitation documents; do not treat blanks "
+            "as buyer/supplier outreach yet."
+        )
     if int(supplier.get("match_count") or 0) == 0:
         manual_actions.append("Identify and contact suppliers for firm quotes on exact line items.")
     else:
         manual_actions.append("Obtain firm supplier quotes for matched suppliers (pricing, stock, lead time, credit).")
     if prelim.get("hypothetical_target_costs") or not prelim.get("verified_supplier_quote"):
         manual_actions.append("Replace hypothetical landed-cost targets with confirmed supplier pricing.")
-    if clarifications:
+    # Only surface clarifications that are not the generic award/shipping extraction noise.
+    real_clarifications = [
+        c
+        for c in clarifications
+        if "award basis" not in str(c.get("what_is_unknown") or "").lower()
+        and "shipping" not in str(c.get("what_is_unknown") or "").lower()
+    ]
+    if real_clarifications and not completion.get("needs_profile_retry"):
         manual_actions.append("Resolve outstanding solicitation clarifications before bidding.")
-    if completion.get("exhausted_incomplete"):
-        for item in completion["exhausted_incomplete"]:
-            manual_actions.append(f"Review exhausted gap: {item}")
-    manual_actions.append("Confirm financing pathway and requirements with lender/supplier credit.")
-    manual_actions.append("Owner pricing decision and bid approval — no automatic submission.")
+    for item in completion.get("exhausted_incomplete") or []:
+        if "extraction_failed" in item or "unresolved_extraction" in item:
+            continue
+        manual_actions.append(f"Review exhausted gap: {item}")
+    if not completion.get("needs_profile_retry"):
+        manual_actions.append("Confirm financing pathway and requirements with lender/supplier credit.")
+        manual_actions.append("Owner pricing decision and bid approval — no automatic submission.")
 
     line_items = [
         {

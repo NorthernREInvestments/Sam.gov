@@ -103,7 +103,8 @@ def test_full_channels_exhausted_is_research_complete():
     assert "no_supplier_or_catalog_match_yet" in c["exhausted_incomplete"]
 
 
-def test_unresolved_requirements_block_research_complete():
+def test_all_requirements_unresolved_is_extraction_failure_not_sam_todo():
+    """N/N unresolved = dual-pass verification failed, not owner questions."""
     dual = {
         "ok": True,
         "complete": False,
@@ -115,14 +116,33 @@ def test_unresolved_requirements_block_research_complete():
             "pass2_complete": True,
             "inventory_complete": True,
             "budget_paused": False,
-            "requirements_unresolved": 3,
+            "requirements_identified": 9,
+            "requirements_unresolved": 9,
         },
         **_PROFILE,
     }
     c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
     assert c["documents_read"] is True
     assert c["research_complete"] is False
-    assert "unresolved_mandatory_requirements" in c["blockers"]
+    assert c["needs_profile_retry"] is True
+    assert "dual_pass_requirement_verification_failed" in c["blockers"]
+    assert "extraction_failures" in c
+    assert "requirement_verification" in c["extraction_failures"]
+
+
+def test_blank_shipping_after_dual_pass_is_extraction_failure():
+    dual = {
+        **_PROFILE,
+        "shipping_delivery": {"fob": "unknown", "freight_paid_by": "unknown"},
+        "line_item_profile_attempted_at": "2026-12-04T00:00:00+00:00",
+    }
+    c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
+    assert c["research_complete"] is False
+    assert "shipping_extraction_failed" in c["blockers"]
+    assert "shipping" in c["extraction_failures"]
+    pkg = build_research_package(_opp(raw_evidence=_full_raw(dual_pass=dual)))
+    assert any("SOFTWARE RETRY REQUIRED" in a for a in pkg["remaining_manual_actions"])
+    assert not any("figure out shipping" in a.lower() for a in pkg["remaining_manual_actions"])
 
 
 def test_research_package_lists_manual_actions():

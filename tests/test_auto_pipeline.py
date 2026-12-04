@@ -315,7 +315,7 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
 
 
 def test_dual_coverage_is_documents_read_not_research_complete():
-    """P0 correction: documents read ≠ research-complete ≠ Worth Reviewing."""
+    """P0: documents read ≠ research-complete. N/N unresolved = extraction failure."""
     from m3.research.auto_pipeline import worth_reviewing_prerequisites
     from m3.research.research_complete import evaluate_research_completion
 
@@ -328,6 +328,7 @@ def test_dual_coverage_is_documents_read_not_research_complete():
         "inventory_complete": True,
         "budget_paused": False,
         "complete_document_review": False,
+        "requirements_identified": 5,
         "requirements_unresolved": 5,
     }
     opp = _opp(
@@ -346,7 +347,8 @@ def test_dual_coverage_is_documents_read_not_research_complete():
     assert prereq["documents_openai_reviewed"] is True
     assert completion["documents_read"] is True
     assert completion["research_complete"] is False
-    assert "unresolved_mandatory_requirements" in completion["blockers"]
+    assert completion["needs_profile_retry"] is True
+    assert "dual_pass_requirement_verification_failed" in completion["blockers"]
     d = evaluate_worth_reviewing(opp)
     assert d["documents_read"] is True
     assert d["research_complete"] is False
@@ -373,8 +375,8 @@ def test_unknown_award_basis_and_shipping_block_worth_reviewing():
     )
     d = evaluate_worth_reviewing(opp)
     assert d["worth_reviewing"] is False
-    assert "award_basis_unknown" in d["blockers"]
-    assert "shipping_terms_unknown" in d["blockers"]
+    assert "award_basis_extraction_failed" in d["blockers"]
+    assert "shipping_extraction_failed" in d["blockers"]
     assert "line_items_not_accounted" not in d["blockers"]
 
 
@@ -464,16 +466,23 @@ def test_expired_contract_is_never_worth_reviewing():
 
 
 def test_unaccounted_line_items_block_worth_reviewing():
+    # Empty lines after a profile attempt = extraction failure (not Sam outreach).
+    dual = {
+        **_PROFILE,
+        "line_items": [],
+        "line_items_complete": True,  # production lie — must not pass
+        "line_item_profile_attempted_at": "2026-12-04T00:00:00+00:00",
+    }
     opp = _opp(
         quantity="1000",
         raw_evidence=_promising_raw(
             package_retrieval={"ok": True, "downloaded_count": 3, "identified_count": 3},
-            dual_pass={"ok": True, "complete": True, **_PROFILE, "line_items_complete": False},
+            dual_pass={"ok": True, "complete": True, **dual},
         ),
     )
     d = evaluate_worth_reviewing(opp)
     assert d["worth_reviewing"] is False
-    assert "line_items_not_accounted" in d["blockers"]
+    assert "line_item_extraction_failed" in d["blockers"]
 
 
 def test_neither_promising_nor_doc_eligible_stops():

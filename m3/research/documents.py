@@ -15,7 +15,7 @@ def _clean(text: str, limit: int = 12000) -> str:
     text = (text or "").replace("\x00", "")
     text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
     text = re.sub(r"\s+", " ", text).strip()
-    return text[:limit]
+    return text[:limit] if limit and limit > 0 else text
 
 
 def extract_html_text(html: str) -> str:
@@ -39,10 +39,15 @@ def _pdf_text_any(data: bytes) -> str:
         return "\n".join((page.extract_text() or "") for page in reader.pages)
 
 
-def extract_pdf_text(data: bytes, *, allow_ocr: bool = True) -> dict[str, Any]:
+def extract_pdf_text(
+    data: bytes, *, allow_ocr: bool = True, max_chars: int = 12000
+) -> dict[str, Any]:
+    """Extract PDF text. ``max_chars`` defaults to 12k for cheap classification;
+    dual-pass / package research should pass a much higher limit — shipping and
+    award clauses often sit past the first few pages (owner 2026-12-04)."""
     try:
         text = _pdf_text_any(data)
-        cleaned = _clean(text)
+        cleaned = _clean(text, limit=max_chars)
         if len(cleaned) >= 40:
             return {"ok": True, "text": cleaned, "format": "pdf", "reason": None, "method": "pdfminer"}
         # OCR fallback for scanned / image PDFs (Build 002H)
@@ -54,7 +59,7 @@ def extract_pdf_text(data: bytes, *, allow_ocr: bool = True) -> dict[str, Any]:
                 if ocr.get("ok") and ocr.get("text"):
                     return {
                         "ok": True,
-                        "text": _clean(str(ocr["text"])),
+                        "text": _clean(str(ocr["text"]), limit=max_chars),
                         "format": "pdf",
                         "reason": None,
                         "method": "ocr_fallback",
