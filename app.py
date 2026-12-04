@@ -311,13 +311,16 @@ def _supplier_form_options() -> dict:
 
 @app.on_event("startup")
 def _startup() -> None:
-    init_database()
-
-    # Keep /healthz fast for Railway: scheduler boot + optional resume can take
-    # longer than the healthcheck window if run inline on startup.
+    # NEVER block Railway healthchecks. init_database + scheduler boot can exceed
+    # the 30s window (volume/DB), which left production on 502.
     import threading
 
-    def _boot_schedulers() -> None:
+    def _boot() -> None:
+        try:
+            init_database()
+            print("startup init_database ok", flush=True)
+        except Exception as exc:
+            print(f"startup init_database failed: {type(exc).__name__}:{exc}", flush=True)
         try:
             from m3.research.schedule_policy import startup_discovery_disabled
 
@@ -360,7 +363,7 @@ def _startup() -> None:
         except Exception as exc:
             print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
 
-    threading.Thread(target=_boot_schedulers, name="m3-scheduler-boot", daemon=True).start()
+    threading.Thread(target=_boot, name="m3-boot", daemon=True).start()
 
 
 def _flash(request: Request, message: str, kind: str = "ok") -> None:
