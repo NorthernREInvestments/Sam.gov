@@ -97,7 +97,7 @@
   {% if sam_sheet_last %}
   <dl class="kv" style="margin-top:1rem">
     <dt>Last import</dt><dd>{{ sam_sheet_last.imported_at }} · {{ sam_sheet_last.file }}</dd>
-    <dt>Rows in file</dt><dd>{{ sam_sheet_last.rows_in_file }} · shortlisted {{ sam_sheet_last.shortlisted }} · deferred to next file {{ sam_sheet_last.deferred_low_priority }}{% if sam_sheet_last.award_records_kept %} · award records kept as intel {{ sam_sheet_last.award_records_kept }} (ledger total {{ sam_sheet_last.award_ledger_total }}){% endif %}</dd>
+    <dt>Rows in file</dt><dd>{{ sam_sheet_last.rows_in_file }} · into research {{ sam_sheet_last.shortlisted }}{% if sam_sheet_last.duplicates_removed %} · duplicates merged {{ sam_sheet_last.duplicates_removed }}{% endif %}{% if sam_sheet_last.deferred_low_priority %} · deferred {{ sam_sheet_last.deferred_low_priority }}{% endif %}{% if sam_sheet_last.award_records_kept %} · award records kept as intel {{ sam_sheet_last.award_records_kept }} (ledger total {{ sam_sheet_last.award_ledger_total }}){% endif %}</dd>
     <dt>Result</dt><dd>kept {{ sam_sheet_last.kept_count }} · screened out {{ sam_sheet_last.trashed_count }} · SAM search calls used: {{ sam_sheet_last.sam_search_calls_used }}</dd>
   </dl>
   {% endif %}

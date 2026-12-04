@@ -147,6 +147,39 @@ def test_awarded_rows_become_intel_not_bids(tmp_path, monkeypatch):
     assert "ACME INC" in ledger and "1760095.85" in ledger
 
 
+def test_dedupe_merges_same_notice_keeping_latest():
+    csv_text = (
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,Active\n"
+        "99999999999999999999999999999999,Original notice,SOL-D,12/01/2026,12/30/2999,Yes\n"
+        "99999999999999999999999999999999,Amended notice,SOL-D,12/02/2026,12/30/2999,Yes\n"
+        "88888888888888888888888888888888,Other notice,SOL-E,12/01/2026,12/30/2999,Yes\n"
+    )
+    headers, rows = sam_sheet.parse_sheet_bytes(csv_text.encode(), "dupes.csv")
+    detected = sam_sheet.detect_mapping(headers, rows)
+    inv = {v["field"]: h for h, v in detected.items() if v["field"]}
+    items = [sam_sheet.row_to_item(r, inv) for r in rows]
+    deduped, removed = sam_sheet.dedupe_items(items)
+    assert removed == 1 and len(deduped) == 2
+    kept = [i for i in deduped if i["solicitation_number"] == "SOL-D"][0]
+    assert kept["title"] == "Amended notice"  # latest posting wins
+
+
+def test_uncapped_import_takes_everything(monkeypatch):
+    captured = {}
+
+    def fake_pipeline(items, **kwargs):
+        captured["items"] = items
+        return {"kept_count": len(items), "trashed_count": 0, "steps": []}
+
+    monkeypatch.setattr(
+        "m3.research.free_source_step_pipeline.continue_free_source_steps_after_list",
+        fake_pipeline,
+    )
+    summary = sam_sheet.run_sheet_import(_synthetic_xlsx(), "synthetic.xlsx")
+    assert summary["shortlisted"] == 2 and summary["deferred_low_priority"] == 0
+    assert len(captured["items"]) == 2
+
+
 def test_csv_fallback_and_legacy_xls_rejected():
     headers, rows = sam_sheet.parse_sheet_bytes(
         b"Notice ID,Title,Current Response Date\nabc-123,Test thing,01/01/2027\n", "synthetic.csv"

@@ -533,6 +533,30 @@ def _is_active(row: dict[str, Any], inv: dict[str, str]) -> bool:
     return _cell(row, inv, "active_flag").lower() in {"yes", "true", "1", "y", "active"}
 
 
+def dedupe_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """One record per Notice ID. Amendments/repeats keep the latest posting.
+
+    Cross-import duplicates are handled downstream by the external_key
+    upsert in promote (an existing record is updated, never duplicated).
+    """
+    by_key: dict[str, dict[str, Any]] = {}
+    removed = 0
+    for it in items:
+        key = str(it.get("external_key") or "")
+        if not key:
+            continue
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = it
+            continue
+        removed += 1
+        prev_posted = _parse_date(prev.get("posted_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        new_posted = _parse_date(it.get("posted_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        if new_posted >= prev_posted:
+            by_key[key] = it
+    return list(by_key.values()), removed
+
+
 def rank_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Open notices first, soonest deadline first; expired/undated last.
 
@@ -568,7 +592,7 @@ def run_sheet_import_file(
     filename: str,
     *,
     mapping_override: dict[str, str] | None = None,
-    max_new: int = 500,
+    max_new: int | None = None,
 ) -> dict[str, Any]:
     """Streaming two-pass import of a saved upload. Zero SAM API calls."""
     preview = preview_from_saved(path)
@@ -593,9 +617,13 @@ def run_sheet_import_file(
             keyed += 1
             skeletons.append(item)
     award_ledger_total = _append_award_ledger(award_records)
+    skeletons, dup_removed = dedupe_items(skeletons)
     ranked = rank_items(skeletons)
-    cap = max(1, int(max_new))
-    shortlist, deferred = ranked[:cap], ranked[cap:]
+    if max_new:  # owner rule: no cap by default — take everything the file offers
+        cap = max(1, int(max_new))
+        shortlist, deferred = ranked[:cap], ranked[cap:]
+    else:
+        shortlist, deferred = ranked, []
 
     # Pass 2: attach descriptions/links for the shortlist only.
     wanted = {str(it.get("notice_id")) for it in shortlist if it.get("notice_id")}
@@ -628,6 +656,7 @@ def run_sheet_import_file(
             "inactive_skipped": inactive,
             "award_records_kept": len(award_records),
             "rows_with_key": keyed,
+            "duplicates_removed": dup_removed,
             "shortlisted": len(shortlist),
             "deferred_low_priority": len(deferred),
             "sam_search_calls_used": 0,
@@ -642,6 +671,7 @@ def run_sheet_import_file(
         "award_records_kept": len(award_records),
         "award_ledger_total": award_ledger_total,
         "rows_with_key": keyed,
+        "duplicates_removed": dup_removed,
         "shortlisted": len(shortlist),
         "deferred_low_priority": len(deferred),
         "kept_count": pipeline.get("kept_count"),
@@ -659,7 +689,7 @@ def run_sheet_import(
     filename: str,
     *,
     mapping_override: dict[str, str] | None = None,
-    max_new: int = 500,
+    max_new: int | None = None,
 ) -> dict[str, Any]:
     """Bytes-based import for small files (kept for tests/callers)."""
     saved = save_upload(content, filename)

@@ -3165,7 +3165,7 @@ async def sam_sheet_upload(
 async def sam_sheet_import(
     request: Request,
     stored_file: str = Form(...),
-    max_new: int = Form(500),
+    max_new: int = Form(0),
     user: User | None = Depends(current_user),
 ):
     if not user or not is_primary_owner(user):
@@ -3194,7 +3194,7 @@ async def sam_sheet_import(
         path,
         path.name,
         mapping_override=override or None,
-        max_new=max(1, min(int(max_new or 500), 5000)),
+        max_new=(max(1, int(max_new)) if int(max_new or 0) > 0 else None),
     )
     return RedirectResponse("/settings/research?sam_sheet=ok", status_code=303)
 
