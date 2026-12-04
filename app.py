@@ -3096,6 +3096,10 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
     flash = None
     if request.query_params.get("saved") == "1":
         flash = {"message": "Research budget policy updated.", "kind": "ok"}
+    if request.query_params.get("sam_sheet") == "ok":
+        flash = {"message": "SAM.gov spreadsheet imported — 0 search calls used. Shortlisted notices entered the normal research funnel.", "kind": "ok"}
+    from m3.research.sam_sheet import load_last_import
+
     return TEMPLATES.TemplateResponse(
         "settings_research.html",
         _ctx(
@@ -3108,8 +3112,83 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
             spends=spends,
             flash=flash,
             can_manage_users=True,
+            sam_sheet_last=load_last_import(),
         ),
     )
+
+
+@app.post("/settings/research/sam-sheet/upload")
+async def sam_sheet_upload(
+    request: Request,
+    file: UploadFile = File(...),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return RedirectResponse("/settings", status_code=303)
+    raw = await file.read()
+    if len(raw) > get_settings().upload_max_bytes:
+        return RedirectResponse("/settings/research", status_code=303)
+    name = file.filename or "sam_export.xlsx"
+    if not name.lower().endswith((".csv", ".xlsx", ".txt")):
+        return RedirectResponse("/settings/research", status_code=303)
+    from m3.research import sam_sheet as sheet
+
+    try:
+        headers, rows = sheet.parse_sheet_bytes(raw, name)
+    except Exception as exc:
+        return TEMPLATES.TemplateResponse(
+            "sam_sheet_preview.html",
+            _ctx(request, user, "settings", parse_error=str(exc), filename=name),
+            status_code=400,
+        )
+    saved = sheet.save_upload(raw, name)
+    detected = sheet.detect_mapping(headers, rows[:25])
+    return TEMPLATES.TemplateResponse(
+        "sam_sheet_preview.html",
+        _ctx(
+            request,
+            user,
+            "settings",
+            filename=name,
+            stored_file=saved.name,
+            headers=headers,
+            mapping=detected,
+            fields=sheet.TARGET_FIELDS,
+            warnings=sheet.mapping_warnings(detected),
+            row_count=len(rows),
+        ),
+    )
+
+
+@app.post("/settings/research/sam-sheet/import")
+async def sam_sheet_import(
+    request: Request,
+    stored_file: str = Form(...),
+    max_new: int = Form(500),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return RedirectResponse("/settings", status_code=303)
+    from m3.research import sam_sheet as sheet
+
+    inbox = sheet.sheet_store_dir() / "inbox"
+    path = inbox / Path(stored_file).name
+    if not path.exists():
+        return RedirectResponse("/settings/research", status_code=303)
+    form = await request.form()
+    # Index-based fields: hidden header_<i> + select map_<i> (headers may
+    # contain characters that make unsafe form-field names).
+    override: dict[str, str] = {}
+    i = 0
+    while f"header_{i}" in form:
+        override[str(form[f"header_{i}"])] = str(form.get(f"map_{i}") or "")
+        i += 1
+    override = {h: f for h, f in override.items() if f}
+    if override:
+        sheet.save_mapping_profile(override)
+    content = path.read_bytes()
+    sheet.run_sheet_import(content, path.name, mapping_override=override or None, max_new=max(1, min(int(max_new or 500), 5000)))
+    return RedirectResponse("/settings/research?sam_sheet=ok", status_code=303)
 
 
 @app.post("/settings/research")

@@ -43,6 +43,22 @@
 </section>
 
 <section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">SAM.gov spreadsheet import</h2>
+  <p class="muted" style="margin:.25rem 0">Download the full active-notices file from SAM.gov and upload it here (daily is fine). Discovery from the file costs <strong>0 SAM.gov search calls</strong> — notices are screened locally, ranked soonest-deadline-first, and the shortlist enters the same research funnel. API calls are then spent only investigating shortlisted contracts. Column mapping is confirmed once and remembered.</p>
+  <form method="post" action="/settings/research/sam-sheet/upload" enctype="multipart/form-data" class="form-grid cols-2" style="margin-top:.75rem">
+    <label class="field"><span>SAM.gov export (.xlsx or .csv)</span><input type="file" name="file" accept=".xlsx,.csv,.txt" required></label>
+    <div class="form-actions"><button type="submit">Upload &amp; check columns</button></div>
+  </form>
+  {% if sam_sheet_last %}
+  <dl class="kv" style="margin-top:1rem">
+    <dt>Last import</dt><dd>{{ sam_sheet_last.imported_at }} · {{ sam_sheet_last.file }}</dd>
+    <dt>Rows in file</dt><dd>{{ sam_sheet_last.rows_in_file }} · shortlisted {{ sam_sheet_last.shortlisted }} · deferred to next file {{ sam_sheet_last.deferred_low_priority }}</dd>
+    <dt>Result</dt><dd>kept {{ sam_sheet_last.kept_count }} · screened out {{ sam_sheet_last.trashed_count }} · SAM search calls used: {{ sam_sheet_last.sam_search_calls_used }}</dd>
+  </dl>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
   <h2 style="margin-top:0">Recent research jobs</h2>
   <div class="table-wrap">
   <table>

@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}SAM.gov spreadsheet — check columns · M3{% endblock %}
+{% block content %}
+<a class="back-link" href="/settings/research">← Research spending</a>
+<h1>SAM.gov spreadsheet import</h1>
+{% if parse_error %}
+<div class="flash err">Could not read <strong>{{ filename }}</strong>: {{ parse_error }}. Save the file as .xlsx or .csv and try again.</div>
+{% else %}
+<p class="lead">File: <strong>{{ filename }}</strong> · {{ row_count }} rows. Below is how the system reads each column — check the sample values, correct anything wrong, then import. Your corrections are remembered, so tomorrow's upload of the same export should need no changes. Importing uses <strong>0 SAM.gov search calls</strong>.</p>
+{% for w in warnings %}<div class="flash err">{{ w }}</div>{% endfor %}
+<form method="post" action="/settings/research/sam-sheet/import">
+  <input type="hidden" name="stored_file" value="{{ stored_file }}">
+  <div class="table-wrap panel">
+  <table>
+    <thead><tr><th>Spreadsheet column</th><th>Samples from your file</th><th>Read as</th><th>Confidence</th></tr></thead>
+    <tbody>
+    {% for h in headers %}
+      {% set m = mapping[h] %}
+      <tr>
+        <td><strong>{{ h }}</strong><input type="hidden" name="header_{{ loop.index0 }}" value="{{ h }}"></td>
+        <td class="muted">{% for s in m.samples[:3] %}<div>{{ s[:60] }}</div>{% endfor %}</td>
+        <td>
+          <select name="map_{{ loop.index0 }}">
+            <option value="">— ignore this column —</option>
+            {% for fkey, flabel, freq in fields %}
+            <option value="{{ fkey }}" {% if m.field == fkey %}selected{% endif %}>{{ flabel }}{% if freq %} *{% endif %}</option>
+            {% endfor %}
+          </select>
+        </td>
+        <td>{% if m.confidence == 'high' %}✔ header match{% elif m.confidence == 'low' %}⚠ guessed from values{% else %}—{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <p class="muted">* Notice ID, Title, and Response deadline matter most: Notice ID keys every later API investigation call, and undated notices can't be promoted as active. Notices are ranked soonest-deadline-first; only the top group enters the research funnel per import so the queue stays usable — the rest resurface on tomorrow's file.</p>
+  <div class="form-grid cols-2 panel">
+    <label class="field"><span>Max notices to send into research from this file</span><input type="number" name="max_new" value="500" min="1" max="5000"></label>
+    <div class="form-actions"><button type="submit">Confirm mapping &amp; import</button></div>
+  </div>
+</form>
+{% endif %}
+{% endblock %}

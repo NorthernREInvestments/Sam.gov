@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-03 — SAM.gov spreadsheet import (owner-directed)
+
+- New `m3/research/sam_sheet.py`: owner uploads the full SAM.gov active-notices export (.xlsx/.csv) under Settings → Research spending. Discovery from the file costs **0 SAM search calls**; rows are normalized to the standard SAM item shape and enter the existing shared steps in metadata-only mode (deterministic screen, no OpenAI, no PDF credits), then the normal funnel investigates shortlisted contracts by Notice ID. Also fixes the >90-day-posted still-open blind spot of the sweep.
+- Column mapping is deterministic: header alias dictionary + content-based detection (Notice ID/NAICS/dates) as backup, a preview screen with sample values and per-column correction dropdowns, and a saved mapping profile so daily re-uploads need no re-teaching. Notices ranked soonest-deadline-first with a per-import cap (default 500) so the queue stays usable; deferred rows resurface on the next daily file. Slim API sweeps unchanged for same-day postings.
+- Validated with synthetic files only (5 new tests) — **real SAM.gov export compatibility is not yet verified**: no real export file was on the machine at build time (Desktop held only the Chromebook/RFB attachments). First real upload calibrates the aliases via the preview screen.
+
 ## 2026-12-03 — Sam Operations Phase 1 (owner decisions & clarifications)
 
 - Restored 26 researched financing companies (King Trade Capital, SMB Compass, Sigma Funding, Elint, Mission Driven Finance, Hatch, 1776 Capital, Beacon, Capital Business Finance, GB GovCon, Perennial, United Fundings, ROK, Republic Capital Access, VendorPayment, Lily Pad, The Funding Guy, Factor & Fund, Govbanc, Setscale, Mitsubishi HC Capital, ANGLE, Ingram Micro PS Financing, D&H ACE, ScanSource Flex, DLL) as clearly-marked **unverified research leads** (owner-directed exception to the earlier cleanup); TradeCap, Riviera, SouthStar and all of Sam's existing records untouched. Financing list now shows a confirmed-capability panel; leads never count as available financing.

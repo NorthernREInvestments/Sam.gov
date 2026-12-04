@@ -1,0 +1,84 @@
+"""SAM.gov spreadsheet import tests — SYNTHETIC fixture file only.
+
+No real SAM.gov export has been processed yet; these tests validate the
+parser/mapping/ranking machinery, not real-file compatibility.
+"""
+
+import io
+
+from m3.research import sam_sheet
+
+
+def _synthetic_xlsx() -> bytes:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Notice ID", "Title", "Solicitation Number", "Posted Date", "Current Response Date", "Department/Ind. Agency", "NAICS Code(s)", "Set Aside", "Contract Opportunity Type"])
+    ws.append(["123e4567-e89b-12d3-a456-426614174000", "Chromebook laptops for schools", "SOL-001", "12/01/2026", "01/15/2027", "Some School District", "541519", "Total Small Business", "Solicitation"])
+    ws.append(["123e4567-e89b-12d3-a456-426614174001", "Office paper supplies", "SOL-002", "12/01/2026", "12/20/2026", "City Agency", "322230", "", "Solicitation"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_parse_and_detect_mapping():
+    headers, rows = sam_sheet.parse_sheet_bytes(_synthetic_xlsx(), "synthetic.xlsx")
+    assert "Notice ID" in headers and len(rows) == 2
+    detected = sam_sheet.detect_mapping(headers, rows)
+    assert detected["Notice ID"]["field"] == "notice_id"
+    assert detected["Current Response Date"]["field"] == "deadline"
+    assert detected["NAICS Code(s)"]["field"] == "naics"
+    assert sam_sheet.mapping_warnings(detected) == []
+
+
+def test_row_to_item_shape():
+    headers, rows = sam_sheet.parse_sheet_bytes(_synthetic_xlsx(), "synthetic.xlsx")
+    detected = sam_sheet.detect_mapping(headers, rows)
+    inv = {v["field"]: h for h, v in detected.items() if v["field"]}
+    item = sam_sheet.row_to_item(rows[0], inv)
+    assert item["external_key"] == "sam:123e4567-e89b-12d3-a456-426614174000"
+    assert item["official_url"].endswith("/opp/123e4567-e89b-12d3-a456-426614174000/view")
+    assert item["deadline_at"].startswith("2027-01-15")
+    assert item["source_key"] == "sam_gov"
+
+
+def test_ranking_soonest_deadline_first():
+    headers, rows = sam_sheet.parse_sheet_bytes(_synthetic_xlsx(), "synthetic.xlsx")
+    detected = sam_sheet.detect_mapping(headers, rows)
+    inv = {v["field"]: h for h, v in detected.items() if v["field"]}
+    items = [sam_sheet.row_to_item(r, inv) for r in rows]
+    ranked = sam_sheet.rank_items(items)
+    assert ranked[0]["solicitation_number"] == "SOL-002"  # Dec 2026 before Jan 2027
+
+
+def test_import_uses_zero_search_calls_and_caps_shortlist(monkeypatch):
+    captured = {}
+
+    def fake_pipeline(items, **kwargs):
+        captured["items"] = items
+        captured["kwargs"] = kwargs
+        return {"kept_count": len(items), "trashed_count": 0, "steps": []}
+
+    monkeypatch.setattr(
+        "m3.research.free_source_step_pipeline.continue_free_source_steps_after_list",
+        fake_pipeline,
+    )
+    summary = sam_sheet.run_sheet_import(_synthetic_xlsx(), "synthetic.xlsx", max_new=1)
+    assert summary["sam_search_calls_used"] == 0
+    assert summary["rows_in_file"] == 2
+    assert summary["shortlisted"] == 1 and summary["deferred_low_priority"] == 1
+    assert captured["kwargs"]["allow_openai"] is False
+    assert captured["kwargs"]["read_docs"] is False
+
+
+def test_csv_fallback_and_legacy_xls_rejected():
+    headers, rows = sam_sheet.parse_sheet_bytes(
+        b"Notice ID,Title,Current Response Date\nabc-123,Test thing,01/01/2027\n", "synthetic.csv"
+    )
+    assert headers[0] == "Notice ID" and rows[0]["Title"] == "Test thing"
+    try:
+        sam_sheet.parse_sheet_bytes(b"junk", "old.xls")
+        raise AssertionError("legacy xls must be rejected")
+    except ValueError as exc:
+        assert "legacy_xls" in str(exc)
