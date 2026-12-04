@@ -312,53 +312,55 @@ def _supplier_form_options() -> dict:
 @app.on_event("startup")
 def _startup() -> None:
     init_database()
-    # Startup harvest / resume is off when M3_DISABLE_STARTUP_DISCOVERY=1 (default).
-    # Scheduled slot daemons below are separate from a full acquisition harvest.
-    try:
-        from m3.research.schedule_policy import startup_discovery_disabled
 
-        if not startup_discovery_disabled():
-            from m3.db import SessionLocal
-            from m3.research.population_acquire import resume_incomplete_jobs
+    # Keep /healthz fast for Railway: scheduler boot + optional resume can take
+    # longer than the healthcheck window if run inline on startup.
+    import threading
 
-            db = SessionLocal()
-            try:
-                resume_incomplete_jobs(db)
-            finally:
-                db.close()
-    except Exception:
-        pass
-    # NextBid: engage killswitch status; NEVER auto-start under emergency stop
-    try:
-        from m3.research.nextbid_killswitch import engage_emergency_stop, emergency_stop_status
-        from m3.research.nextbid_schedule import (
-            pause_scheduler,
-            start_auto_pipeline_scheduler,
-            start_free_source_daily_scheduler,
-            start_nextbid_scheduler,
-            start_sam_daily_scheduler,
-        )
+    def _boot_schedulers() -> None:
+        try:
+            from m3.research.schedule_policy import startup_discovery_disabled
 
-        settings = get_settings()
-        if settings.nextbid_emergency_stop or not settings.nextbid_enabled:
-            engage_emergency_stop(reason="startup_emergency_stop_or_disabled")
-            pause_scheduler(reason="startup_emergency_stop_or_disabled")
-        elif emergency_stop_status().get("metered_calls_allowed"):
-            start_nextbid_scheduler()
-        else:
-            pause_scheduler(reason="killswitch_engaged")
-        # Free portals: 08:00 + 15:00 weekdays
-        start_free_source_daily_scheduler()
-        # SAM.gov: separate 05:00 / 12:00 / 17:00 weekdays
-        start_sam_daily_scheduler()
-        # Funnel drain: new UI-ready keeps → commercial pipeline → Manual next steps / Worth reviewing
-        started_drain = start_auto_pipeline_scheduler()
-        print(
-            f"startup auto_pipeline_scheduler started={started_drain}",
-            flush=True,
-        )
-    except Exception as exc:
-        print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
+            if not startup_discovery_disabled():
+                from m3.db import SessionLocal
+                from m3.research.population_acquire import resume_incomplete_jobs
+
+                db = SessionLocal()
+                try:
+                    resume_incomplete_jobs(db)
+                finally:
+                    db.close()
+        except Exception as exc:
+            print(f"startup discovery resume skipped: {type(exc).__name__}:{exc}", flush=True)
+        try:
+            from m3.research.nextbid_killswitch import engage_emergency_stop, emergency_stop_status
+            from m3.research.nextbid_schedule import (
+                pause_scheduler,
+                start_auto_pipeline_scheduler,
+                start_free_source_daily_scheduler,
+                start_nextbid_scheduler,
+                start_sam_daily_scheduler,
+            )
+
+            settings = get_settings()
+            if settings.nextbid_emergency_stop or not settings.nextbid_enabled:
+                engage_emergency_stop(reason="startup_emergency_stop_or_disabled")
+                pause_scheduler(reason="startup_emergency_stop_or_disabled")
+            elif emergency_stop_status().get("metered_calls_allowed"):
+                start_nextbid_scheduler()
+            else:
+                pause_scheduler(reason="killswitch_engaged")
+            start_free_source_daily_scheduler()
+            start_sam_daily_scheduler()
+            started_drain = start_auto_pipeline_scheduler()
+            print(
+                f"startup auto_pipeline_scheduler started={started_drain}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
+
+    threading.Thread(target=_boot_schedulers, name="m3-scheduler-boot", daemon=True).start()
 
 
 def _flash(request: Request, message: str, kind: str = "ok") -> None:
@@ -376,13 +378,12 @@ def _login_redirect() -> RedirectResponse:
 
 @app.get("/healthz")
 def healthz():
-    from m3.research.nextbid_schedule import auto_pipeline_scheduler_status
+    auto_pipeline = {"started": None}
+    try:
+        from m3.research.nextbid_schedule import auto_pipeline_scheduler_status
 
-    st = auto_pipeline_scheduler_status()
-    return {
-        "ok": True,
-        "build": BUILD_ID,
-        "auto_pipeline": {
+        st = auto_pipeline_scheduler_status()
+        auto_pipeline = {
             "started": st.get("started"),
             "paused": st.get("paused"),
             "interval_sec": st.get("interval_sec"),
@@ -392,8 +393,10 @@ def healthz():
             or st.get("finished_at"),
             "advanced_steps_total": (st.get("last_result") or {}).get("advanced_steps_total"),
             "last_error": st.get("last_error"),
-        },
-    }
+        }
+    except Exception as exc:  # noqa: BLE001
+        auto_pipeline = {"started": False, "error": f"{type(exc).__name__}:{exc}"[:120]}
+    return {"ok": True, "build": BUILD_ID, "auto_pipeline": auto_pipeline}
 
 
 @app.get("/api/m3/procurement/queues")
