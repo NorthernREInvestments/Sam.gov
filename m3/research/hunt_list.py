@@ -9,6 +9,9 @@ and whether any known supplier already matches.
 
 Supplier *costs* are never invented here — where no supplier is known,
 the row says so plainly: that is precisely what Sam hunts.
+
+Status vocabulary (2026-12-04): documents_read ≠ research_complete ≠
+Worth Reviewing ≠ bid-ready.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from m3.models import Opportunity, Task
+from m3.research.research_complete import evaluate_research_completion
 
 QUOTE_WORTHY_STAGES = {"quote_worthy", "commercially_verified", "financeable_candidate"}
 
@@ -55,6 +59,7 @@ def format_line_items(opp: Opportunity, *, max_lines: int = 5) -> list[str]:
 
 def format_hunt_row(opp: Opportunity, *, task_id: str | None, now: datetime) -> dict[str, Any]:
     raw = _raw(opp)
+    completion = evaluate_research_completion(opp)
     dl = opp.deadline_at
     if dl is not None and dl.tzinfo is None:
         dl = dl.replace(tzinfo=timezone.utc)
@@ -72,11 +77,16 @@ def format_hunt_row(opp: Opportunity, *, task_id: str | None, now: datetime) -> 
         "value_amount": value.get("amount"),
         "value_class": value.get("class"),
         "stage": opp.readiness_stage,
-        "research_complete": bool((raw.get("dual_pass") or {}).get("complete")),
+        "documents_read": bool(completion.get("documents_read")),
+        "research_complete": bool(completion.get("research_complete")),
+        "worth_reviewing": bool(
+            raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
+        ),
         "task_id": task_id,
         "supplier_matches": int(supplier.get("match_count") or 0),
         "needs_supplier": int(supplier.get("match_count") or 0) == 0,
         "official_url": opp.official_url,
+        "research_missing": completion.get("missing") or [],
     }
 
 
@@ -117,7 +127,9 @@ def build_hunt_list(db: Session, *, limit: int = 100) -> dict[str, Any]:
     return {
         "rows": rows[:limit],
         "total": len(rows),
+        "documents_read": sum(1 for r in rows if r["documents_read"]),
         "research_complete": sum(1 for r in rows if r["research_complete"]),
+        "worth_reviewing": sum(1 for r in rows if r["worth_reviewing"]),
         "awaiting_quote": sum(1 for r in rows if r["task_id"]),
         "needs_supplier": sum(1 for r in rows if r["needs_supplier"]),
         "with_task": sum(1 for r in rows if r["task_id"]),

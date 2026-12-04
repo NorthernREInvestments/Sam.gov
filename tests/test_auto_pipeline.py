@@ -46,13 +46,38 @@ def test_product_fit_alone_is_not_worth_reviewing():
 
 
 def _promising_raw(**extra):
+    """Commercially promising + research-complete channel payloads (P0 2026-12-04)."""
     raw = {
         "value_research": {
             "class": "supported_preliminary_estimate",
             "amount": 500000,
             "gate": {"ok": True},
+            "sources_exhausted": True,
+            "at": "2026-12-04T00:00:00+00:00",
         },
-        "historical_research": {"usable_unit_prices": 2, "awards": [{"awardee": "ACME"}]},
+        "historical_research": {
+            "usable_unit_prices": 2,
+            "awards": [{"awardee": "ACME"}],
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "competitive_intel": {
+            "prior_winners": ["ACME"],
+            "independent_reseller_signal": True,
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "supplier_research": {
+            "match_count": 1,
+            "matches": [{"name": "ACME Dist"}],
+            "catalog_matches": [],
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "prelim_financial": {
+            "ok": True,
+            "proposed_revenue": 500000,
+            "hypothetical_target_costs": True,
+            "verified_supplier_quote": False,
+            "at": "2026-12-04T00:00:00+00:00",
+        },
     }
     raw.update(extra)
     return raw
@@ -94,7 +119,11 @@ def test_supported_estimate_above_threshold_is_worth_reviewing():
         ),
     )
     d = evaluate_worth_reviewing(opp)
+    assert d["documents_read"] is True
+    assert d["research_complete"] is True
     assert d["worth_reviewing"] is True
+    assert d["research_package"] is not None
+    assert d["research_package"]["remaining_manual_actions"]
     assert all(d["prerequisites"].values())
     assert any(r.startswith("value_") for r in d["reasons"])
 
@@ -252,26 +281,43 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
         "pass2_complete": True,
         "inventory_complete": True,
         "budget_paused": False,
+        "requirements_unresolved": 0,
     }
     opp = _opp(
         quantity="250",
-        raw_evidence={
-            # No usable unit prices and no $ value yet — Sam finds pricing.
-            "value_research": {"class": "value_unknown", "amount": None},
-            "historical_research": {"usable_unit_prices": 0, "awards": [{"awardee": "ACME"}]},
-            "competitive_intel": {"prior_winners": ["ACME"]},
-            "supplier_research": {"match_count": 0},
-            "package_retrieval": {"ok": True, "downloaded_count": 1, "identified_count": 1},
-            "dual_pass": {"ok": True, "complete": False, "coverage": coverage, **_PROFILE},
-        },
+        raw_evidence=_promising_raw(
+            # No $ value yet — sources exhausted; Sam finds pricing.
+            value_research={
+                "class": "value_unknown",
+                "amount": None,
+                "sources_exhausted": True,
+                "at": "2026-12-04T00:00:00+00:00",
+            },
+            historical_research={
+                "usable_unit_prices": 0,
+                "awards": [{"awardee": "ACME"}],
+                "at": "2026-12-04T00:00:00+00:00",
+            },
+            competitive_intel={
+                "prior_winners": ["ACME"],
+                "at": "2026-12-04T00:00:00+00:00",
+            },
+            supplier_research={"match_count": 0, "at": "2026-12-04T00:00:00+00:00"},
+            package_retrieval={"ok": True, "downloaded_count": 1, "identified_count": 1},
+            dual_pass={"ok": True, "complete": False, "coverage": coverage, **_PROFILE},
+        ),
     )
     d = evaluate_worth_reviewing(opp)
     assert "docs_verified_firm_qty_historical_demand" in d["reasons"]
+    assert d["documents_read"] is True
+    assert d["research_complete"] is True
     assert d["worth_reviewing"] is True
 
 
-def test_dual_coverage_counts_as_openai_reviewed():
+def test_dual_coverage_is_documents_read_not_research_complete():
+    """P0 correction: documents read ≠ research-complete ≠ Worth Reviewing."""
     from m3.research.auto_pipeline import worth_reviewing_prerequisites
+    from m3.research.research_complete import evaluate_research_completion
 
     coverage = {
         "pages_total": 3,
@@ -281,7 +327,7 @@ def test_dual_coverage_counts_as_openai_reviewed():
         "pass2_complete": True,
         "inventory_complete": True,
         "budget_paused": False,
-        "complete_document_review": False,  # unresolved findings do not block
+        "complete_document_review": False,
         "requirements_unresolved": 5,
     }
     opp = _opp(
@@ -296,8 +342,16 @@ def test_dual_coverage_counts_as_openai_reviewed():
         )
     )
     prereq = worth_reviewing_prerequisites(opp)
+    completion = evaluate_research_completion(opp)
     assert prereq["documents_openai_reviewed"] is True
-    assert evaluate_worth_reviewing(opp)["worth_reviewing"] is True
+    assert completion["documents_read"] is True
+    assert completion["research_complete"] is False
+    assert "unresolved_mandatory_requirements" in completion["blockers"]
+    d = evaluate_worth_reviewing(opp)
+    assert d["documents_read"] is True
+    assert d["research_complete"] is False
+    assert d["worth_reviewing"] is False
+    assert "research_not_complete" in d["blockers"]
 
 
 def test_unknown_award_basis_and_shipping_block_worth_reviewing():

@@ -9,16 +9,48 @@
 {% if openai_pursuit %}
 <section class="panel" style="margin-bottom:1rem">
   <p style="margin:0"><span class="badge">Worth reviewing</span>
-    Commercially promising for M3{% if openai_pursuit.quote_ready %} · quote-ready signal{% endif %}.
+    Research-complete and commercially promising for M3{% if openai_pursuit.quote_ready %} · quote-ready signal{% endif %}.
     {% if openai_pursuit.readiness_stage %} Stage: {{ openai_pursuit.readiness_stage }}.{% endif %}
   </p>
   {% if openai_pursuit.match_reason %}<p class="muted" style="margin:.4rem 0 0">{{ openai_pursuit.match_reason }}</p>{% endif %}
+  {% if openai_pursuit.manual_actions %}
+  <p style="margin:.5rem 0 0"><strong>Remaining manual actions</strong></p>
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for a in openai_pursuit.manual_actions %}<li>{{ a }}</li>{% endfor %}
+  </ul>
+  {% endif %}
   {% if can_write and saved_id %}
   <form method="post" action="/opportunities/{{ saved_id }}/dismiss-pursuit" class="form-actions" style="margin-top:.6rem">
     <input type="hidden" name="return_to" value="{{ return_to or ('/opportunities/' ~ saved_id) }}">
     <button type="submit" class="secondary small">Dismiss from Worth reviewing</button>
   </form>
   {% endif %}
+</section>
+{% elif research_completion %}
+<section class="panel" style="margin-bottom:1rem">
+  <p style="margin:0">
+    {% if research_completion.research_complete %}<span class="badge">Research-complete</span> Automated research exhausted — commercial evidence not yet sufficient for Worth Reviewing.
+    {% elif research_completion.documents_read %}<span class="badge">Documents read</span> Solicitation analysis finished; research is not complete yet.
+    {% else %}<span class="badge">Research in progress</span> Automated research still running or incomplete.
+    {% endif %}
+  </p>
+  {% if research_completion.missing %}
+  <p class="muted" style="margin:.4rem 0 0">Still needed: {{ research_completion.missing|join(', ') }}</p>
+  {% endif %}
+  {% if research_completion.exhausted_incomplete %}
+  <p class="muted" style="margin:.4rem 0 0">Checked, not found: {{ research_completion.exhausted_incomplete|join('; ') }}</p>
+  {% endif %}
+</section>
+{% endif %}
+{% if research_package and research_package.financial_research and (openai_pursuit or research_completion.research_complete) %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Research package (summary)</h2>
+  <dl class="kv">
+    <dt>Ballpark / modeled sell</dt><dd>{% if research_package.financial_research.estimated_selling_price %}${{ '{:,.0f}'.format(research_package.financial_research.estimated_selling_price) }}{% else %}—{% endif %}</dd>
+    <dt>Max landed cost target</dt><dd>{% if research_package.financial_research.max_total_landed_cost %}${{ '{:,.0f}'.format(research_package.financial_research.max_total_landed_cost) }}{% else %}—{% endif %}{% if research_package.financial_research.hypothetical_target_costs %} <span class="muted">(hypothetical until firm quote)</span>{% endif %}</dd>
+    <dt>Prior winners</dt><dd>{% if research_package.historical_research.prior_winners %}{{ research_package.historical_research.prior_winners|join(', ') }}{% else %}none identified{% endif %}</dd>
+    <dt>Supplier matches</dt><dd>{{ research_package.supplier_and_product.match_count }}</dd>
+  </dl>
 </section>
 {% endif %}
 <div class="actions" style="margin-bottom:.75rem">

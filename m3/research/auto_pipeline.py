@@ -536,41 +536,17 @@ def _dual_review_complete(dual: dict[str, Any]) -> bool:
 
 
 def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
-    """Owner rule: before Worth Reviewing, ALL prior research must be complete.
+    """Owner rule: Worth Reviewing requires research-complete, not documents-read.
 
-    - historical pricing searched (USAspending step ran and stored evidence)
-    - solicitation documents downloaded (package retrieval with files on disk)
-    - documents pushed through OpenAI (dual-pass every-word read complete)
-    - EVERY line item accounted for (item, quantity, UoM — nothing grouped away)
-    - award basis known: per-line-item vs all-or-none vs lot vs single price
-    - shipping terms known: FOB + who pays freight
-    Unknown mandatory knowledge fails the gate; it becomes a clarification
-    in Manual next steps instead of reaching the owner as a decision.
+    Canonical evaluator: ``m3.research.research_complete.evaluate_research_completion``.
+    Documents OpenAI-reviewed is one component only.
     """
-    raw = _raw(opp)
-    hist = raw.get("historical_research")
-    pkg = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
-    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
-    ship = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
-    dl = getattr(opp, "deadline_at", None)
-    deadline_open = False
-    if dl is not None:
-        if dl.tzinfo is None:
-            dl = dl.replace(tzinfo=timezone.utc)
-        deadline_open = dl >= datetime.now(timezone.utc)
-    return {
-        "deadline_open": deadline_open,
-        "historical_pricing_searched": isinstance(hist, dict) and bool(hist),
-        "documents_downloaded": bool(pkg.get("ok"))
-        and int(pkg.get("downloaded_count") or 0) > 0,
-        "documents_openai_reviewed": _dual_review_complete(dual),
-        "line_items_accounted": bool(dual.get("line_items_complete"))
-        and isinstance(dual.get("line_items"), list),
-        "award_basis_known": str(award.get("type") or "unknown") != "unknown",
-        "shipping_terms_known": str(ship.get("fob") or "unknown") != "unknown"
-        and str(ship.get("freight_paid_by") or "unknown") != "unknown",
-    }
+    from m3.research.research_complete import (
+        evaluate_research_completion,
+        worth_reviewing_prerequisites_from_completion,
+    )
+
+    return worth_reviewing_prerequisites_from_completion(evaluate_research_completion(opp))
 
 
 def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
@@ -656,34 +632,42 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
 
 
 def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
-    """Final Worth Reviewing gate — commercial promise AND all prior research.
+    """Final Worth Reviewing gate — research-complete AND commercial viability.
 
-    Requires: historical pricing searched, documents downloaded, documents
-    pushed through OpenAI (dual-pass complete). Until then an opportunity may
-    be commercially promising but is NOT Worth Reviewing and must not reach
-    the owner queue.
+    Documents-read alone is never enough. Research-complete opportunities that
+    lack commercial evidence stay out of Worth Reviewing.
     """
+    from m3.research.research_complete import (
+        build_research_package,
+        evaluate_research_completion,
+    )
+
     decision = evaluate_commercial_promise(opp)
+    completion = evaluate_research_completion(opp)
     prereq = worth_reviewing_prerequisites(opp)
     blockers = list(decision.get("blockers") or [])
-    prereq_blockers = {
-        "deadline_open": "deadline_not_open",
-        "historical_pricing_searched": "historical_pricing_not_searched",
-        "documents_downloaded": "documents_not_downloaded",
-        "documents_openai_reviewed": "documents_not_openai_reviewed",
-        "line_items_accounted": "line_items_not_accounted",
-        "award_basis_known": "award_basis_unknown",
-        "shipping_terms_known": "shipping_terms_unknown",
-    }
-    for key, blocker in prereq_blockers.items():
-        if not prereq.get(key) and blocker not in blockers:
-            blockers.append(blocker)
-    worth = bool(decision.get("promising")) and all(prereq.values())
+    for b in completion.get("blockers") or []:
+        if b not in blockers:
+            blockers.append(b)
+    if not completion.get("deadline_open") and "deadline_not_open" not in blockers:
+        blockers.append("deadline_not_open")
+    if not completion.get("research_complete") and "research_not_complete" not in blockers:
+        blockers.append("research_not_complete")
+    worth = (
+        bool(decision.get("promising"))
+        and bool(completion.get("research_complete"))
+        and bool(completion.get("deadline_open"))
+    )
+    package = build_research_package(opp) if worth or completion.get("research_complete") else None
     return {
         **decision,
         "worth_reviewing": worth,
         "blockers": blockers,
         "prerequisites": prereq,
+        "research_completion": completion,
+        "documents_read": bool(completion.get("documents_read")),
+        "research_complete": bool(completion.get("research_complete")),
+        "research_package": package,
     }
 
 
@@ -737,6 +721,20 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     raw["worth_reviewing_reasons"] = decision.get("reasons") or []
     raw["worth_reviewing_blockers"] = decision.get("blockers") or []
     raw["owner_pursuit_review"] = bool(decision["worth_reviewing"])
+    raw["documents_read"] = bool(decision.get("documents_read"))
+    raw["research_complete"] = bool(decision.get("research_complete"))
+    completion = decision.get("research_completion")
+    if isinstance(completion, dict):
+        raw["research_completion"] = {
+            "ok": completion.get("ok"),
+            "documents_read": completion.get("documents_read"),
+            "blockers": completion.get("blockers") or [],
+            "missing": completion.get("missing") or [],
+            "exhausted_incomplete": completion.get("exhausted_incomplete") or [],
+            "at": _utc(),
+        }
+    if decision.get("research_package"):
+        raw["research_package"] = decision["research_package"]
     if decision["worth_reviewing"]:
         raw["worth_reviewing_at"] = _utc()
     else:

@@ -2,6 +2,17 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — P0: research-complete ≠ documents-read; Worth Reviewing package
+
+- Canonical evaluator `m3/research/research_complete.py`: Documents Read (dual-pass coverage) is separate from Research Complete (value, historical, competitive, supplier, prelim financial, package, line items, award basis, shipping, no unresolved mandatory requirements/amendments). Exhausted channels with no findings are recorded, not faked as successes.
+- Worth Reviewing requires research-complete + commercial promise + open deadline; unresolved requirements no longer pass. Persists `research_package` (summary, historical, suppliers, financials, remaining manual actions, evidence/gaps).
+- Hunt list metrics split: documents read / research-complete / Worth Reviewing. Opportunity detail shows progress banner + package summary. Owner pursuit queue uses the same gate (no advanced-stage bypass for incomplete research).
+
+## 2026-12-04 — Strategy directive adopted; production gap audit (owner)
+
+- Saved governing strategy as `docs/M3_PROCUREMENT_STRATEGY_AND_QUALIFICATION_DIRECTIVE.md` (owner `$10k and up / no top limit` override called out at top — supersedes GPT §8 `$100k` pursuit gate). Master directive now points at it and locks Documents Read ≠ Research Complete ≠ Worth Reviewing ≠ Bid Ready.
+- Audit vs live code: Hunt currently labels `dual_pass.complete` as “research-complete” (wrong — that is documents read). Worth Reviewing uses a narrow seven-check proxy, not the full research package. Catalog import has no rematch/reassessment. NextBid acquisition path still does not promote into the shared Opportunity funnel (lock preserved). Financing prelim + bid-ready gates are fail-closed correctly. Weekend P0 = canonical research-complete evaluator + Hunt/Worth labels + package gate; then catalog rematch and Worth Reviewing package population.
+
 ## 2026-12-03 — Threshold corrected: $10k and up, no top limit (owner-directed)
 
 - Owner correction: **the threshold is $10,000 and up — no top limit.** The committed-award gate is now inclusive (exactly $10,000 qualifies; previously strictly >$10k), the separate $100,000 preliminary pursuit target is removed (pursuit threshold = the same $10k floor), and no maximum exists anywhere: the Settings → Company policy page no longer offers an exclusive toggle or a maximum-award field, and stale saved settings are normalized on load so neither can come back. Updated canonical policy, OpenAI instructions, master directive, company goals, and the Opportunities header to match.

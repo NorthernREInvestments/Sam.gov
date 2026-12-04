@@ -2,7 +2,8 @@
 
 **Status:** Permanent operating standard  
 **Adopted:** Build 002Q (2026-11-22)  
-**Applies to:** All future procurement builds unless explicitly superseded by owner written authorization
+**Applies to:** All future procurement builds unless explicitly superseded by owner written authorization  
+**Strategy companion (2026-12-04):** `M3_PROCUREMENT_STRATEGY_AND_QUALIFICATION_DIRECTIVE.md` — business selection, research-complete vs documents-read, Worth Reviewing package, weekend operating objective. Owner threshold override (`$10k and up, no top limit`) in that file supersedes any `$100k` pursuit-gate wording.
 
 ## Primary business objective
 
@@ -10,9 +11,12 @@ M3 Supply LLC is a tangible-product resale business. This software exists to gen
 
 Governing philosophy:
 
-**DISCOVER BROADLY. FILTER QUICKLY. VERIFY ACCURATELY. BID AGGRESSIVELY.**
+**DISCOVER BROADLY. FILTER QUICKLY. VERIFY ACCURATELY. BID AGGRESSIVELY.**  
+**Completion over volume. Verified evidence over assumptions. Actionable opportunities over raw discovery statistics.**
 
 There is no arbitrary maximum number of opportunities to discover. Never manufacture opportunities or relax qualification standards to achieve numerical targets. Maximize actual accessible market coverage.
+
+**Status vocabulary (never interchangeable):** Documents Read ≠ Research Complete ≠ Worth Reviewing ≠ Bid Ready. Research-complete means all practical automated research is exhausted (with missing items recorded), not that dual-pass/document analysis finished.
 
 ## Non-negotiable operating constraints
 

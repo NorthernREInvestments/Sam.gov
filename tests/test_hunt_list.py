@@ -40,6 +40,9 @@ def test_hunt_row_shows_quantities_and_honest_supplier_state():
     assert row["days_left"] == 6
     assert row["needs_supplier"] is True  # zero matches -> hunt needed, never invented
     assert row["value_amount"] == 145000
+    # Dual-pass alone is documents-read territory, not research-complete.
+    assert row["research_complete"] is False
+    assert "documents_read" in row
 
 
 def test_line_items_fallback_uses_quantity_and_want():

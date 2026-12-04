@@ -1229,19 +1229,28 @@ def opportunity_detail(
         "shipping_delivery": _dual_ev.get("shipping_delivery") or {},
         "clarifications": _dual_ev.get("clarifications") or [],
     }
+    from m3.research.research_complete import (
+        build_research_package,
+        evaluate_research_completion,
+    )
+
+    research_completion = evaluate_research_completion(opp)
+    research_package = ev.get("research_package")
+    if not isinstance(research_package, dict):
+        research_package = build_research_package(opp)
     openai_pursuit = None
     stage = (opp.readiness_stage or "").strip()
-    advanced = stage in {
-        "quote_worthy",
-        "commercially_verified",
-        "financeable_candidate",
+    advanced_done = stage in {
         "bid_ready",
         "owner_approved",
+        "submitted",
+        "awarded",
     }
     commercial = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
-    show_pursuit = bool(commercial or advanced) and not (
-        ev.get("pursuit_dismissed_at") and not commercial and not advanced
-    )
+    # Worth Reviewing banner only when research-complete + commercial (or already bid-ready+).
+    show_pursuit = bool(
+        (commercial and research_completion.get("research_complete")) or advanced_done
+    ) and not (ev.get("pursuit_dismissed_at") and not commercial and not advanced_done)
     if show_pursuit:
         openai_pursuit = {
             "quote_ready": bool(ev.get("openai_supplier_quote_ready")),
@@ -1252,6 +1261,9 @@ def opportunity_detail(
                 or ""
             ),
             "readiness_stage": stage or "discovered",
+            "research_complete": True,
+            "documents_read": bool(research_completion.get("documents_read")),
+            "manual_actions": (research_package.get("remaining_manual_actions") or [])[:6],
         }
     return TEMPLATES.TemplateResponse(
         "opportunity_detail.html",
@@ -1279,6 +1291,8 @@ def opportunity_detail(
             openai_pursuit=openai_pursuit,
             doc_profile=doc_profile,
             value_profile=value_profile,
+            research_completion=research_completion,
+            research_package=research_package,
             **pkg_view,
         ),
     )

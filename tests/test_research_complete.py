@@ -1,0 +1,133 @@
+"""P0: Documents read ≠ research-complete ≠ Worth Reviewing."""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from m3.research.research_complete import (
+    build_research_package,
+    evaluate_research_completion,
+)
+
+
+def _opp(**kw):
+    raw = kw.pop("raw_evidence", {})
+    return SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000099",
+        title=kw.get("title", "Widgets"),
+        display_title=kw.get("title", "Widgets"),
+        solicitation_number="SOL-1",
+        buyer_name="Agency X",
+        source_key="sam_gov",
+        official_url="https://sam.gov/opp/x/view",
+        set_aside=None,
+        readiness_stage="quote_worthy",
+        deadline_at=kw.get(
+            "deadline_at", datetime.now(timezone.utc) + timedelta(days=10)
+        ),
+        quantity=kw.get("quantity", "100"),
+        raw_evidence=raw,
+    )
+
+
+_PROFILE = {
+    "line_items": [
+        {"description": "Widget", "quantity": "100", "uom": "EA", "mpn": "W-1"},
+    ],
+    "line_items_complete": True,
+    "award_basis": {"type": "per_line_item", "evidence": "by line"},
+    "shipping_delivery": {
+        "fob": "destination",
+        "freight_paid_by": "contractor_prices_include_delivery",
+    },
+}
+
+
+def _full_raw(**extra):
+    raw = {
+        "value_research": {
+            "class": "supported_preliminary_estimate",
+            "amount": 120000,
+            "sources_exhausted": True,
+            "at": "2026-12-04T00:00:00+00:00",
+            "gate": {"ok": True},
+        },
+        "historical_research": {
+            "usable_unit_prices": 1,
+            "awards": [{"awardee": "Reseller Co"}],
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "competitive_intel": {
+            "prior_winners": ["Reseller Co"],
+            "independent_reseller_signal": True,
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "supplier_research": {
+            "match_count": 0,
+            "matches": [],
+            "catalog_matches": [],
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "prelim_financial": {
+            "ok": True,
+            "proposed_revenue": 120000,
+            "max_total_landed_cost": 96000,
+            "hypothetical_target_costs": True,
+            "verified_supplier_quote": False,
+            "at": "2026-12-04T00:00:00+00:00",
+        },
+        "package_retrieval": {"ok": True, "downloaded_count": 2, "identified_count": 2},
+        "dual_pass": {"ok": True, "complete": True, **_PROFILE},
+    }
+    raw.update(extra)
+    return raw
+
+
+def test_dual_pass_alone_is_not_research_complete():
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {"ok": True, "complete": True, **_PROFILE},
+            "package_retrieval": {"ok": True, "downloaded_count": 1},
+        }
+    )
+    c = evaluate_research_completion(opp)
+    assert c["documents_read"] is True
+    assert c["research_complete"] is False
+    assert "historical_pricing_not_searched" in c["blockers"]
+    assert "supplier_research_missing" in c["blockers"]
+
+
+def test_full_channels_exhausted_is_research_complete():
+    c = evaluate_research_completion(_opp(raw_evidence=_full_raw()))
+    assert c["documents_read"] is True
+    assert c["research_complete"] is True
+    assert "no_supplier_or_catalog_match_yet" in c["exhausted_incomplete"]
+
+
+def test_unresolved_requirements_block_research_complete():
+    dual = {
+        "ok": True,
+        "complete": False,
+        "coverage": {
+            "pages_total": 2,
+            "pages_analyzed": 2,
+            "pages_independent_review": 2,
+            "pass1_complete": True,
+            "pass2_complete": True,
+            "inventory_complete": True,
+            "budget_paused": False,
+            "requirements_unresolved": 3,
+        },
+        **_PROFILE,
+    }
+    c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
+    assert c["documents_read"] is True
+    assert c["research_complete"] is False
+    assert "unresolved_mandatory_requirements" in c["blockers"]
+
+
+def test_research_package_lists_manual_actions():
+    pkg = build_research_package(_opp(raw_evidence=_full_raw()))
+    assert pkg["opportunity_summary"]["solicitation_number"] == "SOL-1"
+    assert pkg["supplier_and_product"]["match_count"] == 0
+    assert any("supplier" in a.lower() for a in pkg["remaining_manual_actions"])
+    assert pkg["financial_research"]["hypothetical_target_costs"] is True

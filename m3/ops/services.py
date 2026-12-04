@@ -602,10 +602,17 @@ def dashboard_stats(db: Session, *, user: User) -> dict[str, Any]:
 
 
 def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, Any]]:
-    """Worth Reviewing: commercially promising AND docs downloaded, docs pushed
-    through OpenAI, historical pricing searched. Nothing less reaches the owner."""
+    """Worth Reviewing: research-complete AND commercially promising.
+
+    Documents-read alone never qualifies. Bid-ready+ rows that already passed
+    remain visible; everything else must clear the canonical research-complete
+    evaluator.
+    """
     from m3.models import Opportunity
-    from m3.research.auto_pipeline import worth_reviewing_prerequisites
+    from m3.research.research_complete import (
+        build_research_package,
+        evaluate_research_completion,
+    )
 
     rows = (
         db.query(Opportunity)
@@ -618,25 +625,15 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
     for o in rows:
         raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
         stage = (o.readiness_stage or "").strip()
-        # Worth Reviewing = commercial evidence flag (not OpenAI product-fit alone).
         commercial = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
-        advanced = stage in {
-            "quote_worthy",
-            "commercially_verified",
-            "financeable_candidate",
-            "bid_ready",
-            "owner_approved",
-        }
-        if raw.get("pursuit_dismissed_at") and not raw.get("owner_pursuit_review") and not advanced:
+        advanced_done = stage in {"bid_ready", "owner_approved", "submitted", "awarded"}
+        if raw.get("pursuit_dismissed_at") and not commercial and not advanced_done:
             continue
-        if not (commercial or advanced):
+        if not (commercial or advanced_done):
             continue
-        # Owner gate: no Worth Reviewing until docs + OpenAI doc-read +
-        # historical pricing are all complete (bid-approved rows already passed).
-        if stage not in {"bid_ready", "owner_approved", "submitted", "awarded"}:
-            if not all(worth_reviewing_prerequisites(o).values()):
-                continue
-        # Expired is never actionable (submitted/awarded already happened).
+        completion = evaluate_research_completion(o)
+        if not advanced_done and not completion.get("research_complete"):
+            continue
         if stage not in {"submitted", "awarded"} and o.deadline_at is not None:
             from datetime import datetime, timezone
 
@@ -646,6 +643,9 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
             if dl < datetime.now(timezone.utc):
                 continue
         value = dict(raw.get("value_research") or {})
+        package = raw.get("research_package")
+        if not isinstance(package, dict):
+            package = build_research_package(o)
         out.append(
             {
                 "opportunity_id": str(o.id),
@@ -662,6 +662,8 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
                     or (raw.get("openai_match_reason") or raw.get("match_reason") or "")
                 )[:240],
                 "owner_pursuit_review": commercial,
+                "documents_read": bool(completion.get("documents_read")),
+                "research_complete": bool(completion.get("research_complete")),
                 "value_class": value.get("class"),
                 "value_amount": value.get("amount"),
                 "value_display": (
@@ -675,6 +677,8 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
                     ((raw.get("dual_pass") or {}).get("shipping_delivery") or {}).get("fob")
                 ),
                 "next_action": (raw.get("auto_pipeline") or {}).get("next_action"),
+                "manual_actions": (package.get("remaining_manual_actions") or [])[:5],
+                "research_package": package,
             }
         )
         if len(out) >= limit:

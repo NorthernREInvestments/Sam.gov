@@ -1,4 +1,4 @@
 """M3 Supply LLC — government contracting business OS (Build 002)."""
 
 __version__ = "2.0.0-build002"
-BUILD_ID = "20261203-threshold-10k-up"
+BUILD_ID = "20261204-research-complete-p0"

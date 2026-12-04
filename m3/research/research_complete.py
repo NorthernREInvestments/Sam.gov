@@ -1,0 +1,537 @@
+"""Canonical research-complete evaluation — Documents Read ≠ Research Complete.
+
+Owner strategy (2026-12-04): reading solicitation pages is only one component.
+Research-complete means every practical automated research channel has been
+exhausted. Exhausted does not mean every fact was obtained — missing items
+must be recorded with sources checked and material impact. Unknown mandatory
+requirements fail the gate. Never invent facts.
+
+Worth Reviewing requires research-complete AND commercial viability.
+Bid-ready remains a separate readiness stage (firm quote + prelim financing + docs).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from m3.models import Opportunity
+
+# Pipeline completion tokens (auto_pipeline.completed) for each research channel.
+_CHANNEL_TOKENS = {
+    "value": "value_research",
+    "historical": "historical_pricing",
+    "competitive": "competitive_intel",
+    "supplier": "supplier_research",
+    "prelim_financial": "prelim_financial",
+    "package": "package_retrieval",
+    "dual_pass": "dual_pass_review",
+}
+
+
+def _raw(opp: Opportunity) -> dict[str, Any]:
+    return opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _step_ran(completed: list[Any], token: str, payload: dict[str, Any]) -> bool:
+    if token in completed:
+        return True
+    if payload.get("at"):
+        return True
+    return False
+
+
+def _deadline_open(opp: Opportunity) -> bool:
+    dl = getattr(opp, "deadline_at", None)
+    if dl is None:
+        return False
+    if dl.tzinfo is None:
+        dl = dl.replace(tzinfo=timezone.utc)
+    return dl >= datetime.now(timezone.utc)
+
+
+def _documents_read(dual: dict[str, Any]) -> bool:
+    """True when dual-pass page coverage finished (documents read — not research-complete)."""
+    if not isinstance(dual, dict) or not dual:
+        return False
+    if dual.get("review_complete") is True:
+        return True
+    if dual.get("complete") is True and not dual.get("coverage") and not _as_dict(
+        dual.get("summary")
+    ).get("coverage"):
+        # Legacy rows that only stored complete=True without coverage ledger.
+        return True
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if not cov:
+        summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
+        cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
+    if not isinstance(cov, dict) or not cov:
+        return bool(dual.get("complete") is True)
+    pages_total = int(cov.get("pages_total") or 0)
+    return bool(
+        pages_total > 0
+        and cov.get("pass1_complete")
+        and cov.get("pass2_complete")
+        and cov.get("inventory_complete")
+        and not cov.get("budget_paused")
+        and int(cov.get("pages_analyzed") or 0) >= pages_total
+        and int(cov.get("pages_independent_review") or 0) >= pages_total
+    )
+
+
+def _line_items_accounted(dual: dict[str, Any]) -> tuple[bool, str | None]:
+    items = dual.get("line_items")
+    if not isinstance(items, list):
+        return False, "line_items_missing"
+    if not dual.get("line_items_complete"):
+        return False, "line_items_not_marked_complete"
+    if not items:
+        return False, "line_items_empty"
+    for it in items:
+        if not isinstance(it, dict):
+            return False, "line_item_malformed"
+        if not str(it.get("description") or "").strip():
+            return False, "line_item_missing_description"
+        if not str(it.get("quantity") or "").strip():
+            return False, "line_item_missing_quantity"
+    return True, None
+
+
+def _unresolved_requirements_block(dual: dict[str, Any]) -> bool:
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if not cov:
+        summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
+        cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
+    try:
+        unresolved = int(cov.get("requirements_unresolved") or 0)
+    except Exception:
+        unresolved = 0
+    if unresolved > 0:
+        return True
+    # Eligibility-affecting clarifications are mandatory unknowns.
+    for c in dual.get("clarifications") or []:
+        if isinstance(c, dict) and c.get("affects_bid_eligibility") is True:
+            return True
+    return False
+
+
+def _amendment_unresolved(raw: dict[str, Any]) -> bool:
+    if raw.get("material_change_detected") or raw.get("needs_owner_review"):
+        return True
+    listing = _as_dict(raw.get("listing_change_watch"))
+    if listing.get("change_unresolved"):
+        return True
+    return False
+
+
+def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
+    """Return the canonical research-complete result for an opportunity.
+
+    Statuses per check: pass | exhausted | incomplete | missing | blocked.
+    ``ok`` is True only when every practical automated channel is pass/exhausted
+    and no mandatory unknowns remain.
+    """
+    raw = _raw(opp)
+    state = _as_dict(raw.get("auto_pipeline"))
+    completed = list(state.get("completed") or [])
+
+    value = _as_dict(raw.get("value_research"))
+    hist = _as_dict(raw.get("historical_research"))
+    competitive = _as_dict(raw.get("competitive_intel"))
+    supplier = _as_dict(raw.get("supplier_research"))
+    prelim = _as_dict(raw.get("prelim_financial"))
+    pkg = _as_dict(raw.get("package_retrieval"))
+    dual = _as_dict(raw.get("dual_pass"))
+    award = _as_dict(dual.get("award_basis"))
+    ship = _as_dict(dual.get("shipping_delivery"))
+
+    checks: dict[str, dict[str, Any]] = {}
+    blockers: list[str] = []
+    unknowns: list[str] = []
+    missing: list[str] = []
+    exhausted_incomplete: list[str] = []
+
+    # --- Value ---
+    if not value:
+        checks["value"] = {"status": "missing", "detail": "value_research_not_run"}
+        missing.append("value_research")
+        blockers.append("value_research_missing")
+    elif not (
+        _step_ran(completed, _CHANNEL_TOKENS["value"], value)
+        or value.get("class")
+        or value.get("amount") is not None
+    ):
+        checks["value"] = {"status": "incomplete", "detail": "value_research_incomplete"}
+        missing.append("value_research")
+        blockers.append("value_research_incomplete")
+    elif value.get("class") == "value_unknown" and not value.get("sources_exhausted"):
+        checks["value"] = {
+            "status": "incomplete",
+            "detail": "pricing_sources_not_exhausted",
+            "sources_checked": value.get("sources_checked") or [],
+        }
+        missing.append("value_pricing_sources")
+        blockers.append("value_sources_incomplete")
+    else:
+        status = "exhausted" if value.get("class") == "value_unknown" else "pass"
+        checks["value"] = {
+            "status": status,
+            "class": value.get("class"),
+            "amount": value.get("amount"),
+            "sources_exhausted": bool(value.get("sources_exhausted")),
+        }
+        if status == "exhausted":
+            exhausted_incomplete.append("contract_value_unknown_after_source_exhaustion")
+
+    # --- Historical awards / pricing ---
+    hist_ran = _step_ran(completed, _CHANNEL_TOKENS["historical"], hist) or (
+        "awards" in hist or isinstance(hist.get("usable_unit_prices"), (int, float))
+    )
+    if not hist:
+        checks["historical"] = {"status": "missing", "detail": "historical_research_not_run"}
+        missing.append("historical_award_research")
+        blockers.append("historical_pricing_not_searched")
+    elif not hist_ran:
+        checks["historical"] = {"status": "incomplete", "detail": "historical_research_incomplete"}
+        missing.append("historical_award_research")
+        blockers.append("historical_pricing_incomplete")
+    else:
+        awards = hist.get("awards") if isinstance(hist.get("awards"), list) else []
+        usable = int(hist.get("usable_unit_prices") or 0)
+        status = "pass" if usable > 0 or awards else "exhausted"
+        checks["historical"] = {
+            "status": status,
+            "usable_unit_prices": usable,
+            "award_count": len(awards),
+            "errors": hist.get("errors") or [],
+        }
+        if status == "exhausted":
+            exhausted_incomplete.append("no_comparable_historical_awards_found")
+
+    # --- Competitive intel ---
+    if not competitive and _CHANNEL_TOKENS["competitive"] not in completed:
+        checks["competitive"] = {"status": "missing", "detail": "competitive_intel_not_run"}
+        missing.append("competitive_bidding_information")
+        blockers.append("competitive_intel_missing")
+    else:
+        winners = competitive.get("prior_winners") if isinstance(competitive.get("prior_winners"), list) else []
+        checks["competitive"] = {
+            "status": "pass" if winners else "exhausted",
+            "prior_winners": winners,
+            "independent_reseller_signal": bool(competitive.get("independent_reseller_signal")),
+            "note": competitive.get("note"),
+        }
+        if not winners:
+            exhausted_incomplete.append("no_prior_winners_identified")
+
+    # --- Supplier / catalog ---
+    if not supplier and _CHANNEL_TOKENS["supplier"] not in completed:
+        checks["supplier"] = {"status": "missing", "detail": "supplier_research_not_run"}
+        missing.append("supplier_identification")
+        blockers.append("supplier_research_missing")
+    else:
+        match_count = int(supplier.get("match_count") or 0)
+        catalog = supplier.get("catalog_matches") or []
+        checks["supplier"] = {
+            "status": "pass" if match_count or catalog else "exhausted",
+            "match_count": match_count,
+            "catalog_match_count": len(catalog) if isinstance(catalog, list) else 0,
+            "note": supplier.get("note"),
+        }
+        if match_count == 0 and not catalog:
+            exhausted_incomplete.append("no_supplier_or_catalog_match_yet")
+
+    # --- Preliminary financial ---
+    if not prelim and _CHANNEL_TOKENS["prelim_financial"] not in completed:
+        checks["prelim_financial"] = {
+            "status": "missing",
+            "detail": "prelim_financial_not_run",
+        }
+        missing.append("preliminary_profitability_and_financing")
+        blockers.append("prelim_financial_missing")
+    else:
+        checks["prelim_financial"] = {
+            "status": "pass" if prelim.get("ok") else "exhausted",
+            "ok": bool(prelim.get("ok")),
+            "reason": prelim.get("reason"),
+            "hypothetical_target_costs": bool(prelim.get("hypothetical_target_costs")),
+            "verified_supplier_quote": bool(prelim.get("verified_supplier_quote")),
+        }
+        if not prelim.get("ok"):
+            exhausted_incomplete.append(
+                prelim.get("reason") or "prelim_financial_no_supported_revenue"
+            )
+
+    # --- Package / documents downloaded ---
+    downloaded = int(pkg.get("downloaded_count") or 0)
+    if not (pkg.get("ok") and downloaded > 0):
+        checks["documents_downloaded"] = {
+            "status": "missing" if not pkg else "incomplete",
+            "ok": bool(pkg.get("ok")),
+            "downloaded_count": downloaded,
+        }
+        missing.append("solicitation_documents")
+        blockers.append("documents_not_downloaded")
+    else:
+        checks["documents_downloaded"] = {
+            "status": "pass",
+            "downloaded_count": downloaded,
+            "identified_count": pkg.get("identified_count"),
+            "package_id": pkg.get("package_id"),
+        }
+
+    # --- Documents read (OpenAI dual-pass coverage) ---
+    docs_read = _documents_read(dual)
+    checks["documents_read"] = {
+        "status": "pass" if docs_read else ("incomplete" if dual else "missing"),
+        "review_complete": bool(dual.get("review_complete")),
+        "dual_complete_flag": bool(dual.get("complete")),
+        "note": "Documents read ≠ research complete",
+    }
+    if not docs_read:
+        missing.append("full_solicitation_analysis")
+        blockers.append("documents_not_openai_reviewed")
+
+    # --- Line items / award / shipping ---
+    lines_ok, lines_reason = _line_items_accounted(dual)
+    checks["line_items"] = {
+        "status": "pass" if lines_ok else "incomplete",
+        "count": len(dual.get("line_items") or []) if isinstance(dual.get("line_items"), list) else 0,
+        "detail": lines_reason,
+    }
+    if not lines_ok:
+        missing.append("line_item_quantities")
+        blockers.append("line_items_not_accounted")
+
+    award_type = str(award.get("type") or "unknown")
+    checks["award_basis"] = {
+        "status": "pass" if award_type != "unknown" else "incomplete",
+        "type": award_type,
+    }
+    if award_type == "unknown":
+        missing.append("award_basis")
+        blockers.append("award_basis_unknown")
+        unknowns.append("award_basis")
+
+    fob = str(ship.get("fob") or "unknown")
+    freight = str(ship.get("freight_paid_by") or "unknown")
+    ship_ok = fob != "unknown" and freight != "unknown"
+    checks["shipping"] = {
+        "status": "pass" if ship_ok else "incomplete",
+        "fob": fob,
+        "freight_paid_by": freight,
+        "destination": ship.get("destination"),
+        "delivery_days": ship.get("delivery_days"),
+    }
+    if not ship_ok:
+        missing.append("delivery_and_freight_terms")
+        blockers.append("shipping_terms_unknown")
+        unknowns.append("shipping_terms")
+
+    # --- Mandatory unknowns / amendments ---
+    if _unresolved_requirements_block(dual):
+        checks["mandatory_requirements"] = {
+            "status": "blocked",
+            "detail": "unresolved_or_eligibility_affecting_requirements",
+            "clarifications": len(dual.get("clarifications") or []),
+        }
+        blockers.append("unresolved_mandatory_requirements")
+        unknowns.append("mandatory_solicitation_requirements")
+    else:
+        checks["mandatory_requirements"] = {"status": "pass"}
+
+    if _amendment_unresolved(raw):
+        checks["amendments"] = {"status": "blocked", "detail": "unresolved_government_change"}
+        blockers.append("unresolved_amendment_or_material_change")
+        unknowns.append("solicitation_amendment")
+    else:
+        checks["amendments"] = {"status": "pass"}
+
+    if raw.get("known_disqualifying_obligation"):
+        checks["disqualifying"] = {"status": "blocked"}
+        blockers.append("known_disqualifying_obligation")
+    else:
+        checks["disqualifying"] = {"status": "pass"}
+
+    ok_statuses = {"pass", "exhausted"}
+    research_complete = all(c.get("status") in ok_statuses for c in checks.values())
+
+    documents_read = bool(checks.get("documents_read", {}).get("status") == "pass")
+
+    return {
+        "ok": research_complete,
+        "research_complete": research_complete,
+        "documents_read": documents_read,
+        "deadline_open": _deadline_open(opp),
+        "checks": checks,
+        "blockers": sorted(set(blockers)),
+        "unknowns": sorted(set(unknowns)),
+        "missing": sorted(set(missing)),
+        "exhausted_incomplete": sorted(set(exhausted_incomplete)),
+        "note": (
+            "Research-complete means practical automated research is exhausted. "
+            "Documents read is only the solicitation analysis component."
+        ),
+    }
+
+
+def build_research_package(opp: Opportunity) -> dict[str, Any]:
+    """Consolidated Worth Reviewing / Hunt package — evidence Sam can act on."""
+    raw = _raw(opp)
+    completion = evaluate_research_completion(opp)
+    value = _as_dict(raw.get("value_research"))
+    hist = _as_dict(raw.get("historical_research"))
+    competitive = _as_dict(raw.get("competitive_intel"))
+    supplier = _as_dict(raw.get("supplier_research"))
+    prelim = _as_dict(raw.get("prelim_financial"))
+    dual = _as_dict(raw.get("dual_pass"))
+    economics = _as_dict(prelim.get("economics"))
+
+    awards = hist.get("awards") if isinstance(hist.get("awards"), list) else []
+    winners: list[str] = []
+    for a in awards:
+        if isinstance(a, dict):
+            name = a.get("awardee") or a.get("recipient_name") or a.get("winner")
+            if name:
+                winners.append(str(name))
+    if not winners and isinstance(competitive.get("prior_winners"), list):
+        winners = [str(w) for w in competitive["prior_winners"] if w]
+
+    clarifications = [
+        c for c in (dual.get("clarifications") or []) if isinstance(c, dict)
+    ]
+    manual_actions: list[str] = []
+    if int(supplier.get("match_count") or 0) == 0:
+        manual_actions.append("Identify and contact suppliers for firm quotes on exact line items.")
+    else:
+        manual_actions.append("Obtain firm supplier quotes for matched suppliers (pricing, stock, lead time, credit).")
+    if prelim.get("hypothetical_target_costs") or not prelim.get("verified_supplier_quote"):
+        manual_actions.append("Replace hypothetical landed-cost targets with confirmed supplier pricing.")
+    if clarifications:
+        manual_actions.append("Resolve outstanding solicitation clarifications before bidding.")
+    if completion.get("exhausted_incomplete"):
+        for item in completion["exhausted_incomplete"]:
+            manual_actions.append(f"Review exhausted gap: {item}")
+    manual_actions.append("Confirm financing pathway and requirements with lender/supplier credit.")
+    manual_actions.append("Owner pricing decision and bid approval — no automatic submission.")
+
+    line_items = [
+        {
+            "description": it.get("description"),
+            "quantity": it.get("quantity"),
+            "uom": it.get("uom"),
+            "mpn": it.get("mpn"),
+            "nsn": it.get("nsn"),
+            "manufacturer": it.get("manufacturer"),
+            "specs": it.get("specs"),
+            "page_ref": it.get("page_ref"),
+        }
+        for it in (dual.get("line_items") or [])
+        if isinstance(it, dict)
+    ]
+
+    return {
+        "opportunity_summary": {
+            "id": str(getattr(opp, "id", "") or ""),
+            "solicitation_number": getattr(opp, "solicitation_number", None),
+            "title": getattr(opp, "display_title", None) or getattr(opp, "title", None),
+            "buyer": getattr(opp, "buyer_name", None),
+            "source_key": getattr(opp, "source_key", None),
+            "official_url": getattr(opp, "official_url", None),
+            "deadline_at": (
+                opp.deadline_at.isoformat()
+                if getattr(opp, "deadline_at", None) is not None
+                else None
+            ),
+            "set_aside": getattr(opp, "set_aside", None),
+            "readiness_stage": getattr(opp, "readiness_stage", None),
+            "estimated_value": value.get("amount"),
+            "value_class": value.get("class"),
+            "line_items": line_items,
+        },
+        "qualification_summary": {
+            "research_complete": completion["research_complete"],
+            "documents_read": completion["documents_read"],
+            "deadline_open": completion["deadline_open"],
+            "blockers": completion["blockers"],
+            "missing": completion["missing"],
+            "exhausted_incomplete": completion["exhausted_incomplete"],
+            "award_basis": _as_dict(dual.get("award_basis")),
+            "shipping": _as_dict(dual.get("shipping_delivery")),
+        },
+        "historical_research": {
+            "usable_unit_prices": hist.get("usable_unit_prices"),
+            "award_count": len(awards),
+            "prior_winners": winners[:12],
+            "independent_reseller_signal": bool(competitive.get("independent_reseller_signal")),
+            "awards": awards[:8],
+            "note": competitive.get("note"),
+        },
+        "supplier_and_product": {
+            "match_count": int(supplier.get("match_count") or 0),
+            "matches": (supplier.get("matches") or [])[:8],
+            "catalog_matches": (supplier.get("catalog_matches") or [])[:8],
+            "line_items": line_items,
+            "public_or_catalog_pricing_note": (
+                "Catalog/public matches only where present; firm quote still required for bid-ready."
+            ),
+        },
+        "financial_research": {
+            "estimated_selling_price": value.get("amount") or prelim.get("proposed_revenue"),
+            "max_total_landed_cost": prelim.get("max_total_landed_cost"),
+            "max_landed_per_unit": prelim.get("max_landed_per_unit"),
+            "gross_margin": economics.get("gross_margin"),
+            "financing_fees_estimated": economics.get("financing_fees"),
+            "financing_assumption": economics.get("financing_assumption"),
+            "projected_pre_tax_profit": economics.get("projected_pre_tax_profit"),
+            "hypothetical_target_costs": bool(prelim.get("hypothetical_target_costs")),
+            "verified_supplier_quote": bool(prelim.get("verified_supplier_quote")),
+            "commercially_viable_modeled": economics.get("commercially_viable"),
+            "note": (
+                "Preliminary planning only until firm supplier quote and financing confirmation."
+            ),
+        },
+        "remaining_manual_actions": manual_actions,
+        "evidence_and_uncertainty": {
+            "official_url": getattr(opp, "official_url", None),
+            "value_sources_checked": value.get("sources_checked") or [],
+            "value_sources_exhausted": bool(value.get("sources_exhausted")),
+            "clarifications": clarifications[:12],
+            "missing": completion["missing"],
+            "unknowns": completion["unknowns"],
+            "exhausted_incomplete": completion["exhausted_incomplete"],
+            "checks": completion["checks"],
+        },
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def worth_reviewing_prerequisites_from_completion(
+    completion: dict[str, Any],
+) -> dict[str, bool]:
+    """Back-compat boolean map used by older callers/tests."""
+    checks = completion.get("checks") or {}
+    return {
+        "deadline_open": bool(completion.get("deadline_open")),
+        "historical_pricing_searched": checks.get("historical", {}).get("status")
+        in {"pass", "exhausted"},
+        "documents_downloaded": checks.get("documents_downloaded", {}).get("status") == "pass",
+        "documents_openai_reviewed": bool(completion.get("documents_read")),
+        "line_items_accounted": checks.get("line_items", {}).get("status") == "pass",
+        "award_basis_known": checks.get("award_basis", {}).get("status") == "pass",
+        "shipping_terms_known": checks.get("shipping", {}).get("status") == "pass",
+        "research_complete": bool(completion.get("research_complete")),
+        "value_researched": checks.get("value", {}).get("status") in {"pass", "exhausted"},
+        "competitive_researched": checks.get("competitive", {}).get("status")
+        in {"pass", "exhausted"},
+        "supplier_researched": checks.get("supplier", {}).get("status") in {"pass", "exhausted"},
+        "prelim_financial_researched": checks.get("prelim_financial", {}).get("status")
+        in {"pass", "exhausted"},
+        "mandatory_requirements_clear": checks.get("mandatory_requirements", {}).get("status")
+        == "pass",
+        "amendments_clear": checks.get("amendments", {}).get("status") == "pass",
+    }
