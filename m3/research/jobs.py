@@ -3997,13 +3997,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_det_bf.add_argument("--limit", type=int, default=500)
-    sub.add_parser(
+    p_det_rq = sub.add_parser(
         "buying-profile-requeue",
         help=(
             "DB-only: reset blank dual_pass buying profiles and enqueue all active "
             "rows so the live funnel drain re-runs dual_pass overnight."
         ),
     )
+    p_det_rq.add_argument("--batch-size", type=int, default=200)
+    p_det_rq.add_argument("--max-rows", type=int, default=0, help="0 = all active rows")
     p_retention30 = sub.add_parser(
         "closed-retention-30d",
         help=(
@@ -4773,7 +4775,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "buying-profile-requeue":
             from m3.research.auto_pipeline import requeue_blank_buying_profiles
 
-            report = requeue_blank_buying_profiles(db)
+            max_rows = int(getattr(args, "max_rows", 0) or 0) or None
+            report = requeue_blank_buying_profiles(
+                db,
+                batch_size=int(getattr(args, "batch_size", 200) or 200),
+                max_rows=max_rows,
+            )
             print(json.dumps(report, default=str), flush=True)
         elif args.cmd == "change-watch-scan":
             from m3.models import SolicitationPackage

@@ -1585,63 +1585,84 @@ def _apply_free_deterministic_profile(
     return out
 
 
-def requeue_blank_buying_profiles(db: Session) -> dict[str, Any]:
+def requeue_blank_buying_profiles(
+    db: Session, *, batch_size: int = 200, max_rows: int | None = None
+) -> dict[str, Any]:
     """DB-only overnight kick: reset blank dual_pass profiles and enqueue everyone.
 
     Safe to run from a laptop against prod DB (no /data volume required). The
     live funnel drain then re-enters dual_pass on the service with local PDFs.
+    Uses offset/limit batches (not yield_per) so commits do not kill the cursor.
     """
-    rows = (
-        db.query(Opportunity)
-        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
-        .all()
-    )
     requeued = 0
     already = 0
     no_dual = 0
     samples: list[dict[str, Any]] = []
-    for opp in rows:
-        existing = _raw(opp).get("dual_pass")
-        existing = existing if isinstance(existing, dict) else {}
-        if not existing:
-            no_dual += 1
-            enqueue_auto_pipeline(opp, reason="overnight_funnel_requeue")
-            db.add(opp)
-            continue
-        lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
-        if lines_ok and award_ok and ship_ok:
-            already += 1
-            apply_worth_reviewing_flag(opp)
-            db.add(opp)
-            continue
-        updated = dict(existing)
-        updated.pop("line_item_profile_attempted_at", None)
-        updated["profile_retry_count"] = 0
-        updated["profile_retry_reason"] = "owner_audit_extractor_reteach_requeue"
-        updated["profile_requeue_at"] = _utc()
-        raw = _raw(opp)
-        raw["dual_pass"] = updated
-        opp.raw_evidence = raw
-        state = pipeline_state(opp)
-        state["completed"] = [a for a in (state.get("completed") or []) if a != ACTION_DUAL_PASS]
-        state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
-        state["next_action"] = ACTION_DUAL_PASS
-        save_pipeline_state(opp, state)
-        enqueue_auto_pipeline(opp, reason="overnight_profile_reteach")
-        db.add(opp)
-        requeued += 1
-        if len(samples) < 20:
-            samples.append(
-                {
-                    "title": (opp.title or "")[:70],
-                    "source": opp.source_key,
-                    "sol": opp.solicitation_number,
-                }
+    bs = max(25, int(batch_size))
+    ids_q = (
+        db.query(Opportunity.id)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.id.asc())
+    )
+    if max_rows:
+        ids_q = ids_q.limit(int(max_rows))
+    ids = [r[0] for r in ids_q.all()]
+    total = len(ids)
+
+    for i in range(0, total, bs):
+        chunk = ids[i : i + bs]
+        rows = db.query(Opportunity).filter(Opportunity.id.in_(chunk)).all()
+        for opp in rows:
+            existing = _raw(opp).get("dual_pass")
+            existing = existing if isinstance(existing, dict) else {}
+            if not existing:
+                no_dual += 1
+                enqueue_auto_pipeline(opp, reason="overnight_funnel_requeue")
+                db.add(opp)
+                continue
+            lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
+            if lines_ok and award_ok and ship_ok:
+                already += 1
+                apply_worth_reviewing_flag(opp)
+                db.add(opp)
+                continue
+            updated = dict(existing)
+            updated.pop("line_item_profile_attempted_at", None)
+            updated["profile_retry_count"] = 0
+            updated["profile_retry_reason"] = "owner_audit_extractor_reteach_requeue"
+            updated["profile_requeue_at"] = _utc()
+            raw = _raw(opp)
+            raw["dual_pass"] = updated
+            opp.raw_evidence = raw
+            state = pipeline_state(opp)
+            state["completed"] = [
+                a for a in (state.get("completed") or []) if a != ACTION_DUAL_PASS
+            ]
+            state["outstanding"] = list(
+                set(state.get("outstanding") or []) | {ACTION_DUAL_PASS}
             )
-    db.commit()
+            state["next_action"] = ACTION_DUAL_PASS
+            save_pipeline_state(opp, state)
+            enqueue_auto_pipeline(opp, reason="overnight_profile_reteach")
+            db.add(opp)
+            requeued += 1
+            if len(samples) < 20:
+                samples.append(
+                    {
+                        "title": (opp.title or "")[:70],
+                        "source": opp.source_key,
+                        "sol": opp.solicitation_number,
+                    }
+                )
+        db.commit()
+        print(
+            f"requeue_progress done={min(i + bs, total)}/{total} "
+            f"blank={requeued} ok={already} no_dual={no_dual}",
+            flush=True,
+        )
     return {
         "ok": True,
-        "total": len(rows),
+        "total": total,
         "already_ok": already,
         "blank_profile_requeued": requeued,
         "no_dual_enqueued": no_dual,
