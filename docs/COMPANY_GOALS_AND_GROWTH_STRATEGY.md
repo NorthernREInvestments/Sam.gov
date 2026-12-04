@@ -53,9 +53,10 @@ TD SYNNEX Net-30 is supplier credit only; no extension or transaction financing 
 
 ## Thresholds (already reflected in policy; keep distinct)
 
-- **$10,000** discovery/retention floor — smaller contracts are retained, never
-  permanently discarded for today's financing limits.
-- **~$100,000+** current active bidding priority, subject to actual financing qualification.
+- **$10,000 and up** is the one threshold (discovery/retention and pursuit) —
+  exactly $10,000 qualifies, and there is **no top limit**. Smaller contracts
+  are retained, never permanently discarded for today's financing limits.
+  Pursuit above $10k remains subject to actual financing qualification.
 - **Minimum contract value ≠ minimum funded amount** — different requirements,
   calculated separately (a $100k contract needing $80k funding fails a $100k funding minimum).
 - Multiple programs with different minimums coexist; **no upper limit on discovery, ever.**

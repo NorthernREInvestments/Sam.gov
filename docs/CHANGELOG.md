@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-03 — Threshold corrected: $10k and up, no top limit (owner-directed)
+
+- Owner correction: **the threshold is $10,000 and up — no top limit.** The committed-award gate is now inclusive (exactly $10,000 qualifies; previously strictly >$10k), the separate $100,000 preliminary pursuit target is removed (pursuit threshold = the same $10k floor), and no maximum exists anywhere: the Settings → Company policy page no longer offers an exclusive toggle or a maximum-award field, and stale saved settings are normalized on load so neither can come back. Updated canonical policy, OpenAI instructions, master directive, company goals, and the Opportunities header to match.
+
 ## 2026-12-03 — Supplier catalog URL + optional portal login (owner-directed)
 
 - New supplier form gains a "Online catalog & pricing access" section: **Catalog URL** box (the supplier's product/pricing source, scraping TBD) plus a **"Catalog requires a login" checkbox** — username/password fields enable only when checked and are stored only then. Same fields editable later on the supplier's Products & catalog tab; password shown masked with a Show toggle, blank-on-edit keeps the saved one. New `suppliers` columns via bootstrap (catalog_url, catalog_login_required, catalog_username, catalog_password).

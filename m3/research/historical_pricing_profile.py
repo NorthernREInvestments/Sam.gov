@@ -258,7 +258,7 @@ def build_historical_pricing_profile(
     threshold = float(
         settings.get("min_committed_award_usd") or INITIAL_MIN_COMMITTED_AWARD_USD
     )
-    exclusive = bool(settings.get("min_committed_award_exclusive", True))
+    exclusive = False  # owner (2026-12-03): $10k and up — inclusive, no top limit
     financing_lane_candidate = False
     value_research_priority = False
     if value_range:

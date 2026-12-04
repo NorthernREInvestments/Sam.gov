@@ -35,8 +35,8 @@ def _audit_path() -> Path:
 def default_owner_settings() -> dict[str, Any]:
     return {
         "min_committed_award_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-        "min_committed_award_exclusive": True,
-        "max_committed_award_usd": None,
+        "min_committed_award_exclusive": False,  # $10k and up, inclusive (owner, 2026-12-03)
+        "max_committed_award_usd": None,  # no top limit
         "gross_margin_min_before_financing": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
         "estimated_financing_pct_of_revenue": float(DEFAULT_ESTIMATED_FINANCING_PCT),
         "after_financing_profit_floor_usd": float(AFTER_FINANCING_PROFIT_FLOOR_USD),
@@ -75,6 +75,11 @@ def load_owner_settings() -> dict[str, Any]:
                     merged[k] = {**merged.get(k, {}), **v}
                 else:
                     merged[k] = v
+            # Owner policy (2026-12-03): threshold is $10k and up, no top
+            # limit — a stale saved file must not resurrect the old
+            # exclusive rule or a maximum.
+            merged["min_committed_award_exclusive"] = False
+            merged["max_committed_award_usd"] = None
             return merged
     except Exception:
         pass

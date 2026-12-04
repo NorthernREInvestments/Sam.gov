@@ -475,7 +475,7 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         "target_usd": float(PRELIMINARY_PURSUIT_TARGET_USD),
         "meets": bool(_amt is not None and float(_amt) >= float(PRELIMINARY_PURSUIT_TARGET_USD)),
         "retention_threshold_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-        "note": "Pursuit target only — smaller contracts are retained, never discarded.",
+        "note": "Threshold is $10k and up, no top limit — smaller contracts are retained, never discarded.",
     }
     result["usable_unit_prices"] = usable
     result["line_item_estimates"] = line_estimates
@@ -492,7 +492,7 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         if not gate.get("ok"):
             result["class"] = (
                 "confirmed_below_threshold"
-                if amount <= float(INITIAL_MIN_COMMITTED_AWARD_USD)
+                if amount < float(INITIAL_MIN_COMMITTED_AWARD_USD)
                 else "potentially_above_insufficient"
             )
         chosen = next(

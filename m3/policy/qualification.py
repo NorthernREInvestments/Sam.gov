@@ -21,16 +21,16 @@ def _decimal_env(name: str, default: str) -> Decimal:
 
 # --- Initial financing lane (TradeCap-oriented; basis subject to lender confirmation) ---
 INITIAL_FINANCING_LANE_ID = "initial_trade_finance"
-# Strictly greater than this amount (exactly $10,000 does NOT qualify).
-# Owner lowered from $350,000 on 2026-12-02: ballpark-valued deals at or
-# above five figures are worth sourcing; the financing lane follows.
+# At or above this amount qualifies (exactly $10,000 DOES qualify).
+# Owner lowered from $350,000 on 2026-12-02, then corrected on 2026-12-03:
+# "the threshold is $10k and up. No top limit" — one inclusive floor, no
+# maximum, no separate higher pursuit threshold.
 INITIAL_MIN_COMMITTED_AWARD_USD = _decimal_env("M3_INITIAL_MIN_COMMITTED_AWARD_USD", "10000")
-# Preliminary bidding / prioritization target (owner, 2026-12-02): contracts
-# at or above this ballpark are pursuit priorities, subject to confirmation
-# of actual financing requirements. INDEPENDENT of the $10,000 discovery /
-# retention threshold above — smaller opportunities are kept, never
+# Pursuit threshold = the same $10,000 floor above (owner, 2026-12-03).
+# Contracts at or above $10,000 are pursuit-eligible, subject to confirmation
+# of actual financing requirements. Smaller opportunities are kept, never
 # discarded, because financing capability changes over time. No upper limit.
-PRELIMINARY_PURSUIT_TARGET_USD = _decimal_env("M3_PRELIMINARY_PURSUIT_TARGET_USD", "100000")
+PRELIMINARY_PURSUIT_TARGET_USD = _decimal_env("M3_PRELIMINARY_PURSUIT_TARGET_USD", "10000")
 GROSS_MARGIN_MIN_BEFORE_FINANCING = _decimal_env("M3_GROSS_MARGIN_MIN", "0.20")
 # Ballpark aging assumption: historical unit prices are escalated to today's
 # dollars at this annual rate before averaging (prices generally rise; a
@@ -104,7 +104,7 @@ def _lane_definitions() -> list[dict[str, Any]]:
             "label": "Initial trade finance (TradeCap-oriented)",
             "active": True,
             "min_committed_award_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-            "min_committed_award_exclusive": True,  # strictly greater than
+            "min_committed_award_exclusive": False,  # $10k and up — inclusive, no top limit
             "gross_margin_min_before_financing": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
             "after_financing_profit_floor_usd": float(AFTER_FINANCING_PROFIT_FLOOR_USD),
             "owner_cash_required_upfront_max": 0.0,
@@ -170,14 +170,14 @@ def financing_lane(lane_id: str) -> dict[str, Any] | None:
 def meets_initial_committed_award_threshold(
     committed_award_value: Decimal | float | int | None,
 ) -> dict[str, Any]:
-    """Hard gate for initial financing lane — strictly greater than $10,000."""
+    """Hard gate for initial financing lane — $10,000 and up, no top limit."""
     if committed_award_value is None:
         return {
             "ok": False,
             "unknown": True,
             "reason": "committed_base_award_value_unknown",
             "threshold": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-            "exclusive": True,
+            "exclusive": False,
         }
     try:
         value = Decimal(str(committed_award_value))
@@ -187,16 +187,16 @@ def meets_initial_committed_award_threshold(
             "unknown": True,
             "reason": "committed_base_award_value_unparseable",
             "threshold": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-            "exclusive": True,
+            "exclusive": False,
         }
-    ok = value > INITIAL_MIN_COMMITTED_AWARD_USD
+    ok = value >= INITIAL_MIN_COMMITTED_AWARD_USD
     return {
         "ok": ok,
         "unknown": False,
         "value": float(value),
         "threshold": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-        "exclusive": True,
-        "reason": None if ok else "committed_award_not_strictly_above_threshold",
+        "exclusive": False,
+        "reason": None if ok else "committed_award_below_threshold",
     }
 
 
@@ -344,7 +344,9 @@ def policy_snapshot() -> dict[str, Any]:
     return {
         "initial_financing_lane_id": INITIAL_FINANCING_LANE_ID,
         "initial_min_committed_award_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-        "initial_threshold_exclusive": True,
+        "initial_threshold_exclusive": False,
+        "max_committed_award_usd": None,  # no top limit (owner, 2026-12-03)
+        "preliminary_pursuit_target_usd": float(PRELIMINARY_PURSUIT_TARGET_USD),
         "gross_margin_min_before_financing": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
         "after_financing_profit_floor_usd": float(AFTER_FINANCING_PROFIT_FLOOR_USD),
         "owner_hard_requirements": {

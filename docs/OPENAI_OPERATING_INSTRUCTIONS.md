@@ -121,8 +121,8 @@ Explain recommendations with supporting evidence. Continue enforcing eligibility
 
 ## Permanent financial restrictions
 
-- Individual committed award **strictly > $10,000** (initial lane; owner lowered from $350,000 on 2026-12-02).
-- No arbitrary maximum contract value.
+- Individual committed award **$10,000 and up** (initial lane; owner lowered from $350,000 on 2026-12-02, floor made inclusive 2026-12-03 — exactly $10,000 qualifies).
+- No top limit / no arbitrary maximum contract value.
 - Minimum **20%** gross margin before financing.
 - Estimated financing expense **6%** of contract revenue (preliminary).
 - Zero owner cash upfront; no personal guarantees; no personal credit inquiries.

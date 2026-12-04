@@ -13,9 +13,12 @@ from m3.policy.qualification import (
 )
 
 
-def test_10k_threshold_is_exclusive():
-    assert meets_initial_committed_award_threshold(10_000)["ok"] is False
-    assert meets_initial_committed_award_threshold(10_000.01)["ok"] is True
+def test_10k_threshold_is_inclusive_no_top_limit():
+    # Owner (2026-12-03): "$10k and up. No top limit" — exactly $10,000 qualifies.
+    assert meets_initial_committed_award_threshold(10_000)["ok"] is True
+    assert meets_initial_committed_award_threshold(9_999.99)["ok"] is False
+    assert meets_initial_committed_award_threshold(25_000_000)["ok"] is True
+    assert meets_initial_committed_award_threshold(10_000)["exclusive"] is False
     assert meets_initial_committed_award_threshold(None)["unknown"] is True
     assert INITIAL_MIN_COMMITTED_AWARD_USD == Decimal("10000")
 
@@ -120,6 +123,8 @@ def test_readiness_small_deal_not_on_sam_priority():
 
 def test_no_automatic_submission_flag():
     snap = policy_snapshot()
+    assert snap["initial_threshold_exclusive"] is False
+    assert snap["max_committed_award_usd"] is None
     assert snap["automatic_bid_submission"] is False
     assert len(snap["financing_lanes"]) >= 2
     assert snap["final_financing_required_for_bid_ready"] is False

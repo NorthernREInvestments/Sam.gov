@@ -220,7 +220,7 @@ def test_purchasing_type_classification():
     assert classify_purchasing_type("")["type"] == "unknown"
 
 
-def test_pursuit_target_independent_of_retention_threshold():
+def test_pursuit_threshold_is_10k_and_up_no_top_limit():
     from m3.research.auto_pipeline import _value_class_from_evidence
 
     opp = _opp(
@@ -230,10 +230,11 @@ def test_pursuit_target_independent_of_retention_threshold():
         value_evidence="estimated contract value $50,000",
     )
     v = _value_class_from_evidence(opp, None)
-    # $50k clears the $10k retention lane but not the $100k pursuit target.
+    # Owner (2026-12-03): the threshold is $10k and up, no top limit, and no
+    # separate $100k pursuit target — $50k clears the one threshold.
     assert v["class"] == "supported_preliminary_estimate"
-    assert v["pursuit_target"]["meets"] is False
-    assert v["pursuit_target"]["target_usd"] == 100_000.0
+    assert v["pursuit_target"]["meets"] is True
+    assert v["pursuit_target"]["target_usd"] == 10_000.0
     assert v["pursuit_target"]["retention_threshold_usd"] == 10_000.0
 
 

@@ -730,7 +730,8 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             _amt = o.estimated_value_max if o.estimated_value_max is not None else o.estimated_value_min
         # Sanity: NSN/part numbers have been ingested as dollar figures
         # (e.g. a $5.9T "estimate"). Anything implausible is not an estimate.
-        if _amt is not None and not (0 < float(_amt) <= 100_000_000):
+        # This is a junk guard only — owner policy is no top limit on value.
+        if _amt is not None and not (0 < float(_amt) <= 10_000_000_000):
             _amt = None
         row["estimate_amount"] = float(_amt) if _amt is not None else None
         _vr = _ev_amt.get("value_research") or {}
@@ -3035,15 +3036,13 @@ def settings_company_policy_update(
         except Exception:
             return default
 
-    max_raw = (max_committed_award_usd or "").strip()
-    max_val = _f(max_raw, 0.0) if max_raw else None
     from m3.policy.owner_settings import save_owner_settings
 
     updated = save_owner_settings(
         {
             "min_committed_award_usd": max(0.0, _f(min_committed_award_usd, 10000)),
-            "min_committed_award_exclusive": min_committed_award_exclusive == "1",
-            "max_committed_award_usd": max_val,
+            "min_committed_award_exclusive": False,  # owner: $10k and up, inclusive
+            "max_committed_award_usd": None,  # owner: no top limit
             "gross_margin_min_before_financing": min(0.99, max(0.0, _f(gross_margin_min_before_financing, 0.20))),
             "estimated_financing_pct_of_revenue": min(0.5, max(0.0, _f(estimated_financing_pct_of_revenue, 0.06))),
             "after_financing_profit_floor_usd": _f(after_financing_profit_floor_usd, 0.0),
