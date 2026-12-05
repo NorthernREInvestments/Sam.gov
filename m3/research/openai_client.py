@@ -304,7 +304,7 @@ def analyze_quantity_text(
     try:
         from openai import OpenAI
 
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=settings.openai_api_key, timeout=60.0)
         resp = client.responses.create(
             model=model,
             input=[
@@ -480,7 +480,7 @@ def analyze_quantity_batch(
     try:
         from openai import OpenAI
 
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=settings.openai_api_key, timeout=60.0)
         resp = client.responses.create(
             model=model,
             input=[
