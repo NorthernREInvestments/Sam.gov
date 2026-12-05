@@ -577,6 +577,26 @@ def test_janitorial_title_blocked_from_commercial_promise():
     assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False
 
 
+def test_rental_title_shape_blocked_from_commercial_promise():
+    from m3.research.auto_pipeline import evaluate_commercial_promise
+
+    opp = _opp(
+        title="FY27 Auxiliary Airfield Fire Truck Rental",
+        raw_evidence={
+            "dual_pass": {
+                "review_complete": True,
+                "line_items": [{"description": "truck", "quantity": "1", "uom": "ea"}],
+                "line_items_complete": True,
+                "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+                "shipping_delivery": {"fob": "destination", "evidence": "FOB destination"},
+            }
+        },
+    )
+    c = evaluate_commercial_promise(opp)
+    assert c.get("promising") is False
+    assert "title_requirement_service_shape" in (c.get("blockers") or [])
+
+
 def test_empty_package_dual_pass_reopens_doc_capture():
     from m3.research.auto_pipeline import (
         ACTION_DOC_CAPTURE,

@@ -10,6 +10,7 @@ State lives on Opportunity.raw_evidence["auto_pipeline"] (in-app, not a dump fil
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -577,6 +578,15 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
         "",
     }:
         return f"title_requirement_{cls}"
+    # Classifier sometimes leaves rentals/renovations as unknown_mixed; block
+    # those title shapes so Worth stays product-quote focused.
+    low = title.lower()
+    if re.search(
+        r"\b(janitorial|custodial|lodging|billeting|renovation|renovations|"
+        r"roof replacement|fire truck rental|equipment rental|lease of)\b",
+        low,
+    ):
+        return "title_requirement_service_shape"
     return None
 
 

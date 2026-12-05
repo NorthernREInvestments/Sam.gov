@@ -630,6 +630,8 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
         .limit(max(80, int(limit) * 4))
         .all()
     )
+    from m3.research.auto_pipeline import _title_non_product_blocker, apply_worth_reviewing_flag
+
     now = datetime.now(timezone.utc)
     out: list[dict[str, Any]] = []
     for o in rows:
@@ -640,6 +642,12 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
         if raw.get("pursuit_dismissed_at") and not commercial and not advanced_done:
             continue
         if not (commercial or advanced_done):
+            continue
+        # Drop sticky Worth flags on obvious service/construction titles so the
+        # fast JSONB list views stay honest after classifier catch-up.
+        if not advanced_done and _title_non_product_blocker(o):
+            apply_worth_reviewing_flag(o)
+            db.add(o)
             continue
         if stage not in {"submitted", "awarded"} and o.deadline_at is not None:
             dl = o.deadline_at
