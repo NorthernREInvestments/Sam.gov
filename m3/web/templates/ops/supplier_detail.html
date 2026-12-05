@@ -225,12 +225,16 @@
       </fieldset>
       <div class="form-actions form-span-all"><button type="submit">Save products &amp; categories</button></div>
     </form>
-    <form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2" style="margin-top:1rem">
+    <form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2" style="margin-top:1rem" data-catalog-upload data-max-bytes="{{ catalog_max_bytes }}">
       <h2 class="form-span-all" style="margin:0">Upload catalog / price list</h2>
       <p class="muted form-span-all" style="margin:0">Optional CSV, Excel, or PDF when the supplier sends a file instead of (or in addition to) the live catalog URL above.</p>
-      <p class="muted form-span-all" style="margin:0">Max 50&nbsp;MB. CSV/Excel preferred. After upload, confirmation flash + Catalog on file must show the file.</p>
+      <p class="muted form-span-all" style="margin:0">Limit {{ (catalog_max_bytes / 1048576)|int }}&nbsp;MB. A large file shows progress here and is saved before products finish importing. For a very large Excel workbook, use Save As → CSV first. After upload, the file is listed under Catalog on file.</p>
       <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.pdf" required></label>
       <input type="hidden" name="return_to" value="/ops/suppliers/{{ supplier.id }}?tab=products">
+      <div class="form-span-all" data-catalog-progress style="display:none">
+        <div style="background:#e5e7eb;border-radius:6px;height:18px;overflow:hidden"><div data-catalog-bar style="background:#2563eb;height:100%;width:0%"></div></div>
+        <p class="muted" data-catalog-status style="margin:.4rem 0 0">Starting upload…</p>
+      </div>
       <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>
     </form>
     <form method="post" action="/suppliers/{{ supplier.id }}/api-access" class="panel form-grid cols-2" style="margin-top:1rem">

@@ -34,13 +34,24 @@ def _claim_path(kind: str, slot: str) -> Path:
     return locks_root() / f"sched_slot_{safe_kind}_{safe_slot}.json"
 
 
-def claim_slot(kind: str, slot: str, *, meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Atomically claim a scheduled slot. Returns claimed=True only for the first winner."""
+def claim_slot(
+    kind: str,
+    slot: str,
+    *,
+    meta: dict[str, Any] | None = None,
+    unfinished_stale_seconds: int = 7200,
+) -> dict[str, Any]:
+    """Atomically claim a scheduled slot. Returns claimed=True only for the first winner.
+
+    If a prior claim exists with no ``finished_at`` and is older than
+    ``unfinished_stale_seconds``, reclaim it (crash mid-slot recovery).
+    """
     path = _claim_path(kind, slot)
     payload = {
         "kind": kind,
         "slot": slot,
         "claimed_at": datetime.now(timezone.utc).isoformat(),
+        "claimed_epoch": time.time(),
         "host": socket.gethostname(),
         "pid": os.getpid(),
         "meta": meta or {},
@@ -53,6 +64,33 @@ def claim_slot(kind: str, slot: str, *, meta: dict[str, Any] | None = None) -> d
             existing = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             pass
+        # Finished claims stay claimed for the day.
+        if existing.get("finished_at"):
+            return {
+                "claimed": False,
+                "already_claimed": True,
+                "path": str(path),
+                "existing": existing,
+            }
+        epoch = float(existing.get("claimed_epoch") or 0)
+        if not epoch:
+            try:
+                claimed_at = str(existing.get("claimed_at") or "")
+                if claimed_at:
+                    epoch = datetime.fromisoformat(
+                        claimed_at.replace("Z", "+00:00")
+                    ).timestamp()
+            except Exception:
+                epoch = 0
+        if epoch and (time.time() - epoch) > float(unfinished_stale_seconds):
+            payload["reclaimed_from"] = existing
+            path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+            return {
+                "claimed": True,
+                "path": str(path),
+                "claim": payload,
+                "stale_unfinished_reclaimed": True,
+            }
         return {
             "claimed": False,
             "already_claimed": True,

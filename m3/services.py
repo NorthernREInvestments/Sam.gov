@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
+import threading
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -265,6 +267,15 @@ def _normalize_header(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip().lower())
 
 
+def _header_fuzzy_match(header: str, needle: str) -> bool:
+    """Header contains needle. Grainger's own part number is a SKU, not an MPN."""
+    if not needle or needle not in header:
+        return False
+    if "grainger" in header and "grainger" not in needle:
+        return False
+    return True
+
+
 def _map_catalog_row(lower: dict[str, str], *, row_index: int, raw: dict[str, Any]) -> dict[str, Any]:
     def pick(*names: str) -> str | None:
         for n in names:
@@ -275,8 +286,9 @@ def _map_catalog_row(lower: dict[str, str], *, row_index: int, raw: dict[str, An
         for needle in names:
             n = _normalize_header(needle)
             for hk, hv in lower.items():
-                if n and n in hk and hv:
-                    return hv
+                if not _header_fuzzy_match(hk, n) or not hv:
+                    continue
+                return hv
         return None
 
     price_raw = pick(
@@ -287,6 +299,8 @@ def _map_catalog_row(lower: dict[str, str], *, row_index: int, raw: dict[str, An
         "your price",
         "reseller price",
         "net price",
+        "web price",
+        "contract price",
         "cost",
         "unit cost",
     )
@@ -319,6 +333,10 @@ def _map_catalog_row(lower: dict[str, str], *, row_index: int, raw: dict[str, An
     sku = pick(
         "sku",
         "supplier_sku",
+        "grainger part number",
+        "grainger #",
+        "grainger item number",
+        "grainger sku",
         "item",
         "item_number",
         "item number",
@@ -418,6 +436,403 @@ def parse_catalog_excel(content: bytes) -> list[dict[str, Any]]:
     return parse_catalog_rows(mapped_rows)
 
 
+# Files at or under this size are parsed in the request. Larger files are
+# saved first and imported on a background thread so the browser is not left spinning.
+CATALOG_SYNC_PARSE_BYTES = 8 * 1024 * 1024
+# openpyxl on a multi-hundred-MB workbook can exhaust the web process.
+CATALOG_EXCEL_PARSE_MAX_BYTES = 40 * 1024 * 1024
+CATALOG_IMPORT_MAX_ROWS = 1_000_000
+_CATALOG_IMPORT_LOCK = threading.Lock()
+_CATALOG_IMPORTING: set[str] = set()
+
+
+class CatalogTooLarge(Exception):
+    def __init__(self, total: int):
+        self.total = total
+        super().__init__(f"catalog file is {total} bytes")
+
+
+def catalog_max_bytes() -> int:
+    """Ceiling for one price-list upload.
+
+    Grainger-sized files report around 373,378 KB (~365 MB). 512 MB covers
+    that file with room for the next export. Override with
+    M3_CATALOG_UPLOAD_MAX_BYTES.
+    """
+    raw = os.getenv("M3_CATALOG_UPLOAD_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return 512 * 1024 * 1024
+
+
+def new_catalog_storage_path(filename: str) -> Path:
+    root = get_settings().data_root() / "uploads" / "catalogs"
+    root.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9._\-]+", "_", filename or "upload.bin")[:180]
+    return root / f"{uuid.uuid4().hex}_{safe_name}"
+
+
+def catalog_product_kwargs(mapped: dict[str, Any]) -> dict[str, Any]:
+    """Fit a parsed row into CatalogProduct column limits."""
+
+    def clip(value: Any, limit: int) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        return text[:limit]
+
+    raw = mapped.get("raw") or {}
+    raw_out: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        for i, (key, value) in enumerate(raw.items()):
+            if i >= 40:
+                break
+            raw_out[str(key)[:80]] = None if value is None else str(value)[:500]
+    return {
+        "row_index": int(mapped["row_index"]),
+        "manufacturer": clip(mapped.get("manufacturer"), 255),
+        "brand": clip(mapped.get("brand"), 255),
+        "mpn": clip(mapped.get("mpn"), 128),
+        "supplier_sku": clip(mapped.get("supplier_sku"), 128),
+        "description": clip(mapped.get("description"), 4000),
+        "unit_of_measure": clip(mapped.get("unit_of_measure"), 64),
+        "package_qty": clip(mapped.get("package_qty"), 64),
+        "published_price": mapped.get("published_price"),
+        "price_basis": clip(mapped.get("price_basis"), 64) or "each",
+        "currency": clip(mapped.get("currency"), 8) or "USD",
+        "availability": clip(mapped.get("availability"), 128),
+        "extraction_uncertain": bool(mapped.get("extraction_uncertain")),
+        "raw": raw_out,
+    }
+
+
+def _choose_header_index(grid_head: list[Any]) -> int:
+    header_idx = 0
+    header_score = -1
+    needles = ("sku", "mpn", "part", "item", "price", "description", "product", "grainger")
+    for i, row in enumerate(grid_head[:10]):
+        cells = [_normalize_header(c) for c in (row or ()) if c is not None and str(c).strip()]
+        if not cells:
+            continue
+        score = sum(1 for c in cells if any(n in c for n in needles))
+        if score > header_score:
+            header_score = score
+            header_idx = i
+    return header_idx
+
+
+def _mapped_from_values(headers: list[str], row: Any, row_index: int) -> dict[str, Any] | None:
+    if not row:
+        return None
+    mapped = {
+        headers[j]: row[j]
+        for j in range(min(len(headers), len(row)))
+        if j < len(headers) and headers[j]
+    }
+    lower = {_normalize_header(k): ("" if v is None else str(v).strip()) for k, v in mapped.items()}
+    if not any(lower.values()):
+        return None
+    raw = {str(k): v for k, v in mapped.items()}
+    return _map_catalog_row(lower, row_index=row_index, raw=raw)
+
+
+def _open_catalog_text(path: Path):
+    raw = path.open("rb")
+    head = raw.read(4096)
+    raw.seek(0)
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")) or head.count(b"\x00") > 8:
+        encoding = "utf-16"
+    else:
+        try:
+            head.decode("utf-8")
+            encoding = "utf-8-sig"
+        except UnicodeDecodeError:
+            encoding = "cp1252"
+    return io.TextIOWrapper(raw, encoding=encoding, errors="replace", newline="")
+
+
+def iter_catalog_mapped_rows(path: Path, filename: str, content_type: str):
+    """Yield parsed product rows from a file on disk. Does not load the file into memory."""
+    name = (filename or path.name or "").lower()
+    if name.endswith((".csv", ".tsv", ".txt")) or "csv" in (content_type or "").lower():
+        yield from _iter_csv_mapped(path)
+        return
+    if name.endswith((".xlsx", ".xlsm")):
+        yield from _iter_excel_mapped(path)
+
+
+def _iter_csv_mapped(path: Path):
+    text = _open_catalog_text(path)
+    try:
+        sample = text.read(4096)
+        text.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",\t|;")
+        except Exception:
+            dialect = csv.excel
+            if sample.count("\t") > sample.count(","):
+                dialect = csv.excel_tab
+        reader = csv.DictReader(text, dialect=dialect)
+        for i, row in enumerate(reader):
+            if not row:
+                continue
+            lower = {_normalize_header(k): ("" if v is None else str(v).strip()) for k, v in row.items()}
+            if not any(lower.values()):
+                continue
+            yield _map_catalog_row(lower, row_index=i, raw={str(k): v for k, v in row.items()})
+    finally:
+        text.close()
+
+
+def _iter_excel_mapped(path: Path):
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None:
+            return
+        iterator = ws.iter_rows(values_only=True)
+        head: list[Any] = []
+        for i, row in enumerate(iterator):
+            head.append(row)
+            if i >= 9:
+                break
+        if not head:
+            return
+        header_idx = _choose_header_index(head)
+        headers = [_normalize_header(c) for c in (head[header_idx] or ())]
+        row_index = header_idx + 1
+        pending = list(head[header_idx + 1 :])
+
+        def _rows():
+            yield from pending
+            yield from iterator
+
+        for row in _rows():
+            mapped = _mapped_from_values(headers, row, row_index)
+            row_index += 1
+            if mapped:
+                yield mapped
+    finally:
+        wb.close()
+
+
+def catalog_import_mode(filename: str, nbytes: int) -> str:
+    """'sync' parses before the response. 'background' imports after the file is saved. 'store' keeps the file only."""
+    name = (filename or "").lower()
+    if nbytes <= CATALOG_SYNC_PARSE_BYTES:
+        return "sync"
+    if name.endswith((".csv", ".tsv", ".txt")):
+        return "background"
+    if name.endswith((".xlsx", ".xlsm")) and nbytes <= CATALOG_EXCEL_PARSE_MAX_BYTES:
+        return "background"
+    return "store"
+
+
+def stored_catalog_review_note(filename: str, nbytes: int) -> str:
+    mb = max(1, nbytes // (1024 * 1024))
+    name = (filename or "").lower()
+    if name.endswith(".pdf"):
+        return (
+            f"PDF saved ({mb} MB). Structured product extraction is limited — "
+            "convert to CSV for searchable part numbers."
+        )
+    if name.endswith((".xlsx", ".xls", ".xlsm")):
+        return (
+            f"Excel file saved ({mb} MB). Workbooks this large are kept but not parsed here. "
+            "In Excel use Save As → CSV, then upload the CSV so part numbers and prices can be searched."
+        )
+    return f"File saved ({mb} MB) for review."
+
+
+def register_stored_catalog(
+    db: Session,
+    *,
+    supplier: Supplier,
+    user: User,
+    filename: str,
+    stored_path: Path,
+    content_type: str,
+    nbytes: int,
+    status: str,
+    notes: str,
+) -> CatalogUpload:
+    from datetime import datetime, timezone
+
+    upload = CatalogUpload(
+        supplier_id=supplier.id,
+        uploaded_by=user.id,
+        original_filename=filename,
+        stored_path=str(stored_path),
+        content_type=content_type or "application/octet-stream",
+        status=status,
+        notes=notes,
+        product_count=0,
+    )
+    supplier.catalog_available = "yes"
+    supplier.updated_at = datetime.now(timezone.utc)
+    db.add(upload)
+    db.add(supplier)
+    db.flush()
+    record_audit(
+        db,
+        action="catalog.upload",
+        entity_type="catalog_upload",
+        entity_id=str(upload.id),
+        actor_user_id=user.id,
+        actor_label=user.email,
+        after={"filename": filename, "status": status, "bytes": nbytes},
+    )
+    db.commit()
+    db.refresh(upload)
+    return upload
+
+
+def _commit_catalog_batch(
+    db: Session,
+    upload: CatalogUpload,
+    batch: list[CatalogProduct],
+    count: int,
+    uncertain: int,
+) -> None:
+    if batch:
+        db.add_all(batch)
+    upload.product_count = count
+    upload.uncertain_count = uncertain
+    upload.notes = f"Importing… {count:,} products saved. Refresh this page to see progress."
+    db.add(upload)
+    db.commit()
+
+
+def import_stored_catalog(db: Session, upload_id: uuid.UUID) -> None:
+    """Stream a saved price list into catalog products. Safe to run off the request."""
+    upload = db.get(CatalogUpload, upload_id)
+    if upload is None or upload.status not in {"processing", "uploaded"}:
+        return
+    path = Path(upload.stored_path or "")
+    if not path.is_file():
+        upload.status = "needs_review"
+        upload.notes = "Import failed — the saved file is missing on disk."
+        db.add(upload)
+        db.commit()
+        return
+    db.query(CatalogProduct).filter(CatalogProduct.catalog_upload_id == upload.id).delete(
+        synchronize_session=False
+    )
+    upload.product_count = 0
+    upload.uncertain_count = 0
+    upload.notes = "Importing products…"
+    db.add(upload)
+    db.commit()
+
+    count = 0
+    uncertain = 0
+    saved = 0
+    truncated = False
+    batch: list[CatalogProduct] = []
+    try:
+        for mapped in iter_catalog_mapped_rows(path, upload.original_filename, upload.content_type or ""):
+            if count >= CATALOG_IMPORT_MAX_ROWS:
+                truncated = True
+                break
+            fields = catalog_product_kwargs(mapped)
+            if fields.get("extraction_uncertain"):
+                uncertain += 1
+            batch.append(
+                CatalogProduct(
+                    catalog_upload_id=upload.id,
+                    supplier_id=upload.supplier_id,
+                    **fields,
+                )
+            )
+            count += 1
+            if len(batch) >= 500:
+                _commit_catalog_batch(db, upload, batch, count, uncertain)
+                saved = count
+                batch = []
+        if batch:
+            _commit_catalog_batch(db, upload, batch, count, uncertain)
+            saved = count
+        if count == 0:
+            upload.status = "needs_review"
+            upload.notes = (
+                "File stored but no product rows were detected. Check that the first row has "
+                "headers like SKU / MPN / Part Number / Price / Description."
+            )
+        else:
+            upload.status = "imported"
+            note = f"Imported {count:,} products."
+            if truncated:
+                note += (
+                    f" Stopped after {CATALOG_IMPORT_MAX_ROWS:,} rows; the full file is still saved."
+                )
+            upload.notes = note
+        upload.product_count = count
+        upload.uncertain_count = uncertain
+        db.add(upload)
+        record_audit(
+            db,
+            action="catalog.import",
+            entity_type="catalog_upload",
+            entity_id=str(upload.id),
+            actor_user_id=upload.uploaded_by,
+            actor_label="",
+            after={"products": count, "uncertain": uncertain, "truncated": truncated},
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        failed = db.get(CatalogUpload, upload_id)
+        if failed is None:
+            return
+        failed.status = "needs_review"
+        failed.product_count = saved
+        failed.notes = (
+            f"Import stopped ({type(exc).__name__}). "
+            f"{saved:,} products were saved. The file is still on disk."
+        )[:2000]
+        db.add(failed)
+        db.commit()
+
+
+def schedule_catalog_import(upload_id: uuid.UUID) -> None:
+    key = str(upload_id)
+    with _CATALOG_IMPORT_LOCK:
+        if key in _CATALOG_IMPORTING:
+            return
+        _CATALOG_IMPORTING.add(key)
+
+    def _run() -> None:
+        from m3.db import SessionLocal
+
+        db = SessionLocal()
+        try:
+            import_stored_catalog(db, upload_id)
+        except Exception:
+            db.rollback()
+            try:
+                failed = db.get(CatalogUpload, upload_id)
+                if failed is not None and failed.status == "processing":
+                    failed.status = "needs_review"
+                    failed.notes = (failed.notes or "") + " Import stopped unexpectedly. The file is still saved."
+                    db.add(failed)
+                    db.commit()
+            except Exception:
+                db.rollback()
+        finally:
+            db.close()
+            with _CATALOG_IMPORT_LOCK:
+                _CATALOG_IMPORTING.discard(key)
+
+    threading.Thread(target=_run, name=f"catalog-import-{key[:8]}", daemon=True).start()
+
+
 def ingest_catalog(
     db: Session,
     *,
@@ -426,20 +841,21 @@ def ingest_catalog(
     filename: str,
     content: bytes,
     content_type: str,
+    prestored_path: Path | None = None,
 ) -> CatalogUpload:
     """Persist the upload row first so Sam always sees it, then parse products."""
-    settings = get_settings()
-    root = settings.data_root() / "uploads" / "catalogs"
-    root.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^a-zA-Z0-9._\-]+", "_", filename)[:180]
-    stored = root / f"{uuid.uuid4().hex}_{safe_name}"
     storage_note = ""
-    try:
-        stored.write_bytes(content)
-        stored_path = str(stored)
-    except Exception as e:
-        stored_path = f"unwritable:{safe_name}"
-        storage_note = f"File bytes could not be written to disk ({type(e).__name__}); metadata kept."
+    if prestored_path is not None:
+        stored_path = str(prestored_path)
+    else:
+        stored = new_catalog_storage_path(filename)
+        try:
+            stored.write_bytes(content)
+            stored_path = str(stored)
+        except Exception as e:
+            stored_path = f"unwritable:{safe_name}"
+            storage_note = f"File bytes could not be written to disk ({type(e).__name__}); metadata kept."
 
     upload = CatalogUpload(
         supplier_id=supplier.id,
@@ -547,26 +963,14 @@ def ingest_catalog(
         products = products[:max_rows]
         truncated = True
     for p in products:
-        if p.get("extraction_uncertain"):
+        fields = catalog_product_kwargs(p)
+        if fields.get("extraction_uncertain"):
             uncertain += 1
         db.add(
             CatalogProduct(
                 catalog_upload_id=upload.id,
                 supplier_id=supplier.id,
-                row_index=int(p["row_index"]),
-                manufacturer=p.get("manufacturer"),
-                brand=p.get("brand"),
-                mpn=p.get("mpn"),
-                supplier_sku=p.get("supplier_sku"),
-                description=p.get("description"),
-                unit_of_measure=p.get("unit_of_measure"),
-                package_qty=p.get("package_qty"),
-                published_price=p.get("published_price"),
-                price_basis=p.get("price_basis"),
-                currency=p.get("currency") or "USD",
-                availability=p.get("availability"),
-                extraction_uncertain=bool(p.get("extraction_uncertain")),
-                raw=p.get("raw") or {},
+                **fields,
             )
         )
     upload.product_count = len(products)

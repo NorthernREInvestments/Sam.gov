@@ -151,9 +151,13 @@
 </script>
 
 <h2>Upload catalog / price list</h2>
-<p class="muted">CSV/Excel populate searchable MPNs and prices inside M3. PDF is stored for review. Max 50&nbsp;MB. After upload you should see a green/yellow confirmation and the file listed under <strong>Catalog on file</strong> above.</p>
-<form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2">
+<p class="muted">CSV or Excel fills in searchable part numbers and prices. PDF is stored for review. Limit {{ (catalog_max_bytes / 1048576)|int }}&nbsp;MB. A large file shows progress below and is saved before the product import finishes. For a very large Excel workbook, use Save As → CSV first.</p>
+<form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2" data-catalog-upload data-max-bytes="{{ catalog_max_bytes }}">
   <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.pdf" required></label>
+  <div class="form-span-all" data-catalog-progress style="display:none">
+    <div style="background:#e5e7eb;border-radius:6px;height:18px;overflow:hidden"><div data-catalog-bar style="background:#2563eb;height:100%;width:0%"></div></div>
+    <p class="muted" data-catalog-status style="margin:.4rem 0 0">Starting upload…</p>
+  </div>
   <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>
 </form>
 

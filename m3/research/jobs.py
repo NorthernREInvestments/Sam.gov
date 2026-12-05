@@ -3989,6 +3989,17 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill.add_argument("--limit", type=int, default=150)
     p_backfill.add_argument("--steps", type=int, default=4)
     p_backfill.add_argument("--no-openai", action="store_true")
+    p_open_inv = sub.add_parser(
+        "open-inventory-reassess",
+        help=(
+            "Queue full open-inventory reassessment: reopen still-open rejected product "
+            "rows, mark undervalued/incomplete for four-phase replay, enqueue Active "
+            "(reuse paid/local docs; NextBid stays locked)."
+        ),
+    )
+    p_open_inv.add_argument("--active-limit", type=int, default=5000)
+    p_open_inv.add_argument("--rejected-limit", type=int, default=500)
+    p_open_inv.add_argument("--undervalued-limit", type=int, default=800)
     p_det_bf = sub.add_parser(
         "buying-profile-backfill",
         help=(
@@ -4763,6 +4774,16 @@ def main(argv: list[str] | None = None) -> int:
                 limit=int(args.limit or 150),
                 max_steps_per_opp=int(args.steps or 4),
                 allow_openai=not bool(args.no_openai),
+            )
+            print(json.dumps(report, default=str), flush=True)
+        elif args.cmd == "open-inventory-reassess":
+            from m3.research.four_phase_pilot import queue_open_inventory_reassessment
+
+            report = queue_open_inventory_reassessment(
+                db,
+                active_limit=int(getattr(args, "active_limit", 5000) or 5000),
+                rejected_limit=int(getattr(args, "rejected_limit", 500) or 500),
+                undervalued_limit=int(getattr(args, "undervalued_limit", 800) or 800),
             )
             print(json.dumps(report, default=str), flush=True)
         elif args.cmd == "buying-profile-backfill":

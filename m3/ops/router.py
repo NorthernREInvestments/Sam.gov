@@ -31,6 +31,7 @@ from m3.ops import constants as C
 from m3.ops import guides as guides_mod
 from m3.ops import services as ops
 from m3.security import has_perm
+from m3.services import catalog_max_bytes
 from m3.web.deps import current_user
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -98,6 +99,7 @@ def _ctx(request: Request, user: User | None, ops_nav: str = "", **extra):
         "activity_types": C.ACTIVITY_TYPES,
         "yn_options": C.YN_UNKNOWN,
         "doc_keys": C.DOC_CHECKLIST_KEYS,
+        "catalog_max_bytes": catalog_max_bytes(),
         **extra,
     }
 

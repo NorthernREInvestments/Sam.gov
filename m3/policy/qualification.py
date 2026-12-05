@@ -26,11 +26,18 @@ INITIAL_FINANCING_LANE_ID = "initial_trade_finance"
 # "the threshold is $10k and up. No top limit" — one inclusive floor, no
 # maximum, no separate higher pursuit threshold.
 INITIAL_MIN_COMMITTED_AWARD_USD = _decimal_env("M3_INITIAL_MIN_COMMITTED_AWARD_USD", "10000")
-# Pursuit threshold = the same $10,000 floor above (owner, 2026-12-03).
-# Contracts at or above $10,000 are pursuit-eligible, subject to confirmation
-# of actual financing requirements. Smaller opportunities are kept, never
-# discarded, because financing capability changes over time. No upper limit.
+# Retention floor. Contracts at or above $10,000 stay pursuit-eligible.
+# Confirmed value under $10,000 is kept in history and is not Worth Reviewing.
+# Unknown value is not "below $10,000" — it stays in research until a source
+# establishes an amount. No upper limit.
 PRELIMINARY_PURSUIT_TARGET_USD = _decimal_env("M3_PRELIMINARY_PURSUIT_TARGET_USD", "10000")
+# Primary pursuit preference (owner, 2026-12-05). This ranks opportunities.
+# It is not a second hard gate: a verified $10,000–$99,999 contract remains
+# Worth Reviewing when the other evidence gates pass. $100,000 and up is the
+# lane Sam works first.
+PRIMARY_PURSUIT_PREFERENCE_USD = _decimal_env(
+    "M3_PRIMARY_PURSUIT_PREFERENCE_USD", "100000"
+)
 GROSS_MARGIN_MIN_BEFORE_FINANCING = _decimal_env("M3_GROSS_MARGIN_MIN", "0.20")
 # Ballpark aging assumption: historical unit prices are escalated to today's
 # dollars at this annual rate before averaging (prices generally rise; a
@@ -165,6 +172,62 @@ def financing_lane(lane_id: str) -> dict[str, Any] | None:
         if lane["lane_id"] == lane_id:
             return dict(lane)
     return None
+
+
+def classify_value_lane(
+    amount: Decimal | float | int | None,
+    *,
+    value_class: str = "",
+) -> dict[str, Any]:
+    """Separate unknown value, below-retention, retention, and primary pursuit.
+
+    Unknown is not low. The $10,000 floor is retention. The $100,000 figure
+    is the primary pursuit preference, not a rejection of smaller qualified deals.
+    """
+    klass = (value_class or "").strip()
+    known_amount_classes = {
+        "verified_current_committed",
+        "supported_preliminary_estimate",
+        "confirmed_below_threshold",
+    }
+    if klass not in known_amount_classes or amount is None:
+        return {
+            "lane": "unestablished",
+            "known": False,
+            "retention_eligible": None,
+            "primary_pursuit": False,
+            "retention_threshold_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
+            "primary_pursuit_preference_usd": float(PRIMARY_PURSUIT_PREFERENCE_USD),
+            "reason": "value_not_yet_established",
+        }
+    try:
+        value = Decimal(str(amount))
+    except Exception:
+        return {
+            "lane": "unestablished",
+            "known": False,
+            "retention_eligible": None,
+            "primary_pursuit": False,
+            "retention_threshold_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
+            "primary_pursuit_preference_usd": float(PRIMARY_PURSUIT_PREFERENCE_USD),
+            "reason": "value_not_yet_established",
+        }
+    if value < INITIAL_MIN_COMMITTED_AWARD_USD:
+        lane = "below_retention"
+    elif value >= PRIMARY_PURSUIT_PREFERENCE_USD:
+        lane = "primary"
+    else:
+        lane = "retention"
+    return {
+        "lane": lane,
+        "known": True,
+        "amount": float(value),
+        "retention_eligible": lane in {"retention", "primary"},
+        "primary_pursuit": lane == "primary",
+        "retention_threshold_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
+        "primary_pursuit_preference_usd": float(PRIMARY_PURSUIT_PREFERENCE_USD),
+        "reason": None if lane != "below_retention" else "confirmed_below_retention_threshold",
+    }
 
 
 def meets_initial_committed_award_threshold(
@@ -347,6 +410,14 @@ def policy_snapshot() -> dict[str, Any]:
         "initial_threshold_exclusive": False,
         "max_committed_award_usd": None,  # no top limit (owner, 2026-12-03)
         "preliminary_pursuit_target_usd": float(PRELIMINARY_PURSUIT_TARGET_USD),
+        "primary_pursuit_preference_usd": float(PRIMARY_PURSUIT_PREFERENCE_USD),
+        "value_lanes": (
+            "unestablished means the amount is not known and is not treated as low; "
+            "below_retention is a confirmed amount under $10,000; "
+            "retention is $10,000 through $99,999.99; "
+            "primary is $100,000 and up. Worth Reviewing uses the $10,000 floor "
+            "plus verified commercial evidence. Primary is a ranking preference."
+        ),
         "gross_margin_min_before_financing": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
         "after_financing_profit_floor_usd": float(AFTER_FINANCING_PROFIT_FLOOR_USD),
         "owner_hard_requirements": {

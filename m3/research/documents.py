@@ -26,17 +26,51 @@ def extract_html_text(html: str) -> str:
     return _clean(text)
 
 
-def _pdf_text_any(data: bytes) -> str:
+# One corrupt/huge PDF must not hang the funnel drain thread indefinitely.
+_PDF_EXTRACT_TIMEOUT_SEC = 45
+_PDF_MAX_PAGES = 80
+
+
+def _pdf_text_any(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> str:
     """PDF text via pdfminer when present, else pypdf (both pure extractors)."""
     try:
         from pdfminer.high_level import extract_text as pdf_extract
 
-        return pdf_extract(io.BytesIO(data)) or ""
+        # page_numbers caps work on huge/corrupt streams that otherwise thrash.
+        pages = list(range(max(1, int(max_pages))))
+        try:
+            return pdf_extract(io.BytesIO(data), page_numbers=pages) or ""
+        except TypeError:
+            return pdf_extract(io.BytesIO(data)) or ""
     except ImportError:
         from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(data))
-        return "\n".join((page.extract_text() or "") for page in reader.pages)
+        out: list[str] = []
+        for i, page in enumerate(reader.pages):
+            if i >= max(1, int(max_pages)):
+                break
+            out.append(page.extract_text() or "")
+        return "\n".join(out)
+
+
+def _pdf_text_any_timed(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> str:
+    """Run PDF extract in a worker thread; raise TimeoutError if it exceeds budget."""
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+
+    # wait=False on timeout so a stuck pdfminer thread cannot freeze the drain.
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = pool.submit(_pdf_text_any, data, max_pages=max_pages)
+        try:
+            return fut.result(timeout=_PDF_EXTRACT_TIMEOUT_SEC)
+        except FuturesTimeout as exc:
+            fut.cancel()
+            raise TimeoutError(
+                f"pdf_extract_timeout_{_PDF_EXTRACT_TIMEOUT_SEC}s"
+            ) from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def extract_pdf_text(
@@ -44,9 +78,13 @@ def extract_pdf_text(
 ) -> dict[str, Any]:
     """Extract PDF text. ``max_chars`` defaults to 12k for cheap classification;
     dual-pass / package research should pass a much higher limit — shipping and
-    award clauses often sit past the first few pages (owner 2026-12-04)."""
+    award clauses often sit past the first few pages (owner 2026-12-04).
+
+    Extract runs under a hard timeout so one corrupt PDF cannot freeze the
+    unattended drain worker.
+    """
     try:
-        text = _pdf_text_any(data)
+        text = _pdf_text_any_timed(data)
         cleaned = _clean(text, limit=max_chars)
         if len(cleaned) >= 40:
             return {"ok": True, "text": cleaned, "format": "pdf", "reason": None, "method": "pdfminer"}

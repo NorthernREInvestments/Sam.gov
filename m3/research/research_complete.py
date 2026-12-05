@@ -58,6 +58,10 @@ def _documents_read(dual: dict[str, Any]) -> bool:
     """True when dual-pass page coverage finished (documents read — not research-complete)."""
     if not isinstance(dual, dict) or not dual:
         return False
+    # Local schedule read: every kept line has its quantity on that same line.
+    # This is document understanding. It is not research completion.
+    if dual.get("verified_local_schedule") and _usable_line_items(dual):
+        return True
     if dual.get("review_complete") is True:
         return True
     if dual.get("complete") is True and not dual.get("coverage") and not _as_dict(
@@ -301,8 +305,36 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             )
 
     # --- Package / documents downloaded ---
+    # Durable local evidence counts even when the SAM list-resources ledger was
+    # never updated (budget exhaust on re-list, duplicate opp rows, etc.).
     downloaded = int(pkg.get("downloaded_count") or 0)
-    if not (pkg.get("ok") and downloaded > 0):
+    case = raw.get("case") if isinstance(raw.get("case"), dict) else {}
+    package_docs = case.get("package_docs") if isinstance(case.get("package_docs"), list) else []
+    local_docs = sum(
+        1
+        for row in package_docs
+        if isinstance(row, dict)
+        and (
+            str(row.get("download_status") or "") == "downloaded"
+            or str(row.get("extraction") or "").startswith("ok")
+            or int(row.get("chars") or 0) > 0
+        )
+    )
+    local_text = str(raw.get("package_text") or case.get("source_text") or "")
+    durable_local = bool(
+        local_docs > 0
+        or len(local_text) >= 400
+        or (dual.get("verified_local_schedule") and _usable_line_items(dual))
+    )
+    if (pkg.get("ok") and downloaded > 0) or durable_local:
+        checks["documents_downloaded"] = {
+            "status": "pass",
+            "downloaded_count": max(downloaded, local_docs, 1 if durable_local else 0),
+            "identified_count": pkg.get("identified_count"),
+            "package_id": pkg.get("package_id"),
+            "durable_local_package": durable_local,
+        }
+    else:
         checks["documents_downloaded"] = {
             "status": "missing" if not pkg else "incomplete",
             "ok": bool(pkg.get("ok")),
@@ -310,13 +342,6 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         }
         missing.append("solicitation_documents")
         blockers.append("documents_not_downloaded")
-    else:
-        checks["documents_downloaded"] = {
-            "status": "pass",
-            "downloaded_count": downloaded,
-            "identified_count": pkg.get("identified_count"),
-            "package_id": pkg.get("package_id"),
-        }
 
     # --- Documents read (OpenAI dual-pass coverage) ---
     docs_read = _documents_read(dual)
@@ -344,7 +369,17 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             extraction_failures.append("line_items")
 
     award_type = str(award.get("type") or "unknown") if award else "unknown"
-    if award_type not in {"", "unknown"}:
+    _KNOWN_AWARD = {
+        "all_or_none",
+        "per_line_item",
+        "single_total_price",
+        "lot_or_group",
+        "brand_name_only",
+        "lowest_price_technically_acceptable",
+        "single_award",
+        "basis_for_award_stated",
+    }
+    if award_type in _KNOWN_AWARD:
         checks["award_basis"] = {"status": "pass", "type": award_type}
     else:
         checks["award_basis"] = {
@@ -364,7 +399,9 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
 
     fob = str(ship.get("fob") or "unknown") if ship else "unknown"
     freight = str(ship.get("freight_paid_by") or "unknown") if ship else "unknown"
+    ship_status = str(ship.get("status") or "")
     ship_ok = fob != "unknown" and freight != "unknown"
+    ship_na = ship_status in {"not_applicable", "na"} or freight == "not_applicable"
     if ship_ok:
         checks["shipping"] = {
             "status": "pass",
@@ -372,6 +409,14 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             "freight_paid_by": freight,
             "destination": ship.get("destination"),
             "delivery_days": ship.get("delivery_days"),
+        }
+    elif ship_na:
+        checks["shipping"] = {
+            "status": "pass",
+            "fob": fob,
+            "freight_paid_by": freight,
+            "detail": "shipping_not_applicable",
+            "note": "Solicitation states shipping terms are not applicable or N/A.",
         }
     else:
         checks["shipping"] = {

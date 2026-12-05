@@ -1,12 +1,68 @@
 # M3 Supply — Owner Acceptance & Operational Readiness
 
-**Updated:** 2026-12-05 (GPT-10 calibration Worth-path fix)  
+**Updated:** 2026-12-05 (**owner activated** four-phase + open-inventory reassessment)  
 **Production URL:** https://app.m3supplyllc.com  
-**Deployed commit:** `d4f555c` (historical keyword + unit-price derivation)  
+**Four-phase flag:** `FOUR_PHASE_RESEARCH_ENABLED=true` (production)  
 **NextBid:** Locked (`NEXTBID_ENABLED=false`, `NEXTBID_EMERGENCY_STOP=true`)  
 **OpenAI paid web_search:** Disabled  
+**OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
+**Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable
 
 This is the **single current** owner acceptance / deployment report.
+
+### Unattended recovery validation (2026-12-05) — PASS
+
+Production architecture = in-process drain daemon (`run_auto_pipeline_drain` every ~90s) + Postgres + `/data` volume. Controlled tests (not code inspection only):
+
+| Test | Result |
+|---|---|
+| Corrupt PDF returns error (no hang) | PASS |
+| Drain exclusive run-lock + release | PASS |
+| Undated abandoned busy ages out | PASS |
+| Inject abandoned busy → advance resumes; research preserved; busy cleared | PASS |
+| OpenAI spend unchanged during recovery tests | PASS ($0.8375) |
+
+Evidence: `data/recovery_validation_20261205.json`. Unit proofs: `tests/test_recovery.py`.
+
+**Material fixes shipped with this validation:** PDF extract timeout/page cap; per-opportunity durable commit; drain run-lock; unfinished slot reclaim; park incomplete = technical blocker (not silent complete).
+
+**Remaining known limits (do not block activation):** FedConnect empty packages stay manual; thin commercial prices leave some research-complete rows value-unestablished; bulk PDF re-extract of corrupt archives should stay checkpointed/time-bounded.
+
+**Owner activated (2026-12-05):** Railway `FOUR_PHASE_RESEARCH_ENABLED=true`. Full open-inventory reassessment started via `open-inventory-reassess` (reuse paid/local evidence; NextBid locked; paid web_search off; temporary $2 OpenAI ceiling until 17:00 Denver). Target: 30–40 Worth Reviewing by Sunday evening if achievable.
+
+### Controlled four-phase pilot — final results (2026-12-05)
+
+Shortlist-only via `m3.research.four_phase_pilot` (global flag **not** flipped). Deterministic understand (`allow_openai=False`). OpenAI delta **$0.00** (day spend unchanged at $0.8375 / $0.16 left).
+
+| # | Sol | Lines | Value | Worth | Research-complete | Notes |
+|---|---|---|---|---|---|---|
+| 1 | W912CH27RA053 | 2 | **$528,408** | **YES** | Yes | Miller — primary |
+| 2 | 89503227QWA000760 | **19** (was 7) | ~$1.5k partial | No | **Yes** | Schedule fixed; commercial coverage thin → unestablished, not false below-$10k |
+| 3 | 89503227QWA000759 | **43** (was 12) | ~$0.8k partial | No | **Yes** | Prior ~$8.9k “reject” withdrawn; copper 25k FT now bound |
+| 4 | 89503427QWA001352 | 0 | unknown | No | No | FedConnect manual upload |
+| 5 | FA486127Q0003 | 10 | **$115,610** | **YES** | Yes | Keysight — primary |
+| 6 | 36C24W27Q0015 | 2 | unknown | No | No | No commercial/hist unit price |
+| 7 | 47QMCA27Q0006 | 2 | unknown | No | No | No commercial/hist unit price |
+| 8 | W912NW27QA006 | 1 | unknown | No | No | Award/commercial incomplete |
+| 9 | 89503427QWA001354 | 0 | unknown | No | No | FedConnect manual upload |
+| 10 | W912CH27QA005 | 1 | **$67,058** | **YES** | Yes | Snap-on — retention |
+
+**Pilot verdict:** **3 Worth** with correct gates; OF336 schedule defect fixed and proven on 759/760; durable-local package ledger repair works; partial value no longer hard-rejects below $10k.
+
+**Impact sweep (schedule undercount):**
+- Stored `package_text` with quoted brand-name lines: **2** packages (759/760) — both already repaired (**0** remaining undercounts).
+- `confirmed_below` + incomplete/partial: **2** small rows reassessed deterministically (still sub-$10k / no schedule) — not false OF336 rejects.
+- Bulk PDF re-extract of ~2k packages was **paused** after corrupt-PDF decompress thrash; checkpointed scanner remains for resume (`data/schedule_undercount_checkpoint.json`). Do not run unbounded PDF extract in-agent.
+
+**Still blocking global enable:**
+- FedConnect empty packages (manual upload).
+- Thin commercial/catalog unit prices (759/760 research-complete but value not yet established).
+- No OpenAI / NextBid / Railway changes without owner yes.
+
+**Railway global enable (only after owner accepts):** `FOUR_PHASE_RESEARCH_ENABLED=true`  
+**Rollback:** unset / `false`.
+
+Evidence: `data/four_phase_pilot_20261205.json`, `data/schedule_undercount_checkpoint.json`, `data/schedule_undercount_impact_20261205.json`.
 
 ### GPT-10 calibration baseline (2026-12-05) — production facts
 

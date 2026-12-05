@@ -2,6 +2,75 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Four-phase production activation + open-inventory reassessment
+
+- Owner authorized: `FOUR_PHASE_RESEARCH_ENABLED=true` on Railway; NextBid remains locked; paid web_search off.
+- Drain prioritizes known/marked **$100k+** packages within existing completion-first tiers.
+- `open-inventory-reassess` queues still-open rejected product rows, undervalued/incomplete evidence, and Active product inventory (reuse paid/local docs).
+- Rollback: set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image remains redeployable.
+
+## 2026-12-05 — Same-day OpenAI ceiling $2 until 17:00 Denver
+
+- Owner-authorized temporary daily ceiling: **$2** (spend counters untouched; ~$0.84 already used → ~$1.16 remaining).
+- Durable marker under `data/nextbid_checkpoints/openai_temporary_daily_budget.json`; drain + budget reads auto-revert to **$1/day** at 17:00 America/Denver.
+
+## 2026-12-05 — Unattended recovery hardening (activation pending owner yes)
+
+- PDF extract: hard timeout + page cap so corrupt/huge PDFs cannot freeze the drain thread.
+- Funnel drain: exclusive run-lock with stale steal; per-opportunity `commit` + `flag_modified` after each step.
+- Abandoned undated busy locks age out; unfinished scheduler slot claims reclaim after 2h.
+- Incomplete dual-pass parking keeps the stage outstanding as a **technical** blocker (not silently completed); drain skips parked rows and continues others.
+- Controlled recovery validation evidence: `data/recovery_validation_20261205.json` (ALL_OK). Flag still **off**.
+
+## 2026-12-05 — Controlled four-phase pilot complete (flag still off)
+
+- Shortlist pilot: **3 Worth** (Miller / Keysight / Snap-on); OpenAI delta **$0**; 759/760 schedules **43 / 19** lines and research-complete.
+- Impact: **0** remaining OF336 undercounts in stored package_text (759/760 already fixed); 2 unrelated below-threshold partials reassessed.
+- Checkpointed undercount scanner + CLI remain for future resume; unbounded PDF extract paused (corrupt decompress noise).
+
+## 2026-12-05 — Checkpointed undercount scan (no silent freeze loss)
+
+- Long impact scans now flush a disk checkpoint after every DB batch (`data/schedule_undercount_checkpoint.json`).
+- Default scan is time-bounded + package_text-first (PDF extract opt-in) to avoid SSL drops and agent-shell aborts wiping progress.
+- Resume with the same checkpoint; status `paused_runtime` means continue, not lost work.
+
+## 2026-12-05 — OF336 brand/qty column zip + no false below-$10k on partial schedules
+
+- OF336 continuation sheets: quoted brand-name lines zip to deferred quantity columns only when brand count equals order-qty count (page-break safe).
+- Brand-name same-segment qty no longer crosses the next brand marker.
+- Preliminary value under $10k with incomplete schedule/pricing coverage stays unconfirmed — not `confirmed_below_threshold`.
+- Electrical 759/760: schedule now 43 and 19 lines (was 12 and 7); copper wire qtys bind (25k FT / 12k FT). Flag still off.
+
+## 2026-12-05 — Four-phase functional corrections (flag still off)
+
+- Brand-name-or-equal, Description:/qty, CLIN, and Excel schedule patterns expanded; OpenAI bind allows same-segment mashed qty.
+- Shipping/award: FoB Details party-to-pay, contractor destination, brand-name-only, single FFP award; research-complete accepts those known types.
+- Public prices re-admitted only as `exact_mpn_window` preliminary list tiers (not firm quotes); description-window retail noise excluded.
+- Known public search URLs for Grainger / Global Industrial / Wynn; relationship lanes labeled; FedConnect → exact manual-upload links without SAM link re-fetch.
+- Capable model default → `gpt-6-luna` (gpt-5-mini retires 2026-12-11); gpt-4o-mini kept; rates added; $1/day unchanged.
+- Revalidation: **3 Worth** (Miller, Keysight $115k, Snap-on $67k); one legitimate sub-$10k reject; FedConnect still manual. Flag not enabled.
+
+## 2026-12-05 — Four-phase independent audit fixes (flag still off)
+
+- Deterministic schedule now reads mashed CLIN rows, Quantity:/pipe Excel lines, Product Number+qty, and manufacturer qty+MPN segments; incomplete schedules are flagged instead of silently empty.
+- Package extract prefers full stored bytes (PDF up to 120k, Office containers) over 8k acquisition excerpts.
+- Understand loads local packages before Research; site/API/catalog search runs before valuation; public-page dollars stay evidence-only until exact catalog/API match.
+- Product-sourcing supplier filter excludes financing leads; busy mutex + 30-minute TTL covers four-phase and legacy so they cannot double-research a row.
+
+## 2026-12-05 — Large catalog uploads (Grainger-sized files)
+
+- Price-list uploads stream to disk (no full-file RAM buffer) and release the database transaction before the body is read, so a ~365 MB file no longer dies on the 50 MB cap or the 30s idle-in-transaction timeout.
+- Catalog ceiling is 512 MB. Files over 8 MB are saved immediately and imported in the background; the form shows upload progress instead of an endless tab spinner. Excel workbooks over 40 MB are stored with a prompt to Save As CSV.
+
+## 2026-12-05 — Four-phase research behind a default-off flag
+
+- Find, Understand, Research, Decide orchestrator calls the existing screen, history, supplier, value, and Worth functions. Legacy ladder stays the production path until `FOUR_PHASE_RESEARCH_ENABLED` is set.
+- A busy four-phase row is not also advanced by the legacy ladder.
+- Purchasing-schedule quantities count only on the same line as the product. Local text extract can finish with no model call; a model call is the existing cached text extract and is metered from token usage inside the $1 day.
+- Supplier research searches imported catalogs, ready APIs, and public search or price-file pages. Login walls record the upload-or-API action and are not authenticated around.
+- External portal links are fetched once when a public file is present. Login, HTTP 400/404, and pages with no file become a manual-upload blocker and are not retried.
+- $10,000 remains the retention and Worth floor when value is known. Unknown value is its own lane. $100,000 is a primary-pursuit preference, not a second hard gate.
+
 ## 2026-12-05 — GPT-10 calibration production baseline documented
 
 - Live audit of all 10 benchmark opps + supplier inventory (34 suppliers / 2 catalog URLs / 1 API / 2 synthetic catalog rows).

@@ -5,10 +5,12 @@ Application-estimated costs are tracked for enforcement; they are not invoice to
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -25,6 +27,8 @@ MODEL_RATES: dict[str, tuple[Decimal, Decimal]] = {
     "gpt-4o-mini": (Decimal("0.15"), Decimal("0.60")),
     "gpt-4.1-mini": (Decimal("0.40"), Decimal("1.60")),
     "gpt-5-mini": (Decimal("0.25"), Decimal("2.00")),
+    "gpt-6-luna": (Decimal("0.15"), Decimal("0.60")),
+    "gpt-6.1-terra": (Decimal("0.25"), Decimal("2.00")),
     "gpt-5-nano": (Decimal("0.05"), Decimal("0.40")),
     "gpt-4o": (Decimal("2.50"), Decimal("10.00")),
     "gpt-5": (Decimal("1.25"), Decimal("10.00")),
@@ -33,12 +37,185 @@ MODEL_RATES: dict[str, tuple[Decimal, Decimal]] = {
 
 _lock = threading.Lock()
 
+# Owner-authorized same-day ceiling bump lives on the durable data volume so
+# Railway restarts still know when to revert. Never raises ceilings by itself.
+_TEMP_DAILY_BUDGET_NAME = "openai_temporary_daily_budget.json"
+
 
 def _d(v: Any) -> Decimal:
     try:
         return Decimal(str(v))
     except Exception:
         return Decimal("0")
+
+
+def temporary_daily_budget_path() -> Path:
+    p = get_settings().data_root() / "nextbid_checkpoints"
+    p.mkdir(parents=True, exist_ok=True)
+    return p / _TEMP_DAILY_BUDGET_NAME
+
+
+def _local_tz():
+    from zoneinfo import ZoneInfo
+
+    name = (get_settings().scheduler_timezone or "America/Denver").strip()
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return ZoneInfo("America/Denver")
+
+
+def load_temporary_daily_budget() -> dict[str, Any] | None:
+    path = temporary_daily_budget_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def authorize_temporary_daily_budget(
+    db: Session,
+    *,
+    daily_usd: float = 2.0,
+    until_local_hhmm: str = "17:00",
+    baseline_daily_usd: float = 1.0,
+    reason: str = "owner_authorized_same_day_ceiling",
+) -> dict[str, Any]:
+    """Raise the OpenAI day ceiling until a local clock time, then auto-revert.
+
+    Does not reset spend counters. Expiry is enforced on every budget read /
+    drain cycle so unattended operation returns to baseline without a manual
+    command.
+    """
+    from m3.research.schedule_policy import local_now
+
+    now = local_now()
+    try:
+        hh, mm = (until_local_hhmm or "17:00").split(":", 1)
+        until = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+    except Exception:
+        until = now.replace(hour=17, minute=0, second=0, microsecond=0)
+    if until <= now:
+        # If already past today's cutoff, do not extend into tomorrow.
+        raise ValueError(
+            f"temporary daily budget until {until_local_hhmm} local is already past "
+            f"({now.isoformat()})"
+        )
+
+    payload = {
+        "authorized": True,
+        "reason": reason,
+        "daily_usd": float(daily_usd),
+        "per_user_daily_usd": float(daily_usd),
+        "baseline_daily_usd": float(baseline_daily_usd),
+        "baseline_per_user_daily_usd": float(baseline_daily_usd),
+        "timezone": str(get_settings().scheduler_timezone or "America/Denver"),
+        "until_local": until.isoformat(),
+        "until_utc": until.astimezone(timezone.utc).isoformat(),
+        "authorized_at": datetime.now(timezone.utc).isoformat(),
+        "active": True,
+        "reverted": False,
+    }
+    path = temporary_daily_budget_path()
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    policy = ensure_budget_policy(db, apply_temporary=False)
+    policy.daily_budget_usd = float(daily_usd)
+    policy.per_user_daily_budget_usd = float(daily_usd)
+    policy.updated_at = datetime.now(timezone.utc)
+    db.add(policy)
+    db.commit()
+    db.refresh(policy)
+    try:
+        from m3.policy.owner_settings import save_owner_settings
+
+        save_owner_settings(
+            {
+                "openai_daily_budget_usd": float(daily_usd),
+            },
+            actor_id=None,
+            actor_label="temporary_daily_budget_authorize",
+        )
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "path": str(path),
+        "daily_budget_usd": float(policy.daily_budget_usd),
+        "until_local": payload["until_local"],
+        "baseline_daily_usd": float(baseline_daily_usd),
+        "today_spent_usd": float(_period_sums(db)["day"]),
+    }
+
+
+def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
+    """If a same-day bump has expired, restore the baseline $1 ceiling."""
+    data = load_temporary_daily_budget()
+    if not data or not data.get("active") or data.get("reverted"):
+        return {"ok": True, "action": "none"}
+    until_raw = str(data.get("until_utc") or data.get("until_local") or "")
+    try:
+        until = datetime.fromisoformat(until_raw.replace("Z", "+00:00"))
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=_local_tz())
+        until_utc = until.astimezone(timezone.utc)
+    except Exception:
+        return {"ok": False, "action": "invalid_until", "data": data}
+
+    now_utc = datetime.now(timezone.utc)
+    if now_utc < until_utc:
+        # Still inside the window — keep policy aligned to the authorized bump.
+        policy = db.query(ResearchBudgetPolicy).order_by(ResearchBudgetPolicy.updated_at.desc()).first()
+        target = float(data.get("daily_usd") or 2.0)
+        if policy and abs(float(policy.daily_budget_usd or 0) - target) > 0.001:
+            policy.daily_budget_usd = target
+            policy.per_user_daily_budget_usd = float(
+                data.get("per_user_daily_usd") or target
+            )
+            db.add(policy)
+            db.commit()
+        return {
+            "ok": True,
+            "action": "active",
+            "until_utc": until_utc.isoformat(),
+            "daily_usd": target,
+            "seconds_remaining": int((until_utc - now_utc).total_seconds()),
+        }
+
+    baseline = float(data.get("baseline_daily_usd") or 1.0)
+    policy = db.query(ResearchBudgetPolicy).order_by(ResearchBudgetPolicy.updated_at.desc()).first()
+    if policy:
+        policy.daily_budget_usd = baseline
+        policy.per_user_daily_budget_usd = float(
+            data.get("baseline_per_user_daily_usd") or baseline
+        )
+        policy.updated_at = datetime.now(timezone.utc)
+        db.add(policy)
+        db.commit()
+        db.refresh(policy)
+    data["active"] = False
+    data["reverted"] = True
+    data["reverted_at"] = now_utc.isoformat()
+    temporary_daily_budget_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        from m3.policy.owner_settings import save_owner_settings
+
+        save_owner_settings(
+            {"openai_daily_budget_usd": baseline},
+            actor_id=None,
+            actor_label="temporary_daily_budget_revert",
+        )
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "action": "reverted_to_baseline",
+        "daily_budget_usd": baseline,
+        "reverted_at": data["reverted_at"],
+    }
 
 
 def default_policy_dict() -> dict[str, Any]:
@@ -56,7 +233,12 @@ def default_policy_dict() -> dict[str, Any]:
     }
 
 
-def ensure_budget_policy(db: Session) -> ResearchBudgetPolicy:
+def ensure_budget_policy(db: Session, *, apply_temporary: bool = True) -> ResearchBudgetPolicy:
+    if apply_temporary:
+        try:
+            enforce_temporary_daily_budget_window(db)
+        except Exception:
+            pass
     row = db.query(ResearchBudgetPolicy).order_by(ResearchBudgetPolicy.updated_at.desc()).first()
     d = default_policy_dict()
     if row:
@@ -159,6 +341,8 @@ def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[
     sums = _period_sums(db, user_id=user_id)
     daily = _d(policy.daily_budget_usd)
     monthly = _d(policy.monthly_budget_usd)
+    temp = load_temporary_daily_budget() or {}
+    temp_active = bool(temp.get("active") and not temp.get("reverted"))
     return {
         "paid_research_enabled": bool(policy.paid_research_enabled),
         "daily_budget_usd": float(daily),
@@ -173,6 +357,8 @@ def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[
         "month_spent_usd": float(sums["month"]),
         "today_remaining_usd": float(max(Decimal("0"), daily - sums["day"])),
         "month_remaining_usd": float(max(Decimal("0"), monthly - sums["month"])),
+        "temporary_daily_budget_active": temp_active,
+        "temporary_daily_budget_until": temp.get("until_local") if temp_active else None,
         "cost_basis": "application_estimate_not_invoice",
         "note": "Estimated costs enforce budgets; OpenAI invoices may differ.",
     }

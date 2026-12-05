@@ -930,9 +930,55 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         encoding="utf-8",
     )
     print(f"auto_pipeline_drain starting forced={force} at={started_at}", flush=True)
-    result = _run_post_acquisition_auto_pipeline(
-        rounds=3, limit=120, max_steps_per_opp=6, allow_openai=True, focus_limit=25
-    )
+    # Same-day owner budget bumps auto-revert here (e.g. $2 until 17:00 local → $1).
+    try:
+        from m3.research.budget import enforce_temporary_daily_budget_window
+        from m3.db import SessionLocal as _BudgetSession
+
+        _bdb = _BudgetSession()
+        try:
+            enforce_temporary_daily_budget_window(_bdb)
+        finally:
+            _bdb.close()
+    except Exception as exc:
+        print(f"auto_pipeline_drain budget_window_enforce_error={type(exc).__name__}", flush=True)
+    # Exclusive drain lock (data_root volume) so overlapping free/SAM post-acq
+    # drains and the 90s daemon cannot double-advance the same rows.
+    from m3.research.scheduler_locks import release_run_lock, try_acquire_run_lock
+
+    run_lock = try_acquire_run_lock("auto_pipeline", stale_seconds=900)
+    if not run_lock.get("acquired") and not force:
+        skipped = {
+            "ok": True,
+            "skipped": "drain_already_running",
+            "lock": run_lock,
+            "started_at": started_at,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "running": False,
+        }
+        _auto_pipe_last_result = skipped
+        _auto_pipe_status_path().write_text(
+            json.dumps(
+                {
+                    "started": _auto_pipe_scheduler_started,
+                    "paused": _auto_pipe_stop_event.is_set(),
+                    "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+                    "last_ok": True,
+                    "last_result": skipped,
+                    "at": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=2,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+        return skipped
+    try:
+        result = _run_post_acquisition_auto_pipeline(
+            rounds=3, limit=120, max_steps_per_opp=6, allow_openai=True, focus_limit=25
+        )
+    finally:
+        release_run_lock("auto_pipeline")
     print(
         f"auto_pipeline_drain ok={result.get('ok')} advanced={result.get('advanced_steps_total')} "
         f"rounds={result.get('rounds')} forced={force}",
@@ -944,6 +990,7 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         "forced": force,
         "started_at": started_at,
         "finished_at": datetime.now(timezone.utc).isoformat(),
+        "lock_stale_replaced": bool(run_lock.get("stale_replaced")),
     }
     payload = {
         "started": _auto_pipe_scheduler_started,

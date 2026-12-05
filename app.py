@@ -58,13 +58,20 @@ from m3.research.engine import (
 )
 from m3.security import hash_password, has_perm, is_primary_owner, issue_session_token
 from m3.services import (
+    CatalogTooLarge,
     authenticate,
+    catalog_import_mode,
+    catalog_max_bytes,
     create_user,
     exact_mpn_matches,
     ingest_catalog,
+    new_catalog_storage_path,
     normalize_supplier_key,
+    register_stored_catalog,
     save_opportunity,
     save_supplier_from_discovery,
+    schedule_catalog_import,
+    stored_catalog_review_note,
 )
 from m3.ops.command_center_router import router as ops_command_center_router
 from m3.ops.financing_router import router as ops_financing_router
@@ -390,7 +397,15 @@ def _flash_from_query(request: Request) -> dict | None:
 
 def _ctx(request: Request, user: User | None, nav: str = "", **extra):
     flash = _flash_from_query(request) or getattr(request, "session_flash", None)
-    return {"request": request, "user": user, "nav": nav, "flash": flash, "build": BUILD_ID, **extra}
+    return {
+        "request": request,
+        "user": user,
+        "nav": nav,
+        "flash": flash,
+        "build": BUILD_ID,
+        "catalog_max_bytes": catalog_max_bytes(),
+        **extra,
+    }
 
 
 def _supplier_catalog_context(db: Session, supplier_id: uuid.UUID) -> dict:
@@ -2819,6 +2834,26 @@ async def supplier_catalog_access(
     return _flash_redirect(f"/suppliers/{supplier.id}", msg)
 
 
+async def _write_catalog_upload(upload: UploadFile, dest: Path, max_bytes: int) -> int:
+    """Stream the upload to disk in 1 MB chunks. Never holds the whole file in RAM."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise CatalogTooLarge(total)
+                out.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return total
+
+
 @app.post("/suppliers/{supplier_id}/catalogs")
 async def supplier_upload_catalog(
     supplier_id: uuid.UUID,
@@ -2835,20 +2870,6 @@ async def supplier_upload_catalog(
     dest = (return_to or "").strip()
     if not dest.startswith("/"):
         dest = f"/suppliers/{supplier_id}"
-    max_bytes = get_settings().upload_max_bytes
-    try:
-        raw = await file.read()
-    except Exception as e:
-        return _flash_redirect(dest, f"Could not read upload ({type(e).__name__}). Try again.", "warn")
-    if not raw:
-        return _flash_redirect(dest, "Upload was empty — choose a CSV, Excel, or PDF price list.", "warn")
-    if len(raw) > max_bytes:
-        mb = max_bytes // (1024 * 1024)
-        return _flash_redirect(
-            dest,
-            f"File is too large ({len(raw) // (1024 * 1024)} MB). Max is {mb} MB — split the list or export a smaller CSV.",
-            "warn",
-        )
     name = file.filename or "upload.bin"
     from m3.services import catalog_filename_allowed
 
@@ -2858,46 +2879,135 @@ async def supplier_upload_catalog(
             f"Unsupported file type for “{name}”. Use .csv, .xlsx, .xls, .xlsm, .tsv, or .pdf.",
             "warn",
         )
+    # The login lookup already opened a transaction and is holding a connection.
+    # A multi-hundred-MB upload takes longer than the 30s idle-in-transaction
+    # limit, which used to kill the request while the tab spinner was still
+    # running. Release that connection before reading the body.
+    actor_id = user.id
+    db.close()
+    stored = new_catalog_storage_path(name)
+    max_bytes = catalog_max_bytes()
     try:
-        upload = ingest_catalog(
-            db,
-            supplier=supplier,
-            user=user,
-            filename=name,
-            content=raw,
-            content_type=file.content_type or "",
-        )
-    except Exception as e:
-        db.rollback()
+        nbytes = await _write_catalog_upload(file, stored, max_bytes)
+    except CatalogTooLarge as exc:
+        mb = max(1, exc.total // (1024 * 1024))
+        cap = max_bytes // (1024 * 1024)
         return _flash_redirect(
             dest,
-            f"Upload failed for {name}: {type(e).__name__}. Nothing was saved — try CSV/Excel again.",
+            f"File is too large ({mb} MB). Max is {cap} MB — export a smaller CSV.",
             "warn",
         )
-    status = getattr(upload, "status", "") or "uploaded"
-    count = int(getattr(upload, "product_count", 0) or 0)
-    notes = (getattr(upload, "notes", "") or "").strip()
+    except Exception as e:
+        return _flash_redirect(dest, f"Could not read upload ({type(e).__name__}). Try again.", "warn")
+    if nbytes <= 0:
+        stored.unlink(missing_ok=True)
+        return _flash_redirect(dest, "Upload was empty — choose a CSV, Excel, or PDF price list.", "warn")
+
+    supplier = db.get(Supplier, supplier_id)
+    actor = db.get(User, actor_id)
+    if not supplier or not actor:
+        stored.unlink(missing_ok=True)
+        return _flash_redirect(dest, "Upload could not be saved. Sign in and try again.", "warn")
+
+    mode = catalog_import_mode(name, nbytes)
     from m3.ops.services import log_activity
 
+    if mode == "sync":
+        try:
+            raw = stored.read_bytes()
+            upload = ingest_catalog(
+                db,
+                supplier=supplier,
+                user=actor,
+                filename=name,
+                content=raw,
+                content_type=file.content_type or "",
+                prestored_path=stored,
+            )
+        except Exception as e:
+            db.rollback()
+            stored.unlink(missing_ok=True)
+            return _flash_redirect(
+                dest,
+                f"Upload failed for {name}: {type(e).__name__}. Nothing was saved — try CSV/Excel again.",
+                "warn",
+            )
+        status = getattr(upload, "status", "") or "uploaded"
+        count = int(getattr(upload, "product_count", 0) or 0)
+        notes = (getattr(upload, "notes", "") or "").strip()
+        log_activity(
+            db,
+            supplier=supplier,
+            actor=actor,
+            activity_type="note",
+            summary=f"Price list uploaded: {name} · {status} · {count} products",
+            outcome="catalog_file_uploaded",
+            meta={"filename": name, "status": status, "product_count": count, "notes": notes[:240]},
+            commit=True,
+        )
+        if status == "imported":
+            return _flash_redirect(dest, f"Price list imported: {name} · {count} products.", "ok")
+        if status == "needs_review":
+            return _flash_redirect(dest, f"File saved for {supplier.name}: {name} ({notes or status})", "warn")
+        return _flash_redirect(dest, f"Upload received for {supplier.name}: {name} · status {status}.", "ok")
+
+    mb = max(1, nbytes // (1024 * 1024))
+    if mode == "background":
+        upload = register_stored_catalog(
+            db,
+            supplier=supplier,
+            user=actor,
+            filename=name,
+            stored_path=stored,
+            content_type=file.content_type or "",
+            nbytes=nbytes,
+            status="processing",
+            notes=f"File saved ({mb} MB). Importing products… refresh this page to see progress.",
+        )
+        schedule_catalog_import(upload.id)
+        log_activity(
+            db,
+            supplier=supplier,
+            actor=actor,
+            activity_type="note",
+            summary=f"Price list saved: {name} · {mb} MB · import running",
+            outcome="catalog_file_uploaded",
+            meta={"filename": name, "status": "processing", "bytes": nbytes},
+            commit=True,
+        )
+        return _flash_redirect(
+            dest,
+            (
+                f"Saved {name} ({mb} MB) for {supplier.name}. "
+                "The file is on the supplier record and products are importing — "
+                "refresh this page in a few minutes. Do not upload it again."
+            ),
+            "ok",
+        )
+
+    notes = stored_catalog_review_note(name, nbytes)
+    upload = register_stored_catalog(
+        db,
+        supplier=supplier,
+        user=actor,
+        filename=name,
+        stored_path=stored,
+        content_type=file.content_type or "",
+        nbytes=nbytes,
+        status="needs_review",
+        notes=notes,
+    )
     log_activity(
         db,
         supplier=supplier,
-        actor=user,
+        actor=actor,
         activity_type="note",
-        summary=f"Price list uploaded: {name} · {status} · {count} products",
+        summary=f"Price list saved: {name} · {mb} MB · needs review",
         outcome="catalog_file_uploaded",
-        meta={"filename": name, "status": status, "product_count": count, "notes": notes[:240]},
+        meta={"filename": name, "status": upload.status, "bytes": nbytes, "notes": notes[:240]},
         commit=True,
     )
-    if status == "imported":
-        msg = f"Price list imported: {name} · {count} products."
-        return _flash_redirect(dest, msg, "ok")
-    if status == "needs_review":
-        detail = notes or status
-        msg = f"File saved for {supplier.name}: {name} ({detail})"
-        return _flash_redirect(dest, msg, "warn")
-    msg = f"Upload received for {supplier.name}: {name} · status {status}."
-    return _flash_redirect(dest, msg, "ok")
+    return _flash_redirect(dest, f"File saved for {supplier.name}: {name}. {notes}", "warn")
 
 
 @app.get("/hunt", response_class=HTMLResponse)

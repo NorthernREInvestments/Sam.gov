@@ -42,8 +42,14 @@ class Settings(BaseSettings):
     paid_research_enabled: bool = False
     openai_enabled: bool = False
     openai_api_key: str = ""
+    # Official deprecations (developers.openai.com/api/docs/deprecations):
+    # gpt-5-mini shuts down 2026-12-11 → gpt-6.1-terra; gpt-4o-mini shuts down
+    # 2027-01-14 → gpt-6-luna. Keep the inexpensive default; capable uses the
+    # supported replacement before the Dec 11 cutoff.
     openai_default_model: str = "gpt-4o-mini"
-    openai_capable_model: str = "gpt-5-mini"
+    openai_capable_model: str = "gpt-6-luna"
+    openai_default_model_replacement: str = "gpt-6-luna"
+    openai_capable_model_replacement: str = "gpt-6.1-terra"
     openai_search_context_size: str = "low"
     # Research budget ceilings (owner-overridable in DB policy; not spending targets)
     # Restored operating defaults after one-time $5 acceptance-test allowance.
@@ -52,6 +58,9 @@ class Settings(BaseSettings):
     research_per_job_budget_usd: float = 0.50
     research_per_user_daily_budget_usd: float = 1.0
     research_max_depth: int = 2
+    # Four-phase research (Find / Understand / Research / Decide). Default off
+    # so the legacy ladder remains the production path until the owner enables it.
+    four_phase_research_enabled: bool = False
     # Discovery — no artificial commercial ceiling; page size is display/slice only
     research_display_page_size: int = 100
     research_socrata_page_size: int = 500
@@ -61,7 +70,8 @@ class Settings(BaseSettings):
     # HTTP research
     research_timeout_seconds: float = 25.0
     research_max_retries: int = 2
-    upload_max_bytes: int = 50 * 1024 * 1024  # distributor price lists can be large
+    # General attachment ceiling. Catalog price lists use catalog_max_bytes() (512 MB).
+    upload_max_bytes: int = 50 * 1024 * 1024
     # NextBid Data API (paid; never log the key)
     nextbid_api_key: str = ""
     # Default OFF + emergency stop ON (Build 002J fail-closed)

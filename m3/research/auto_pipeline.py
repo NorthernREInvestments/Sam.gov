@@ -549,7 +549,10 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     result = build_value_result(
         signals=signals, sources_checked=sources_checked, quantity_basis=qbasis
     )
-    from m3.policy.qualification import PRELIMINARY_PURSUIT_TARGET_USD
+    from m3.policy.qualification import (
+        PRELIMINARY_PURSUIT_TARGET_USD,
+        PRIMARY_PURSUIT_PREFERENCE_USD,
+    )
     from m3.research.valuation import classify_purchasing_type
 
     result["purchasing_type"] = classify_purchasing_type(
@@ -568,7 +571,15 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         "target_usd": float(PRELIMINARY_PURSUIT_TARGET_USD),
         "meets": bool(_amt is not None and float(_amt) >= float(PRELIMINARY_PURSUIT_TARGET_USD)),
         "retention_threshold_usd": float(INITIAL_MIN_COMMITTED_AWARD_USD),
-        "note": "Threshold is $10k and up, no top limit — smaller contracts are retained, never discarded.",
+        "primary_pursuit_preference_usd": float(PRIMARY_PURSUIT_PREFERENCE_USD),
+        "primary_pursuit": bool(
+            _amt is not None and float(_amt) >= float(PRIMARY_PURSUIT_PREFERENCE_USD)
+        ),
+        "note": (
+            "$10,000 is the retention floor and the Worth evidence floor when value "
+            "is known. Unknown value is not below that floor. $100,000 is the "
+            "primary pursuit preference, not a second rejection gate."
+        ),
     }
     result["usable_unit_prices"] = usable
     result["line_item_estimates"] = line_estimates
@@ -582,21 +593,37 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         amount = float(result["amount"])
         gate = meets_initial_committed_award_threshold(amount)
         result["gate"] = gate
+        # Partial schedules must not be treated as a confirmed below-$10k reject —
+        # missing lines (common on OF336 page-break qty columns) understate value.
+        schedule_incomplete = bool(
+            result.get("estimate_partial")
+            or (isinstance(dual, dict) and dual.get("incomplete_rows"))
+            or (isinstance(dual, dict) and dual.get("verified_local_schedule") is False and dual.get("line_items"))
+        )
         if not gate.get("ok"):
-            result["class"] = (
-                "confirmed_below_threshold"
-                if amount < float(INITIAL_MIN_COMMITTED_AWARD_USD)
-                else "potentially_above_insufficient"
-            )
+            if schedule_incomplete and amount < float(INITIAL_MIN_COMMITTED_AWARD_USD):
+                result["class"] = "supported_preliminary_estimate"
+                result["below_threshold_unconfirmed"] = True
+                result["note"] = (
+                    "Preliminary amount is under the retention floor, but the "
+                    "schedule/pricing coverage is incomplete — not a confirmed reject."
+                )
+            else:
+                result["class"] = (
+                    "confirmed_below_threshold"
+                    if amount < float(INITIAL_MIN_COMMITTED_AWARD_USD)
+                    else "potentially_above_insufficient"
+                )
         chosen = next(
             (s for s in signals if s.get("amount") == amount), signals[0] if signals else {}
         )
         if chosen.get("kind") == "quantity_x_sourced_unit_price":
             result["unit_price"] = chosen.get("unit_price")
-        result["note"] = (
-            "Ballpark only, from labeled sources (see signals). Not a bid "
-            "price and not profitability — firm supplier pricing decides that."
-        )
+        if not result.get("below_threshold_unconfirmed"):
+            result["note"] = (
+                "Ballpark only, from labeled sources (see signals). Not a bid "
+                "price and not profitability — firm supplier pricing decides that."
+            )
     return result
 
 
@@ -1687,30 +1714,48 @@ def _extract_package_text(db: Session, opp: Opportunity) -> dict[str, Any]:
             "format": d.file_format,
         }
         excerpt = str(d.extracted_excerpt or "").strip()
-        if excerpt:
-            # Acquisition already extracted text (the same source dual-pass
-            # reads first). Use it before touching the file volume.
-            entry["extraction"] = "ok_excerpt"
-            entry["chars"] = len(excerpt)
-            if total_chars < 240_000:
-                parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{excerpt[:80_000]}")
-                total_chars += len(excerpt)
-            doc_status.append(entry)
-            continue
         if d.download_status != "downloaded" or not d.storage_path:
-            entry["extraction"] = "not_downloaded"
+            if excerpt:
+                entry["extraction"] = "ok_excerpt"
+                entry["chars"] = len(excerpt)
+                if total_chars < 240_000:
+                    parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{excerpt[:80_000]}")
+                    total_chars += len(excerpt)
+            else:
+                entry["extraction"] = "not_downloaded"
             doc_status.append(entry)
             continue
         path = Path(str(d.storage_path))
         if not path.is_file():
-            entry["extraction"] = "file_missing_on_volume"
+            if excerpt:
+                entry["extraction"] = "ok_excerpt"
+                entry["chars"] = len(excerpt)
+                if total_chars < 240_000:
+                    parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{excerpt[:80_000]}")
+                    total_chars += len(excerpt)
+            else:
+                entry["extraction"] = "file_missing_on_volume"
             doc_status.append(entry)
             continue
         try:
             data = path.read_bytes()
             fmt = guess_format(str(d.source_url or ""), "", data[:8])
-            if fmt == "pdf":
-                res = extract_pdf_text(data, allow_ocr=False)
+            # Stored format / magic can disagree (SAM attachments often lack
+            # extensions). Prefer container-aware extractors for Office files.
+            if fmt == "unknown" and data[:2] == b"PK":
+                xlsx = extract_xlsx_text(data)
+                if str(xlsx.get("text") or "").strip():
+                    fmt, res = "xlsx", xlsx
+                else:
+                    docx = extract_docx_text(data)
+                    if str(docx.get("text") or "").strip():
+                        fmt, res = "docx", docx
+                    else:
+                        res = {"text": "", "reason": "office_container_empty"}
+            elif fmt == "pdf" or data[:4] == b"%PDF":
+                # Research needs the schedule, not the 12k classification clip.
+                res = extract_pdf_text(data, allow_ocr=False, max_chars=120_000)
+                fmt = "pdf"
             elif fmt == "docx":
                 res = extract_docx_text(data)
             elif fmt in {"xlsx", "xls"}:
@@ -1718,13 +1763,25 @@ def _extract_package_text(db: Session, opp: Opportunity) -> dict[str, Any]:
             else:
                 res = extract_csv_or_txt(data)
             text = str(res.get("text") or "")
-            entry["extraction"] = "ok" if text.strip() else (res.get("reason") or "empty_text")
+            # Prefer fuller file text over a short acquisition excerpt.
+            if excerpt and len(text.strip()) < len(excerpt):
+                text = excerpt
+                entry["extraction"] = "ok_excerpt"
+            else:
+                entry["extraction"] = "ok" if text.strip() else (res.get("reason") or "empty_text")
             entry["chars"] = len(text)
+            entry["format"] = fmt or d.file_format
             if text.strip() and total_chars < 240_000:
                 parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{text[:80_000]}")
                 total_chars += len(text)
         except Exception as exc:  # noqa: BLE001
             entry["extraction"] = f"error:{type(exc).__name__}"[:80]
+            if excerpt:
+                entry["extraction"] = "ok_excerpt_fallback"
+                entry["chars"] = len(excerpt)
+                if total_chars < 240_000:
+                    parts.append(f"\n--- DOCUMENT: {entry['name']} ---\n{excerpt[:80_000]}")
+                    total_chars += len(excerpt)
         doc_status.append(entry)
     return {
         "ok": bool(parts),
@@ -2978,11 +3035,77 @@ def advance_one(
     allow_openai: bool = True,
 ) -> dict[str, Any]:
     """Execute at most one next research action for an opportunity."""
+    from datetime import datetime, timezone
+
+    from m3.config import get_settings
+
+    raw = _raw(opp)
+    raw_case = raw.get("case") if isinstance(raw.get("case"), dict) else {}
+    busy = raw_case.get("busy")
+    busy_at = str(raw_case.get("busy_at") or "")
+    # Undated busy (crash/redeploy) and aged locks must not block forever.
+    stale = False
+    if busy:
+        if not busy_at:
+            stale = True
+        else:
+            try:
+                started = datetime.fromisoformat(busy_at.replace("Z", "+00:00"))
+                stale = (datetime.now(timezone.utc) - started).total_seconds() > 30 * 60
+            except ValueError:
+                stale = True
+    if busy == "four_phase" and not stale:
+        return {
+            "ok": True,
+            "opportunity_id": str(getattr(opp, "id", "")),
+            "action": ACTION_DONE,
+            "advanced": False,
+            "skipped": "four_phase_in_progress",
+        }
+    if busy == "legacy" and not stale:
+        return {
+            "ok": True,
+            "opportunity_id": str(getattr(opp, "id", "")),
+            "action": ACTION_DONE,
+            "advanced": False,
+            "skipped": "legacy_in_progress",
+        }
+    if busy and stale:
+        raw_case = dict(raw_case)
+        raw_case["busy"] = None
+        raw_case.pop("busy_at", None)
+        raw["case"] = raw_case
+        opp.raw_evidence = raw
+
+    if get_settings().four_phase_research_enabled:
+        from m3.research.case_flow import advance_four_phase
+
+        return advance_four_phase(db, opp, allow_openai=allow_openai)
+
+    # Legacy ladder owns the row until the step returns (or TTL expires).
+    raw_case = raw.get("case") if isinstance(raw.get("case"), dict) else {}
+    raw_case = dict(raw_case)
+    raw_case["busy"] = "legacy"
+    raw_case["busy_at"] = datetime.now(timezone.utc).isoformat()
+    raw["case"] = raw_case
+    opp.raw_evidence = raw
+
+    def _release_legacy_busy() -> None:
+        cur = _raw(opp)
+        c = cur.get("case") if isinstance(cur.get("case"), dict) else {}
+        c = dict(c)
+        if c.get("busy") == "legacy":
+            c["busy"] = None
+            c.pop("busy_at", None)
+            cur["case"] = c
+            opp.raw_evidence = cur
+
     state = pipeline_state(opp)
     action = decide_next_action(opp)
     state["next_action"] = action
     if action in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
         save_pipeline_state(opp, state)
+        _release_legacy_busy()
         return {"ok": True, "opportunity_id": str(opp.id), "action": action, "advanced": False}
 
     result: dict[str, Any]
@@ -3030,6 +3153,7 @@ def advance_one(
                 )
                 save_pipeline_state(opp, state)
                 db.add(opp)
+                _release_legacy_busy()
                 return {
                     "ok": True,
                     "opportunity_id": str(opp.id),
@@ -3046,6 +3170,7 @@ def advance_one(
                 # Empty package sent back to doc_capture — do not re-stick
                 # dual_pass outstanding (that starved free drain).
                 db.add(opp)
+                _release_legacy_busy()
                 return {
                     "ok": True,
                     "opportunity_id": str(opp.id),
@@ -3056,23 +3181,43 @@ def advance_one(
                     "result": result,
                 }
             if result.get("park_incomplete_profile"):
-                # Stop spinning dual_pass forever after free+reserved OpenAI
-                # retries failed — frees focus for PDF downloads / other rows.
-                state["outstanding"] = [
-                    a for a in (state.get("outstanding") or []) if a != ACTION_DUAL_PASS
+                # Isolate this opp after free+reserved retries — do NOT mark
+                # dual_pass complete. Keep it recoverable as a technical block
+                # while the drain continues other opportunities.
+                state["outstanding"] = list(
+                    set(state.get("outstanding") or []) | {ACTION_DUAL_PASS}
+                )
+                state["completed"] = [
+                    a for a in (state.get("completed") or []) if a != ACTION_DUAL_PASS
                 ]
-                if ACTION_DUAL_PASS not in set(state.get("completed") or []):
-                    state["completed"] = list(state.get("completed") or []) + [ACTION_DUAL_PASS]
-                state["next_action"] = ACTION_DONE
-                state.pop("blocked_reason", None)
+                state["next_action"] = ACTION_DUAL_PASS
+                state["blocked_reason"] = "technical:profile_extraction_exhausted_retries"
+                state["technical_blocker"] = {
+                    "kind": "technical",
+                    "stage": ACTION_DUAL_PASS,
+                    "reason": "profile_extraction_exhausted_retries",
+                    "retryable": True,
+                    "at": _utc(),
+                }
                 save_pipeline_state(opp, state)
+                dual_park = _raw(opp).get("dual_pass")
+                if isinstance(dual_park, dict):
+                    dual_park = dict(dual_park)
+                    dual_park["parked_incomplete"] = True
+                    dual_park["technical_blocker"] = state["technical_blocker"]
+                    dual_park["complete"] = False
+                    raw_park = _raw(opp)
+                    raw_park["dual_pass"] = dual_park
+                    opp.raw_evidence = raw_park
                 db.add(opp)
+                _release_legacy_busy()
                 return {
                     "ok": True,
                     "opportunity_id": str(opp.id),
                     "action": action,
                     "advanced": True,
                     "parked": True,
+                    "technical_blocker": True,
                     "result": result,
                 }
             if result.get("queued") and not result.get("complete", True):
@@ -3080,6 +3225,7 @@ def advance_one(
                 state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
                 save_pipeline_state(opp, state)
                 db.add(opp)
+                _release_legacy_busy()
                 return {
                     "ok": True,
                     "opportunity_id": str(opp.id),
@@ -3102,6 +3248,7 @@ def advance_one(
         state["last_error"] = f"{action}:{type(exc).__name__}:{exc}"[:240]
         save_pipeline_state(opp, state)
         db.add(opp)
+        _release_legacy_busy()
         return {
             "ok": False,
             "opportunity_id": str(opp.id),
@@ -3133,6 +3280,13 @@ def advance_one(
     state["next_action"] = decide_next_action(opp)
     save_pipeline_state(opp, state)
     db.add(opp)
+    _release_legacy_busy()
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
     return {
         "ok": True,
         "opportunity_id": str(opp.id),
@@ -3321,6 +3475,17 @@ def run_auto_pipeline_pass(
         # cap. Without this, free passes spend thousands of steps on value while
         # ~6k dual_pass_review rows sit without PDFs.
         worth_path = 0 if (free_dual_movable or doc_outstanding) else 1
+        # Owner rule: prioritize promising $100k+ packages within each tier.
+        high_value = 1
+        if raw.get("high_value_priority"):
+            high_value = 0
+        else:
+            vr = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+            try:
+                if vr.get("amount") is not None and float(vr.get("amount")) >= 100_000:
+                    high_value = 0
+            except Exception:
+                pass
         # Owner rule (2026-12-03): deadlines drive the queue — soonest
         # deadline first within each tier, so contracts are fully worked
         # before they expire instead of expiring mid-funnel.
@@ -3334,6 +3499,7 @@ def run_auto_pipeline_pass(
         return (
             refresh,
             product_rank,
+            high_value,
             worth_path,
             resume,
             promising,
@@ -3405,6 +3571,10 @@ def run_auto_pipeline_pass(
         # burned on no-ops (free focused=0 / OpenAI advanced without spend).
         if first_action == ACTION_DUAL_PASS:
             dual0 = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+            # Technically parked incomplete profile: keep recoverable, but do not
+            # monopolize the focus batch — move on to other opportunities.
+            if dual0.get("parked_incomplete") and dual0.get("technical_blocker"):
+                continue
             pr0 = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
             empty_pkg = (
                 dual0.get("reason") == "no_extracted_text_yet"
@@ -3458,13 +3628,44 @@ def run_auto_pipeline_pass(
             steps += 1
             advanced += 1 if out.get("advanced") else 0
             details.append(out)
-            if not out.get("advanced") or out.get("queued"):
+            # Durable per-opportunity checkpoint: Railway kill mid-pass must not
+            # lose finished steps on this row. Other opps keep moving.
+            try:
+                from sqlalchemy.orm.attributes import flag_modified
+
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            try:
+                db.commit()
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                details.append(
+                    {
+                        "ok": False,
+                        "opportunity_id": str(getattr(opp, "id", "")),
+                        "error": "commit_failed_after_step",
+                        "action": out.get("action"),
+                    }
+                )
+                break
+            if not out.get("advanced") or out.get("queued") or out.get("parked"):
                 break
             if out.get("action") == before and out.get("error"):
                 break
         if timed_out or len(details) >= limit * max_steps_per_opp:
             break
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
     print(
         f"auto_pipeline_pass advanced_steps={advanced} details={len(details)} "
         f"focused={focused} allow_openai={allow_openai} worth_path_only={worth_path_only} "

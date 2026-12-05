@@ -96,6 +96,28 @@ def test_dual_pass_alone_is_not_research_complete():
     assert "supplier_research_missing" in c["blockers"]
 
 
+def test_durable_local_package_counts_when_ledger_says_zero():
+    """SAM list-budget exhaust must not erase already-kept local package bytes."""
+    dual = {
+        **_PROFILE,
+        "verified_local_schedule": True,
+        "complete": True,
+    }
+    raw = _full_raw(
+        dual_pass=dual,
+        package_retrieval={"ok": False, "downloaded_count": 0, "error": "list_resources_budget"},
+    )
+    raw["package_text"] = "x" * 500
+    raw["case"] = {
+        "package_docs": [{"name": "sol.pdf", "download_status": "downloaded", "chars": 500}],
+        "source_text": "x" * 500,
+    }
+    c = evaluate_research_completion(_opp(raw_evidence=raw))
+    assert "documents_not_downloaded" not in c["blockers"]
+    assert c["checks"]["documents_downloaded"]["status"] == "pass"
+    assert c["checks"]["documents_downloaded"]["durable_local_package"] is True
+
+
 def test_full_channels_exhausted_is_research_complete():
     c = evaluate_research_completion(_opp(raw_evidence=_full_raw()))
     assert c["documents_read"] is True

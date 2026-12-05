@@ -1023,3 +1023,727 @@ def ocr_pdf_bytes(data: bytes, *, max_pages: int = 5) -> dict[str, Any]:
         }
     except Exception as exc:
         return {"ok": False, "reason": f"ocr_error:{type(exc).__name__}", "text": ""}
+
+
+_SCHEDULE_UOM = (
+    "EA|EACH|FT|LF|PK|PKG|BX|CS|PR|SET|SE|LOT|GAL|RL|SH|BUNDLE|REEL"
+)
+_SCHEDULE_ROW = re.compile(
+    rf"(?i)^(?P<ref>[A-Z]{{0,4}}\d{{1,6}})\s+(?P<body>.+?)\s+"
+    rf"(?P<qty>\d{{1,6}}(?:\.\d+)?)\s+(?P<uom>{_SCHEDULE_UOM})\b\s*(?P<rest>.*)$"
+)
+_SCHEDULE_QTY_LEAD = re.compile(
+    rf"(?i)^(?P<qty>\d{{1,6}}(?:\.\d+)?)\s+(?P<uom>{_SCHEDULE_UOM})\b\s+(?P<body>.+)$"
+)
+_SCHEDULE_QTY_NOUN = re.compile(
+    r"(?i)^(?P<qty>\d{1,5})\s+(?P<body>[A-Z][A-Z0-9][^\n]{2,120})$"
+)
+_SCHEDULE_ITEM_ONLY = re.compile(
+    r"(?i)^(?P<ref>\d{3,6}|item\s+\d{1,4})\s+(?P<body>[A-Za-z].+)$"
+)
+# Attachment / Excel pipe tables: "REF | Description,MPN | Brand | EA | 4"
+_SCHEDULE_PIPE = re.compile(
+    rf"(?i)^(?P<ref>[^|]+?)\s*\|\s*(?P<body>[^|]+?)\s*\|\s*(?P<brand>[^|]+?)\s*\|\s*"
+    rf"(?P<uom>{_SCHEDULE_UOM})\s*\|\s*(?P<qty>\d{{1,6}}(?:\.\d+)?)\s*$"
+)
+# Deterministic xlsx extract: "Quantity: 4 EA line_item:Diagnostic Scan Tool,EEHD754…"
+_SCHEDULE_QTY_LINE_ITEM = re.compile(
+    rf"(?i)^Quantity:\s*(?P<qty>\d{{1,6}}(?:\.\d+)?)\s*(?P<uom>{_SCHEDULE_UOM})?\s+"
+    rf"line_item:(?P<body>.+)$"
+)
+# Brand-name synopsis: "Product Number: 8531538 o Quantity: 1"
+_SCHEDULE_PRODUCT_NUMBER_QTY = re.compile(
+    r"(?i)Product\s*Number:\s*(?P<mpn>[A-Z0-9][A-Z0-9\-/.]{1,40}).{0,80}?"
+    r"Quantity:\s*(?P<qty>\d{1,6}(?:\.\d+)?)"
+)
+# Keysight-style mashed schedule: "Keysight 2 EA N9950D-B10 Bandwidth…"
+_SCHEDULE_MFR_QTY_MPN = re.compile(
+    rf"(?i)(?P<mfr>Keysight|Snap-?On|Miller|Fluke|Cisco|Dell|HP|Lenovo)\s+"
+    rf"(?P<qty>\d{{1,6}})\s+(?P<uom>{_SCHEDULE_UOM})\s+"
+    rf"(?P<mpn>[A-Z0-9][A-Z0-9\-/.]{{2,40}})\s+(?P<body>[^,;|]{{3,80}}?)(?="
+    rf"\s+(?:Keysight|Snap-?On|Miller|Fluke|Cisco|Dell|HP|Lenovo)\s+\d+\s+(?:{_SCHEDULE_UOM})\b|$)"
+)
+# Mid-line CLIN rows from mashed PDFs: "0001 MILLER XMT WELDER 20 Each".
+# Require a leading-zero CLIN (0001-0999) so "1000 FT 2000 FT 6000 FT" does not
+# become a fake buy line.
+_SCHEDULE_CLIN_INLINE = re.compile(
+    rf"(?i)(?<![\d.])(?P<ref>0\d{{3}})\s+"
+    rf"(?P<body>[A-Z][A-Za-z][A-Za-z0-9 /,&\-]{{3,70}}?)\s+"
+    rf"(?P<qty>\d{{1,6}}(?:\.\d+)?)\s+(?P<uom>{_SCHEDULE_UOM})\b"
+)
+_SCHEDULE_BODY_REJECT = re.compile(
+    r"(?i)^(ft|ea|each|pk|quantity|unit|item|notes?|page|continued|optional form|"
+    r"jo-?\s*ybz|supplies|attachment\s+\d+|delivery requested|this requirement is|"
+    r"keysight\s+\d+\s+days)\b"
+)
+# WAPA / utility mashed schedules: "'BRAND NAME OR EQUAL TO' WIRE… 12000 FT Delivery"
+# Body must not cross the next brand marker (otherwise qty from a later CLIN binds early).
+_SCHEDULE_BRAND_NAME = re.compile(
+    rf"(?is)'?BRAND NAME OR EQUAL TO'?\s+"
+    rf"(?P<body>(?:(?!'?BRAND NAME OR EQUAL TO'?).){{8,320}}?)"
+    rf"(?:Requisition\s*No\.?\s*:\s*[A-Z0-9\-]+\s+|Delivery:\s*\d{{1,2}}/\d{{1,2}}/\d{{2,4}}\s+)?"
+    rf"(?P<qty>\d{{1,6}}(?:\.\d+)?)\s+(?P<uom>{_SCHEDULE_UOM})\b"
+)
+# Delivery schedule prose: "Description: Mobile X-Ray Lab 1 EA"
+_SCHEDULE_DESCRIPTION_QTY = re.compile(
+    rf"(?i)Description:\s*(?P<body>[A-Za-z][^0-9\n]{{4,100}}?)\s+"
+    rf"(?P<qty>\d{{1,6}}(?:\.\d+)?)\s+(?P<uom>{_SCHEDULE_UOM})\b"
+)
+# Brand-name block without a same-segment quantity (still a purchasing line).
+_SCHEDULE_BRAND_NAME_BARE = re.compile(
+    r"(?is)'?BRAND NAME OR EQUAL TO'?\s+(?P<body>.{8,280}?)(?="
+    r"\s*(?:Requisition\s*No|Delivery:|Continued|NSN|'?BRAND NAME OR EQUAL TO'?|OPTIONAL FORM))"
+)
+# Quoted OF336 buy-line marker (bare "brand name or equal" is often solicitation prose).
+_OF336_QUOTED_BRAND = re.compile(r"(?i)'BRAND NAME OR EQUAL TO'\s+")
+_OF336_BRAND_BODY_STOP = re.compile(
+    r"(?i)(?:Requisition\s*No|Delivery:|QUANTITY\s*\(C\)|UNIT PRICE|"
+    r"TOLERANCE ALLOWED|ITEM NO\.|NSN 7540|'BRAND NAME OR EQUAL TO'|"
+    r"0\d{3}\s+'BRAND|0\d{3}\s+SUPPLIES)"
+)
+_OF336_BODY_REJECT = re.compile(
+    r"(?i)^(solicitation|if quoting|this requirement|basis for award|prices of items|"
+    r"optional form|continuation sheet|supplies/services)\b"
+)
+_OF336_PKG_QTY_BEFORE = re.compile(
+    r"(?i)(STD\s*PK(?:G)?(?:\s+OF)?|PER\s*BUNDLE|PER\s*REEL|PACKAGED(?:\s+IN)?|"
+    r"BOXES\s+OF|/BX|/PK|MIN\s+\d+\s+EACH\s*=|SETS?\s*/|RODS/SET)\s*$"
+)
+_OF336_QTY_TOKEN = re.compile(
+    rf"(?i)(\d{{1,6}})\s+({_SCHEDULE_UOM})\b"
+)
+_SCHEDULE_MPN = re.compile(
+    r"\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{3,}(?:-[A-Z0-9]+)*\b"
+)
+_FORM_WORDS = re.compile(
+    r"(?i)^(unit|units|quantity|item|price|description|schedule|case\s*line|brand|u/?i|qty)\b"
+)
+_SCHEDULE_SIGNAL = re.compile(
+    r"(?i)\b(clin|schedule of supplies|line\s*item|product\s*#|product number|"
+    r"unit of measure|attachment\s+\d+|brand name or equal)\b"
+)
+
+
+def _schedule_window(text: str, needle: str) -> str:
+    idx = text.lower().find(needle.lower())
+    if idx < 0:
+        return ""
+    start = max(0, idx - 40)
+    end = min(len(text), idx + len(needle) + 80)
+    return " ".join(text[start:end].split())
+
+
+def _append_schedule_line(
+    verified: list[dict[str, Any]],
+    seen: set[str],
+    *,
+    qty: str,
+    body: str,
+    uom: str | None,
+    mpn: str | None,
+    ref: str | None,
+    evidence: str,
+) -> None:
+    body = (body or "").strip(" -|,")
+    qty = str(qty or "").strip()
+    if not body or not qty:
+        return
+    # Drop SF-1449 / form boilerplate that look like CLINs.
+    if (
+        _FORM_WORDS.match(body)
+        or _SCHEDULE_BODY_REJECT.match(body)
+        or re.search(
+            r"(?i)\b(supplies/service|unit price|quanti\s*ty|section description|table of)\b",
+            body,
+        )
+    ):
+        return
+    alpha_words = re.findall(r"[A-Za-z]{3,}", body)
+    if len(alpha_words) < 2 and not (mpn or _SCHEDULE_MPN.search(body or "")):
+        return
+    cleaned_mpn_early = _clean_mpn_candidate(mpn) if mpn else None
+    if not cleaned_mpn_early:
+        for tok in _SCHEDULE_MPN.findall(body or ""):
+            cleaned_mpn_early = _clean_mpn_candidate(tok)
+            if cleaned_mpn_early:
+                break
+    # Collapse Quantity: / pipe / CLIN duplicates of the same part.
+    if cleaned_mpn_early:
+        mpn_key = f"mpn:{cleaned_mpn_early.lower()}|{qty}|{(uom or 'EA').upper()}"
+        if mpn_key in seen:
+            return
+        seen.add(mpn_key)
+    body_l = (body or "").lower()
+    uom_u = (uom or "EA").upper()
+    if uom_u == "EACH":
+        uom_u = "EA"
+    accessory = bool(
+        re.search(r"(?i)\b(accessor(?:y|ies)|charger|foot control|cable|adapter)\b", body)
+    )
+    cleaned_mpn = cleaned_mpn_early
+    if not cleaned_mpn:
+        for tok in _SCHEDULE_MPN.findall(f"{mpn or ''} {body}"):
+            if tok.upper() in {"EA", "FT", "PK", "EACH"} or tok.isdigit():
+                continue
+            cleaned_mpn = _clean_mpn_candidate(tok)
+            if cleaned_mpn:
+                break
+    # Same qty + overlapping description (pipe vs Quantity: vs CLIN).
+    # Prefer the richer row (has MPN) when both describe the same buy.
+    for prior in list(seen):
+        if not isinstance(prior, str) or not prior.startswith("desc\x1f"):
+            continue
+        parts = prior.split("\x1f")
+        if len(parts) != 4:
+            continue
+        _, prior_body, prior_qty, prior_uom = parts
+        if prior_qty != qty or prior_uom != uom_u:
+            continue
+        # 48 chars keeps near-duplicate schedule restates collapsed while still
+        # distinguishing sized variants (e.g. 7/8" x 16" vs 7/8" x 18" bolts).
+        if not (body_l.startswith(prior_body[:48]) or prior_body.startswith(body_l[:48])):
+            continue
+        prior_row = next(
+            (
+                row
+                for row in verified
+                if str(row.get("quantity")) == qty
+                and str(row.get("uom") or "").upper().replace("EACH", "EA") == uom_u
+                and str(row.get("description") or "").lower().startswith(prior_body[:48])
+            ),
+            None,
+        )
+        if prior_row and cleaned_mpn and not prior_row.get("mpn"):
+            verified.remove(prior_row)
+            seen.discard(prior)
+            break
+        return
+    seen.add(f"desc\x1f{body_l}\x1f{qty}\x1f{uom_u}")
+    key = f"{body_l}|{qty}|{uom_u}"
+    if key in seen:
+        return
+    seen.add(key)
+    verified.append(
+        {
+            "line_ref": ref,
+            "description": body[:240],
+            "quantity": qty,
+            "uom": uom_u,
+            "mpn": cleaned_mpn,
+            "package_qty": None,
+            "accessory": accessory,
+            "configuration": None,
+            "evidence": evidence[:300],
+            "quantity_on_line": True,
+        }
+    )
+
+
+def _of336_norm_uom(uom: str | None) -> str:
+    u = (uom or "EA").upper()
+    return "EA" if u == "EACH" else u
+
+
+def _of336_clean_brand_body(raw: str) -> str:
+    body = " ".join((raw or "").split()).strip(" -|,")
+    body = re.sub(
+        rf"(?i)\s+\d{{1,6}}\s+(?:{_SCHEDULE_UOM})\s*$",
+        "",
+        body,
+    ).strip(" -|,")
+    return body
+
+
+def _extract_of336_quoted_brands(flat: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for match in _OF336_QUOTED_BRAND.finditer(flat):
+        rest = flat[match.end() :]
+        stop = _OF336_BRAND_BODY_STOP.search(rest)
+        raw = rest[: stop.start()] if stop else rest[:280]
+        body = _of336_clean_brand_body(raw)
+        if len(body) < 12 or _OF336_BODY_REJECT.match(body):
+            continue
+        out.append((match.start(), body))
+    return out
+
+
+def _extract_of336_order_quantities(flat: str) -> list[tuple[int, str, str, str]]:
+    """Order qtys from OF336 column dumps / headers, keyed by digit start."""
+    chosen: dict[int, tuple[int, str, str, str]] = {}
+
+    def add_at(digit_start: int, qty: str, uom: str, kind: str) -> None:
+        if _OF336_PKG_QTY_BEFORE.search(flat[max(0, digit_start - 48) : digit_start]):
+            return
+        chosen[digit_start] = (digit_start, qty, _of336_norm_uom(uom), kind)
+
+    patterns = (
+        (
+            "header",
+            rf"(?i)QUANTITY\s*\(C\)\s*UNIT\s*\(D\)\s*(\d{{1,6}})\s+({_SCHEDULE_UOM})\b",
+        ),
+        (
+            "tolerance",
+            rf"(?i)(\d{{1,6}})\s+({_SCHEDULE_UOM})\s+TOLERANCE\s+ALLOWED",
+        ),
+        ("delivery", rf"(?i)(\d{{1,6}})\s+({_SCHEDULE_UOM})\s+Delivery\s*:"),
+        ("before_unit_price", rf"(?i)(\d{{1,6}})\s+({_SCHEDULE_UOM})\s+UNIT\s*PRICE"),
+        ("continued", rf"(?i)(\d{{1,6}})\s+({_SCHEDULE_UOM})\s+Continued"),
+        ("before_clin", rf"(?i)(\d{{1,6}})\s+({_SCHEDULE_UOM})\s+0\d{{3}}\b"),
+    )
+    for kind, pat in patterns:
+        for match in re.finditer(pat, flat):
+            add_at(match.start(1), match.group(1), match.group(2), kind)
+
+    for match in re.finditer(rf"(?i)(?:\d{{1,6}}\s+(?:{_SCHEDULE_UOM})\s*){{2,}}", flat):
+        block = match.group(0)
+        base = match.start()
+        for token in _OF336_QTY_TOKEN.finditer(block):
+            add_at(base + token.start(), token.group(1), token.group(2), "column_run")
+
+    return [chosen[key] for key in sorted(chosen)]
+
+
+def parse_of336_brand_column_schedule(text: str) -> list[dict[str, Any]] | None:
+    """Zip quoted OF336 brand-name lines to deferred quantity columns.
+
+    OF336 continuation PDFs often print N item descriptions on one page and the
+    matching quantity column on the next. Only returns rows when brand count and
+    order-qty count match exactly — never a shifted partial zip.
+    """
+    flat = " ".join((text or "").split())
+    if flat.count("'BRAND NAME OR EQUAL TO'") < 2 and flat.count("'brand name or equal to'") < 2:
+        # Case-folded count via regex.
+        if len(_OF336_QUOTED_BRAND.findall(flat)) < 2:
+            return None
+    brands = _extract_of336_quoted_brands(flat)
+    qtys = _extract_of336_order_quantities(flat)
+    if len(brands) < 2 or len(brands) != len(qtys):
+        return None
+    rows: list[dict[str, Any]] = []
+    for (_pos, body), (_qpos, qty, uom, kind) in zip(brands, qtys):
+        evidence = f"{body[:160]} | {qty} {uom} ({kind})"
+        rows.append(
+            {
+                "line_ref": None,
+                "description": body[:240],
+                "quantity": qty,
+                "uom": uom,
+                "mpn": None,
+                "package_qty": None,
+                "accessory": bool(
+                    re.search(
+                        r"(?i)\b(accessor(?:y|ies)|charger|foot control|cable|adapter)\b",
+                        body,
+                    )
+                ),
+                "configuration": None,
+                "evidence": evidence[:300],
+                "quantity_on_line": kind
+                in {"header", "tolerance", "delivery", "before_unit_price", "continued", "before_clin"},
+                "of336_qty_kind": kind,
+            }
+        )
+        # Attach first usable MPN from the body.
+        for tok in _SCHEDULE_MPN.findall(body):
+            cleaned = _clean_mpn_candidate(tok)
+            if cleaned:
+                rows[-1]["mpn"] = cleaned
+                break
+    return rows
+
+
+def parse_purchasing_schedule(text: str) -> dict[str, Any]:
+    """Read a purchasing schedule from extracted text.
+
+    A quantity counts only when it sits on the same line (or same mashed
+    schedule segment) as the product it belongs to. A number found elsewhere
+    in the package is not attached. Rows that look like line items but have
+    no quantity stay visible as gaps. If the package clearly contains a
+    schedule and nothing verified, that gap is reported — not treated as empty.
+
+    Exception: OF336 brand-name schedules print quantity columns across page
+    breaks; those are zipped only when brand and order-qty counts match exactly.
+    """
+    verified: list[dict[str, Any]] = []
+    incomplete: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    blob = text or ""
+
+    of336_rows = parse_of336_brand_column_schedule(blob)
+    of336_mismatch = False
+    if of336_rows:
+        for row in of336_rows:
+            _append_schedule_line(
+                verified,
+                seen,
+                qty=str(row.get("quantity") or ""),
+                body=str(row.get("description") or ""),
+                uom=str(row.get("uom") or "EA"),
+                mpn=row.get("mpn"),
+                ref=row.get("line_ref"),
+                evidence=str(row.get("evidence") or "")[:280],
+            )
+            if verified:
+                verified[-1]["quantity_on_line"] = bool(row.get("quantity_on_line"))
+                if row.get("of336_qty_kind"):
+                    verified[-1]["of336_qty_kind"] = row.get("of336_qty_kind")
+    else:
+        flat_of336 = " ".join(blob.split())
+        brand_n = len(_extract_of336_quoted_brands(flat_of336))
+        qty_n = len(_extract_of336_order_quantities(flat_of336))
+        if brand_n >= 2 and brand_n != qty_n:
+            of336_mismatch = True
+            incomplete.append(
+                {
+                    "description": None,
+                    "quantity": None,
+                    "reason": "of336_brand_qty_column_mismatch",
+                    "evidence": f"quoted_brand_lines={brand_n} order_qty_tokens={qty_n}",
+                }
+            )
+
+    # Cross-line / mashed patterns that still keep qty with the product token.
+    for match in _SCHEDULE_PRODUCT_NUMBER_QTY.finditer(blob):
+        _append_schedule_line(
+            verified,
+            seen,
+            qty=match.group("qty"),
+            body=f"Product Number {match.group('mpn')}",
+            uom="EA",
+            mpn=match.group("mpn"),
+            ref=None,
+            evidence=match.group(0)[:240],
+        )
+    for match in _SCHEDULE_MFR_QTY_MPN.finditer(blob):
+        _append_schedule_line(
+            verified,
+            seen,
+            qty=match.group("qty"),
+            body=f"{match.group('mpn')} {match.group('body')}".strip(),
+            uom=match.group("uom"),
+            mpn=match.group("mpn"),
+            ref=None,
+            evidence=match.group(0)[:240],
+        )
+    for match in _SCHEDULE_DESCRIPTION_QTY.finditer(blob):
+        _append_schedule_line(
+            verified,
+            seen,
+            qty=match.group("qty"),
+            body=match.group("body").strip(),
+            uom=match.group("uom"),
+            mpn=None,
+            ref=None,
+            evidence=match.group(0)[:240],
+        )
+    brand_with_qty = 0
+    if not of336_rows and not of336_mismatch:
+        for match in _SCHEDULE_BRAND_NAME.finditer(blob):
+            body = " ".join(match.group("body").split())
+            # Keep the product clause; drop trailing requisition crumbs.
+            body = re.split(r"(?i)\bRequisition\b", body, maxsplit=1)[0].strip(" -|,")
+            _append_schedule_line(
+                verified,
+                seen,
+                qty=match.group("qty"),
+                body=body[:240],
+                uom=match.group("uom"),
+                mpn=None,
+                ref=None,
+                evidence=match.group(0)[:280],
+            )
+            brand_with_qty += 1
+        if brand_with_qty == 0:
+            for match in _SCHEDULE_BRAND_NAME_BARE.finditer(blob):
+                body = " ".join(match.group("body").split()).strip(" -|,")
+                if len(body) < 12 or _SCHEDULE_BODY_REJECT.match(body):
+                    continue
+                incomplete.append(
+                    {
+                        "description": body[:240],
+                        "quantity": None,
+                        "reason": "brand_name_line_has_no_quantity",
+                        "evidence": match.group(0)[:280],
+                    }
+                )
+
+    for raw_line in blob.splitlines():
+        line = " ".join(raw_line.split())
+        if not line or len(verified) + len(incomplete) >= 400:
+            continue
+        if SF1449_FORM_QTY_HEADER_RE.search(line):
+            continue
+        pipe = _SCHEDULE_PIPE.match(line)
+        if pipe and not _FORM_WORDS.match(pipe.group("body").strip()):
+            _append_schedule_line(
+                verified,
+                seen,
+                qty=pipe.group("qty"),
+                body=pipe.group("body"),
+                uom=pipe.group("uom"),
+                mpn=None,
+                ref=pipe.group("ref").strip(),
+                evidence=line,
+            )
+            continue
+        qli = _SCHEDULE_QTY_LINE_ITEM.match(line)
+        if qli:
+            _append_schedule_line(
+                verified,
+                seen,
+                qty=qli.group("qty"),
+                body=qli.group("body"),
+                uom=qli.group("uom"),
+                mpn=None,
+                ref=None,
+                evidence=line,
+            )
+            continue
+        match = _SCHEDULE_ROW.match(line) or _SCHEDULE_QTY_LEAD.match(line)
+        qty_noun = False
+        if match is None:
+            noun = _SCHEDULE_QTY_NOUN.match(line)
+            if noun and not noun.group("qty").startswith("0") and not _FORM_WORDS.match(noun.group("body")):
+                match = noun
+                qty_noun = True
+        if match is None:
+            bare = _SCHEDULE_ITEM_ONLY.match(line)
+            if bare and not _FORM_WORDS.match(bare.group("body")):
+                incomplete.append(
+                    {
+                        "line_ref": bare.group("ref"),
+                        "description": bare.group("body").strip(),
+                        "quantity": None,
+                        "reason": "line_has_no_quantity",
+                        "evidence": line,
+                    }
+                )
+            continue
+        qty = str(match.group("qty"))
+        body = str(match.group("body") or "").strip(" -")
+        uom = None if qty_noun else str(match.group("uom") or "").upper()
+        if not body or qty not in line or body[:12].lower() not in line.lower():
+            incomplete.append(
+                {
+                    "description": body,
+                    "quantity": qty,
+                    "reason": "quantity_not_bound_to_line",
+                    "evidence": line,
+                }
+            )
+            continue
+        ref = match.groupdict().get("ref")
+        _append_schedule_line(
+            verified,
+            seen,
+            qty=qty,
+            body=body,
+            uom=uom,
+            mpn=None,
+            ref=ref,
+            evidence=line,
+        )
+
+    # CLIN rows last so Quantity:/pipe rows with MPNs win on overlap.
+    for match in _SCHEDULE_CLIN_INLINE.finditer(blob):
+        _append_schedule_line(
+            verified,
+            seen,
+            qty=match.group("qty"),
+            body=match.group("body"),
+            uom=match.group("uom"),
+            mpn=None,
+            ref=match.group("ref"),
+            evidence=match.group(0)[:240],
+        )
+
+    if not verified and _SCHEDULE_SIGNAL.search(blob):
+        incomplete.append(
+            {
+                "description": None,
+                "quantity": None,
+                "reason": "schedule_signal_present_but_unparsed",
+                "evidence": (_schedule_window(blob, "schedule") or _schedule_window(blob, "product") or blob[:160]),
+            }
+        )
+
+    award = {"type": "unknown", "evidence": ""}
+    for label, kind in (
+        ("all or none", "all_or_none"),
+        ("all-or-none", "all_or_none"),
+        ("award on an all or none", "all_or_none"),
+        ("per line item", "per_line_item"),
+        ("line item award", "per_line_item"),
+        ("single total", "single_total_price"),
+        ("lot price", "lot_or_group"),
+        ("brand name only", "brand_name_only"),
+        ("lowest price technically acceptable", "lowest_price_technically_acceptable"),
+        ("basis for award is lowest price", "lowest_price_technically_acceptable"),
+        ("award a single, firm-fixed", "single_award"),
+        ("intends to award a single", "single_award"),
+        ("only one award will be made", "single_award"),
+        ("firm-fixed-price contract resulting", "single_award"),
+        ("contemplates award of a firm-fixed-price", "single_award"),
+        ("basis for award", "basis_for_award_stated"),
+    ):
+        window = _schedule_window(blob, label)
+        if window:
+            award = {"type": kind, "evidence": window}
+            break
+
+    shipping: dict[str, Any] = {
+        "fob": "unknown",
+        "freight_paid_by": "unknown",
+        "status": "unknown",
+        "evidence": "",
+    }
+    # Prefer explicit FoB Details / party-to-pay clauses over SF-1449 boilerplate.
+    party_gov = re.search(
+        r"(?i)party to pay transportation cost:\s*government", blob
+    )
+    party_contractor = re.search(
+        r"(?i)party to pay transportation cost:\s*contractor", blob
+    )
+    fob_details_contractor_dest = _schedule_window(blob, "fob details contractor destination")
+    fob_dest = (
+        _schedule_window(blob, "fob destination")
+        or _schedule_window(blob, "free on board (fob) destination")
+        or _schedule_window(blob, "delivery for fob destina")
+        or _schedule_window(blob, "fob destina-")
+    )
+    fob_origin = _schedule_window(blob, "fob origin") or _schedule_window(blob, "f.o.b. origin")
+    if party_gov:
+        shipping["fob"] = "origin" if (fob_origin or re.search(r"(?i)point type:\s*origin", blob)) else (
+            "destination" if fob_dest else "unknown"
+        )
+        shipping["freight_paid_by"] = "government"
+        shipping["status"] = "known"
+        shipping["evidence"] = _schedule_window(blob, "party to pay transportation cost")
+    elif party_contractor:
+        shipping["fob"] = "destination" if fob_dest else ("origin" if fob_origin else "unknown")
+        shipping["freight_paid_by"] = "contractor"
+        shipping["status"] = "known"
+        shipping["evidence"] = _schedule_window(blob, "party to pay transportation cost")
+    elif fob_details_contractor_dest:
+        shipping["fob"] = "destination"
+        shipping["freight_paid_by"] = "contractor"
+        shipping["status"] = "known"
+        shipping["evidence"] = fob_details_contractor_dest
+    elif fob_dest and (
+        "delivery for fob" in fob_dest.lower()
+        or "fob destination" in fob_dest.lower()
+        or "fob destina" in fob_dest.lower()
+    ):
+        # Prefer the SF-1449 delivery block over generic FAR "f.o.b. origin" prose.
+        shipping["fob"] = "destination"
+        shipping["evidence"] = fob_dest
+    elif fob_origin and "f.o.b. origin offers" not in (fob_origin or "").lower():
+        shipping["fob"] = "origin"
+        shipping["evidence"] = fob_origin
+    elif fob_dest:
+        shipping["fob"] = "destination"
+        shipping["evidence"] = fob_dest
+    elif fob_origin:
+        shipping["fob"] = "origin"
+        shipping["evidence"] = fob_origin
+
+    if shipping["freight_paid_by"] == "unknown":
+        freight = (
+            _schedule_window(blob, "freight prepaid")
+            or _schedule_window(blob, "shipping included")
+            or _schedule_window(blob, "include shipping/delivery fob")
+            or _schedule_window(blob, "no separate line item for shipping")
+            or _schedule_window(blob, "prices of items shall be quoted fob")
+        )
+        if freight:
+            shipping["freight_paid_by"] = "contractor_prices_include_delivery"
+            shipping["evidence"] = freight
+        elif re.search(r"(?i)prepaid and add", blob):
+            shipping["freight_paid_by"] = "prepaid_and_add"
+            shipping["evidence"] = _schedule_window(blob, "prepaid and add")
+        elif shipping["fob"] == "destination" and re.search(
+            r"(?i)contractor destination|fob details contractor", blob
+        ):
+            shipping["freight_paid_by"] = "contractor"
+            shipping["evidence"] = _schedule_window(blob, "contractor destination") or shipping[
+                "evidence"
+            ]
+        elif shipping["fob"] == "destination" and re.search(
+            r"(?i)(?:ship to:.{0,100}days?\s*aro)|(?:days?\s*_+\s*aro.{0,40}ship to:)|"
+            r"(?:_\s*days?\s+aro\s+ship to:)",
+            blob,
+        ):
+            shipping["freight_paid_by"] = "contractor"
+            shipping["evidence"] = _schedule_window(blob, "ship to") or _schedule_window(
+                blob, "aro"
+            )
+
+    if shipping["fob"] != "unknown" and shipping["freight_paid_by"] != "unknown":
+        shipping["status"] = "known"
+    elif shipping["fob"] != "unknown":
+        shipping["status"] = "partial"
+
+    # De-dupe brand-name incompletes that already have a verified qty row.
+    if verified and incomplete:
+        incomplete = [
+            row
+            for row in incomplete
+            if row.get("reason") != "brand_name_line_has_no_quantity"
+            or not any(
+                str(row.get("description") or "")[:40].lower()
+                in str(v.get("description") or "").lower()
+                for v in verified
+            )
+        ]
+
+    return {
+        "line_items": verified,
+        "incomplete_rows": incomplete,
+        "award_basis": award,
+        "shipping_delivery": shipping,
+        "complete": bool(verified) and not incomplete,
+    }
+
+
+def bind_model_lines_to_source(source_text: str, model_lines: list[dict[str, Any]]) -> dict[str, Any]:
+    """Keep a model line only when its quantity and description share a source span."""
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    source_lines = [" ".join(row.split()) for row in (source_text or "").splitlines() if row.strip()]
+    mashed = " ".join(source_lines)
+    for item in model_lines or []:
+        if not isinstance(item, dict):
+            continue
+        qty = str(item.get("quantity") or "").strip()
+        desc = str(item.get("description") or "").strip()
+        hit = ""
+        for src in source_lines:
+            if qty and desc and qty in src and desc.lower() in src.lower():
+                hit = src
+                break
+        if not hit and qty and desc and len(desc) >= 8:
+            # Mashed PDF schedules: quantity must follow the description in the
+            # same segment (not an earlier unrelated number in the document).
+            low = mashed.lower()
+            dlow = desc.lower()
+            pos = low.find(dlow[: min(40, len(dlow))])
+            if pos >= 0:
+                after = mashed[pos : pos + max(140, len(desc) + 80)]
+                if re.search(rf"(?i){re.escape(desc[:40])}.{{0,100}}?\b{re.escape(qty)}\b", after):
+                    hit = " ".join(after.split())[:280]
+        if not hit:
+            dropped.append({**item, "reason": "quantity_not_on_same_line_as_description"})
+            continue
+        kept.append(
+            {
+                "line_ref": item.get("line_ref"),
+                "description": desc,
+                "quantity": qty,
+                "uom": item.get("uom") or item.get("quantity_unit") or "EA",
+                "mpn": item.get("mpn"),
+                "evidence": hit,
+                "quantity_on_line": True,
+                "source": "model_bound_to_source_line",
+            }
+        )
+    return {"line_items": kept, "dropped": dropped}
