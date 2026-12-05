@@ -10,9 +10,13 @@ State lives on Opportunity.raw_evidence["auto_pipeline"] (in-app, not a dump fil
 
 from __future__ import annotations
 
+import os
 import re
+import threading
+import time as _time_mod
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -2314,6 +2318,257 @@ def bulk_reopen_empty_dual_pass_for_docs(
     if reopened:
         db.commit()
     return {"ok": True, "scanned": scanned, "reopened": reopened}
+
+
+def doc_capture_worker_count() -> int:
+    """Bounded concurrent document workers (default 3, hard cap 5)."""
+    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "3").strip()
+    try:
+        n = int(float(raw))
+    except ValueError:
+        n = 3
+    return max(1, min(5, n))
+
+
+# Process-wide gate so parallel doc workers cannot stampede SAM attachment APIs
+# beyond a small in-flight set (daily PDF ledger remains the hard spend ceiling).
+_DOC_API_SEMAPHORE = threading.Semaphore(5)
+_DOC_OPP_INFLIGHT: set[str] = set()
+_DOC_OPP_INFLIGHT_LOCK = threading.Lock()
+
+
+def _claim_doc_opp(opp_id: str) -> bool:
+    with _DOC_OPP_INFLIGHT_LOCK:
+        if opp_id in _DOC_OPP_INFLIGHT:
+            return False
+        _DOC_OPP_INFLIGHT.add(opp_id)
+        return True
+
+
+def _release_doc_opp(opp_id: str) -> None:
+    with _DOC_OPP_INFLIGHT_LOCK:
+        _DOC_OPP_INFLIGHT.discard(opp_id)
+
+
+def _advance_doc_opp_isolated(
+    opp_id: str,
+    *,
+    max_steps: int,
+    stop_at_monotonic: float | None,
+) -> dict[str, Any]:
+    """One opportunity, own DB session — safe for thread pool doc work."""
+    from m3.db import SessionLocal
+    from sqlalchemy.orm.attributes import flag_modified
+
+    if not _claim_doc_opp(opp_id):
+        return {"ok": True, "advanced": False, "skipped": "opp_inflight", "opportunity_id": opp_id}
+    db = SessionLocal()
+    advanced = 0
+    details: list[dict[str, Any]] = []
+    try:
+        try:
+            oid = UUID(str(opp_id))
+        except Exception:
+            oid = opp_id  # type: ignore[assignment]
+        opp = db.get(Opportunity, oid)
+        if opp is None:
+            return {"ok": False, "error": "missing_opp", "opportunity_id": opp_id}
+        # Skip if another drain thread already holds four_phase/legacy busy.
+        raw0 = _raw(opp)
+        case0 = raw0.get("case") if isinstance(raw0.get("case"), dict) else {}
+        if case0.get("busy") in {"four_phase", "legacy"}:
+            return {
+                "ok": True,
+                "advanced": False,
+                "skipped": "busy",
+                "opportunity_id": opp_id,
+            }
+        for _ in range(max(1, int(max_steps))):
+            if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
+                break
+            action = decide_next_action(opp)
+            if action not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+                break
+            try:
+                from m3.research import sam_budget as _sb
+
+                if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
+                    break
+            except Exception:
+                pass
+            with _DOC_API_SEMAPHORE:
+                out = advance_one(db, opp, allow_openai=False)
+            details.append(out)
+            if out.get("advanced"):
+                advanced += 1
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            try:
+                db.commit()
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                break
+            if not out.get("advanced") or out.get("queued") or out.get("parked") or out.get("error"):
+                break
+        return {
+            "ok": True,
+            "opportunity_id": opp_id,
+            "advanced_steps": advanced,
+            "details": details[:6],
+            "solicitation_number": getattr(opp, "solicitation_number", None),
+        }
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "opportunity_id": opp_id,
+            "error": f"{type(exc).__name__}:{exc}"[:200],
+            "advanced_steps": advanced,
+        }
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+        _release_doc_opp(opp_id)
+
+
+def run_parallel_doc_capture_batch(
+    *,
+    limit: int = 36,
+    max_workers: int | None = None,
+    max_steps_per_opp: int = 3,
+    stop_at_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Retrieve/extract documents for many opps concurrently (same advance_one path).
+
+    Uses isolated DB sessions per worker. Does not raise budgets, does not call
+    OpenAI, and skips opportunities already busy or in-flight. Works for both
+    four-phase and legacy because both enter via ``advance_one``.
+    """
+    from m3.db import SessionLocal
+
+    workers = doc_capture_worker_count() if max_workers is None else max(1, min(5, int(max_workers)))
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .filter(
+                or_(
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_DOC_CAPTURE}}
+                    ),
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_PACKAGE}}
+                    ),
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(max(1, int(limit)) * 2)
+            .all()
+        )
+        ids: list[str] = []
+        for opp in rows:
+            if len(ids) >= max(1, int(limit)):
+                break
+            req = (opp.requirement_class or "").lower()
+            if req in {"services", "service", "construction"}:
+                continue
+            try:
+                from m3.research import sam_budget as _sb
+
+                if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
+                    break
+            except Exception:
+                pass
+            ids.append(str(opp.id))
+    finally:
+        db.close()
+
+    if not ids:
+        return {
+            "ok": True,
+            "workers": workers,
+            "candidates": 0,
+            "advanced_steps": 0,
+            "results": [],
+        }
+
+    def _one(oid: str) -> dict[str, Any]:
+        return _advance_doc_opp_isolated(
+            oid,
+            max_steps=max_steps_per_opp,
+            stop_at_monotonic=stop_at_monotonic,
+        )
+
+    # Failures on one opp must not cancel the whole doc batch — wrap per item.
+    def _one_safe(oid: str) -> dict[str, Any]:
+        try:
+            return _one(oid)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "opportunity_id": oid,
+                "error": f"{type(exc).__name__}:{exc}"[:200],
+                "advanced_steps": 0,
+            }
+
+    started = _time_mod.monotonic()
+    # map_parallel fails closed on first error — use safe wrapper instead.
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(_one_safe, oid): oid for oid in ids}
+        for fut in as_completed(futs):
+            if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
+                break
+            try:
+                results.append(fut.result())
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    {
+                        "ok": False,
+                        "opportunity_id": futs[fut],
+                        "error": f"{type(exc).__name__}:{exc}"[:160],
+                        "advanced_steps": 0,
+                    }
+                )
+    advanced = sum(int(r.get("advanced_steps") or 0) for r in results)
+    print(
+        f"parallel_doc_capture workers={workers} candidates={len(ids)} "
+        f"advanced_steps={advanced} elapsed={_time_mod.monotonic() - started:.1f}s",
+        flush=True,
+    )
+    return {
+        "ok": True,
+        "workers": workers,
+        "candidates": len(ids),
+        "completed": len(results),
+        "advanced_steps": advanced,
+        "elapsed_sec": round(_time_mod.monotonic() - started, 2),
+        "results": [
+            {
+                "opportunity_id": r.get("opportunity_id"),
+                "sol": r.get("solicitation_number"),
+                "advanced_steps": r.get("advanced_steps"),
+                "ok": r.get("ok"),
+                "skipped": r.get("skipped"),
+                "error": r.get("error"),
+            }
+            for r in results[:40]
+        ],
+    }
 
 
 def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:

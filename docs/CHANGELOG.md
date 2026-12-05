@@ -9,6 +9,12 @@ Concise running log of material product changes. Prefer updating this file over 
 - Cleanup classifier now flags `.invalid` / phase1 naming and no longer auto-flags real Sam accounts; Settings cleanup apply archives team rows (not just `is_active=false`).
 - Phase 1 tests now archive harness users after synthetic supplier cleanup so re-runs do not litter Settings.
 
+## 2026-12-05 — Throughput: OpenAI window + parallel doc workers (no methodology change)
+
+- Drain guarantees an OpenAI round each cycle (90s reserve); free general pass only starts if ≥35s remain before that reserve; OpenAI focus raised to 20–30.
+- Parallel document retrieve/extract: default **3** workers (`M3_DOC_CAPTURE_WORKERS`, hard cap 5), per-opp inflight mutex, SAM PDF ledger lock, API semaphore.
+- Four-phase Understand now calls existing doc_capture/package helpers when corpus is empty (clears doc_capture backlog without restoring legacy dual-pass orchestration).
+
 ## 2026-12-05 — Funnel drain throughput: clear orphan run-lock on start
 
 - Production drain was starting every ~90s then exiting in ~20ms with `drain_already_running` after deploy left `sched_runlock_auto_pipeline.json` held.

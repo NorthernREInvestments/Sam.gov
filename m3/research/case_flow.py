@@ -269,6 +269,23 @@ def _understand(
     raw = _raw(opp)
     text = _source_text(opp)
     package_docs: list[dict[str, Any]] = []
+    # Four-phase owns orchestration, but package bytes still come from the
+    # existing doc_capture / package helpers (same SAM budget + durable store).
+    # Without this, Active rows stay parked on auto_pipeline doc_capture forever
+    # while advance_one only runs four-phase phases.
+    if db is not None and len(text) < 400:
+        pr0 = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+        if int(pr0.get("downloaded_count") or 0) <= 0 and not pr0.get("no_attachments"):
+            try:
+                from m3.research.auto_pipeline import _step_doc_capture, _step_package
+
+                _step_doc_capture(db, opp)
+                _step_package(db, opp)
+                raw = _raw(opp)
+                text = _source_text(opp)
+                case["package_retrieved_via"] = "four_phase_understand"
+            except Exception as exc:  # noqa: BLE001 — understand must still grade what we have
+                case["package_retrieve_error"] = f"{type(exc).__name__}:{exc}"[:160]
     if db is not None and len(text) < 400:
         from m3.research.auto_pipeline import _extract_package_text
 

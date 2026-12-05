@@ -777,31 +777,45 @@ def _run_post_acquisition_auto_pipeline(
 
     round_results: list[dict[str, Any]] = []
     bulk: dict[str, Any] = {}
+    parallel_docs: dict[str, Any] = {}
     stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
-    # Reserve wall-clock for OpenAI: overnight audits showed PDF worth-path
-    # consuming the full 210s so dual_pass rows with docs never spent the
-    # remaining daily OpenAI budget (stuck at ~$0.60/$1.00).
-    openai_reserve_sec = 75.0 if allow_openai else 0.0
+    # Fixed slice so free PDF work and OpenAI cannot starve each other.
+    # 210s wall ≈ worth-path + optional general free + guaranteed OpenAI.
+    openai_reserve_sec = 90.0 if allow_openai else 0.0
+    min_free_general_sec = 35.0
     free_stop_at = stop_at - openai_reserve_sec
     try:
         adb = _SL()
         try:
             bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=200)
             base_focus = int(focus_limit) if focus_limit is not None else 25
-            # 1) Worth path only — PDFs + free buying-profile recovery.
-            round_results.append(
-                run_auto_pipeline_pass(
-                    adb,
-                    limit=max(limit, 120),
-                    max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
-                    allow_openai=False,
-                    focus_limit=max(80, base_focus * 3),
-                    worth_path_only=True,
-                    stop_at_monotonic=free_stop_at,
+            from m3.research.auto_pipeline import run_parallel_doc_capture_batch
+
+            # Parallel doc retrieve/extract (four-phase + legacy share advance_one).
+            # Bounded workers; SAM PDF ledger is process-locked; busy mutex per opp.
+            if _time.monotonic() < free_stop_at - 5:
+                parallel_docs = run_parallel_doc_capture_batch(
+                    limit=36,
+                    max_workers=None,  # env/default 3, cap 5
+                    max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
+                    stop_at_monotonic=min(free_stop_at, _time.monotonic() + 90.0),
                 )
-            )
-            # 2) Short free general pass if time left (value/historical catch-up).
-            if _time.monotonic() < free_stop_at - 15:
+            # 1) Worth path only — PDFs + free buying-profile recovery.
+            if _time.monotonic() < free_stop_at - 5:
+                round_results.append(
+                    run_auto_pipeline_pass(
+                        adb,
+                        limit=max(limit, 120),
+                        max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
+                        allow_openai=False,
+                        focus_limit=max(80, base_focus * 3),
+                        worth_path_only=True,
+                        stop_at_monotonic=free_stop_at,
+                    )
+                )
+            # 2) Short free general pass only if a real slice remains before OpenAI.
+            free_left = free_stop_at - _time.monotonic()
+            if free_left >= min_free_general_sec:
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
@@ -813,18 +827,34 @@ def _run_post_acquisition_auto_pipeline(
                         stop_at_monotonic=free_stop_at,
                     )
                 )
-            # 3) Reserved OpenAI dual-pass window — spend remaining daily budget
-            # on rows that already have docs, before the next 90s cycle.
-            if allow_openai and _time.monotonic() < stop_at - 5:
+            else:
+                round_results.append(
+                    {
+                        "ok": True,
+                        "advanced_steps": 0,
+                        "detail_count": 0,
+                        "focused": 0,
+                        "allow_openai": False,
+                        "worth_path_only": False,
+                        "timed_out": False,
+                        "skipped": "insufficient_time_before_openai_reserve",
+                        "free_left_sec": round(free_left, 1),
+                    }
+                )
+            # 3) Guaranteed OpenAI window — never skipped because free overran.
+            if allow_openai:
+                # If free slightly overran, still give OpenAI the remaining wall
+                # clock (at least a few seconds) so dual-pass/four-phase spend moves.
+                openai_stop = max(stop_at, _time.monotonic() + 5.0)
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
                         limit=min(limit, 80),
                         max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
                         allow_openai=True,
-                        focus_limit=min(20, max(12, base_focus)),
+                        focus_limit=min(30, max(20, base_focus)),
                         worth_path_only=False,
-                        stop_at_monotonic=stop_at,
+                        stop_at_monotonic=openai_stop,
                     )
                 )
         finally:
@@ -834,14 +864,20 @@ def _run_post_acquisition_auto_pipeline(
             "ok": False,
             "error": f"{type(exc).__name__}:{exc}"[:200],
             "bulk_reopen": bulk,
+            "parallel_docs": parallel_docs,
             "rounds": round_results,
         }
+    openai_rounds = [r for r in round_results if r.get("allow_openai")]
     return {
         "ok": True,
         "rounds": len(round_results),
         "bulk_reopen": bulk,
+        "parallel_docs": parallel_docs,
         "wall_clock_sec": _AUTO_PIPE_WALL_CLOCK_SEC,
-        "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results),
+        "openai_reserve_sec": openai_reserve_sec,
+        "openai_round_ran": bool(openai_rounds),
+        "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results)
+        + int(parallel_docs.get("advanced_steps") or 0),
         "round_results": [
             {
                 "advanced_steps": r.get("advanced_steps"),
@@ -850,6 +886,7 @@ def _run_post_acquisition_auto_pipeline(
                 "allow_openai": r.get("allow_openai"),
                 "worth_path_only": r.get("worth_path_only"),
                 "timed_out": r.get("timed_out"),
+                "skipped": r.get("skipped"),
             }
             for r in round_results
         ],
