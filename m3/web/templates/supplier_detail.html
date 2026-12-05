@@ -127,6 +127,7 @@
 {% endfor %}
 
 <h2>Online catalog &amp; pricing</h2>
+{% include "partials/supplier_catalog_status.html" %}
 <p class="muted">Where M3 finds this supplier’s products and prices. Save the public catalog URL here; check login only when the site requires an account.</p>
 <form method="post" action="/suppliers/{{ supplier.id }}/catalog-access" class="panel form-grid cols-2" style="margin-bottom:1rem">
   <label class="field form-span-all"><span>Catalog URL</span><input type="url" name="catalog_url" value="{{ supplier.catalog_url or '' }}" placeholder="https://supplier.example.com/catalog"></label>
@@ -150,7 +151,7 @@
 </script>
 
 <h2>Upload catalog / price list</h2>
-<p class="muted">Optional file when the supplier sends a CSV, Excel, or PDF price list instead of (or in addition to) a live URL.</p>
+<p class="muted">Optional file when the supplier sends a CSV, Excel, or PDF price list instead of (or in addition to) a live URL. Uploaded files are what populate searchable MPNs and prices inside M3.</p>
 <form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2">
   <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.xlsx,.xls,.pdf" required></label>
   <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>

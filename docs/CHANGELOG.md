@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Catalog save confirmation + browse view
+
+- After Sam saved Wynn Depot’s catalog URL there was no success signal and no in-app place to review it. Supplier pages now show a “Catalog on file” status (open link, login state, uploads, imported products), flash after save/upload, and `/suppliers/{id}/catalog` to browse that supplier’s imported rows.
+
 ## 2026-12-05 — Supplier catalog URL + file upload on both pages
 
 - `/suppliers/{id}` (Sam’s screen) only had file upload; `/ops/suppliers/{id}` Products tab only had catalog URL/login. Both surfaces now show catalog URL + optional login credentials and price-list file upload. File upload returns to the supplier page instead of dumping to the catalogs list.

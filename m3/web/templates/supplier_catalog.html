@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ supplier.name }} catalog · M3{% endblock %}
+{% block content %}
+<p class="muted"><a href="/suppliers/{{ supplier.id }}">← {{ supplier.name }}</a></p>
+<h1>{{ supplier.name }} · Catalog</h1>
+
+{% if supplier.catalog_url %}
+<div class="panel" style="margin-bottom:1rem">
+  <p style="margin:0"><strong>Online catalog:</strong> <a href="{{ supplier.catalog_url }}" target="_blank" rel="noopener">{{ supplier.catalog_url }}</a></p>
+  <p class="muted" style="margin:.35rem 0 0">Login {% if supplier.catalog_login_required %}required{% if supplier.catalog_username %} ({{ supplier.catalog_username }}){% endif %}{% else %}not required{% endif %}</p>
+</div>
+{% endif %}
+
+{% if catalog_uploads %}
+<h2>Uploads</h2>
+<ul>
+  {% for u in catalog_uploads %}
+  <li>{{ u.original_filename }} · {{ u.status }} · {{ u.product_count }} products{% if u.notes %} — {{ u.notes }}{% endif %}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+<form method="get" class="panel form-grid cols-2" style="margin:1rem 0">
+  <label class="field"><span>Search this catalog</span><input type="search" name="q" value="{{ q }}" placeholder="MPN, SKU, brand, description"></label>
+  <div class="form-actions"><button type="submit">Search</button></div>
+</form>
+
+<p class="muted">{{ catalog_product_total }} imported product{{ 's' if catalog_product_total != 1 else '' }}{% if q %} · showing matches for “{{ q }}”{% endif %}</p>
+
+{% if catalog_products %}
+<div class="list">
+  {% for p in catalog_products %}
+  <article class="item">
+    <h3>{{ p.description or p.mpn or p.supplier_sku or 'Product' }}</h3>
+    <div class="meta">
+      <span class="badge">{% if p.extraction_uncertain %}needs review{% else %}imported{% endif %}</span>
+      <span>MPN {{ p.mpn or '—' }}</span>
+      <span>SKU {{ p.supplier_sku or '—' }}</span>
+      <span>{% if p.brand %}{{ p.brand }} · {% endif %}{% if p.published_price is not none %}${{ '%.2f'|format(p.published_price) }}{% else %}price unknown{% endif %}</span>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  {% if catalog_product_total == 0 %}
+  No imported products yet. Save a catalog URL above on the supplier page, and/or upload a CSV/Excel price list to load searchable part numbers and prices.
+  {% else %}
+  No products matched “{{ q }}”.
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

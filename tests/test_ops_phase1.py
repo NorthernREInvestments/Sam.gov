@@ -581,6 +581,7 @@ def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
         assert 'action="/suppliers/' in body and "/catalog-access" in body
         assert 'name="file"' in body
         assert 'enctype="multipart/form-data"' in body
+        assert "Catalog on file" in body
 
         save = client.post(
             f"/suppliers/{sid}/catalog-access",
@@ -593,17 +594,30 @@ def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
             follow_redirects=False,
         )
         assert save.status_code == 303
+        assert "flash=" in (save.headers.get("location") or "")
         db.refresh(row)
         assert row.catalog_url.endswith("/cat")
         assert row.catalog_login_required is True
         assert row.catalog_username == "sam-ui"
         assert row.catalog_password == "ui-secret"
 
+        after = client.get(f"/suppliers/{sid}?flash=Catalog%20access%20saved.&flash_kind=ok")
+        assert after.status_code == 200
+        assert "Online catalog saved" in after.text
+        assert f"https://ui-{unique}.example.invalid/cat" in after.text
+        assert "Open catalog site" in after.text
+
+        browse = client.get(f"/suppliers/{sid}/catalog")
+        assert browse.status_code == 200
+        assert "Online catalog:" in browse.text
+
         ops = client.get(f"/ops/suppliers/{sid}?tab=products")
         assert ops.status_code == 200
         assert 'name="catalog_url"' in ops.text
         assert 'name="file"' in ops.text
         assert f'action="/suppliers/{sid}/catalogs"' in ops.text
+        assert "Catalog on file" in ops.text
+        assert "Open catalog site" in ops.text
     finally:
         try:
             _cleanup_synthetic(db)

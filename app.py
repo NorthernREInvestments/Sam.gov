@@ -370,9 +370,52 @@ def _flash(request: Request, message: str, kind: str = "ok") -> None:
     request.session_flash = {"message": message, "kind": kind}  # type: ignore[attr-defined]
 
 
+def _flash_redirect(path: str, message: str, kind: str = "ok") -> RedirectResponse:
+    from urllib.parse import quote
+
+    sep = "&" if "?" in path else "?"
+    return RedirectResponse(
+        f"{path}{sep}flash={quote(message)}&flash_kind={quote(kind)}",
+        status_code=303,
+    )
+
+
+def _flash_from_query(request: Request) -> dict | None:
+    msg = (request.query_params.get("flash") or "").strip()
+    if not msg:
+        return None
+    kind = (request.query_params.get("flash_kind") or "ok").strip() or "ok"
+    return {"message": msg, "kind": kind}
+
+
 def _ctx(request: Request, user: User | None, nav: str = "", **extra):
-    flash = getattr(request, "session_flash", None)
+    flash = _flash_from_query(request) or getattr(request, "session_flash", None)
     return {"request": request, "user": user, "nav": nav, "flash": flash, "build": BUILD_ID, **extra}
+
+
+def _supplier_catalog_context(db: Session, supplier_id: uuid.UUID) -> dict:
+    uploads = (
+        db.query(CatalogUpload)
+        .filter(CatalogUpload.supplier_id == supplier_id)
+        .order_by(CatalogUpload.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    products = (
+        db.query(CatalogProduct)
+        .filter(CatalogProduct.supplier_id == supplier_id)
+        .order_by(CatalogProduct.row_index.asc())
+        .limit(50)
+        .all()
+    )
+    product_total = (
+        db.query(CatalogProduct).filter(CatalogProduct.supplier_id == supplier_id).count()
+    )
+    return {
+        "catalog_uploads": uploads,
+        "catalog_products": products,
+        "catalog_product_total": product_total,
+    }
 
 
 def _login_redirect() -> RedirectResponse:
@@ -2302,6 +2345,55 @@ def supplier_detail(supplier_id: uuid.UUID, request: Request, db: Session = Depe
             supplier=supplier,
             address_type_label=label(supplier.address_type) if supplier.address_type else "",
             **opts,
+            **_supplier_catalog_context(db, supplier_id),
+        ),
+    )
+
+
+@app.get("/suppliers/{supplier_id}/catalog", response_class=HTMLResponse)
+def supplier_catalog_view(
+    supplier_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Browse this supplier's saved catalog URL + imported price-list products."""
+    if not user:
+        return _login_redirect()
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return RedirectResponse("/suppliers", status_code=303)
+    q = (request.query_params.get("q") or "").strip()
+    ctx = _supplier_catalog_context(db, supplier_id)
+    products = ctx["catalog_products"]
+    if q:
+        like = f"%{q}%"
+        products = (
+            db.query(CatalogProduct)
+            .filter(CatalogProduct.supplier_id == supplier_id)
+            .filter(
+                or_(
+                    CatalogProduct.mpn.ilike(like),
+                    CatalogProduct.supplier_sku.ilike(like),
+                    CatalogProduct.description.ilike(like),
+                    CatalogProduct.brand.ilike(like),
+                )
+            )
+            .order_by(CatalogProduct.row_index.asc())
+            .limit(100)
+            .all()
+        )
+    return TEMPLATES.TemplateResponse(
+        "supplier_catalog.html",
+        _ctx(
+            request,
+            user,
+            "suppliers",
+            supplier=supplier,
+            q=q,
+            catalog_uploads=ctx["catalog_uploads"],
+            catalog_products=products,
+            catalog_product_total=ctx["catalog_product_total"],
         ),
     )
 
@@ -2506,7 +2598,12 @@ async def supplier_catalog_access(
         },
     )
     db.commit()
-    return RedirectResponse(f"/suppliers/{supplier.id}", status_code=303)
+    msg = (
+        f"Catalog access saved for {supplier.name}."
+        if supplier.catalog_url
+        else f"Catalog URL cleared for {supplier.name}."
+    )
+    return _flash_redirect(f"/suppliers/{supplier.id}", msg)
 
 
 @app.post("/suppliers/{supplier_id}/catalogs")
@@ -2531,7 +2628,7 @@ async def supplier_upload_catalog(
     name = file.filename or "upload.bin"
     if not name.lower().endswith((".csv", ".xlsx", ".xls", ".pdf")):
         return RedirectResponse(dest, status_code=303)
-    ingest_catalog(
+    upload = ingest_catalog(
         db,
         supplier=supplier,
         user=user,
@@ -2539,7 +2636,15 @@ async def supplier_upload_catalog(
         content=raw,
         content_type=file.content_type or "",
     )
-    return RedirectResponse(dest, status_code=303)
+    status = getattr(upload, "status", "") or "uploaded"
+    count = int(getattr(upload, "product_count", 0) or 0)
+    if status == "imported":
+        msg = f"Price list imported: {name} · {count} products."
+    elif status == "needs_review":
+        msg = f"File stored for review: {name} ({getattr(upload, 'notes', '') or status})."
+    else:
+        msg = f"Upload received: {name} · status {status}."
+    return _flash_redirect(dest, msg)
 
 
 @app.get("/hunt", response_class=HTMLResponse)

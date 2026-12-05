@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session, joinedload
 from m3 import BUILD_ID
 from m3.db import get_db
 from m3.models import (
+    CatalogProduct,
+    CatalogUpload,
     Supplier,
     SupplierActivity,
     SupplierApplication,
@@ -493,6 +495,23 @@ def ops_supplier_detail(
     events = sorted(app.events, key=lambda e: e.created_at or date.min, reverse=True) if app else []
     linked_cats = [link.category_id for link in supplier.category_links]
     users = db.query(User).filter(User.is_active.is_(True)).order_by(User.full_name.asc()).all()
+    catalog_uploads = (
+        db.query(CatalogUpload)
+        .filter(CatalogUpload.supplier_id == supplier.id)
+        .order_by(CatalogUpload.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    catalog_products = (
+        db.query(CatalogProduct)
+        .filter(CatalogProduct.supplier_id == supplier.id)
+        .order_by(CatalogProduct.row_index.asc())
+        .limit(50)
+        .all()
+    )
+    catalog_product_total = (
+        db.query(CatalogProduct).filter(CatalogProduct.supplier_id == supplier.id).count()
+    )
     return TEMPLATES.TemplateResponse(
         "ops/supplier_detail.html",
         _ctx(
@@ -509,6 +528,9 @@ def ops_supplier_detail(
             users=users,
             today=date.today(),
             can_write=_can_ops(user),
+            catalog_uploads=catalog_uploads,
+            catalog_products=catalog_products,
+            catalog_product_total=catalog_product_total,
         ),
     )
 
@@ -561,9 +583,15 @@ def ops_supplier_update_profile(
         catalog_username=catalog_username,
         catalog_password=catalog_password,
     )
+    saved_msg = "Saved. Incomplete fields can be updated later."
+    if (return_tab or "").strip() == "products":
+        if (catalog_url or "").strip():
+            saved_msg = "Catalog access saved. Open the link under Catalog on file to verify."
+        else:
+            saved_msg = "Products & catalog settings saved."
     return _redir(
         _with_tab(f"/ops/suppliers/{supplier_id}", return_tab or "overview"),
-        "Saved. Incomplete fields can be updated later.",
+        saved_msg,
     )
 
 

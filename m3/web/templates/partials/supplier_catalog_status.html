@@ -1,0 +1,57 @@
+{# Shared catalog status: URL + uploads + product preview. Expects supplier; catalog_* optional. #}
+{% set uploads = catalog_uploads if catalog_uploads is defined else [] %}
+{% set products = catalog_products if catalog_products is defined else [] %}
+{% set product_total = catalog_product_total if catalog_product_total is defined else 0 %}
+<div class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Catalog on file</h2>
+  {% if supplier.catalog_url %}
+  <p style="margin:.35rem 0">
+    <strong>Online catalog saved.</strong>
+    <a href="{{ supplier.catalog_url }}" target="_blank" rel="noopener">Open catalog site</a>
+  </p>
+  <p class="muted" style="margin:.25rem 0 0;word-break:break-all">{{ supplier.catalog_url }}</p>
+  <p class="muted" style="margin:.25rem 0">
+    Login: {% if supplier.catalog_login_required %}required{% if supplier.catalog_username %} · {{ supplier.catalog_username }}{% endif %}{% else %}not required{% endif %}
+  </p>
+  {% else %}
+  <p class="muted" style="margin:.35rem 0">No online catalog URL saved yet.</p>
+  {% endif %}
+
+  {% if uploads %}
+  <h3 style="margin:1rem 0 .35rem;font-size:1rem">Uploaded price lists</h3>
+  <ul style="margin:0;padding-left:1.2rem">
+    {% for u in uploads %}
+    <li>
+      {{ u.original_filename }}
+      · <strong>{{ u.status }}</strong>
+      · {{ u.product_count }} products{% if u.uncertain_count %} ({{ u.uncertain_count }} uncertain){% endif %}
+      {% if u.notes %}<span class="muted"> — {{ u.notes }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted" style="margin:.5rem 0 0">No CSV/Excel/PDF price list uploaded yet. A saved URL can be opened above; searchable part numbers and prices inside M3 come from file imports.</p>
+  {% endif %}
+
+  {% if product_total %}
+  <p style="margin:1rem 0 .35rem">
+    <strong>{{ product_total }}</strong> imported product row{{ 's' if product_total != 1 else '' }}
+    · <a href="/suppliers/{{ supplier.id }}/catalog">View full catalog</a>
+    · <a href="/suppliers/catalogs">Search all catalogs</a>
+  </p>
+  {% if products %}
+  <div class="list" style="margin-top:.5rem">
+    {% for p in products[:8] %}
+    <article class="item" style="padding:.5rem 0">
+      <div><strong>{{ p.description or p.mpn or p.supplier_sku or 'Product' }}</strong></div>
+      <div class="meta muted">
+        MPN {{ p.mpn or '—' }}
+        · SKU {{ p.supplier_sku or '—' }}
+        · {% if p.published_price is not none %}${{ '%.2f'|format(p.published_price) }}{% else %}price unknown{% endif %}
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% endif %}
+</div>
