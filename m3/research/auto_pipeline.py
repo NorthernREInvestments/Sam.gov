@@ -2561,11 +2561,15 @@ def _advance_doc_opp_isolated(
         try:
             from m3.research import sam_budget as _sb
 
-            if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
+            _ceil = _sb.pdf_daily_budget()
+            _remain = _sb.remaining_today(_sb.KIND_PDF, ceiling=_ceil)
+            if _remain <= 0:
                 return {
                     "ok": True,
                     "advanced": False,
                     "skipped": "pdf_budget",
+                    "pdf_remaining": _remain,
+                    "pdf_ceiling": _ceil,
                     "opportunity_id": opp_id,
                 }
         except Exception:
@@ -4511,6 +4515,13 @@ def run_auto_pipeline_pass(
                     and case_wp.get("decide_done")
                 )
             )
+            # Free rounds cannot finish OpenAI-gated Research — including those
+            # rows burned the worth-path window (same opp × max_steps, 0 pages).
+            if four_phase_open and not allow_openai and (
+                case_wp.get("openai_coverage_pending")
+                or (case_wp.get("find_done") and case_wp.get("understand_done"))
+            ):
+                four_phase_open = False
             if first_action == ACTION_DUAL_PASS and not _dual_pass_free_movable(raw):
                 if not four_phase_open:
                     continue

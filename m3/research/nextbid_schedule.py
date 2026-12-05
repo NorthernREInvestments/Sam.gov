@@ -904,23 +904,35 @@ def _run_post_acquisition_auto_pipeline(
                     flush=True,
                 )
                 t_oai = _time.monotonic()
-                # Keep on the same DB session/thread — SQLAlchemy sessions are not
-                # thread-safe; wall-clock + OpenAI HTTP timeout bound the slice.
-                round_results.append(
-                    run_auto_pipeline_pass(
-                        adb,
-                        limit=min(limit, 40),
-                        max_steps_per_opp=2,
-                        allow_openai=True,
-                        focus_limit=openai_focus,
-                        worth_path_only=False,
-                        stop_at_monotonic=openai_stop,
+                try:
+                    # Keep on the same DB session/thread — SQLAlchemy sessions are not
+                    # thread-safe; wall-clock + OpenAI HTTP timeout bound the slice.
+                    round_results.append(
+                        run_auto_pipeline_pass(
+                            adb,
+                            limit=min(limit, 40),
+                            max_steps_per_opp=2,
+                            allow_openai=True,
+                            focus_limit=openai_focus,
+                            worth_path_only=False,
+                            stop_at_monotonic=openai_stop,
+                        )
                     )
-                )
+                except Exception as oai_exc:  # noqa: BLE001
+                    round_results.append(
+                        {
+                            "ok": False,
+                            "advanced_steps": 0,
+                            "allow_openai": True,
+                            "error": f"{type(oai_exc).__name__}:{oai_exc}"[:200],
+                        }
+                    )
+                    phase_timings["openai_error"] = f"{type(oai_exc).__name__}"[:80]
                 phase_timings["openai_sec"] = round(_time.monotonic() - t_oai, 2)
                 print(
                     f"auto_pipeline_drain openai_window done "
-                    f"advanced={(round_results[-1] or {}).get('advanced_steps')}",
+                    f"advanced={(round_results[-1] or {}).get('advanced_steps')} "
+                    f"err={(round_results[-1] or {}).get('error')}",
                     flush=True,
                 )
         finally:
@@ -1109,7 +1121,10 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         release_run_lock("auto_pipeline")
     print(
         f"auto_pipeline_drain ok={result.get('ok')} advanced={result.get('advanced_steps_total')} "
-        f"rounds={result.get('rounds')} forced={force}",
+        f"rounds={result.get('rounds')} timed_out={result.get('any_timed_out')} "
+        f"docs_files={(result.get('parallel_docs') or {}).get('files_downloaded')} "
+        f"free_adv={(result.get('parallel_free') or {}).get('advanced_steps')} "
+        f"err={result.get('error')} forced={force}",
         flush=True,
     )
     _auto_pipe_last_result = {

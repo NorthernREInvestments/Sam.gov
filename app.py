@@ -440,6 +440,21 @@ def _login_redirect() -> RedirectResponse:
     return RedirectResponse("/login", status_code=303)
 
 
+def _slim_pipe_batch(payload: object) -> dict | None:
+    """Keep /healthz small — never echo per-opp result arrays."""
+    if not isinstance(payload, dict):
+        return None
+    return {
+        "candidates": payload.get("candidates"),
+        "completed": payload.get("completed"),
+        "advanced_steps": payload.get("advanced_steps"),
+        "files_downloaded": payload.get("files_downloaded"),
+        "portal_or_empty_terminals": payload.get("portal_or_empty_terminals"),
+        "elapsed_sec": payload.get("elapsed_sec"),
+        "workers": payload.get("workers"),
+    }
+
+
 @app.get("/healthz")
 def healthz():
     auto_pipeline = {"started": None}
@@ -460,8 +475,9 @@ def healthz():
             "advanced_steps_total": last.get("advanced_steps_total"),
             "any_timed_out": last.get("any_timed_out"),
             "phase_timings": last.get("phase_timings"),
-            "parallel_docs": last.get("parallel_docs"),
-            "parallel_free": last.get("parallel_free"),
+            "parallel_docs": _slim_pipe_batch(last.get("parallel_docs")),
+            "parallel_free": _slim_pipe_batch(last.get("parallel_free")),
+            "error": last.get("error"),
             "skipped": last.get("skipped"),
             "last_error": st.get("last_error"),
         }
