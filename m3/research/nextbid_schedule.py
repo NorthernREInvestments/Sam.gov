@@ -847,23 +847,50 @@ def _run_post_acquisition_auto_pipeline(
                 )
             # 3) Guaranteed OpenAI window — never skipped because free overran.
             if allow_openai:
-                # Never extend past the cycle wall-clock (a prior max(stop, now+5)
-                # pattern let overruns stretch the drain indefinitely).
                 now_m = _time.monotonic()
-                if now_m < stop_at - 2:
-                    openai_stop = stop_at
-                else:
-                    openai_stop = now_m + 45.0
-                round_results.append(
-                    run_auto_pipeline_pass(
+                openai_stop = stop_at if now_m < stop_at - 2 else now_m + 45.0
+                openai_focus = min(12, max(8, base_focus // 2))
+                print(
+                    f"auto_pipeline_drain openai_window start focus={openai_focus} "
+                    f"remain={max(0.0, openai_stop - now_m):.0f}s",
+                    flush=True,
+                )
+                from concurrent.futures import ThreadPoolExecutor
+                from concurrent.futures import TimeoutError as FuturesTimeout
+
+                def _openai_pass() -> dict[str, Any]:
+                    return run_auto_pipeline_pass(
                         adb,
-                        limit=min(limit, 80),
-                        max_steps_per_opp=min(3, max(2, int(max_steps_per_opp))),
+                        limit=min(limit, 40),
+                        max_steps_per_opp=2,
                         allow_openai=True,
-                        focus_limit=min(28, max(18, base_focus)),
+                        focus_limit=openai_focus,
                         worth_path_only=False,
                         stop_at_monotonic=openai_stop,
                     )
+
+                remain = max(5.0, openai_stop - _time.monotonic())
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as _pool:
+                        _fut = _pool.submit(_openai_pass)
+                        round_results.append(_fut.result(timeout=remain + 5.0))
+                except FuturesTimeout:
+                    print("auto_pipeline_drain openai_window hard_timeout", flush=True)
+                    round_results.append(
+                        {
+                            "ok": False,
+                            "advanced_steps": 0,
+                            "detail_count": 0,
+                            "focused": 0,
+                            "allow_openai": True,
+                            "timed_out": True,
+                            "skipped": "openai_hard_timeout",
+                        }
+                    )
+                print(
+                    f"auto_pipeline_drain openai_window done "
+                    f"advanced={(round_results[-1] or {}).get('advanced_steps')}",
+                    flush=True,
                 )
         finally:
             adb.close()
