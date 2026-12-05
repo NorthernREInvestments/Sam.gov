@@ -16,8 +16,10 @@
       <span class="badge">Online catalog</span>
       <a href="{{ s.catalog_url }}" target="_blank" rel="noopener">Open site</a>
       {% endif %}
-      {% if st.uploads %}<span>{{ st.uploads }} upload{{ 's' if st.uploads != 1 else '' }}</span>{% endif %}
+      {% if s.api_enabled and s.api_key %}<span class="badge">API key</span>{% endif %}
+      {% if st.uploads %}<span>{{ st.uploads }} upload{{ 's' if st.uploads != 1 else '' }}</span>{% else %}<span class="muted">No file upload yet</span>{% endif %}
       {% if st.products %}<span>{{ st.products }} product{{ 's' if st.products != 1 else '' }}</span>{% endif %}
+      <a href="/suppliers/{{ s.id }}">Open supplier</a>
       <a href="/suppliers/{{ s.id }}/catalog">View in M3</a>
       <a href="/ops/suppliers/{{ s.id }}?tab=products">Ops products</a>
     </div>

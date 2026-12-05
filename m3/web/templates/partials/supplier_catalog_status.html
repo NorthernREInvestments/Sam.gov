@@ -21,10 +21,22 @@
   <p style="margin:.75rem 0 .25rem">
     <strong>Supplier API configured.</strong>
     <span class="badge">API key on file</span>
+    {% if supplier.api_secret %}<span class="badge">secret on file</span>{% endif %}
     {% if supplier.api_configured_at %}<span class="muted">· saved {{ supplier.api_configured_at }}</span>{% endif %}
   </p>
   {% if supplier.api_base_url %}<p class="muted" style="margin:0;word-break:break-all">Base URL: {{ supplier.api_base_url }}</p>{% endif %}
   {% if supplier.api_account_id %}<p class="muted" style="margin:0">Account ID: {{ supplier.api_account_id }}</p>{% endif %}
+  {% set chk = supplier.api_last_check or {} %}
+  {% if chk %}
+  <p style="margin:.35rem 0 0">
+    Last check: <strong>{{ chk.status or 'unknown' }}</strong>
+    {% if chk.auth_ok %}· login OK{% endif %}
+    {% if chk.stellr_ok %}· Stellr OK{% endif %}
+    {% if chk.hardware_pa_ok %}· Price &amp; Availability OK{% elif chk.auth_ok %}· hardware PA not enabled yet{% endif %}
+  </p>
+  {% if chk.message %}<p class="muted" style="margin:.25rem 0 0">{{ chk.message }}</p>{% endif %}
+  {% if chk.next_step %}<p class="muted" style="margin:.25rem 0 0">{{ chk.next_step }}</p>{% endif %}
+  {% endif %}
   {% elif supplier.api_enabled %}
   <p class="muted" style="margin:.75rem 0 0">API access marked enabled, but no key saved yet.</p>
   {% endif %}
@@ -34,15 +46,16 @@
   <ul style="margin:0;padding-left:1.2rem">
     {% for u in uploads %}
     <li>
-      {{ u.original_filename }}
-      · <strong>{{ u.status }}</strong>
+      <strong>{{ u.original_filename }}</strong>
+      · <span class="badge">{{ u.status }}</span>
       · {{ u.product_count }} products{% if u.uncertain_count %} ({{ u.uncertain_count }} uncertain){% endif %}
-      {% if u.notes %}<span class="muted"> — {{ u.notes }}</span>{% endif %}
+      {% if u.created_at %}<span class="muted">· {{ u.created_at }}</span>{% endif %}
+      {% if u.notes %}<div class="muted" style="margin:.15rem 0 0">{{ u.notes }}</div>{% endif %}
     </li>
     {% endfor %}
   </ul>
   {% else %}
-  <p class="muted" style="margin:.5rem 0 0">No CSV/Excel/PDF price list uploaded yet. A saved URL can be opened above; searchable part numbers and prices inside M3 come from file imports.</p>
+  <p class="muted" style="margin:.5rem 0 0">No CSV/Excel/PDF price list on file yet. Upload below — you should see the filename listed here immediately after a successful save. Searchable MPNs/prices inside M3 come from those imports.</p>
   {% endif %}
 
   {% if product_total %}

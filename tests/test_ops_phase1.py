@@ -634,9 +634,9 @@ def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
                 "api_enabled": "1",
                 "api_key": f"test-key-{unique}",
                 "api_secret": f"test-secret-{unique}",
-                "api_base_url": "https://developer.api.tdsynnex.com",
+                "api_base_url": "https://api.example.invalid",
                 "api_account_id": "acct-1",
-                "api_notes": "Digital Bridge test",
+                "api_notes": "generic distributor test",
             },
             follow_redirects=False,
         )
@@ -647,6 +647,7 @@ def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
         assert row.api_secret == f"test-secret-{unique}"
         assert row.api_base_url.startswith("https://")
         assert row.api_configured_at is not None
+        assert row.api_last_check is not None
         detail = client.get(f"/suppliers/{sid}")
         assert "Supplier API configured" in detail.text or "API key on file" in detail.text
     finally:

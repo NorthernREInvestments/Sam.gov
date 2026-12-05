@@ -2350,12 +2350,15 @@ def catalogs_page(request: Request, db: Session = Depends(get_db), user: User | 
                 .all()
             )
     uploads = db.query(CatalogUpload).order_by(CatalogUpload.created_at.desc()).limit(20).all()
-    # Existing + future: every supplier with a saved URL or imported products.
+    # Existing + future: URL, uploads, products, API pricing, or catalog marked available.
     catalog_suppliers = (
         db.query(Supplier)
         .filter(
             or_(
                 Supplier.catalog_url.isnot(None),
+                Supplier.catalog_url != "",
+                Supplier.catalog_available == "yes",
+                Supplier.api_enabled.is_(True),
                 Supplier.id.in_(db.query(CatalogUpload.supplier_id).distinct()),
                 Supplier.id.in_(db.query(CatalogProduct.supplier_id).distinct()),
             )
@@ -2369,6 +2372,8 @@ def catalogs_page(request: Request, db: Session = Depends(get_db), user: User | 
         s
         for s in catalog_suppliers
         if (s.catalog_url or "").strip()
+        or (s.catalog_available or "") == "yes"
+        or (s.api_enabled and s.api_key)
         or catalog_stats.get(s.id, {}).get("uploads")
         or catalog_stats.get(s.id, {}).get("products")
     ]
@@ -2649,6 +2654,28 @@ async def supplier_api_access(
         api_account_id=str(form.get("api_account_id") or ""),
         api_notes=str(form.get("api_notes") or ""),
     )
+    probe: dict | None = None
+    if supplier.api_enabled and supplier.api_key and supplier.api_secret:
+        from m3.research.supplier_api import probe_supplier_api
+
+        probe = probe_supplier_api(supplier)
+        # Persist a redacted check (never store tokens).
+        supplier.api_last_check = {
+            k: v
+            for k, v in (probe or {}).items()
+            if k not in {"token"} and not (isinstance(k, str) and "token" in k.lower())
+        }
+        if isinstance(probe.get("token"), dict):
+            supplier.api_last_check["token"] = {
+                "ok": probe["token"].get("ok"),
+                "token_url": probe["token"].get("token_url"),
+                "expires_in": probe["token"].get("expires_in"),
+                "scope": probe["token"].get("scope"),
+                "error": probe["token"].get("error"),
+                "status": probe["token"].get("status"),
+            }
+    elif not supplier.api_enabled:
+        supplier.api_last_check = None
     record_audit(
         db,
         action="supplier.api_access",
@@ -2663,6 +2690,7 @@ async def supplier_api_access(
             "api_secret_set": bool(supplier.api_secret),
             "api_base_url": supplier.api_base_url,
             "api_account_id": supplier.api_account_id,
+            "api_check_status": (probe or {}).get("status") if probe else None,
         },
     )
     if supplier.api_enabled and supplier.api_key:
@@ -2671,18 +2699,49 @@ async def supplier_api_access(
             supplier=supplier,
             actor=user,
             activity_type="note",
-            summary="Supplier API key saved for pricing lookups",
-            outcome="api_key_saved",
+            summary=(
+                f"Supplier API check: {(probe or {}).get('status') or 'saved'}"
+                if probe
+                else "Supplier API key saved for pricing lookups"
+            ),
+            outcome=(probe or {}).get("status") or "api_key_saved",
             meta={
                 "api_enabled": True,
                 "api_base_url": supplier.api_base_url,
                 "api_account_id": supplier.api_account_id,
+                "api_check": {
+                    "status": (probe or {}).get("status"),
+                    "auth_ok": (probe or {}).get("auth_ok"),
+                    "stellr_ok": (probe or {}).get("stellr_ok"),
+                    "hardware_pa_ok": (probe or {}).get("hardware_pa_ok"),
+                    "message": (probe or {}).get("message"),
+                }
+                if probe
+                else None,
             },
             commit=False,
         )
     db.commit()
+    if supplier.api_enabled and supplier.api_key and not supplier.api_secret:
+        msg = f"API enabled for {supplier.name}, but Client Secret is missing (TD SYNNEX needs both)."
+        return _flash_redirect(return_to, msg, "warn")
     if supplier.api_enabled and supplier.api_key:
+        if probe and probe.get("status") == "ready":
+            msg = f"API access OK for {supplier.name}: live Price & Availability reachable."
+            return _flash_redirect(return_to, msg, "ok")
+        if probe and probe.get("status") == "auth_ok_pa_missing":
+            msg = (
+                f"API login OK for {supplier.name}, but hardware Price & Availability "
+                "is not enabled on this Developer Portal app yet. Enable GetPriceAvailability, then re-save."
+            )
+            return _flash_redirect(return_to, msg, "warn")
+        if probe and probe.get("status") == "auth_failed":
+            msg = f"API credentials rejected for {supplier.name}: {(probe.get('message') or '')[:160]}"
+            return _flash_redirect(return_to, msg, "warn")
         msg = f"API access saved for {supplier.name}."
+        if probe and probe.get("message"):
+            msg = f"{msg} {probe['message'][:180]}"
+        return _flash_redirect(return_to, msg, "ok" if (probe or {}).get("ok") else "warn")
     elif supplier.api_enabled:
         msg = f"API enabled for {supplier.name}, but no key was entered."
         return _flash_redirect(return_to, msg, "warn")
@@ -2776,22 +2835,48 @@ async def supplier_upload_catalog(
     dest = (return_to or "").strip()
     if not dest.startswith("/"):
         dest = f"/suppliers/{supplier_id}"
-    raw = await file.read()
-    if len(raw) > get_settings().upload_max_bytes:
-        return RedirectResponse(dest, status_code=303)
+    max_bytes = get_settings().upload_max_bytes
+    try:
+        raw = await file.read()
+    except Exception as e:
+        return _flash_redirect(dest, f"Could not read upload ({type(e).__name__}). Try again.", "warn")
+    if not raw:
+        return _flash_redirect(dest, "Upload was empty — choose a CSV, Excel, or PDF price list.", "warn")
+    if len(raw) > max_bytes:
+        mb = max_bytes // (1024 * 1024)
+        return _flash_redirect(
+            dest,
+            f"File is too large ({len(raw) // (1024 * 1024)} MB). Max is {mb} MB — split the list or export a smaller CSV.",
+            "warn",
+        )
     name = file.filename or "upload.bin"
-    if not name.lower().endswith((".csv", ".xlsx", ".xls", ".pdf")):
-        return RedirectResponse(dest, status_code=303)
-    upload = ingest_catalog(
-        db,
-        supplier=supplier,
-        user=user,
-        filename=name,
-        content=raw,
-        content_type=file.content_type or "",
-    )
+    from m3.services import catalog_filename_allowed
+
+    if not catalog_filename_allowed(name):
+        return _flash_redirect(
+            dest,
+            f"Unsupported file type for “{name}”. Use .csv, .xlsx, .xls, .xlsm, .tsv, or .pdf.",
+            "warn",
+        )
+    try:
+        upload = ingest_catalog(
+            db,
+            supplier=supplier,
+            user=user,
+            filename=name,
+            content=raw,
+            content_type=file.content_type or "",
+        )
+    except Exception as e:
+        db.rollback()
+        return _flash_redirect(
+            dest,
+            f"Upload failed for {name}: {type(e).__name__}. Nothing was saved — try CSV/Excel again.",
+            "warn",
+        )
     status = getattr(upload, "status", "") or "uploaded"
     count = int(getattr(upload, "product_count", 0) or 0)
+    notes = (getattr(upload, "notes", "") or "").strip()
     from m3.ops.services import log_activity
 
     log_activity(
@@ -2801,16 +2886,18 @@ async def supplier_upload_catalog(
         activity_type="note",
         summary=f"Price list uploaded: {name} · {status} · {count} products",
         outcome="catalog_file_uploaded",
-        meta={"filename": name, "status": status, "product_count": count},
+        meta={"filename": name, "status": status, "product_count": count, "notes": notes[:240]},
         commit=True,
     )
     if status == "imported":
         msg = f"Price list imported: {name} · {count} products."
-    elif status == "needs_review":
-        msg = f"File stored for review: {name} ({getattr(upload, 'notes', '') or status})."
-    else:
-        msg = f"Upload received: {name} · status {status}."
-    return _flash_redirect(dest, msg)
+        return _flash_redirect(dest, msg, "ok")
+    if status == "needs_review":
+        detail = notes or status
+        msg = f"File saved for {supplier.name}: {name} ({detail})"
+        return _flash_redirect(dest, msg, "warn")
+    msg = f"Upload received for {supplier.name}: {name} · status {status}."
+    return _flash_redirect(dest, msg, "ok")
 
 
 @app.get("/hunt", response_class=HTMLResponse)

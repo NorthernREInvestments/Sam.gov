@@ -246,6 +246,8 @@ class Supplier(Base):
     api_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     api_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     api_configured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Last live connection probe (auth / Stellr / hardware PA). No secrets.
+    api_last_check: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")
     source_urls: Mapped[list] = mapped_column(JSONB, default=list)
     next_action: Mapped[str | None] = mapped_column(Text, nullable=True)

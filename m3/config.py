@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     # HTTP research
     research_timeout_seconds: float = 25.0
     research_max_retries: int = 2
-    upload_max_bytes: int = 15 * 1024 * 1024
+    upload_max_bytes: int = 50 * 1024 * 1024  # distributor price lists can be large
     # NextBid Data API (paid; never log the key)
     nextbid_api_key: str = ""
     # Default OFF + emergency stop ON (Build 002J fail-closed)

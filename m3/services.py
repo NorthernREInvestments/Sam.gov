@@ -253,51 +253,169 @@ def save_supplier_from_discovery(db: Session, item: dict[str, Any], user: User) 
     return sup, True
 
 
-def parse_catalog_csv(content: bytes) -> list[dict[str, Any]]:
-    text = content.decode("utf-8", errors="replace")
-    reader = csv.DictReader(io.StringIO(text))
-    rows = []
-    for i, row in enumerate(reader):
+_CATALOG_EXT = (".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm", ".pdf")
+
+
+def catalog_filename_allowed(filename: str) -> bool:
+    name = (filename or "").lower().strip()
+    return any(name.endswith(ext) for ext in _CATALOG_EXT)
+
+
+def _normalize_header(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+
+def _map_catalog_row(lower: dict[str, str], *, row_index: int, raw: dict[str, Any]) -> dict[str, Any]:
+    def pick(*names: str) -> str | None:
+        for n in names:
+            key = _normalize_header(n)
+            if lower.get(key):
+                return lower[key]
+        # Fuzzy: header contains needle
+        for needle in names:
+            n = _normalize_header(needle)
+            for hk, hv in lower.items():
+                if n and n in hk and hv:
+                    return hv
+        return None
+
+    price_raw = pick(
+        "price",
+        "published_price",
+        "unit_price",
+        "list_price",
+        "your price",
+        "reseller price",
+        "net price",
+        "cost",
+        "unit cost",
+    )
+    price = None
+    uncertain = False
+    if price_raw:
+        m = re.search(r"([\d,.]+)", str(price_raw).replace("$", ""))
+        if m:
+            try:
+                price = float(m.group(1).replace(",", ""))
+            except ValueError:
+                uncertain = True
+        else:
+            uncertain = True
+    mpn = pick(
+        "mpn",
+        "manufacturer_part_number",
+        "manufacturer part number",
+        "mfr part number",
+        "mfr part #",
+        "mfg part",
+        "part_number",
+        "part number",
+        "part #",
+        "part no",
+        "part no.",
+        "model",
+        "model number",
+    )
+    sku = pick(
+        "sku",
+        "supplier_sku",
+        "item",
+        "item_number",
+        "item number",
+        "item #",
+        "item no",
+        "product number",
+        "product #",
+        "catalog number",
+        "catalog #",
+        "global industrial #",
+        "gi item",
+    )
+    description = pick(
+        "description",
+        "product",
+        "item_description",
+        "product description",
+        "title",
+        "name",
+        "product name",
+    )
+    return {
+        "row_index": row_index,
+        "manufacturer": pick("manufacturer", "mfr", "mfg", "vendor"),
+        "brand": pick("brand"),
+        "mpn": mpn,
+        "supplier_sku": sku,
+        "description": description,
+        "unit_of_measure": pick("uom", "unit", "unit_of_measure", "unit of measure"),
+        "package_qty": pick("package", "pkg_qty", "pack", "pkg"),
+        "published_price": price,
+        "price_basis": pick("price_basis", "per") or "each",
+        "currency": pick("currency") or "USD",
+        "availability": pick("availability", "stock", "qty available"),
+        "extraction_uncertain": uncertain or not (mpn or sku or description),
+        "raw": raw,
+    }
+
+
+def parse_catalog_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for i, row in enumerate(rows):
         if not row:
             continue
-        lower = {str(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
-        def pick(*names: str) -> str | None:
-            for n in names:
-                if lower.get(n):
-                    return lower[n]
-            return None
-        price_raw = pick("price", "published_price", "unit_price", "list_price")
-        price = None
-        uncertain = False
-        if price_raw:
-            m = re.search(r"([\d,.]+)", price_raw.replace("$", ""))
-            if m:
-                try:
-                    price = float(m.group(1).replace(",", ""))
-                except ValueError:
-                    uncertain = True
-            else:
-                uncertain = True
-        mpn = pick("mpn", "manufacturer_part_number", "part_number", "part #", "mfr part")
-        rows.append(
-            {
-                "row_index": i,
-                "manufacturer": pick("manufacturer", "mfr", "mfg"),
-                "brand": pick("brand"),
-                "mpn": mpn,
-                "supplier_sku": pick("sku", "supplier_sku", "item", "item_number"),
-                "description": pick("description", "product", "item_description", "title"),
-                "unit_of_measure": pick("uom", "unit", "unit_of_measure"),
-                "package_qty": pick("package", "pkg_qty", "pack"),
-                "published_price": price,
-                "price_basis": pick("price_basis", "per") or "each",
-                "currency": pick("currency") or "USD",
-                "availability": pick("availability", "stock"),
-                "extraction_uncertain": uncertain or not (mpn or pick("description", "product")),
-                "raw": dict(row),
-            }
-        )
-    return rows
+        lower = {_normalize_header(k): ("" if v is None else str(v).strip()) for k, v in row.items()}
+        if not any(lower.values()):
+            continue
+        out.append(_map_catalog_row(lower, row_index=i, raw={str(k): v for k, v in row.items()}))
+    return out
+
+
+def parse_catalog_csv(content: bytes) -> list[dict[str, Any]]:
+    # Strip UTF-8 BOM; try csv then tab-delimited.
+    text = content.decode("utf-8-sig", errors="replace")
+    sample = text[:4096]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",\t|;")
+    except Exception:
+        dialect = csv.excel
+        if sample.count("\t") > sample.count(","):
+            dialect = csv.excel_tab
+    reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+    return parse_catalog_rows(list(reader))
+
+
+def parse_catalog_excel(content: bytes) -> list[dict[str, Any]]:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    ws = wb.active
+    grid = list(ws.iter_rows(values_only=True))
+    if not grid:
+        return []
+    # Prefer a header row that looks like catalog columns within the first 10 rows.
+    header_idx = 0
+    header_score = -1
+    needles = ("sku", "mpn", "part", "item", "price", "description", "product")
+    for i, row in enumerate(grid[:10]):
+        cells = [_normalize_header(c) for c in (row or ()) if c is not None and str(c).strip()]
+        if not cells:
+            continue
+        score = sum(1 for c in cells if any(n in c for n in needles))
+        if score > header_score:
+            header_score = score
+            header_idx = i
+    headers = [_normalize_header(c) for c in (grid[header_idx] or ())]
+    mapped_rows: list[dict[str, Any]] = []
+    for row in grid[header_idx + 1 :]:
+        if not row:
+            continue
+        mapped = {
+            headers[j]: row[j]
+            for j in range(min(len(headers), len(row)))
+            if headers[j]
+        }
+        mapped_rows.append(mapped)
+    return parse_catalog_rows(mapped_rows)
 
 
 def ingest_catalog(
@@ -309,55 +427,83 @@ def ingest_catalog(
     content: bytes,
     content_type: str,
 ) -> CatalogUpload:
+    """Persist the upload row first so Sam always sees it, then parse products."""
     settings = get_settings()
     root = settings.data_root() / "uploads" / "catalogs"
     root.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^a-zA-Z0-9._\-]+", "_", filename)[:180]
     stored = root / f"{uuid.uuid4().hex}_{safe_name}"
-    stored.write_bytes(content)
+    storage_note = ""
+    try:
+        stored.write_bytes(content)
+        stored_path = str(stored)
+    except Exception as e:
+        stored_path = f"unwritable:{safe_name}"
+        storage_note = f"File bytes could not be written to disk ({type(e).__name__}); metadata kept."
 
     upload = CatalogUpload(
         supplier_id=supplier.id,
         uploaded_by=user.id,
         original_filename=filename,
-        stored_path=str(stored),
+        stored_path=stored_path,
         content_type=content_type or "application/octet-stream",
         status="processing",
+        notes=storage_note,
     )
     db.add(upload)
+    # Mark supplier catalog as present immediately so lists/hub show availability.
+    supplier.catalog_available = "yes"
+    from datetime import datetime, timezone
+
+    supplier.updated_at = datetime.now(timezone.utc)
+    db.add(supplier)
     db.flush()
 
+    name_l = (filename or "").lower()
     products: list[dict] = []
-    if filename.lower().endswith(".csv") or "csv" in (content_type or ""):
-        products = parse_catalog_csv(content)
-    elif filename.lower().endswith((".xlsx", ".xls")):
-        try:
-            from openpyxl import load_workbook
-
-            wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-            ws = wb.active
-            headers = [str(c.value or "").strip().lower() for c in next(ws.iter_rows(max_row=1))]
-            for i, row in enumerate(ws.iter_rows(min_row=2, values_only=True)):
-                mapped = {headers[j]: row[j] for j in range(min(len(headers), len(row)))}
-                # reuse csv mapper via fake csv
-                buf = io.StringIO()
-                w = csv.DictWriter(buf, fieldnames=list(mapped.keys()))
-                w.writeheader()
-                w.writerow({k: "" if v is None else str(v) for k, v in mapped.items()})
-                parsed = parse_catalog_csv(buf.getvalue().encode("utf-8"))
-                if parsed:
-                    p = parsed[0]
-                    p["row_index"] = i
-                    products.append(p)
-        except Exception:
+    parse_error = ""
+    try:
+        if name_l.endswith((".csv", ".tsv", ".txt")) or "csv" in (content_type or ""):
+            products = parse_catalog_csv(content)
+        elif name_l.endswith((".xlsx", ".xls", ".xlsm")):
+            products = parse_catalog_excel(content)
+        elif name_l.endswith(".pdf"):
             upload.status = "needs_review"
-            upload.notes = "Excel parse failed — file stored for manual review"
+            upload.notes = (upload.notes + " " if upload.notes else "") + (
+                "PDF stored; structured product extraction is limited — convert to CSV/Excel for searchable MPNs."
+            )
+            db.add(upload)
+            record_audit(
+                db,
+                action="catalog.upload",
+                entity_type="catalog_upload",
+                entity_id=str(upload.id),
+                actor_user_id=user.id,
+                actor_label=user.email,
+                after={"filename": filename, "status": upload.status, "bytes": len(content)},
+            )
+            db.commit()
+            db.refresh(upload)
+            return upload
+        else:
+            upload.status = "needs_review"
+            upload.notes = (upload.notes + " " if upload.notes else "") + (
+                "Unsupported file type stored for review."
+            )
             db.add(upload)
             db.commit()
+            db.refresh(upload)
             return upload
-    else:
+    except Exception as e:
+        parse_error = f"{type(e).__name__}: {e}"
+        products = []
+
+    if parse_error:
         upload.status = "needs_review"
-        upload.notes = "PDF/other stored; structured extraction limited in Build 001"
+        upload.notes = (upload.notes + " " if upload.notes else "") + (
+            f"Parse failed — file kept for review ({parse_error[:240]})"
+        )
+        upload.product_count = 0
         db.add(upload)
         record_audit(
             db,
@@ -366,12 +512,40 @@ def ingest_catalog(
             entity_id=str(upload.id),
             actor_user_id=user.id,
             actor_label=user.email,
-            after={"filename": filename, "status": upload.status},
+            after={"filename": filename, "status": upload.status, "error": parse_error[:240]},
         )
         db.commit()
+        db.refresh(upload)
+        return upload
+
+    if not products:
+        upload.status = "needs_review"
+        upload.notes = (upload.notes + " " if upload.notes else "") + (
+            "File stored but no product rows were detected. Check that the first sheet has "
+            "headers like SKU / MPN / Part Number / Price / Description."
+        )
+        upload.product_count = 0
+        db.add(upload)
+        record_audit(
+            db,
+            action="catalog.upload",
+            entity_type="catalog_upload",
+            entity_id=str(upload.id),
+            actor_user_id=user.id,
+            actor_label=user.email,
+            after={"filename": filename, "status": upload.status, "products": 0},
+        )
+        db.commit()
+        db.refresh(upload)
         return upload
 
     uncertain = 0
+    # Cap extreme catalogs so one upload cannot blow the request timeout.
+    max_rows = 50000
+    truncated = False
+    if len(products) > max_rows:
+        products = products[:max_rows]
+        truncated = True
     for p in products:
         if p.get("extraction_uncertain"):
             uncertain += 1
@@ -398,6 +572,10 @@ def ingest_catalog(
     upload.product_count = len(products)
     upload.uncertain_count = uncertain
     upload.status = "imported"
+    if truncated:
+        upload.notes = (upload.notes + " " if upload.notes else "") + (
+            f"Imported first {max_rows} rows (file was larger)."
+        )
     db.add(upload)
     record_audit(
         db,
@@ -406,7 +584,7 @@ def ingest_catalog(
         entity_id=str(upload.id),
         actor_user_id=user.id,
         actor_label=user.email,
-        after={"products": len(products), "uncertain": uncertain},
+        after={"products": len(products), "uncertain": uncertain, "truncated": truncated},
     )
     db.commit()
     db.refresh(upload)

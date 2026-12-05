@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Catalog uploads always visible
+
+- Upload failures (too large / wrong type / parse error) now flash a clear message instead of silently bouncing. Upload rows are saved even when parsing finds 0 products. Size limit 50MB; more column aliases for distributor CSVs/Excel. Catalogs hub includes API-wired suppliers and “catalog available” marks so Global Industrial / TD SYNNEX / Wynn Depot all show.
+
+## 2026-12-05 — TD SYNNEX live API check
+
+- Client ID/Secret now authenticate against `sso.us.tdsynnex.com/oauth2/token`. Saving API access runs a live probe (Stellr reachability + hardware Price & Availability). Status stored on the supplier (`api_last_check`) and shown in Catalog on file. Current owner credentials: login OK / Stellr OK; hardware GetPriceAvailability still needs enabling on the Developer Portal app before live MPN prices flow.
+
 ## 2026-12-05 — Supplier API key entry (TD SYNNEX)
 
 - Sam can paste a distributor API key (and optional secret / base URL / account ID) on the supplier page — starting with TD SYNNEX. Stored on the supplier record, shown as “API key on file,” and listed as an API pricing source in supplier research. Live price-call client comes next once the key is in.

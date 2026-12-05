@@ -42,6 +42,7 @@ def _ensure_columns(engine) -> None:
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS api_account_id VARCHAR(255)",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS api_notes TEXT",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS api_configured_at TIMESTAMPTZ",
+        "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS api_last_check JSONB",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS internal_notes TEXT",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS net30_available VARCHAR(32) DEFAULT 'unknown'",
         "ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS net45_available VARCHAR(32) DEFAULT 'unknown'",

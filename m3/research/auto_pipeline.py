@@ -1273,6 +1273,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         .limit(25)
         .all()
     ):
+        chk = dict(s.api_last_check or {})
         api_sources.append(
             {
                 "supplier_id": str(s.id),
@@ -1280,8 +1281,49 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "api_configured": True,
                 "api_base_url": s.api_base_url,
                 "api_account_id": s.api_account_id,
+                "api_check_status": chk.get("status"),
+                "auth_ok": chk.get("auth_ok"),
+                "hardware_pa_ok": chk.get("hardware_pa_ok"),
             }
         )
+    # When an MPN is known and TD SYNNEX hardware PA is ready, attempt one live price.
+    api_price_hits: list[dict[str, Any]] = []
+    mpn = str(item.get("mpn") or "").strip()
+    if mpn:
+        from m3.research.supplier_api import (
+            credentials_from_supplier,
+            is_td_synnex_supplier,
+            lookup_td_synnex_price,
+        )
+
+        for s in (
+            db.query(Supplier)
+            .filter(Supplier.api_enabled.is_(True))
+            .filter(Supplier.api_key.isnot(None))
+            .filter(Supplier.api_key != "")
+            .order_by(Supplier.updated_at.desc())
+            .limit(5)
+            .all()
+        ):
+            chk = dict(s.api_last_check or {})
+            if not is_td_synnex_supplier(s.name, s.api_base_url):
+                continue
+            if not chk.get("hardware_pa_ok"):
+                continue
+            creds = credentials_from_supplier(s)
+            if not creds:
+                continue
+            hit = lookup_td_synnex_price(creds, mpn)
+            api_price_hits.append(
+                {
+                    "supplier_id": str(s.id),
+                    "name": s.name,
+                    "mpn": mpn,
+                    **{k: hit.get(k) for k in ("ok", "unit_price", "error", "path", "source")},
+                }
+            )
+            if hit.get("ok"):
+                break
     if not online_sources:
         for s in (
             db.query(Supplier)
@@ -1317,6 +1359,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         "catalog_matches": catalog_matches,
         "online_catalog_sources": online_sources[:15],
         "api_pricing_sources": api_sources[:15],
+        "api_price_lookups": api_price_hits[:5],
         "imported_catalog_product_count": imported_product_count,
         "at": _utc(),
         "contacted": False,
@@ -1335,6 +1378,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         "catalog_match_count": len(catalog_matches),
         "online_catalog_sources": len(online_sources),
         "api_pricing_sources": len(api_sources),
+        "api_price_lookups": len(api_price_hits),
     }
 
 

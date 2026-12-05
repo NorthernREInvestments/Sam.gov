@@ -151,21 +151,21 @@
 </script>
 
 <h2>Upload catalog / price list</h2>
-<p class="muted">Optional file when the supplier sends a CSV, Excel, or PDF price list instead of (or in addition to) a live URL. Uploaded files are what populate searchable MPNs and prices inside M3.</p>
+<p class="muted">CSV/Excel populate searchable MPNs and prices inside M3. PDF is stored for review. Max 50&nbsp;MB. After upload you should see a green/yellow confirmation and the file listed under <strong>Catalog on file</strong> above.</p>
 <form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2">
-  <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.xlsx,.xls,.pdf" required></label>
+  <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.pdf" required></label>
   <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>
 </form>
 
 <h2>Supplier API access</h2>
-<p class="muted">For distributors with pricing APIs (e.g. TD SYNNEX Digital Bridge / StreamOne). Paste the API key here so M3 can look up product prices before we bid. Optional secret is for portals that issue key + secret.</p>
+<p class="muted">TD SYNNEX: paste Developer Portal <strong>Client ID</strong> + <strong>Client Secret</strong> (US Production). Base URL should be <code>https://api.us.tdsynnex.com</code>. Saving runs a live login check.</p>
 <form method="post" action="/suppliers/{{ supplier.id }}/api-access" class="panel form-grid cols-2">
   <label class="checks form-span-all"><input type="checkbox" name="api_enabled" value="1" {% if supplier.api_enabled %}checked{% endif %}> Enable supplier API pricing for this account</label>
-  <label class="field form-span-all"><span>API key / bearer token</span><input type="text" name="api_key" value="" placeholder="{% if supplier.api_key %}Saved — enter only to change{% else %}Paste API key{% endif %}" autocomplete="off"></label>
-  <label class="field form-span-all"><span>API secret <span class="muted">(optional)</span></span><input type="text" name="api_secret" value="" placeholder="{% if supplier.api_secret %}Saved — enter only to change{% else %}Only if the portal gives a secret{% endif %}" autocomplete="off"></label>
-  <label class="field"><span>API base URL <span class="muted">(optional)</span></span><input type="url" name="api_base_url" value="{{ supplier.api_base_url or '' }}" placeholder="https://…"></label>
+  <label class="field form-span-all"><span>Client ID / API key</span><input type="text" name="api_key" value="" placeholder="{% if supplier.api_key %}Saved — enter only to change{% else %}Paste Client ID{% endif %}" autocomplete="off"></label>
+  <label class="field form-span-all"><span>Client Secret</span><input type="text" name="api_secret" value="" placeholder="{% if supplier.api_secret %}Saved — enter only to change{% else %}Paste Client Secret{% endif %}" autocomplete="off"></label>
+  <label class="field"><span>API base URL</span><input type="url" name="api_base_url" value="{{ supplier.api_base_url or '' }}" placeholder="https://api.us.tdsynnex.com"></label>
   <label class="field"><span>Account / reseller ID <span class="muted">(optional)</span></span><input type="text" name="api_account_id" value="{{ supplier.api_account_id or '' }}" placeholder="If the portal shows an account ID"></label>
-  <label class="field form-span-all"><span>Notes</span><textarea name="api_notes" rows="2" placeholder="Which portal (Digital Bridge, StreamOne, etc.), sandbox vs production">{{ supplier.api_notes or '' }}</textarea></label>
-  <div class="form-actions form-span-all"><button type="submit">Save API access</button></div>
+  <label class="field form-span-all"><span>Notes</span><textarea name="api_notes" rows="2" placeholder="Sandbox vs production; GetPriceAvailability approval status">{{ supplier.api_notes or '' }}</textarea></label>
+  <div class="form-actions form-span-all"><button type="submit">Save &amp; test API access</button></div>
 </form>
 {% endblock %}

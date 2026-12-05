@@ -982,6 +982,16 @@ def update_supplier_profile(
     if api_notes is not None:
         supplier.api_notes = api_notes.strip() or None
         api_changed = True
+    if api_base_url is not None or api_enabled is not None:
+        # Default TD SYNNEX regional host when Sam leaves base URL blank.
+        name_l = (supplier.name or "").lower()
+        if (
+            supplier.api_enabled
+            and not (supplier.api_base_url or "").strip()
+            and ("td synnex" in name_l or "tdsynnex" in name_l or "synnex" in name_l)
+        ):
+            supplier.api_base_url = "https://api.us.tdsynnex.com"
+            api_changed = True
     if api_changed and supplier.api_enabled and (supplier.api_key or "").strip():
         from datetime import datetime, timezone
 
