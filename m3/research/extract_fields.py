@@ -111,11 +111,11 @@ _MPN_REJECT_RE = re.compile(
 )
 _SOLICITATION_SHAPED_RE = re.compile(
     r"(?i)^(?:"
-    r"W\d{3}[A-Z0-9]{4,}|"  # W912CH27QA005
-    r"FA\d{2,}[A-Z0-9]+|"  # FA486127Q0003
+    r"W\d{3}[A-Z0-9\-]{4,}|"  # W912CH27QA005 / W912CH-27-Q-A005
+    r"FA\d{2,}[A-Z0-9\-]+|"  # FA486127Q0003
     r"SPE[A-Z0-9\-]+|"
     r"N[A-Z]?\d{6,}|"
-    r"\d{5,}[A-Z]{2,}\d{2,}|"  # 89503227QWA000760
+    r"\d{5,}[A-Z]{2,}[\dA-Z\-]+|"  # 89503227QWA000760
     r"[A-Z]{1,3}\d{4,}[A-Z]\d{3,}"  # mixed agency solicitation forms
     r")$"
 )

@@ -60,6 +60,25 @@ def test_mpn_labels_and_title_part_numbers():
         ).get("manufacturer_part_number")
         == "KRSC325MPBO"
     )
+    # Hyphenated solicitation numbers are not MPNs.
+    assert (
+        extract_identity_fields(
+            "part number W912CH-27-Q-A005",
+            title="Solicitation for Diagnostic Scan Tools",
+        ).get("manufacturer_part_number")
+        is None
+    )
+    assert (
+        extract_identity_fields(
+            "Diagnostic Scan Tool,EEHD754AISVP3 Pro link plus Quantity: 4 EA",
+            title="Solicitation for Diagnostic Scan Tools W912CH27QA005",
+        ).get("manufacturer_part_number")
+        == "EEHD754AISVP3"
+    )
+    # "replacement" must not classify as cement/chemicals.
+    from m3.research.product_category import guess_product_category
+
+    assert guess_product_category("HARDWARE REPLACEMENT FOR POPLAR WILLISTON PROJECT") != "chemicals"
 
 
 def test_extract_does_not_invent():

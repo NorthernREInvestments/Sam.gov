@@ -34,9 +34,10 @@ _EXTRA_GUESS = [
     ("plumbing", r"plumb|pipe|valve|fitting|faucet"),
     ("fleet_equipment", r"\b(?:truck|trailer|excavator|dozer|forklift|bus|van|boat|tractor)\b"),
     ("industrial_equipment", r"pump|generator|compressor|motor|chiller|boiler|filtration"),
-    ("chemicals", r"chemical|herbicide|salt\b|cement|asphalt|aggregate|rip\s*rap"),
+    # Word boundaries required — "cement" must not match inside "replacement".
+    ("chemicals", r"\bchemicals?\b|\bherbicides?\b|\bsalt\b|\bcement\b|\basphalt\b|\baggregates?\b|\brip\s*rap\b"),
     ("office_supplies", r"office\s+suppl|paper|toner|ink"),
-    ("building_materials", r"lumber|aggregate|stone|concrete|asphalt|cement|roofing"),
+    ("building_materials", r"\blumber\b|\baggregates?\b|\bstone\b|\bconcrete\b|\basphalt\b|\bcement\b|\broofing\b"),
 ]
 
 
