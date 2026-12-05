@@ -7,9 +7,28 @@
 **OpenAI paid web_search:** Disabled  
 **OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
 **Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
-**Build:** `20261205-openai-full-coverage`
+**Build:** `20261205-openai-roi` (Railway SUCCESS `af615790…` / commit `44fa30d`, `/healthz` confirmed)
 
 This is the **single current** owner acceptance / deployment report.
+
+### Production capacity assessment (2026-12-05 ~17:07 Denver) — measured
+
+Evidence: `data/capacity_assessment_20261205.json`, `data/openai_roi_benchmark_20261205.json`.
+
+| Metric | Measured | Notes |
+|---|---|---|
+| Doc files downloaded today | **83** | Peak **31/hr**; day average **~5/hr** over 16h |
+| OpenAI dual-related spend today | **$0.64** of ~$0.84 total | 756 calls; avg **~$0.00084/call** |
+| Est. full packages analyzable / $1 | **~74–86** | Benchmark structure ~$0.0135; today spend proxy ~$0.012 |
+| OpenAI docs-read (strict) | **179** active | Dual queue now **138** (was ~719 earlier today) |
+| Research-complete flagged | **2** | Commercial/value gates, not doc capture |
+| Worth Reviewing | **5** | Unchanged vs morning target progress |
+| Doc queue `next_action=doc_capture` | **~8.3k** | Grew vs morning ~5.5k after requeues/repairs |
+| Incoming today / quiet-day baseline | **45** / **~18–45** | Dec 3 **13.5k** spike skews 7-day average |
+
+**24-hour turnaround verdict:** Achievable for **new promising arrivals** on quiet days if worth-path is prioritized (intake ≪ OpenAI day capacity). **Not** achievable for clearing the full ~8k doc backlog under $1–2/day OpenAI while keeping full-page coverage. Hard ceiling remains the daily OpenAI budget, not Railway CPU.
+
+Economy model: **not activated**.
 
 ### OpenAI document-coverage absolute (2026-12-05) — audit + corrections
 
