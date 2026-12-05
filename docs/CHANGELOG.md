@@ -4,7 +4,7 @@ Concise running log of material product changes. Prefer updating this file over 
 
 ## 2026-12-04 — Funnel throughput toward 30–40 Worth/day
 
-- Free drain was skipping dual-pass rows that still had local docs (or empty packages that should reopen to PDF capture), so incomplete buying profiles went idle instead of converting to Worth. Free rounds now prioritize doc reopen + deterministic profile recovery, keep blank profiles outstanding, and enlarge the free focus batch; OpenAI rounds stay bounded under the $1/day cap.
+- Free drain was skipping dual-pass rows that still had local docs (or empty packages that should reopen to PDF capture), so incomplete buying profiles went idle instead of converting to Worth. Free rounds now prioritize doc reopen + deterministic profile recovery ahead of value_research churn, keep blank profiles outstanding, and enlarge the free focus batch; OpenAI rounds stay bounded under the $1/day cap.
 
 ## 2026-12-04 — Worth Reviewing bid-fit audit (can bid + would bid)
 

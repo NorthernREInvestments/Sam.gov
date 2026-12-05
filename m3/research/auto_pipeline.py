@@ -2569,9 +2569,14 @@ def run_auto_pipeline_pass(
         # overnight while focus slots spun on OpenAI-gated no-ops.
         dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
         dual_waiting_budget = bool(dual.get("queued_for_budget"))
-        dual_outstanding = ACTION_DUAL_PASS in outstanding and not dual_waiting_budget
+        pipe_next = str(pipe.get("next_action") or "")
+        dual_outstanding = (
+            (ACTION_DUAL_PASS in outstanding or pipe_next == ACTION_DUAL_PASS)
+            and not dual_waiting_budget
+        )
         doc_outstanding = bool(
             {ACTION_DOC_CAPTURE, ACTION_PACKAGE} & outstanding
+            or pipe_next in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}
         )
         # Free rounds: prefer empty-package→doc reopen and local deterministic
         # profile recovery (path to Worth). Only deprioritize dual_pass that
@@ -2597,6 +2602,11 @@ def run_auto_pipeline_pass(
         # focus batch (overnight/daytime audits showed custodial/reno noise).
         req = (o.requirement_class or "").lower()
         product_rank = 1 if req in {"services", "service", "construction"} else 0
+        # Path-to-Worth before value_research churn: empty dual→docs and local
+        # profile recovery are what produce bid-ready packages under the OpenAI
+        # cap. Without this, free passes spend thousands of steps on value while
+        # ~6k dual_pass_review rows sit without PDFs.
+        worth_path = 0 if (free_dual_movable or doc_outstanding) else 1
         # Owner rule (2026-12-03): deadlines drive the queue — soonest
         # deadline first within each tier, so contracts are fully worked
         # before they expire instead of expiring mid-funnel.
@@ -2610,6 +2620,7 @@ def run_auto_pipeline_pass(
         return (
             refresh,
             product_rank,
+            worth_path,
             resume,
             promising,
             deadline_rank,
