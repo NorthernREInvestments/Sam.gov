@@ -946,11 +946,20 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     # drains and the 90s daemon cannot double-advance the same rows.
     from m3.research.scheduler_locks import release_run_lock, try_acquire_run_lock
 
-    run_lock = try_acquire_run_lock("auto_pipeline", stale_seconds=900)
+    # Wall-clock per cycle is ~210s; 15m stale left orphaned locks blocking
+    # every 90s tick after a deploy/crash (healthz looked "ok" with 0 work).
+    run_lock = try_acquire_run_lock(
+        "auto_pipeline", stale_seconds=max(240, int(_AUTO_PIPE_WALL_CLOCK_SEC) + 30)
+    )
     if not run_lock.get("acquired") and not force:
+        print(
+            f"auto_pipeline_drain skipped=drain_already_running lock={run_lock.get('path')}",
+            flush=True,
+        )
         skipped = {
             "ok": True,
             "skipped": "drain_already_running",
+            "advanced_steps_total": 0,
             "lock": run_lock,
             "started_at": started_at,
             "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -1029,6 +1038,18 @@ def start_auto_pipeline_scheduler() -> bool:
             )
             return False
         _auto_pipe_stop_event.clear()
+        # Deploy/crash can leave sched_runlock_auto_pipeline.json held forever
+        # until stale. Clear it on daemon start so Saturday throughput resumes.
+        try:
+            from m3.research.scheduler_locks import release_run_lock
+
+            release_run_lock("auto_pipeline")
+            print("auto_pipeline_scheduler cleared orphan run-lock on start", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"auto_pipeline_scheduler lock_clear_error={type(exc).__name__}",
+                flush=True,
+            )
 
         def _loop() -> None:
             time.sleep(45)

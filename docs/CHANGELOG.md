@@ -9,6 +9,11 @@ Concise running log of material product changes. Prefer updating this file over 
 - Cleanup classifier now flags `.invalid` / phase1 naming and no longer auto-flags real Sam accounts; Settings cleanup apply archives team rows (not just `is_active=false`).
 - Phase 1 tests now archive harness users after synthetic supplier cleanup so re-runs do not litter Settings.
 
+## 2026-12-05 — Funnel drain throughput: clear orphan run-lock on start
+
+- Production drain was starting every ~90s then exiting in ~20ms with `drain_already_running` after deploy left `sched_runlock_auto_pipeline.json` held.
+- Daemon start now clears that lock; stale steal window tightened to ~wall-clock; `/healthz` exposes `skipped`.
+
 ## 2026-12-05 — SAM sheet uploads: identical-file skip + solicitation deltas only
 
 - Daily SAM.gov file import hashes content first: bit-identical re-uploads are a no-op.

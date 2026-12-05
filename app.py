@@ -455,6 +455,7 @@ def healthz():
             "started_at": last.get("started_at"),
             "finished_at": last.get("finished_at") or st.get("finished_at"),
             "advanced_steps_total": last.get("advanced_steps_total"),
+            "skipped": last.get("skipped"),
             "last_error": st.get("last_error"),
         }
     except Exception as exc:  # noqa: BLE001
@@ -3928,7 +3929,10 @@ async def settings_cleanup_apply(
         target = db.get(User, uuid.UUID(str(uid)))
         if not target or target.is_primary_owner:
             continue
+        # Match team Remove: hide from Settings (team_status filter), invalidate sessions.
         target.is_active = False
+        target.team_status = "archived"
+        target.pending_email = None
         db.add(target)
         bump_session_version(db, target, actor=user, reason="cleanup_test_account")
         record_audit(
@@ -3938,7 +3942,7 @@ async def settings_cleanup_apply(
             entity_id=str(target.id),
             actor_user_id=user.id,
             actor_label=user.email,
-            after={"email": target.email, "is_active": False},
+            after={"email": target.email, "is_active": False, "team_status": "archived"},
         )
         removed["users"] += 1
     db.commit()
