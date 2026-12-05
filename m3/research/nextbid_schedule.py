@@ -800,6 +800,10 @@ def _run_post_acquisition_auto_pipeline(
                     max_steps_per_opp=2,
                     stop_at_monotonic=min(free_stop_at, _time.monotonic() + 60.0),
                 )
+                try:
+                    adb.expire_all()
+                except Exception:
+                    pass
             # 1) Worth path only — PDFs + free buying-profile recovery.
             if _time.monotonic() < free_stop_at - 5:
                 round_results.append(

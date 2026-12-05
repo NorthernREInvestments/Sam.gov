@@ -2356,7 +2356,13 @@ def _advance_doc_opp_isolated(
     max_steps: int,
     stop_at_monotonic: float | None,
 ) -> dict[str, Any]:
-    """One opportunity, own DB session — safe for thread pool doc work."""
+    """Retrieve/extract docs only (own DB session) — does not take four_phase busy.
+
+    Calls the same ``_step_doc_capture`` / ``_step_package`` helpers the funnel
+    already uses. Leaves Find/Understand/Research/Decide to the normal
+    ``advance_one`` path so parallel workers cannot starve or lock the
+    orchestrator.
+    """
     from m3.db import SessionLocal
     from sqlalchemy.orm.attributes import flag_modified
 
@@ -2373,7 +2379,6 @@ def _advance_doc_opp_isolated(
         opp = db.get(Opportunity, oid)
         if opp is None:
             return {"ok": False, "error": "missing_opp", "opportunity_id": opp_id}
-        # Skip if another drain thread already holds four_phase/legacy busy.
         raw0 = _raw(opp)
         case0 = raw0.get("case") if isinstance(raw0.get("case"), dict) else {}
         if case0.get("busy") in {"four_phase", "legacy"}:
@@ -2383,39 +2388,50 @@ def _advance_doc_opp_isolated(
                 "skipped": "busy",
                 "opportunity_id": opp_id,
             }
-        for _ in range(max(1, int(max_steps))):
-            if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
-                break
-            action = decide_next_action(opp)
-            if action not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
-                break
-            try:
-                from m3.research import sam_budget as _sb
+        if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
+            return {
+                "ok": True,
+                "advanced": False,
+                "skipped": "wall_clock",
+                "opportunity_id": opp_id,
+            }
+        try:
+            from m3.research import sam_budget as _sb
 
-                if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
+            if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
+                return {
+                    "ok": True,
+                    "advanced": False,
+                    "skipped": "pdf_budget",
+                    "opportunity_id": opp_id,
+                }
+        except Exception:
+            pass
+        with _DOC_API_SEMAPHORE:
+            # At most one capture + one package pull per opp in this worker.
+            steps = max(1, min(2, int(max_steps)))
+            for fn in (_step_doc_capture, _step_package)[:steps]:
+                if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
+                    stop_at_monotonic
+                ):
                     break
-            except Exception:
-                pass
-            with _DOC_API_SEMAPHORE:
-                out = advance_one(db, opp, allow_openai=False)
-            details.append(out)
-            if out.get("advanced"):
-                advanced += 1
-            try:
-                flag_modified(opp, "raw_evidence")
-            except Exception:
-                pass
-            db.add(opp)
-            try:
-                db.commit()
-            except Exception:
+                out = fn(db, opp)
+                details.append(out)
+                if out.get("ok") or out.get("downloaded_count") or out.get("advanced"):
+                    advanced += 1
                 try:
-                    db.rollback()
+                    flag_modified(opp, "raw_evidence")
                 except Exception:
                     pass
-                break
-            if not out.get("advanced") or out.get("queued") or out.get("parked") or out.get("error"):
-                break
+                db.add(opp)
+                try:
+                    db.commit()
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    break
         return {
             "ok": True,
             "opportunity_id": opp_id,
