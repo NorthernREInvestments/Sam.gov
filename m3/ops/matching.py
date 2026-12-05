@@ -120,14 +120,24 @@ def match_suppliers_for_opportunity(db: Session, opportunity: Opportunity, *, li
             for c in cats:
                 if c and c.lower() in opportunity.product_category.lower():
                     score += 3
-        if score <= 0:
+        # Prefer suppliers Sam already wired for pricing/sourcing.
+        has_catalog_url = bool((getattr(s, "catalog_url", None) or "").strip())
+        if has_catalog_url:
+            score += 2
+        if score <= 0 and not has_catalog_url:
             continue
+        if score <= 0 and has_catalog_url:
+            # Keep URL-catalog suppliers visible as sourcing leads even without
+            # brand/category token overlap yet.
+            score = 1
         out.append(
             {
                 "org_id": str(s.id),
                 "name": s.name,
                 "organization_kind": s.organization_kind,
                 "score": score,
+                "catalog_url": getattr(s, "catalog_url", None),
+                "catalog_login_required": bool(getattr(s, "catalog_login_required", False)),
                 "personal_guarantee_required": s.personal_guarantee_required,
                 "accepts_lender_direct_pay": getattr(s, "accepts_lender_direct_pay", "unknown"),
             }

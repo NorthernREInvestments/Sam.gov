@@ -36,6 +36,7 @@
 {% if items %}
 <div class="list">
   {% for s in items %}
+  {% set st = catalog_stats.get(s.id, {}) if catalog_stats is defined and catalog_stats else {} %}
   <article class="item">
     <h3><a href="/ops/suppliers/{{ s.id }}">{{ s.name }}</a></h3>
     <div class="meta">
@@ -45,6 +46,8 @@
       {% if s.personal_credit_required == 'yes' %}<span class="badge warn">Personal credit</span>{% endif %}
       <span>Follow-up {{ s.follow_up_on or '—' }}</span>
       {% if s.general_phone %}<span>{{ s.general_phone }}</span>{% endif %}
+      {% if s.catalog_url %}<span class="badge">Catalog URL</span> <a href="{{ s.catalog_url }}" target="_blank" rel="noopener">Open</a>{% endif %}
+      {% if st.products %}<span>{{ st.products }} products</span> <a href="/suppliers/{{ s.id }}/catalog">View</a>{% elif st.uploads %}<span>{{ st.uploads }} upload{{ 's' if st.uploads != 1 else '' }}</span>{% endif %}
     </div>
   </article>
   {% endfor %}

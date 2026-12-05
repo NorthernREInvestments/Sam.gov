@@ -43,6 +43,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "suppliers.write",
         "suppliers.search",
         "catalogs.read",
+        "catalogs.write",  # URL + price-list upload for sourcing/pricing
         "tasks.read",
         "tasks.write",
         "tasks.assign",

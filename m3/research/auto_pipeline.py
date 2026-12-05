@@ -1232,6 +1232,7 @@ def _step_competitive(opp: Opportunity) -> dict[str, Any]:
 
 
 def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
+    from m3.models import CatalogProduct, Supplier
     from m3.ops.matching import match_suppliers_for_opportunity
     from m3.research.dual_discovery import attach_catalog_matches_to_item
 
@@ -1248,6 +1249,41 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         catalog = (enriched.get("evidence") or {}).get("catalog_matches") or {}
     except Exception:
         catalog = {"matches": []}
+    # Online catalog URLs Sam saved (even before a CSV import) are pricing sources.
+    online_sources: list[dict[str, Any]] = []
+    for m in matches[:15]:
+        url = (m.get("catalog_url") or "").strip()
+        if not url:
+            continue
+        online_sources.append(
+            {
+                "supplier_id": m.get("org_id") or m.get("supplier_id"),
+                "name": m.get("name"),
+                "catalog_url": url,
+                "catalog_login_required": bool(m.get("catalog_login_required")),
+            }
+        )
+    if not online_sources:
+        for s in (
+            db.query(Supplier)
+            .filter(Supplier.catalog_url.isnot(None))
+            .filter(Supplier.catalog_url != "")
+            .order_by(Supplier.updated_at.desc())
+            .limit(25)
+            .all()
+        ):
+            online_sources.append(
+                {
+                    "supplier_id": str(s.id),
+                    "name": s.name,
+                    "catalog_url": s.catalog_url,
+                    "catalog_login_required": bool(s.catalog_login_required),
+                }
+            )
+    imported_product_count = db.query(CatalogProduct).count()
+    catalog_matches = (
+        (catalog.get("matches") or [])[:15] if isinstance(catalog, dict) else []
+    )
     raw["supplier_research"] = {
         "match_count": len(matches),
         "matches": [
@@ -1255,18 +1291,29 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "supplier_id": m.get("org_id") or m.get("supplier_id"),
                 "name": m.get("name"),
                 "score": m.get("score"),
+                "catalog_url": m.get("catalog_url"),
             }
             for m in matches[:15]
         ],
-        "catalog_matches": (catalog.get("matches") or [])[:15]
-        if isinstance(catalog, dict)
-        else [],
+        "catalog_matches": catalog_matches,
+        "online_catalog_sources": online_sources[:15],
+        "imported_catalog_product_count": imported_product_count,
         "at": _utc(),
         "contacted": False,
-        "note": "Leads only — no automatic supplier outreach.",
+        "note": (
+            "Leads only — no automatic supplier outreach. "
+            "Imported CSV/Excel rows provide MPN unit prices; "
+            "saved catalog URLs are manual pricing sources until imported."
+        ),
     }
     opp.raw_evidence = raw
-    return {"ok": True, "action": ACTION_SUPPLIER, "match_count": len(matches)}
+    return {
+        "ok": True,
+        "action": ACTION_SUPPLIER,
+        "match_count": len(matches),
+        "catalog_match_count": len(catalog_matches),
+        "online_catalog_sources": len(online_sources),
+    }
 
 
 def _step_prelim_financial(opp: Opportunity) -> dict[str, Any]:

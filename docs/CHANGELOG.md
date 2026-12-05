@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Catalogs wired for existing + future pricing
+
+- Sam’s role lacked `catalogs.write` (file uploads bounced). Catalogs hub and supplier lists now show every saved URL (starting with Wynn Depot) plus upload/product counts; supplier research prefers catalog-wired suppliers and records online catalog sources for pricing; saves/uploads write activity history.
+
 ## 2026-12-05 — Catalog save confirmation + browse view
 
 - After Sam saved Wynn Depot’s catalog URL there was no success signal and no in-app place to review it. Supplier pages now show a “Catalog on file” status (open link, login state, uploads, imported products), flash after save/upload, and `/suppliers/{id}/catalog` to browse that supplier’s imported rows.

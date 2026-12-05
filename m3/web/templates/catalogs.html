@@ -2,8 +2,35 @@
 {% block title %}Catalogs · M3{% endblock %}
 {% block content %}
 <h1>Catalogs</h1>
-<form method="get" class="panel form-grid cols-2">
-  <label class="field"><span>Search MPN / SKU / description</span><input type="search" name="q" value="{{ q }}" placeholder="Exact MPN preferred"></label>
+<p class="lead">Online catalog URLs Sam saves and price-list files she uploads — used to check product pricing before we bid.</p>
+
+{% if catalog_suppliers %}
+<h2>Suppliers with catalogs</h2>
+<div class="list">
+  {% for s in catalog_suppliers %}
+  {% set st = catalog_stats.get(s.id, {}) if catalog_stats else {} %}
+  <article class="item">
+    <h3><a href="/suppliers/{{ s.id }}">{{ s.name }}</a></h3>
+    <div class="meta">
+      {% if s.catalog_url %}
+      <span class="badge">Online catalog</span>
+      <a href="{{ s.catalog_url }}" target="_blank" rel="noopener">Open site</a>
+      {% endif %}
+      {% if st.uploads %}<span>{{ st.uploads }} upload{{ 's' if st.uploads != 1 else '' }}</span>{% endif %}
+      {% if st.products %}<span>{{ st.products }} product{{ 's' if st.products != 1 else '' }}</span>{% endif %}
+      <a href="/suppliers/{{ s.id }}/catalog">View in M3</a>
+      <a href="/ops/suppliers/{{ s.id }}?tab=products">Ops products</a>
+    </div>
+    {% if s.catalog_url %}<p class="muted" style="margin:.25rem 0 0;word-break:break-all">{{ s.catalog_url }}</p>{% endif %}
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">No catalogs yet. Open a supplier and save a catalog URL, or upload a CSV/Excel price list.</div>
+{% endif %}
+
+<form method="get" class="panel form-grid cols-2" style="margin-top:1.25rem">
+  <label class="field"><span>Search imported MPN / SKU / description</span><input type="search" name="q" value="{{ q }}" placeholder="Exact MPN preferred"></label>
   <div class="form-actions"><button type="submit">Search products</button></div>
 </form>
 {% if products %}
@@ -16,18 +43,22 @@
       <span>MPN {{ p.mpn or '—' }}</span>
       <span>SKU {{ p.supplier_sku or '—' }}</span>
       <span>{% if p.published_price is not none %}${{ '%.2f'|format(p.published_price) }} (catalog){% else %}price unknown{% endif %}</span>
+      <a href="/suppliers/{{ p.supplier_id }}/catalog">Supplier catalog</a>
     </div>
   </article>
   {% endfor %}
 </div>
-{% else %}
-<div class="empty">Upload CSV/Excel catalogs from a supplier page. Exact part-number search works after import.</div>
+{% elif q %}
+<div class="empty">No imported products matched “{{ q }}”. Upload a CSV/Excel price list to search MPNs inside M3.</div>
 {% endif %}
 {% if uploads %}
 <h2>Recent uploads</h2>
 <ul>
   {% for u in uploads %}
-  <li>{{ u.original_filename }} · {{ u.status }} · {{ u.product_count }} products ({{ u.uncertain_count }} uncertain)</li>
+    <li>
+      <a href="/suppliers/{{ u.supplier_id }}">{{ u.original_filename }}</a>
+      · {{ u.status }} · {{ u.product_count }} products ({{ u.uncertain_count }} uncertain)
+    </li>
   {% endfor %}
 </ul>
 {% endif %}

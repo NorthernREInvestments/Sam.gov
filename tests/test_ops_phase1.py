@@ -618,6 +618,15 @@ def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
         assert f'action="/suppliers/{sid}/catalogs"' in ops.text
         assert "Catalog on file" in ops.text
         assert "Open catalog site" in ops.text
+
+        hub = client.get("/suppliers/catalogs")
+        assert hub.status_code == 200
+        assert "Suppliers with catalogs" in hub.text
+        assert row.name in hub.text
+        assert "Open site" in hub.text
+        # Sam (supplier_manager) must be able to upload price-list files.
+        assert has_perm("supplier_manager", None, "catalogs.write")
+        assert has_perm("supplier_manager", None, "catalogs.read")
     finally:
         try:
             _cleanup_synthetic(db)

@@ -211,6 +211,25 @@ def ops_suppliers_list(
         except Exception:
             category_id = None
     items = ops.search_suppliers(db, q=q, status=status, category_id=category_id)
+    from sqlalchemy import func as sa_func
+
+    catalog_stats: dict = {}
+    if items:
+        ids = [s.id for s in items]
+        for sid, n in (
+            db.query(CatalogUpload.supplier_id, sa_func.count(CatalogUpload.id))
+            .filter(CatalogUpload.supplier_id.in_(ids))
+            .group_by(CatalogUpload.supplier_id)
+            .all()
+        ):
+            catalog_stats.setdefault(sid, {"uploads": 0, "products": 0})["uploads"] = int(n)
+        for sid, n in (
+            db.query(CatalogProduct.supplier_id, sa_func.count(CatalogProduct.id))
+            .filter(CatalogProduct.supplier_id.in_(ids))
+            .group_by(CatalogProduct.supplier_id)
+            .all()
+        ):
+            catalog_stats.setdefault(sid, {"uploads": 0, "products": 0})["products"] = int(n)
     return TEMPLATES.TemplateResponse(
         "ops/suppliers_list.html",
         _ctx(
@@ -222,6 +241,7 @@ def ops_suppliers_list(
             status=status or "",
             category_id=str(category_id) if category_id else "",
             categories=ops.list_active_categories(db),
+            catalog_stats=catalog_stats,
         ),
     )
 
@@ -564,6 +584,7 @@ def ops_supplier_update_profile(
     if not supplier:
         return _redir("/ops/suppliers", "Supplier not found.", "err")
     brand_list = [b.strip() for b in brands.split(",") if b.strip()]
+    before_url = (supplier.catalog_url or "").strip()
     ops.update_supplier_profile(
         db,
         supplier=supplier,
@@ -583,9 +604,21 @@ def ops_supplier_update_profile(
         catalog_username=catalog_username,
         catalog_password=catalog_password,
     )
+    after_url = (supplier.catalog_url or "").strip()
+    if after_url and after_url != before_url:
+        ops.log_activity(
+            db,
+            supplier=supplier,
+            actor=user,
+            activity_type="note",
+            summary=f"Online catalog saved: {after_url}",
+            outcome="catalog_url_saved",
+            meta={"catalog_url": after_url},
+            commit=True,
+        )
     saved_msg = "Saved. Incomplete fields can be updated later."
     if (return_tab or "").strip() == "products":
-        if (catalog_url or "").strip():
+        if after_url:
             saved_msg = "Catalog access saved. Open the link under Catalog on file to verify."
         else:
             saved_msg = "Products & catalog settings saved."

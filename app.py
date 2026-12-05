@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from m3 import BUILD_ID
@@ -2027,6 +2027,29 @@ def _supplier_directory(query):
     )
 
 
+def _catalog_stats_by_supplier(db: Session, supplier_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict]:
+    if not supplier_ids:
+        return {}
+    upload_rows = (
+        db.query(CatalogUpload.supplier_id, func.count(CatalogUpload.id))
+        .filter(CatalogUpload.supplier_id.in_(supplier_ids))
+        .group_by(CatalogUpload.supplier_id)
+        .all()
+    )
+    product_rows = (
+        db.query(CatalogProduct.supplier_id, func.count(CatalogProduct.id))
+        .filter(CatalogProduct.supplier_id.in_(supplier_ids))
+        .group_by(CatalogProduct.supplier_id)
+        .all()
+    )
+    out: dict[uuid.UUID, dict] = {sid: {"uploads": 0, "products": 0} for sid in supplier_ids}
+    for sid, n in upload_rows:
+        out.setdefault(sid, {"uploads": 0, "products": 0})["uploads"] = int(n)
+    for sid, n in product_rows:
+        out.setdefault(sid, {"uploads": 0, "products": 0})["products"] = int(n)
+    return out
+
+
 @app.get("/suppliers", response_class=HTMLResponse)
 def suppliers_list(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):
     if not user:
@@ -2037,7 +2060,11 @@ def suppliers_list(request: Request, db: Session = Depends(get_db), user: User |
         like = f"%{q}%"
         query = query.filter(or_(Supplier.name.ilike(like), Supplier.website.ilike(like)))
     items = query.order_by(Supplier.updated_at.desc()).limit(100).all()
-    return TEMPLATES.TemplateResponse("suppliers_list.html", _ctx(request, user, "suppliers", items=items, q=q))
+    catalog_stats = _catalog_stats_by_supplier(db, [s.id for s in items])
+    return TEMPLATES.TemplateResponse(
+        "suppliers_list.html",
+        _ctx(request, user, "suppliers", items=items, q=q, catalog_stats=catalog_stats),
+    )
 
 
 @app.get("/suppliers/find", response_class=HTMLResponse)
@@ -2323,8 +2350,40 @@ def catalogs_page(request: Request, db: Session = Depends(get_db), user: User | 
                 .all()
             )
     uploads = db.query(CatalogUpload).order_by(CatalogUpload.created_at.desc()).limit(20).all()
+    # Existing + future: every supplier with a saved URL or imported products.
+    catalog_suppliers = (
+        db.query(Supplier)
+        .filter(
+            or_(
+                Supplier.catalog_url.isnot(None),
+                Supplier.id.in_(db.query(CatalogUpload.supplier_id).distinct()),
+                Supplier.id.in_(db.query(CatalogProduct.supplier_id).distinct()),
+            )
+        )
+        .order_by(Supplier.updated_at.desc())
+        .limit(200)
+        .all()
+    )
+    catalog_stats = _catalog_stats_by_supplier(db, [s.id for s in catalog_suppliers])
+    catalog_suppliers = [
+        s
+        for s in catalog_suppliers
+        if (s.catalog_url or "").strip()
+        or catalog_stats.get(s.id, {}).get("uploads")
+        or catalog_stats.get(s.id, {}).get("products")
+    ]
     return TEMPLATES.TemplateResponse(
-        "catalogs.html", _ctx(request, user, "suppliers", q=q, products=products, uploads=uploads)
+        "catalogs.html",
+        _ctx(
+            request,
+            user,
+            "suppliers",
+            q=q,
+            products=products,
+            uploads=uploads,
+            catalog_suppliers=catalog_suppliers,
+            catalog_stats=catalog_stats,
+        ),
     )
 
 
@@ -2597,6 +2656,22 @@ async def supplier_catalog_access(
             "catalog_username": supplier.catalog_username,
         },
     )
+    from m3.ops.services import log_activity
+
+    if supplier.catalog_url:
+        log_activity(
+            db,
+            supplier=supplier,
+            actor=user,
+            activity_type="note",
+            summary=f"Online catalog saved: {supplier.catalog_url}",
+            outcome="catalog_url_saved",
+            meta={
+                "catalog_url": supplier.catalog_url,
+                "catalog_login_required": supplier.catalog_login_required,
+            },
+            commit=False,
+        )
     db.commit()
     msg = (
         f"Catalog access saved for {supplier.name}."
@@ -2638,6 +2713,18 @@ async def supplier_upload_catalog(
     )
     status = getattr(upload, "status", "") or "uploaded"
     count = int(getattr(upload, "product_count", 0) or 0)
+    from m3.ops.services import log_activity
+
+    log_activity(
+        db,
+        supplier=supplier,
+        actor=user,
+        activity_type="note",
+        summary=f"Price list uploaded: {name} · {status} · {count} products",
+        outcome="catalog_file_uploaded",
+        meta={"filename": name, "status": status, "product_count": count},
+        commit=True,
+    )
     if status == "imported":
         msg = f"Price list imported: {name} · {count} products."
     elif status == "needs_review":
