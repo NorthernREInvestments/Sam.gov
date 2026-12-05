@@ -294,8 +294,14 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
                 "at": "2026-12-04T00:00:00+00:00",
             },
             historical_research={
-                "usable_unit_prices": 0,
-                "awards": [{"awardee": "ACME"}],
+                "usable_unit_prices": 1,
+                "awards": [
+                    {
+                        "awardee": "ACME",
+                        "match_class": "SAME_NSN",
+                        "unit_price": 120.0,
+                    }
+                ],
                 "at": "2026-12-04T00:00:00+00:00",
             },
             competitive_intel={
@@ -314,8 +320,10 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
     assert d["worth_reviewing"] is True
 
 
-def test_complete_buying_profile_from_docs_is_commercially_promising():
-    """Owner: firm lines + award + shipping from attachments unlock Worth Reviewing."""
+def test_complete_buying_profile_alone_is_not_worth_without_value_floor():
+    """Buying profile enables Sam structure; Worth still needs $10k+ value proof."""
+    from m3.research.auto_pipeline import evaluate_commercial_promise
+
     coverage = {
         "pages_total": 2,
         "pages_analyzed": 2,
@@ -326,8 +334,9 @@ def test_complete_buying_profile_from_docs_is_commercially_promising():
         "budget_paused": False,
         "requirements_unresolved": 0,
     }
-    opp = _opp(
-        quantity=None,  # quantity lives on dual-pass lines, not the header
+    dual = {"ok": True, "complete": True, "coverage": coverage, **_PROFILE}
+    unknown = _opp(
+        quantity=None,
         raw_evidence={
             "value_research": {
                 "class": "value_unknown",
@@ -335,23 +344,71 @@ def test_complete_buying_profile_from_docs_is_commercially_promising():
                 "sources_exhausted": True,
                 "at": "2026-12-04T00:00:00+00:00",
             },
-            "historical_research": {"usable_unit_prices": 0, "awards": [], "at": "2026-12-04"},
-            "competitive_intel": {"prior_winners": [], "at": "2026-12-04"},
-            "supplier_research": {"match_count": 0, "at": "2026-12-04"},
-            "prelim_financial": {
-                "ok": True,
-                "hypothetical_target_costs": True,
-                "verified_supplier_quote": False,
+            "historical_research": {
+                "usable_unit_prices": 0,
+                # Market-context noise must not count as pricing evidence.
+                "awards": [
+                    {
+                        "match_class": "GENERAL_MARKET_CONTEXT_ONLY",
+                        "relevance": "MARKET_CONTEXT_ONLY",
+                        "total_award_value": 41_000_000,
+                    }
+                ],
                 "at": "2026-12-04",
             },
+            "competitive_intel": {"prior_winners": [], "at": "2026-12-04"},
+            "supplier_research": {"match_count": 1, "at": "2026-12-04"},
             "package_retrieval": {"ok": True, "downloaded_count": 2, "identified_count": 2},
-            "dual_pass": {"ok": True, "complete": True, "coverage": coverage, **_PROFILE},
+            "dual_pass": dual,
         },
     )
-    d = evaluate_worth_reviewing(opp)
-    assert "docs_verified_complete_buying_profile" in d["reasons"]
+    c = evaluate_commercial_promise(unknown)
+    assert "docs_verified_complete_buying_profile" in c["reasons"]
+    assert c.get("promising") is False
+    assert "value_unproven_above_worth_floor" in (c.get("blockers") or [])
+    assert evaluate_worth_reviewing(unknown).get("worth_reviewing") is False
+
+    valued = _opp(
+        quantity="100",
+        raw_evidence=_promising_raw(
+            value_research={
+                "class": "supported_preliminary_estimate",
+                "amount": 24500,
+                "gate": {"ok": True},
+                "sources_exhausted": True,
+                "at": "2026-12-04T00:00:00+00:00",
+            },
+            package_retrieval={"ok": True, "downloaded_count": 2, "identified_count": 2},
+            dual_pass={"ok": True, "complete": True, "review_complete": True, "coverage": coverage, **_PROFILE},
+        ),
+    )
+    d = evaluate_worth_reviewing(valued)
     assert d["research_complete"] is True
     assert d["worth_reviewing"] is True
+
+
+def test_custom_print_and_fit_requirements_block_worth():
+    from m3.research.auto_pipeline import evaluate_commercial_promise
+
+    dual_ok = {
+        "review_complete": True,
+        "line_items": [
+            {"description": "USAFA Contrails Handbook printing and binding", "quantity": "1600", "uom": "ea"}
+        ],
+        "line_items_complete": True,
+        "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+        "shipping_delivery": {"fob": "destination", "freight_paid_by": "seller", "evidence": "FOB"},
+    }
+    opp = _opp(
+        title="1,600 EA — USAFA Contrails Handbook",
+        raw_evidence={
+            "dual_pass": dual_ok,
+            "value_research": {"class": "supported_preliminary_estimate", "amount": 50000, "gate": {"ok": True}},
+        },
+    )
+    c = evaluate_commercial_promise(opp)
+    assert c.get("promising") is False
+    assert any(str(b).startswith("title_requirement_") for b in (c.get("blockers") or []))
 
 
 def test_dual_coverage_is_documents_read_not_research_complete():

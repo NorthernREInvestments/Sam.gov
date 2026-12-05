@@ -566,9 +566,46 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"software license|saas|perpetual(?:\s+with)?\s+tier|"
     r"concurrent\s*\(shareable\)|maintenance and support|"
     r"aviation fuel|jet fuel|diesel fuel|"
-    r"\brental\b"
+    r"\brental\b|"
+    # Custom production / fulfillment — not straightforward product resale.
+    r"custom(?:\s+printing|\s+print|\s+binding)?|printing\s+and\s+binding|"
+    r"pre-?production\s+proof|electronic\s+proofs|physical\s+samples|"
+    r"embroidery|custom\s+patches|measure\s+and\s+fit|fitting\s+within|"
+    r"manufacturer\s+authorization|authorized\s+distributor\s+letter|"
+    r"no\s+substitutions|brand\s+name\s+only|"
+    # Aerospace OEM / first-article manufacturing — not reseller-shaped.
+    r"first\s+article(?:\s+test|\s+contractor)?|fat\s+report|"
+    r"bearing\s+carbon\s+seal|end\s+item\s+f100"
     r")\b"
 )
+
+
+def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
+    """True only for usable unit prices or product-relevant awards — not market noise."""
+    if int(hist.get("usable_unit_prices") or 0) > 0:
+        return True
+    for a in hist.get("awards") or []:
+        if not isinstance(a, dict):
+            continue
+        cls = str(a.get("match_class") or a.get("match_type") or "").upper()
+        rel = str(a.get("relevance") or "").upper()
+        if "MARKET_CONTEXT" in cls or "GENERAL_MARKET" in cls or rel == "MARKET_CONTEXT_ONLY":
+            continue
+        if a.get("unit_price") not in (None, "", 0, 0.0):
+            return True
+        if any(
+            tok in cls
+            for tok in (
+                "SAME_SOLICITATION",
+                "SAME_NSN",
+                "SAME_MPN",
+                "PRODUCT_MATCH",
+                "EXACT",
+                "NEAR_EXACT",
+            )
+        ):
+            return True
+    return False
 
 _LICENSE_DISQUALIFY_RE = re.compile(
     r"(?i)\b("
@@ -708,21 +745,19 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     elif vclass == "potentially_above_insufficient":
         reasons.append("substantial_purchase_signal_pending_verification")
 
-    if usable > 0 or hist.get("awards"):
+    hist_usable_worth = _historical_usable_for_worth(hist)
+    if hist_usable_worth:
         reasons.append("historical_pricing_evidence")
     if usable > 0 and has_qty and vclass in {"", "value_unknown"}:
         reasons.append("qty_plus_historical_unit_awaiting_value_verification")
-    # Post-document path: firm quantity extracted from the solicitation docs,
-    # documents pushed through OpenAI, and proven agency demand (historical
-    # awards) — the directive's quote-worthy structure even when no usable
-    # historical unit price exists yet (Sam finds current supplier pricing).
+    # Post-document path: firm quantity + dual-pass + product-relevant historical
+    # pricing (not USAspending market-context noise).
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    if has_qty and hist.get("awards") and _dual_review_complete(dual):
+    if has_qty and hist_usable_worth and _dual_review_complete(dual):
         reasons.append("docs_verified_firm_qty_historical_demand")
-    # Owner: complete buying profile from the solicitation (firm lines + award +
-    # shipping) is enough commercial structure for Worth Reviewing / Sam quotes.
-    # Historical unit prices help; they are NOT required once the package itself
-    # states what to buy, how it's awarded, and how it ships.
+    # Complete buying profile = structure for Sam sourcing, NOT alone enough for
+    # Worth Reviewing. Owner floor is $10k+ when value is established; unknown
+    # value + market-context "awards" must not promote (trailer/hose audits).
     lines_ok, award_ok, ship_ok = _profile_fields_ok(dual) if dual else (False, False, False)
     if lines_ok and award_ok and ship_ok and _dual_review_complete(dual):
         reasons.append("docs_verified_complete_buying_profile")
@@ -748,7 +783,10 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     ):
         promising = True
     elif "docs_verified_complete_buying_profile" in reasons:
-        promising = True
+        # Structure yes; Worth no — until value clears the $10k floor.
+        promising = False
+        if "value_unproven_above_worth_floor" not in blockers:
+            blockers.append("value_unproven_above_worth_floor")
     else:
         promising = False
         if "insufficient_commercial_evidence" not in blockers:

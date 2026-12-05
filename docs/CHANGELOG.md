@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Worth Reviewing requires $10k+ value proof (owner audit)
+
+- Owner review of Worth rows (trailer, hose, seals, Contrails, badges, uniforms): complete buying profiles were promoting Worth with unknown value, and USAspending MARKET_CONTEXT awards were treated as pricing evidence. Worth now requires value ≥ $10k (or usable historical unit prices); market-context awards no longer count; custom print/embroidery/fitter/manufacturer-auth/first-article shapes are blocked.
+
 ## 2026-12-05 — Unstick exhausted dual-pass retries (OpenAI overnight freeze)
 
 - ~90 dual_pass rows with docs were stuck at profile_retry≥2: free worth-path treated them as movable no-ops, and OpenAI rounds skipped them — spend froze ~$0.60/$1.00 while PDF downloads stalled. Exhausted retries are no longer free-movable; reserved OpenAI gets one paid profile retry, then the row parks so focus moves on.
