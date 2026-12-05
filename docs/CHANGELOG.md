@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Worth Reviewing re-checks chemicals / perishables / licenses
+
+- Discovery already screened chemicals and perishables before doc spend. Worth Reviewing now re-applies those scope kills (plus contractor/DEA/hazmat/clearance license language) so a complete buying profile cannot promote an out-of-scope buy. Milk/subsistence title patterns tightened; sticky Worth flags scrub on list load.
+
 ## 2026-12-04 — UI list/dashboard speed (owner: app insanely slow)
 
 - Home / Worth / Hunt were scanning up to 5,000 opportunities and re-running research-complete + catalog MPN lookups on every page load. List views now filter on persisted Worth JSONB flags, trust the funnel gate for display, drop per-row catalog N+1s, and the DB pool is larger so drain + UI do not queue each other.

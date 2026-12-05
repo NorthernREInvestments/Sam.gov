@@ -590,6 +590,51 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
     return None
 
 
+_LICENSE_DISQUALIFY_RE = re.compile(
+    r"(?i)\b("
+    r"contractor'?s?\s*license\s*required|"
+    r"must\s*hold\s*(?:a\s*)?(?:valid\s*)?(?:class\s*)?[abc]\-?\s*license|"
+    r"licensed\s*contractor\s*only|gc\s*license\s*required|"
+    r"dea\s*license|pharmacy\s*license|hazmat\s*endorsement|"
+    r"security\s*clearance\s*required|facility\s*clearance\s*required|"
+    r"must\s*be\s*licensed\s*(?:and\s*)?bonded"
+    r")\b"
+)
+
+
+def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
+    """Hard owner scope: chemicals, perishables, license-gated work."""
+    from m3.research.opportunity_checklist_triage import perishable_food_reason
+    from m3.research.product_discovery_config import excluded_scope_reason
+
+    title = (getattr(opp, "display_title", None) or opp.title or "").strip()
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    blob_parts = [
+        title,
+        getattr(opp, "product_category", None) or "",
+        " ".join(
+            str((li or {}).get("description") or "")
+            for li in (dual.get("line_items") or [])[:20]
+            if isinstance(li, dict)
+        ),
+    ]
+    # Cheap extra text from research package summary if present.
+    pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
+    if pkg.get("summary"):
+        blob_parts.append(str(pkg.get("summary"))[:2000])
+    blob = "\n".join(blob_parts)
+    out: list[str] = []
+    scope = excluded_scope_reason(blob) or perishable_food_reason(blob)
+    if scope:
+        out.append(scope)
+    if raw.get("known_disqualifying_obligation"):
+        out.append("known_disqualifying_obligation")
+    if _LICENSE_DISQUALIFY_RE.search(blob):
+        out.append("license_or_clearance_required")
+    return out
+
+
 def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     """Cheap commercial-promise pre-check (free evidence only, no flag set).
 
@@ -612,8 +657,9 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     title_block = _title_non_product_blocker(opp)
     if title_block:
         blockers.append(title_block)
-    if raw.get("known_disqualifying_obligation"):
-        blockers.append("known_disqualifying_obligation")
+    for b in _scope_and_license_blockers(opp):
+        if b not in blockers:
+            blockers.append(b)
     if vclass == "confirmed_below_threshold":
         blockers.append("confirmed_below_financing_threshold")
 
@@ -743,12 +789,16 @@ def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
     if raw.get("known_disqualifying_obligation"):
         blockers.append("known_disqualifying_obligation")
     title = opp.display_title or opp.title or ""
-    scope = excluded_scope_reason(title) or perishable_food_reason(title)
-    if scope:
-        blockers.append(scope)
     title_block = _title_non_product_blocker(opp)
     if title_block:
         blockers.append(title_block)
+    for b in _scope_and_license_blockers(opp):
+        if b not in blockers:
+            blockers.append(b)
+    # Keep legacy helpers for callers that only pass title elsewhere.
+    scope = excluded_scope_reason(title) or perishable_food_reason(title)
+    if scope and scope not in blockers:
+        blockers.append(scope)
     req = (opp.requirement_class or "").lower()
     if req in {"services", "service", "construction"}:
         blockers.append(f"requirement_class_{req}")
@@ -760,7 +810,11 @@ def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
         or bool(raw.get("free_source_keep"))
     )
     # Title classifier overrides a stale product_supply / openai_product_fit label.
-    if title_block:
+    if title_block or any(
+        str(b).startswith(("excluded_scope:", "perishable_food:", "license_"))
+        or b == "known_disqualifying_obligation"
+        for b in blockers
+    ):
         product_ok = False
     if not product_ok:
         blockers.append("product_not_verified")

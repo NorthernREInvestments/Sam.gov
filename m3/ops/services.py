@@ -643,12 +643,15 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
             continue
         if not (commercial or advanced_done):
             continue
-        # Drop sticky Worth flags on obvious service/construction titles so the
-        # fast JSONB list views stay honest after classifier catch-up.
-        if not advanced_done and _title_non_product_blocker(o):
-            apply_worth_reviewing_flag(o)
-            db.add(o)
-            continue
+        # Drop sticky Worth flags on service titles / out-of-scope commodities
+        # so fast JSONB list views stay honest after classifier catch-up.
+        if not advanced_done:
+            from m3.research.auto_pipeline import _scope_and_license_blockers
+
+            if _title_non_product_blocker(o) or _scope_and_license_blockers(o):
+                apply_worth_reviewing_flag(o)
+                db.add(o)
+                continue
         if stage not in {"submitted", "awarded"} and o.deadline_at is not None:
             dl = o.deadline_at
             if dl.tzinfo is None:

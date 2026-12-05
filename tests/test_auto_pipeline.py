@@ -597,6 +597,36 @@ def test_rental_title_shape_blocked_from_commercial_promise():
     assert "title_requirement_service_shape" in (c.get("blockers") or [])
 
 
+def test_chemicals_perishables_and_license_block_worth():
+    from m3.research.auto_pipeline import evaluate_commercial_promise, evaluate_worth_reviewing
+
+    dual_ok = {
+        "review_complete": True,
+        "coverage": {
+            "pages_total": 1,
+            "pages_analyzed": 1,
+            "pages_independent_review": 1,
+            "pass1_complete": True,
+            "pass2_complete": True,
+            "inventory_complete": True,
+        },
+        "line_items": [{"description": "item", "quantity": "10", "uom": "ea"}],
+        "line_items_complete": True,
+        "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+        "shipping_delivery": {"fob": "destination", "evidence": "FOB destination"},
+    }
+    for title, needle in [
+        ("Chlorine and cleaning chemicals supply", "excluded_scope:"),
+        ("FCI Leavenworth QTR 2 Milk Requirement", "perishable_food:"),
+        ("Lab stools — contractor's license required", "license_or_clearance_required"),
+    ]:
+        opp = _opp(title=title, raw_evidence={"dual_pass": dual_ok})
+        c = evaluate_commercial_promise(opp)
+        assert c.get("promising") is False, title
+        assert any(needle in str(b) for b in (c.get("blockers") or [])), (title, c.get("blockers"))
+        assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False, title
+
+
 def test_empty_package_dual_pass_reopens_doc_capture():
     from m3.research.auto_pipeline import (
         ACTION_DOC_CAPTURE,
