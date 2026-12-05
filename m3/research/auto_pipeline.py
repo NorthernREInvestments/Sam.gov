@@ -583,7 +583,8 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
     low = title.lower()
     if re.search(
         r"\b(janitorial|custodial|lodging|billeting|renovation|renovations|"
-        r"roof replacement|fire truck rental|equipment rental|lease of)\b",
+        r"roof replacement|fire truck rental|equipment rental|lease of|"
+        r"alarm installation|fume hood|installation)\b",
         low,
     ):
         return "title_requirement_service_shape"

@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Opportunity detail 500 + Worth list scrub
+
+- Opening any opportunity crashed with Internal Server Error: detail view overwrote the commercial benchmark dict with a bool. Restored the dict for the template. Fume-hood alarm installation and similar service/chemical titles are scrubbed from Worth; kosher/seafood perishable patterns tightened.
+
 ## 2026-12-04 — Worth Reviewing re-checks chemicals / perishables / licenses
 
 - Discovery already screened chemicals and perishables before doc spend. Worth Reviewing now re-applies those scope kills (plus contractor/DEA/hazmat/clearance license language) so a complete buying profile cannot promote an out-of-scope buy. Milk/subsistence title patterns tightened; sticky Worth flags scrub on list load.

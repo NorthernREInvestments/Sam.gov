@@ -392,6 +392,8 @@ _PERISHABLE_FOOD_RE = re.compile(
     r"milk\s+(?:supply|products?|items?|requirement)|"
     r"bread\s+(?:supply|items?|requirement)|"
     r"\b(?:kosher|halal|subsistence)\s+requirement\b|"
+    r"\bkosher\b|\bhalal\b|\bparve\b|"
+    r"filet\s+of\s+sole|filet\s+mignon|seafood|"
     r"food\s+service,\s+food|"
     r"food\s+service\s+(?:paper|equipment)\s+items?|"
     r"canteen\s+(?:food|resale)|"

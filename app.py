@@ -1274,10 +1274,23 @@ def opportunity_detail(
         "shipping_delivery": _dual_ev.get("shipping_delivery") or {},
         "clarifications": _dual_ev.get("clarifications") or [],
     }
+    from m3.research.auto_pipeline import (
+        _scope_and_license_blockers,
+        _title_non_product_blocker,
+        apply_worth_reviewing_flag,
+    )
     from m3.research.research_complete import (
         build_research_package,
         evaluate_research_completion,
     )
+
+    # Scrub sticky Worth flags when title/scope says we cannot bid this.
+    if ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"):
+        if _title_non_product_blocker(opp) or _scope_and_license_blockers(opp):
+            apply_worth_reviewing_flag(opp)
+            db.add(opp)
+            db.commit()
+            ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
 
     research_completion = evaluate_research_completion(opp)
     research_package = ev.get("research_package")
@@ -1291,11 +1304,13 @@ def opportunity_detail(
         "submitted",
         "awarded",
     }
-    commercial = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
+    # Keep `commercial` as the benchmark dict for the template — do NOT overwrite
+    # it with a bool (that caused Internal Server Error on every detail open).
+    worth_flag = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
     # Worth Reviewing banner only when research-complete + commercial (or already bid-ready+).
     show_pursuit = bool(
-        (commercial and research_completion.get("research_complete")) or advanced_done
-    ) and not (ev.get("pursuit_dismissed_at") and not commercial and not advanced_done)
+        (worth_flag and research_completion.get("research_complete")) or advanced_done
+    ) and not (ev.get("pursuit_dismissed_at") and not worth_flag and not advanced_done)
     if show_pursuit:
         openai_pursuit = {
             "quote_ready": bool(ev.get("openai_supplier_quote_ready")),
