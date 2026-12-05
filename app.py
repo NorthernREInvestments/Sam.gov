@@ -507,12 +507,20 @@ def healthz():
         sam_pdf = _sb.pdf_snapshot()
     except Exception as exc:  # noqa: BLE001
         sam_pdf = {"error": f"{type(exc).__name__}:{exc}"[:120]}
+    watchdog: dict = {}
+    try:
+        from m3.research.drain_watchdog import snapshot as watchdog_snapshot
+
+        watchdog = watchdog_snapshot()
+    except Exception as exc:  # noqa: BLE001
+        watchdog = {"error": f"{type(exc).__name__}:{exc}"[:120]}
     return {
         "ok": True,
         "build": BUILD_ID,
         "auto_pipeline": auto_pipeline,
         "quality_audit": quality_audit,
         "sam_pdf": sam_pdf,
+        "watchdog": watchdog,
     }
 
 

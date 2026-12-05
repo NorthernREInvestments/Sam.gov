@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Mandatory drain watchdog (15s silence)
+
+- Heartbeat watchdog: drain phases/steps must `beat()`; **15s silence** ⇒ release run-lock and recover so the next tick restarts (lock stale steal ~20s).
+- Soft step timeouts: free **15s**, doc **45s**, OpenAI **90s** — hung opp returns `watchdog_step_timeout` and the batch moves on.
+- `/healthz.watchdog` exposes heartbeat age / stall counts. Build: `20261205-drain-watchdog`.
+
 ## 2026-12-05 — Post-deploy throughput: portal noise vs real downloads
 
 - Measured burst “20 opps / ~7–12s” is almost entirely FedConnect/external-portal terminals (0 files). Sustained file rate must count `package_documents` downloads, not `advanced_steps`.

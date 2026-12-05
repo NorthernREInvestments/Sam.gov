@@ -2577,51 +2577,105 @@ def _advance_doc_opp_isolated(
         with _doc_api_semaphore():
             # At most one capture + one package pull per opp in this worker.
             steps = max(1, min(2, int(max_steps)))
+            from m3.research.drain_watchdog import (
+                STEP_TIMEOUT_DOC_SEC,
+                beat as _wd_beat,
+                run_with_timeout,
+            )
+
             for fn in (_step_doc_capture, _step_package)[:steps]:
                 if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
                     stop_at_monotonic
                 ):
                     break
                 step_t0 = _time_mod.monotonic()
-                out = fn(db, opp)
-                out = dict(out or {})
+                sol_label = str(getattr(opp, "solicitation_number", None) or opp_id)[:64]
+                _wd_beat("doc_step", f"{fn.__name__}:{sol_label}")
+                step_fn = fn
+                captured_oid = opp_id
+
+                def _doc_step() -> dict[str, Any]:
+                    from m3.db import SessionLocal as _SL
+                    from sqlalchemy.orm.attributes import flag_modified as _fm
+
+                    sdb = _SL()
+                    try:
+                        try:
+                            oid2 = UUID(str(captured_oid))
+                        except Exception:
+                            oid2 = captured_oid  # type: ignore[assignment]
+                        o2 = sdb.get(Opportunity, oid2)
+                        if o2 is None:
+                            return {"ok": False, "error": "missing_opp"}
+                        res = dict(step_fn(sdb, o2) or {})
+                        state = pipeline_state(o2)
+                        action_name = str(res.get("action") or "")
+                        if res.get("queued"):
+                            if action_name == ACTION_DOC_CAPTURE:
+                                state["outstanding"] = list(
+                                    set(state.get("outstanding") or []) | {ACTION_DOC_CAPTURE}
+                                )
+                                state["next_action"] = ACTION_DOC_CAPTURE
+                            save_pipeline_state(o2, state)
+                        elif res.get("ok") or res.get("skipped"):
+                            if action_name in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+                                _mark_done(state, action_name)
+                            elif step_fn is _step_doc_capture:
+                                _mark_done(state, ACTION_DOC_CAPTURE)
+                            elif step_fn is _step_package:
+                                _mark_done(state, ACTION_PACKAGE)
+                            state["next_action"] = decide_next_action(o2)
+                            save_pipeline_state(o2, state)
+                        try:
+                            _fm(o2, "raw_evidence")
+                        except Exception:
+                            pass
+                        sdb.add(o2)
+                        sdb.commit()
+                        res["next_action"] = state.get("next_action")
+                        res["solicitation_number"] = getattr(o2, "solicitation_number", None)
+                        return res
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            sdb.rollback()
+                        except Exception:
+                            pass
+                        return {
+                            "ok": False,
+                            "error": f"{type(exc).__name__}:{exc}"[:200],
+                            "advanced_steps": 0,
+                        }
+                    finally:
+                        try:
+                            sdb.close()
+                        except Exception:
+                            pass
+
+                _ok_step, out = run_with_timeout(
+                    _doc_step,
+                    timeout_sec=STEP_TIMEOUT_DOC_SEC,
+                    label=f"{step_fn.__name__}:{sol_label}",
+                )
+                out = dict(out or {}) if isinstance(out, dict) else {"ok": False}
                 out["elapsed_sec"] = round(_time_mod.monotonic() - step_t0, 3)
                 details.append(out)
+                if not _ok_step or out.get("skipped") == "watchdog_step_timeout":
+                    break
                 if out.get("ok") or out.get("downloaded_count") or out.get("advanced"):
                     advanced += 1
-                # Persist pipeline progress so this opp is not re-queued forever.
-                state = pipeline_state(opp)
-                action_name = str(out.get("action") or "")
                 if out.get("queued"):
-                    if action_name == ACTION_DOC_CAPTURE:
-                        state["outstanding"] = list(
-                            set(state.get("outstanding") or []) | {ACTION_DOC_CAPTURE}
-                        )
-                        state["next_action"] = ACTION_DOC_CAPTURE
-                    save_pipeline_state(opp, state)
-                elif out.get("ok") or out.get("skipped"):
-                    if action_name in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
-                        _mark_done(state, action_name)
-                    elif fn is _step_doc_capture:
-                        _mark_done(state, ACTION_DOC_CAPTURE)
-                    elif fn is _step_package:
-                        _mark_done(state, ACTION_PACKAGE)
-                    state["next_action"] = decide_next_action(opp)
-                    save_pipeline_state(opp, state)
-                try:
-                    flag_modified(opp, "raw_evidence")
-                except Exception:
-                    pass
-                db.add(opp)
-                try:
-                    db.commit()
-                except Exception:
-                    try:
-                        db.rollback()
-                    except Exception:
-                        pass
                     break
-                if out.get("queued"):
+                # Refresh local handle after isolated commit.
+                try:
+                    db.expire_all()
+                    try:
+                        oid_r = UUID(str(opp_id))
+                    except Exception:
+                        oid_r = opp_id  # type: ignore[assignment]
+                    opp = db.get(Opportunity, oid_r)
+                    if opp is None:
+                        break
+                except Exception:
                     break
         return {
             "ok": True,
@@ -3012,26 +3066,71 @@ def run_parallel_free_research_batch(
             for _ in range(steps):
                 if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
                     break
-                out = advance_one(sdb, opp, allow_openai=False)
+                from m3.research.drain_watchdog import (
+                    STEP_TIMEOUT_FREE_SEC,
+                    beat as _wd_beat,
+                    run_with_timeout,
+                )
+
+                sol_label = str(getattr(opp, "solicitation_number", None) or oid)[:64]
+                _wd_beat("parallel_free_step", sol_label)
+                step_oid = uuid_oid
+
+                def _free_step() -> dict[str, Any]:
+                    from sqlalchemy.orm.attributes import flag_modified as _fm
+
+                    sdb2 = SessionLocal()
+                    try:
+                        o2 = sdb2.get(Opportunity, step_oid)
+                        if o2 is None:
+                            return {"ok": False, "error": "missing", "advanced": False}
+                        res = advance_one(sdb2, o2, allow_openai=False)
+                        try:
+                            _fm(o2, "raw_evidence")
+                        except Exception:
+                            pass
+                        sdb2.add(o2)
+                        sdb2.commit()
+                        return dict(res or {})
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            sdb2.rollback()
+                        except Exception:
+                            pass
+                        return {
+                            "ok": False,
+                            "error": f"{type(exc).__name__}:{exc}"[:200],
+                            "advanced": False,
+                        }
+                    finally:
+                        try:
+                            sdb2.close()
+                        except Exception:
+                            pass
+
+                _ok_step, out = run_with_timeout(
+                    _free_step,
+                    timeout_sec=STEP_TIMEOUT_FREE_SEC,
+                    label=f"free:{sol_label}",
+                )
+                if not isinstance(out, dict):
+                    out = {"ok": False, "advanced": False}
                 if out.get("ok") or out.get("advanced"):
                     advanced += 1
+                if not _ok_step or out.get("skipped") == "watchdog_step_timeout":
+                    break
                 try:
-                    flag_modified(opp, "raw_evidence")
+                    sdb.expire_all()
+                    opp = sdb.get(Opportunity, uuid_oid)
+                    if opp is None:
+                        break
                 except Exception:
-                    pass
-                sdb.add(opp)
-                try:
-                    sdb.commit()
-                except Exception:
-                    try:
-                        sdb.rollback()
-                    except Exception:
-                        pass
                     break
                 na = decide_next_action(opp)
                 if na not in free_actions or out.get("queued") or out.get("skipped") in {
                     "openai_disabled",
                     "wall_clock",
+                    "watchdog_step_timeout",
                 }:
                     break
                 if na in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS, ACTION_DONE}:
@@ -4638,34 +4737,75 @@ def run_auto_pipeline_pass(
             if before == ACTION_DUAL_PASS and not allow_openai:
                 if not _dual_pass_free_movable(_raw(opp)):
                     break
-            out = advance_one(db, opp, allow_openai=allow_openai)
-            steps += 1
-            advanced += 1 if out.get("advanced") else 0
-            details.append(out)
-            # Durable per-opportunity checkpoint: Railway kill mid-pass must not
-            # lose finished steps on this row. Other opps keep moving.
-            try:
-                from sqlalchemy.orm.attributes import flag_modified
+            # Watchdog: each step runs in an isolated session with a soft timeout
+            # so one hung opp cannot freeze the drain thread indefinitely.
+            from m3.research.drain_watchdog import (
+                STEP_TIMEOUT_DOC_SEC,
+                STEP_TIMEOUT_FREE_SEC,
+                STEP_TIMEOUT_OPENAI_SEC,
+                beat as _wd_beat,
+                run_with_timeout,
+            )
 
-                flag_modified(opp, "raw_evidence")
+            if before in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+                step_timeout = STEP_TIMEOUT_DOC_SEC
+            elif before == ACTION_DUAL_PASS and allow_openai:
+                step_timeout = STEP_TIMEOUT_OPENAI_SEC
+            else:
+                step_timeout = STEP_TIMEOUT_FREE_SEC
+            sol_label = str(getattr(opp, "solicitation_number", None) or opp.id)[:64]
+            _wd_beat("advance_one", f"{before}:{sol_label}")
+            opp_id = opp.id
+
+            def _isolated_step() -> dict[str, Any]:
+                from m3.db import SessionLocal
+                from sqlalchemy.orm.attributes import flag_modified as _fm
+
+                sdb = SessionLocal()
+                try:
+                    o2 = sdb.get(Opportunity, opp_id)
+                    if o2 is None:
+                        return {"ok": False, "error": "missing_opp", "advanced": False}
+                    res = advance_one(sdb, o2, allow_openai=allow_openai)
+                    try:
+                        _fm(o2, "raw_evidence")
+                    except Exception:
+                        pass
+                    sdb.add(o2)
+                    sdb.commit()
+                    return dict(res or {})
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        sdb.rollback()
+                    except Exception:
+                        pass
+                    return {
+                        "ok": False,
+                        "error": f"{type(exc).__name__}:{exc}"[:200],
+                        "advanced": False,
+                    }
+                finally:
+                    try:
+                        sdb.close()
+                    except Exception:
+                        pass
+
+            _ok_step, out = run_with_timeout(
+                _isolated_step,
+                timeout_sec=step_timeout,
+                label=f"{before}:{sol_label}",
+            )
+            if not isinstance(out, dict):
+                out = {"ok": False, "error": "watchdog_bad_result", "advanced": False}
+            steps += 1
+            advanced += 1 if out.get("advanced") or out.get("ok") else 0
+            details.append(out)
+            try:
+                db.expire(opp)
+                db.refresh(opp)
             except Exception:
                 pass
-            db.add(opp)
-            try:
-                db.commit()
-            except Exception:
-                try:
-                    db.rollback()
-                except Exception:
-                    pass
-                details.append(
-                    {
-                        "ok": False,
-                        "opportunity_id": str(getattr(opp, "id", "")),
-                        "error": "commit_failed_after_step",
-                        "action": out.get("action"),
-                    }
-                )
+            if not _ok_step or out.get("skipped") == "watchdog_step_timeout":
                 break
             if not out.get("advanced") or out.get("queued") or out.get("parked"):
                 break

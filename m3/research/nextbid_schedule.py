@@ -788,8 +788,11 @@ def _run_post_acquisition_auto_pipeline(
     min_free_general_sec = 35.0
     free_stop_at = stop_at - openai_reserve_sec
     try:
+        from m3.research.drain_watchdog import beat as _watchdog_beat
+
         adb = _SL()
         try:
+            _watchdog_beat("bulk_reopen")
             t_bulk = _time.monotonic()
             bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=100)
             phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
@@ -811,6 +814,7 @@ def _run_post_acquisition_auto_pipeline(
             # Use most of the free window (not a 60s toy slice) — Railway CPU was ~2–4%
             # while 5k+ docs sat queued; artificial time caps were the limiter.
             if _time.monotonic() < free_stop_at - 5:
+                _watchdog_beat("parallel_docs")
                 t_docs = _time.monotonic()
                 doc_slice = min(free_stop_at, _time.monotonic() + 100.0)
                 parallel_docs = run_parallel_doc_capture_batch(
@@ -826,12 +830,17 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["parallel_docs_portal_or_empty"] = int(
                     parallel_docs.get("portal_or_empty_terminals") or 0
                 )
+                _watchdog_beat(
+                    "parallel_docs_done",
+                    f"files={phase_timings['parallel_docs_files']}",
+                )
                 try:
                     adb.expire_all()
                 except Exception:
                     pass
             # Parallel free commercial research across many opps (no OpenAI).
             if _time.monotonic() < free_stop_at - 8:
+                _watchdog_beat("parallel_free")
                 t_free_p = _time.monotonic()
                 free_slice = min(free_stop_at, _time.monotonic() + 55.0)
                 parallel_free = run_parallel_free_research_batch(
@@ -844,12 +853,17 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["parallel_free_advanced"] = int(
                     parallel_free.get("advanced_steps") or 0
                 )
+                _watchdog_beat(
+                    "parallel_free_done",
+                    f"adv={phase_timings['parallel_free_advanced']}",
+                )
                 try:
                     adb.expire_all()
                 except Exception:
                     pass
             # 1) Worth path only — PDFs + free buying-profile recovery.
             if _time.monotonic() < free_stop_at - 5:
+                _watchdog_beat("worth_path")
                 t_worth = _time.monotonic()
                 round_results.append(
                     run_auto_pipeline_pass(
@@ -863,6 +877,10 @@ def _run_post_acquisition_auto_pipeline(
                     )
                 )
                 phase_timings["worth_path_sec"] = round(_time.monotonic() - t_worth, 2)
+                _watchdog_beat(
+                    "worth_path_done",
+                    f"adv={(round_results[-1] or {}).get('advanced_steps')}",
+                )
             # 2) Short free general pass only if a real slice remains before OpenAI.
             free_left = free_stop_at - _time.monotonic()
             if free_left >= min_free_general_sec:
@@ -903,6 +921,7 @@ def _run_post_acquisition_auto_pipeline(
                     f"remain={max(0.0, openai_stop - now_m):.0f}s",
                     flush=True,
                 )
+                _watchdog_beat("openai_window", f"focus={openai_focus}")
                 t_oai = _time.monotonic()
                 try:
                     # Keep on the same DB session/thread — SQLAlchemy sessions are not
@@ -1077,14 +1096,28 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     # drains and the 90s daemon cannot double-advance the same rows.
     from m3.research.scheduler_locks import release_run_lock, try_acquire_run_lock
 
-    # Wall-clock per cycle is ~210s; 15m stale left orphaned locks blocking
-    # every 90s tick after a deploy/crash (healthz looked "ok" with 0 work).
-    run_lock = try_acquire_run_lock(
-        "auto_pipeline", stale_seconds=max(240, int(_AUTO_PIPE_WALL_CLOCK_SEC) + 30)
+    # Heartbeat-based stale steal (~20s silence) — not the full 210s wall.
+    # Productive long drains keep the lock via drain_watchdog.beat → touch_run_lock.
+    from m3.research.drain_watchdog import (
+        LOCK_STALE_SEC,
+        beat as _watchdog_beat,
+        check_and_recover,
+        mark_idle as _watchdog_idle,
+        start_watchdog_thread,
     )
+
+    start_watchdog_thread()
+    # If a prior cycle is silent, recover before treating the lock as busy.
+    recovered = check_and_recover()
+    run_lock = try_acquire_run_lock("auto_pipeline", stale_seconds=float(LOCK_STALE_SEC))
+    if not run_lock.get("acquired") and not force:
+        # One more recovery attempt in case heartbeat went stale mid-check.
+        recovered = check_and_recover()
+        run_lock = try_acquire_run_lock("auto_pipeline", stale_seconds=float(LOCK_STALE_SEC))
     if not run_lock.get("acquired") and not force:
         print(
-            f"auto_pipeline_drain skipped=drain_already_running lock={run_lock.get('path')}",
+            f"auto_pipeline_drain skipped=drain_already_running lock={run_lock.get('path')} "
+            f"recovered_stall={bool(recovered.get('stalled'))}",
             flush=True,
         )
         skipped = {
@@ -1092,6 +1125,7 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
             "skipped": "drain_already_running",
             "advanced_steps_total": 0,
             "lock": run_lock,
+            "watchdog": recovered,
             "started_at": started_at,
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "running": False,
@@ -1113,11 +1147,13 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
             encoding="utf-8",
         )
         return skipped
+    _watchdog_beat("drain_start", f"forced={force}")
     try:
         result = _run_post_acquisition_auto_pipeline(
             rounds=3, limit=120, max_steps_per_opp=6, allow_openai=True, focus_limit=25
         )
     finally:
+        _watchdog_idle()
         release_run_lock("auto_pipeline")
     print(
         f"auto_pipeline_drain ok={result.get('ok')} advanced={result.get('advanced_steps_total')} "
@@ -1218,6 +1254,12 @@ def start_auto_pipeline_scheduler() -> bool:
                         break
                     time.sleep(1)
 
+        try:
+            from m3.research.drain_watchdog import start_watchdog_thread
+
+            start_watchdog_thread()
+        except Exception as exc:  # noqa: BLE001
+            print(f"auto_pipeline_scheduler watchdog_start_error={type(exc).__name__}", flush=True)
         th = threading.Thread(target=_loop, name="auto-pipeline-drain", daemon=True)
         th.start()
         _auto_pipe_scheduler_started = True

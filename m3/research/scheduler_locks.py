@@ -161,7 +161,9 @@ def try_acquire_run_lock(kind: str, *, stale_seconds: int = 7200) -> dict[str, A
     """Exclusive overlap lock for an in-flight acquisition of ``kind``.
 
     Prevents two free (or SAM) pulls from overlapping. Stale locks older than
-    ``stale_seconds`` may be stolen after a crash.
+    ``stale_seconds`` may be stolen after a crash. Freshness uses
+    ``heartbeat_epoch`` when present so a silent stall can be stolen faster
+    than the full wall-clock even while ``acquired_epoch`` is recent.
     """
     path = locks_root() / f"sched_runlock_{kind}.json"
     now = time.time()
@@ -169,6 +171,8 @@ def try_acquire_run_lock(kind: str, *, stale_seconds: int = 7200) -> dict[str, A
         "kind": kind,
         "acquired_at": datetime.now(timezone.utc).isoformat(),
         "acquired_epoch": now,
+        "heartbeat_epoch": now,
+        "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "host": socket.gethostname(),
         "pid": os.getpid(),
     }
@@ -180,14 +184,51 @@ def try_acquire_run_lock(kind: str, *, stale_seconds: int = 7200) -> dict[str, A
     except FileExistsError:
         try:
             existing = json.loads(path.read_text(encoding="utf-8"))
-            epoch = float(existing.get("acquired_epoch") or 0)
+            epoch = float(
+                existing.get("heartbeat_epoch")
+                or existing.get("acquired_epoch")
+                or 0
+            )
             if epoch and (now - epoch) > stale_seconds:
-                # Crash recovery: replace stale lock
+                # Crash / silent-stall recovery: replace stale lock
                 path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-                return {"acquired": True, "path": str(path), "stale_replaced": True}
+                return {
+                    "acquired": True,
+                    "path": str(path),
+                    "stale_replaced": True,
+                    "stale_age_sec": round(now - epoch, 2),
+                }
             return {"acquired": False, "existing": existing, "path": str(path)}
         except Exception as exc:
             return {"acquired": False, "error": f"{type(exc).__name__}:{exc}"[:160]}
+
+
+def touch_run_lock(
+    kind: str, *, phase: str = "", detail: str = ""
+) -> dict[str, Any]:
+    """Refresh heartbeat on an owned run lock so productive long work is not stolen."""
+    path = locks_root() / f"sched_runlock_{kind}.json"
+    if not path.exists():
+        return {"ok": False, "missing": True}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        data = {"kind": kind}
+    # Only the owning process should refresh (best-effort; PID check).
+    if data.get("pid") not in (None, os.getpid()):
+        return {"ok": False, "not_owner": True, "pid": data.get("pid")}
+    now = time.time()
+    data["heartbeat_epoch"] = now
+    data["heartbeat_at"] = datetime.now(timezone.utc).isoformat()
+    if phase:
+        data["phase"] = str(phase)[:80]
+    if detail:
+        data["detail"] = str(detail)[:160]
+    try:
+        path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        return {"ok": True, "heartbeat_epoch": now}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:120]}
 
 
 def release_run_lock(kind: str) -> None:
