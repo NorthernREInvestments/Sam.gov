@@ -984,12 +984,18 @@ def decide_next_action(opp: Opportunity) -> str:
     lines_ok, award_ok, ship_ok = _profile_fields_ok(dual_now) if dual_now else (False, False, False)
     if dual_now and not (lines_ok and award_ok and ship_ok):
         retry = int(dual_now.get("profile_retry_count") or 0)
-        if retry < 2 or not dual_now.get("deterministic_applied_at"):
-            return ACTION_DUAL_PASS
-        from m3.research.research_complete import evaluate_research_completion
+        # After free retries + reserved OpenAI retry, stop re-entering dual_pass
+        # (that starved PDF downloads and froze overnight OpenAI spend).
+        exhausted = bool(dual_now.get("openai_reserved_retry_at")) and retry >= 3
+        if not exhausted:
+            if retry < 2 or not dual_now.get("deterministic_applied_at"):
+                return ACTION_DUAL_PASS
+            from m3.research.research_complete import evaluate_research_completion
 
-        if evaluate_research_completion(opp).get("needs_profile_retry"):
-            return ACTION_DUAL_PASS
+            if evaluate_research_completion(opp).get("needs_profile_retry") and not dual_now.get(
+                "openai_reserved_retry_at"
+            ):
+                return ACTION_DUAL_PASS
     if not raw.get("worth_reviewing_commercial"):
         # Late refresh: early commercial_promise ran before docs. A complete
         # buying profile extracted from attachments can unlock Worth Reviewing.
@@ -1818,6 +1824,10 @@ def _dual_pass_free_movable(raw: dict[str, Any]) -> bool:
     profiles with downloaded docs can be filled by deterministic extractors
     without OpenAI — skipping those on free rounds stranded ~6k rows and
     capped Worth yield far below the 30–40/day target.
+
+    Rows that already exhausted free+bounded profile retries are NOT free-
+    movable — treating them as such burned every worth-path focus slot on
+    no-ops while OpenAI spend and PDF downloads froze overnight.
     """
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
@@ -1825,6 +1835,8 @@ def _dual_pass_free_movable(raw: dict[str, Any]) -> bool:
     empty_pkg = dual.get("reason") == "no_extracted_text_yet" or downloaded <= 0
     if empty_pkg:
         return True
+    if int(dual.get("profile_retry_count") or 0) >= 2:
+        return False
     lines_ok, award_ok, ship_ok = _profile_fields_ok(dual)
     if lines_ok and award_ok and ship_ok and _dual_review_complete(dual):
         return False
@@ -2120,9 +2132,8 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     attempted_at = str(existing.get("line_item_profile_attempted_at") or "")
     pkg_stamp = pkg.updated_at.isoformat() if getattr(pkg, "updated_at", None) else ""
     if review_done and attempted_at and attempted_at >= pkg_stamp and not profile_done:
-        # Stamp present but profile still blank after free recovery — do not
-        # pretend complete; leave queued for a bounded OpenAI retry next pass.
-        if retry_count >= 2:
+        # Stamp present but profile still blank after free recovery.
+        if retry_count >= 2 and not allow_openai:
             return {
                 "ok": True,
                 "action": ACTION_DUAL_PASS,
@@ -2130,7 +2141,31 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 "reused": True,
                 "profile_attempted": True,
                 "needs_manual_doc_check": True,
+                "queued": True,
             }
+        if retry_count >= 2 and allow_openai and existing.get("openai_reserved_retry_at"):
+            # Already used the reserved paid retry — park so focus moves on.
+            return {
+                "ok": True,
+                "action": ACTION_DUAL_PASS,
+                "complete": False,
+                "reused": True,
+                "profile_attempted": True,
+                "needs_manual_doc_check": True,
+                "park_incomplete_profile": True,
+            }
+        if retry_count >= 2 and allow_openai:
+            # Reserved OpenAI window: clear stamp once so remaining daily
+            # budget can still attempt buying-profile extraction.
+            existing = dict(existing)
+            existing.pop("line_item_profile_attempted_at", None)
+            existing["profile_retry_count"] = retry_count + 1
+            existing["openai_reserved_retry_at"] = _utc()
+            existing["profile_retry_reason"] = "openai_reserved_window_retry"
+            raw_retry = _raw(opp)
+            raw_retry["dual_pass"] = existing
+            opp.raw_evidence = raw_retry
+            attempted_at = ""
 
     if not pages:
         if review_done and profile_done:
@@ -2437,6 +2472,26 @@ def advance_one(
                     "advanced": True,
                     "queued": True,
                     "reopened": result.get("reopened"),
+                    "result": result,
+                }
+            if result.get("park_incomplete_profile"):
+                # Stop spinning dual_pass forever after free+reserved OpenAI
+                # retries failed — frees focus for PDF downloads / other rows.
+                state["outstanding"] = [
+                    a for a in (state.get("outstanding") or []) if a != ACTION_DUAL_PASS
+                ]
+                if ACTION_DUAL_PASS not in set(state.get("completed") or []):
+                    state["completed"] = list(state.get("completed") or []) + [ACTION_DUAL_PASS]
+                state["next_action"] = ACTION_DONE
+                state.pop("blocked_reason", None)
+                save_pipeline_state(opp, state)
+                db.add(opp)
+                return {
+                    "ok": True,
+                    "opportunity_id": str(opp.id),
+                    "action": action,
+                    "advanced": True,
+                    "parked": True,
                     "result": result,
                 }
             if result.get("queued") and not result.get("complete", True):

@@ -802,6 +802,19 @@ def test_dual_pass_free_movable_for_docs_and_incomplete_profile():
             "package_retrieval": {"downloaded_count": 2},
         }
     )
+    # Exhausted free retries must not consume free worth-path focus.
+    assert not _dual_pass_free_movable(
+        {
+            "dual_pass": {
+                "review_complete": True,
+                "profile_retry_count": 2,
+                "line_items": [{"description": "widget", "quantity": "1"}],
+                "award_basis": {"type": "unknown"},
+                "shipping_delivery": {"fob": "unknown", "freight_paid_by": "unknown"},
+            },
+            "package_retrieval": {"downloaded_count": 2},
+        }
+    )
 
 
 def test_incomplete_buying_profile_does_not_idle_after_dual_pass_done():

@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Unstick exhausted dual-pass retries (OpenAI overnight freeze)
+
+- ~90 dual_pass rows with docs were stuck at profile_retry≥2: free worth-path treated them as movable no-ops, and OpenAI rounds skipped them — spend froze ~$0.60/$1.00 while PDF downloads stalled. Exhausted retries are no longer free-movable; reserved OpenAI gets one paid profile retry, then the row parks so focus moves on.
+
 ## 2026-12-05 — Reserve OpenAI window inside funnel drain
 
 - Overnight audits: PDF worth-path used the full 210s wall-clock, so OpenAI dual-pass never ran and daily spend stuck ~$0.60/$1.00 while ~220 dual_pass rows already had docs. Free passes now stop 75s early so a reserved OpenAI round can spend remaining budget each cycle.
