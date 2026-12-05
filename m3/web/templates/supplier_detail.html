@@ -126,9 +126,33 @@
 <div class="item"><p>{{ n.body }}</p><p class="muted">{{ n.created_at }}</p></div>
 {% endfor %}
 
+<h2>Online catalog &amp; pricing</h2>
+<p class="muted">Where M3 finds this supplier’s products and prices. Save the public catalog URL here; check login only when the site requires an account.</p>
+<form method="post" action="/suppliers/{{ supplier.id }}/catalog-access" class="panel form-grid cols-2" style="margin-bottom:1rem">
+  <label class="field form-span-all"><span>Catalog URL</span><input type="url" name="catalog_url" value="{{ supplier.catalog_url or '' }}" placeholder="https://supplier.example.com/catalog"></label>
+  <label class="checks form-span-all"><input type="checkbox" name="catalog_login_required" value="1" id="catalog-login-toggle" {% if supplier.catalog_login_required %}checked{% endif %}> Catalog requires a login (username &amp; password)</label>
+  <label class="field"><span>Catalog username</span><input type="text" name="catalog_username" id="catalog-username" value="{{ supplier.catalog_username or '' }}" autocomplete="off" {% if not supplier.catalog_login_required %}disabled{% endif %}></label>
+  <label class="field"><span>Catalog password</span><input type="text" name="catalog_password" id="catalog-password" value="" placeholder="{% if supplier.catalog_password %}Saved — enter only to change{% endif %}" autocomplete="off" {% if not supplier.catalog_login_required %}disabled{% endif %}></label>
+  <div class="form-actions form-span-all"><button type="submit">Save catalog access</button></div>
+</form>
+<script>
+  (function () {
+    var toggle = document.getElementById('catalog-login-toggle');
+    var user = document.getElementById('catalog-username');
+    var pass = document.getElementById('catalog-password');
+    if (!toggle || !user || !pass) return;
+    toggle.addEventListener('change', function () {
+      user.disabled = !toggle.checked;
+      pass.disabled = !toggle.checked;
+      if (!toggle.checked) { user.value = ''; pass.value = ''; }
+    });
+  })();
+</script>
+
 <h2>Upload catalog / price list</h2>
-<form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="row card">
-  <input type="file" name="file" accept=".csv,.xlsx,.xls,.pdf" required>
-  <button type="submit">Upload</button>
+<p class="muted">Optional file when the supplier sends a CSV, Excel, or PDF price list instead of (or in addition to) a live URL.</p>
+<form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2">
+  <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.xlsx,.xls,.pdf" required></label>
+  <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>
 </form>
 {% endblock %}

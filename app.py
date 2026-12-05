@@ -2461,10 +2461,59 @@ def supplier_add_note(
     return RedirectResponse(f"/suppliers/{supplier_id}", status_code=303)
 
 
+@app.post("/suppliers/{supplier_id}/catalog-access")
+async def supplier_catalog_access(
+    supplier_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Save online catalog URL + optional login (Sam product/pricing source)."""
+    if not user or not has_perm(user.role, user.extra_permissions, "suppliers.write"):
+        return RedirectResponse("/login", status_code=303)
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return RedirectResponse("/suppliers", status_code=303)
+    form = await request.form()
+    before = {
+        "catalog_url": supplier.catalog_url,
+        "catalog_login_required": supplier.catalog_login_required,
+        "catalog_username": supplier.catalog_username,
+    }
+    from m3.ops.services import update_supplier_profile
+
+    update_supplier_profile(
+        db,
+        supplier=supplier,
+        actor=user,
+        catalog_url=str(form.get("catalog_url") or ""),
+        catalog_login_required=str(form.get("catalog_login_required") or "") == "1",
+        catalog_username=str(form.get("catalog_username") or ""),
+        catalog_password=str(form.get("catalog_password") or ""),
+    )
+    record_audit(
+        db,
+        action="supplier.catalog_access",
+        entity_type="supplier",
+        entity_id=str(supplier.id),
+        actor_user_id=user.id,
+        actor_label=user.email,
+        before=before,
+        after={
+            "catalog_url": supplier.catalog_url,
+            "catalog_login_required": supplier.catalog_login_required,
+            "catalog_username": supplier.catalog_username,
+        },
+    )
+    db.commit()
+    return RedirectResponse(f"/suppliers/{supplier.id}", status_code=303)
+
+
 @app.post("/suppliers/{supplier_id}/catalogs")
 async def supplier_upload_catalog(
     supplier_id: uuid.UUID,
     file: UploadFile = File(...),
+    return_to: str = Form(""),
     db: Session = Depends(get_db),
     user: User | None = Depends(current_user),
 ):
@@ -2473,12 +2522,15 @@ async def supplier_upload_catalog(
     supplier = db.get(Supplier, supplier_id)
     if not supplier:
         return RedirectResponse("/suppliers", status_code=303)
+    dest = (return_to or "").strip()
+    if not dest.startswith("/"):
+        dest = f"/suppliers/{supplier_id}"
     raw = await file.read()
     if len(raw) > get_settings().upload_max_bytes:
-        return RedirectResponse(f"/suppliers/{supplier_id}", status_code=303)
+        return RedirectResponse(dest, status_code=303)
     name = file.filename or "upload.bin"
     if not name.lower().endswith((".csv", ".xlsx", ".xls", ".pdf")):
-        return RedirectResponse(f"/suppliers/{supplier_id}", status_code=303)
+        return RedirectResponse(dest, status_code=303)
     ingest_catalog(
         db,
         supplier=supplier,
@@ -2487,7 +2539,7 @@ async def supplier_upload_catalog(
         content=raw,
         content_type=file.content_type or "",
     )
-    return RedirectResponse("/suppliers/catalogs", status_code=303)
+    return RedirectResponse(dest, status_code=303)
 
 
 @app.get("/hunt", response_class=HTMLResponse)

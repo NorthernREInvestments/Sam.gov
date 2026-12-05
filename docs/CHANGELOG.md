@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Supplier catalog URL + file upload on both pages
+
+- `/suppliers/{id}` (Sam’s screen) only had file upload; `/ops/suppliers/{id}` Products tab only had catalog URL/login. Both surfaces now show catalog URL + optional login credentials and price-list file upload. File upload returns to the supplier page instead of dumping to the catalogs list.
+
+## 2026-12-05 — SAM doc path unstick (empty package fake-complete)
+
+- Funnel audit: ~6.1k SAM rows stuck on `queued_retrieval_pending` / empty packages while PDF budget still had headroom. Root cause: `_step_package` returned ok with 0 downloads and doc_capture marked `researched_no_extractable_text`, burning drain slots without keeping bytes. Empty/failed SAM downloads now stay queued (with persisted failure reasons); confirmed no-attachment notices get a terminal `researched_no_attachments` and are not bulk-reopened.
+
 ## 2026-12-05 — Worth Reviewing requires $10k+ value proof (owner audit)
 
 - Owner review of Worth rows (trailer, hose, seals, Contrails, badges, uniforms): complete buying profiles were promoting Worth with unknown value, and USAspending MARKET_CONTEXT awards were treated as pricing evidence. Worth now requires value ≥ $10k (or usable historical unit prices); market-context awards no longer count; custom print/embroidery/fitter/manufacturer-auth/first-article shapes are blocked.

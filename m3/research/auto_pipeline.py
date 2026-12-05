@@ -1482,6 +1482,25 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
     raw = _raw(opp)
     pr = raw.get("package_retrieval") or {}
     if not (pr.get("ok") and int(pr.get("downloaded_count") or 0) > 0):
+        # Confirmed empty listings stay terminal — do not re-hit SAM forever.
+        if pr.get("ok") and pr.get("no_attachments"):
+            raw = _raw(opp)
+            raw["doc_capture"] = {
+                "at": _utc(),
+                "status": "researched_no_attachments",
+                "downloaded_count": 0,
+                "identified_count": int(pr.get("identified_count") or 0),
+                "text_chars": 0,
+                "documents": [],
+                "failure_reason": "sam_or_portal_listed_no_downloadable_attachments",
+            }
+            opp.raw_evidence = raw
+            return {
+                "ok": True,
+                "action": ACTION_DOC_CAPTURE,
+                "status": "researched_no_attachments",
+                "text_chars": 0,
+            }
         pkg_res = _step_package(db, opp)
         if not pkg_res.get("ok"):
             # Budget-blocked or retrieval failure: stay queued, reason kept.
@@ -1503,6 +1522,43 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "error": cap["reason"],
             }
         raw = _raw(opp)
+        pr = raw.get("package_retrieval") or {}
+        # Package step succeeded but still zero bytes: never fake "researched".
+        if int(pr.get("downloaded_count") or 0) <= 0:
+            status = (
+                "researched_no_attachments"
+                if pr.get("no_attachments")
+                else "queued_retrieval_pending"
+            )
+            reason = (
+                "sam_or_portal_listed_no_downloadable_attachments"
+                if pr.get("no_attachments")
+                else str(pkg_res.get("error") or "empty_package_after_retrieval")[:200]
+            )
+            raw["doc_capture"] = {
+                "at": _utc(),
+                "status": status,
+                "reason": reason,
+                "downloaded_count": 0,
+                "identified_count": int(pr.get("identified_count") or 0),
+                "text_chars": 0,
+                "documents": [],
+                "failure_reason": reason,
+            }
+            opp.raw_evidence = raw
+            if status == "queued_retrieval_pending":
+                return {
+                    "ok": False,
+                    "action": ACTION_DOC_CAPTURE,
+                    "queued": True,
+                    "error": reason,
+                }
+            return {
+                "ok": True,
+                "action": ACTION_DOC_CAPTURE,
+                "status": status,
+                "text_chars": 0,
+            }
 
     extracted = _extract_package_text(db, opp)
     from m3.research.extract_fields import extract_identity_fields, extract_quantity_fields
@@ -1579,6 +1635,9 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             mode="full",
         )
         sam_budget_blocked = False
+        sam_failed: list[dict[str, Any]] = []
+        sam_saved_n = 0
+        sam_attempted = False
         if (opp.source_key or "") == "sam_gov" and not (pkg.downloaded_count or 0):
             # The portal package engine cannot see SAM.gov attachments. Pull
             # them through the SAM document API (PDF-budgeted, bytes kept on
@@ -1588,6 +1647,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
 
             from m3.research.sam_documents import download_docs_for_pipeline_item
 
+            sam_attempted = True
             sam_item = {
                 **item,
                 "notice_id": _sam_notice_id(opp),
@@ -1597,9 +1657,12 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 },
             }
             dl = download_docs_for_pipeline_item(sam_item)
-            failed = dl.get("failed_documents") or []
+            sam_failed = [
+                f for f in (dl.get("failed_documents") or []) if isinstance(f, dict)
+            ]
+            sam_saved_n = len(dl.get("saved_documents") or [])
             sam_budget_blocked = any(
-                "pdf_budget" in str(f.get("error") or "") for f in failed
+                "pdf_budget" in str(f.get("error") or "") for f in sam_failed
             )
             uploads: list[dict[str, Any]] = []
             seen_upload_names: set[str] = set()
@@ -1632,22 +1695,40 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 )
             raw_dl = _raw(opp)
             raw_dl["sam_documents"] = {
-                "saved": len(dl.get("saved_documents") or []),
-                "failed": len(failed),
+                "saved": sam_saved_n,
+                "failed": len(sam_failed),
                 "budget_blocked": sam_budget_blocked,
+                # Persist why downloads miss — counts alone made 6k rows opaque.
+                "failed_documents": [
+                    {
+                        "error": str(f.get("error") or "")[:160],
+                        "resource_id": f.get("resource_id"),
+                        "status": f.get("status"),
+                    }
+                    for f in sam_failed[:12]
+                ],
                 "at": _utc(),
             }
             opp.raw_evidence = raw_dl
         raw = _raw(opp)
+        downloaded = int(pkg.downloaded_count or 0)
+        no_attachments = bool(
+            sam_attempted
+            and downloaded <= 0
+            and sam_saved_n <= 0
+            and not sam_failed
+            and not sam_budget_blocked
+        )
         raw["package_retrieval"] = {
-            "ok": True,
+            "ok": downloaded > 0 or no_attachments,
             "package_id": str(pkg.id),
             "package_status": pkg.package_status,
-            "downloaded_count": pkg.downloaded_count,
+            "downloaded_count": downloaded,
             "identified_count": pkg.identified_count,
+            "no_attachments": no_attachments,
             "at": _utc(),
         }
-        if sam_budget_blocked and not (pkg.downloaded_count or 0):
+        if sam_budget_blocked and downloaded <= 0:
             # PDF budget spent for today: do not mark package complete —
             # the funnel resumes tomorrow instead of stranding the row.
             opp.raw_evidence = raw
@@ -1657,9 +1738,31 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "error": "sam_pdf_budget_exhausted_retry_next_day",
                 "queued": True,
             }
+        if downloaded <= 0 and not no_attachments:
+            # Download errors / empty portal package: stay queued so drain
+            # retries instead of marking doc_capture "researched" with 0 bytes.
+            err = "sam_document_download_failed"
+            if sam_failed:
+                err = str(sam_failed[0].get("error") or err)[:200]
+            elif (opp.source_key or "") != "sam_gov":
+                err = "package_downloaded_count_zero"
+            raw["package_retrieval"]["ok"] = False
+            raw["package_retrieval"]["error"] = err
+            opp.raw_evidence = raw
+            return {
+                "ok": False,
+                "action": ACTION_PACKAGE,
+                "error": err,
+                "queued": True,
+            }
         _bridge_package_quantity(db, opp)
         opp.raw_evidence = raw
-        return {"ok": True, "action": ACTION_PACKAGE, "package_status": pkg.package_status}
+        return {
+            "ok": True,
+            "action": ACTION_PACKAGE,
+            "package_status": pkg.package_status,
+            "no_attachments": no_attachments,
+        }
     except Exception as exc:  # noqa: BLE001
         try:
             db.rollback()
@@ -1708,6 +1811,12 @@ def bulk_reopen_empty_dual_pass_for_docs(
             dual.get("reason") == "no_extracted_text_yet"
             or int(pr.get("downloaded_count") or 0) <= 0
         )
+        # Confirmed no-attachment notices are terminal for PDF path — reopening
+        # them starves real downloads in the worth-path focus batch.
+        if pr.get("no_attachments") or str(
+            (_raw(opp).get("doc_capture") or {}).get("status") or ""
+        ) == "researched_no_attachments":
+            empty = False
         if not empty:
             continue
         _reopen_doc_pipeline_for_empty_package(opp)

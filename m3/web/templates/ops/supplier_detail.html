@@ -224,6 +224,13 @@
       </fieldset>
       <div class="form-actions form-span-all"><button type="submit">Save products &amp; categories</button></div>
     </form>
+    <form method="post" action="/suppliers/{{ supplier.id }}/catalogs" enctype="multipart/form-data" class="panel form-grid cols-2" style="margin-top:1rem">
+      <h2 class="form-span-all" style="margin:0">Upload catalog / price list</h2>
+      <p class="muted form-span-all" style="margin:0">Optional CSV, Excel, or PDF when the supplier sends a file instead of (or in addition to) the live catalog URL above.</p>
+      <label class="field form-span-all"><span>Price list file</span><input type="file" name="file" accept=".csv,.xlsx,.xls,.pdf" required></label>
+      <input type="hidden" name="return_to" value="/ops/suppliers/{{ supplier.id }}?tab=products">
+      <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>
+    </form>
     {% endif %}
   </section>
 

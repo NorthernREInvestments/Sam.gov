@@ -551,6 +551,67 @@ def test_supplier_template_create_stores_all_sections(db_ready):
         db.close()
 
 
+def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
+    """Both catalog URL/login and price-list upload must appear on /suppliers/{id}."""
+    from m3.db import SessionLocal
+    from m3.models import Supplier
+
+    db = SessionLocal()
+    try:
+        _cleanup_synthetic(db)
+        client = _sam_client(db)
+        unique = uuid.uuid4().hex[:8]
+        create = client.post(
+            "/ops/suppliers/new",
+            data={"name": f"CATALOG UI SYNTH {unique}", "force": "1"},
+            follow_redirects=False,
+        )
+        assert create.status_code == 303
+        sid = create.headers["location"].split("/ops/suppliers/")[1].split("?")[0]
+        row = db.get(Supplier, uuid.UUID(sid))
+        row.data_origin = "phase1_synthetic"
+        db.add(row)
+        db.commit()
+
+        page = client.get(f"/suppliers/{sid}")
+        assert page.status_code == 200
+        body = page.text
+        assert 'name="catalog_url"' in body
+        assert 'name="catalog_login_required"' in body
+        assert 'action="/suppliers/' in body and "/catalog-access" in body
+        assert 'name="file"' in body
+        assert 'enctype="multipart/form-data"' in body
+
+        save = client.post(
+            f"/suppliers/{sid}/catalog-access",
+            data={
+                "catalog_url": f"https://ui-{unique}.example.invalid/cat",
+                "catalog_login_required": "1",
+                "catalog_username": "sam-ui",
+                "catalog_password": "ui-secret",
+            },
+            follow_redirects=False,
+        )
+        assert save.status_code == 303
+        db.refresh(row)
+        assert row.catalog_url.endswith("/cat")
+        assert row.catalog_login_required is True
+        assert row.catalog_username == "sam-ui"
+        assert row.catalog_password == "ui-secret"
+
+        ops = client.get(f"/ops/suppliers/{sid}?tab=products")
+        assert ops.status_code == 200
+        assert 'name="catalog_url"' in ops.text
+        assert 'name="file"' in ops.text
+        assert f'action="/suppliers/{sid}/catalogs"' in ops.text
+    finally:
+        try:
+            _cleanup_synthetic(db)
+        except Exception:
+            pass
+        db.close()
+
+
 def test_supplier_catalog_url_and_optional_login(db_ready):
     """Catalog section: URL always stored; credentials only when checkbox on."""
     from m3.db import SessionLocal

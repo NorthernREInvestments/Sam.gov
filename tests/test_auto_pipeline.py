@@ -784,6 +784,16 @@ def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
     opp.requirement_class = "product_supply"
     opp.display_title = "1 — Vanton Chem-Gard non-metallic horizontal centrifugal pump assembly"
     assert _title_non_product_blocker(opp) is None
+    # Complete buying profile alone is not Worth (owner $10k floor) — but FAR
+    # "non-personal services" boilerplate must not service-kill a product pump.
+    bare = evaluate_commercial_promise(opp)
+    assert "title_requirement_services" not in (bare.get("blockers") or [])
+    assert "value_unproven_above_worth_floor" in (bare.get("blockers") or [])
+    opp.raw_evidence["value_research"] = {
+        "class": "supported_preliminary_estimate",
+        "amount": 45000,
+        "gate": {"ok": True},
+    }
     assert evaluate_commercial_promise(opp).get("promising") is True
 
 
@@ -952,6 +962,79 @@ def test_empty_package_dual_pass_reopens_doc_capture():
     raw = opp.raw_evidence
     assert raw["package_retrieval"]["ok"] is False
     assert raw["dual_pass"]["reopened_for_docs_at"]
+
+
+def test_doc_capture_keeps_empty_package_queued_not_fake_researched():
+    """Zero downloads must not complete doc_capture as researched (6k SAM stall)."""
+    from m3.research.auto_pipeline import _step_doc_capture
+
+    opp = _opp(
+        title="2 Each — FIELDFOX Microwave Analyzer",
+        readiness_stage="product_verified",
+        raw_evidence={
+            "openai_kept": True,
+            "package_retrieval": {"ok": False, "downloaded_count": 0},
+        },
+    )
+    opp.requirement_class = "product_supply"
+    opp.status = "researching"
+    opp.source_key = "sam_gov"
+
+    calls = {"n": 0}
+
+    def _fake_package(db, o):
+        calls["n"] += 1
+        raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        raw["package_retrieval"] = {
+            "ok": False,
+            "downloaded_count": 0,
+            "error": "sam_document_download_failed",
+            "at": "2026-12-05T00:00:00+00:00",
+        }
+        o.raw_evidence = raw
+        return {
+            "ok": False,
+            "action": "package_retrieval",
+            "error": "sam_document_download_failed",
+            "queued": True,
+        }
+
+    import m3.research.auto_pipeline as ap
+
+    original = ap._step_package
+    ap._step_package = _fake_package
+    try:
+        result = _step_doc_capture(None, opp)
+    finally:
+        ap._step_package = original
+
+    assert calls["n"] == 1
+    assert result.get("queued") is True
+    assert result.get("ok") is False
+    assert opp.raw_evidence["doc_capture"]["status"] == "queued_retrieval_pending"
+
+
+def test_doc_capture_terminal_when_no_attachments_confirmed():
+    from m3.research.auto_pipeline import _step_doc_capture
+
+    opp = _opp(
+        title="20 — Pedal Assembly",
+        readiness_stage="product_verified",
+        raw_evidence={
+            "openai_kept": True,
+            "package_retrieval": {
+                "ok": True,
+                "downloaded_count": 0,
+                "no_attachments": True,
+            },
+        },
+    )
+    opp.requirement_class = "product_supply"
+    opp.status = "researching"
+    opp.source_key = "sam_gov"
+    result = _step_doc_capture(None, opp)
+    assert result.get("ok") is True
+    assert opp.raw_evidence["doc_capture"]["status"] == "researched_no_attachments"
 
 
 def test_auto_pipeline_drain_skips_weekend(monkeypatch):
