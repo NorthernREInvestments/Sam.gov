@@ -847,16 +847,20 @@ def _run_post_acquisition_auto_pipeline(
                 )
             # 3) Guaranteed OpenAI window — never skipped because free overran.
             if allow_openai:
-                # If free slightly overran, still give OpenAI the remaining wall
-                # clock (at least a few seconds) so dual-pass/four-phase spend moves.
-                openai_stop = max(stop_at, _time.monotonic() + 5.0)
+                # Never extend past the cycle wall-clock (a prior max(stop, now+5)
+                # pattern let overruns stretch the drain indefinitely).
+                now_m = _time.monotonic()
+                if now_m < stop_at - 2:
+                    openai_stop = stop_at
+                else:
+                    openai_stop = now_m + 45.0
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
                         limit=min(limit, 80),
-                        max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
+                        max_steps_per_opp=min(3, max(2, int(max_steps_per_opp))),
                         allow_openai=True,
-                        focus_limit=min(30, max(20, base_focus)),
+                        focus_limit=min(28, max(18, base_focus)),
                         worth_path_only=False,
                         stop_at_monotonic=openai_stop,
                     )
