@@ -475,9 +475,34 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         )
 
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    suppliers = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
+    catalog_matches = suppliers.get("catalog_matches") or []
+    api_lookups = suppliers.get("api_price_lookups") or []
+    mpn_known = bool(_opportunity_mpn(opp))
+    # Honest audit: "searched" means a real attempt, not merely that a stage object exists.
+    catalog_attempted = bool(suppliers) and (
+        mpn_known or bool(catalog_matches) or int(suppliers.get("imported_catalog_product_count") or 0) > 0
+    )
+    catalog_found = any(s.get("unit_price_source") == "catalog_published_price" for s in signals) or any(
+        str(e.get("price_source") or "").startswith("catalog") for e in priced_lines
+    )
+    api_price_found = any(
+        isinstance(h, dict) and h.get("ok") and h.get("unit_price") not in (None, "")
+        for h in api_lookups
+    )
+    commercial_attempted = bool(api_lookups) or bool(profile.get("commercial_prices")) or (
+        bool(suppliers.get("online_catalog_sources")) and mpn_known
+    )
+    commercial_found = bool(profile.get("commercial_prices")) or api_price_found or any(
+        s.get("unit_price_source") == "commercial_or_manufacturer_price" for s in signals
+    )
     sources_checked = [
-        {"source": "committed_award_value", "found": False},
-        {"source": "buyer_published_estimate", "found": bool(published)},
+        {"source": "committed_award_value", "found": False, "status": "searched"},
+        {
+            "source": "buyer_published_estimate",
+            "found": bool(published),
+            "status": "searched",
+        },
         {
             "source": "historical_awarded_unit_price",
             "found": usable > 0,
@@ -485,20 +510,24 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         },
         {
             "source": "catalog_published_price",
-            "found": any(s.get("unit_price_source") == "catalog_published_price" for s in signals)
-            or any(
-                str(e.get("price_source") or "").startswith("catalog")
-                for e in priced_lines
-            ),
-            "status": "searched" if raw.get("supplier_research") else "not_searched_yet",
+            "found": catalog_found,
+            "status": "searched" if catalog_attempted else "not_searched_yet",
+            "reason": None
+            if catalog_attempted
+            else ("mpn_missing" if not mpn_known else "supplier_research_not_run"),
         },
         {
             "source": "commercial_or_manufacturer_price",
-            "found": bool(profile.get("commercial_prices")),
-            "status": "searched" if hist else "not_searched_yet",
+            "found": commercial_found,
+            "status": "searched" if commercial_attempted else "not_searched_yet",
+            "reason": None if commercial_attempted else "no_api_or_commercial_price_attempt",
         },
-        {"source": "line_item_quantities", "found": bool(line_estimates)},
-        {"source": "solicitation_quantities", "found": qty is not None},
+        {"source": "line_item_quantities", "found": bool(line_estimates), "status": "searched"},
+        {
+            "source": "solicitation_quantities",
+            "found": qty is not None,
+            "status": "searched",
+        },
     ]
     qbasis = classify_quantity_basis(opp.quantity or raw.get("quantity"))
     if priced_lines:
@@ -1528,12 +1557,69 @@ def _refresh_display_title(opp: Opportunity) -> None:
         pass
 
 
+_SAM_NOTICE_ID_RE = re.compile(r"(?i)^[0-9a-f]{32}$")
+
+
 def _sam_notice_id(opp: Opportunity) -> str:
-    ext = str(opp.external_key or "")
-    if ext.startswith("sam:"):
-        return ext[4:]
+    """Return a validated SAM notice UUID (32 hex). Never a solicitation number."""
     raw = _raw(opp)
-    return str(raw.get("notice_id") or "")
+    candidates = [
+        raw.get("notice_id"),
+        raw.get("sam_notice_id"),
+        (str(opp.external_key or "")[4:] if str(opp.external_key or "").startswith("sam:") else None),
+    ]
+    for cand in candidates:
+        val = str(cand or "").strip()
+        if _SAM_NOTICE_ID_RE.fullmatch(val):
+            return val.lower()
+    return ""
+
+
+def _promote_identity_from_dual_pass(opp: Opportunity) -> bool:
+    """Copy dual-pass / doc-capture MPNs onto canonical raw keys. Returns True if new."""
+    raw = _raw(opp)
+    before = str(raw.get("mpn") or raw.get("part_number") or "").strip().lower()
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    found: str | None = None
+    for line in dual.get("line_items") or []:
+        if not isinstance(line, dict):
+            continue
+        for key in ("mpn", "manufacturer_part_number", "part_number", "model"):
+            cand = str(line.get(key) or "").strip()
+            if cand:
+                found = cand
+                break
+        if found:
+            break
+    if not found:
+        found = _opportunity_mpn(opp)
+    if not found:
+        return False
+    # Reject solicitation-shaped leftovers if any slipped through.
+    try:
+        from m3.research.extract_fields import _clean_mpn_candidate
+
+        cleaned = _clean_mpn_candidate(found)
+        if not cleaned:
+            return False
+        found = cleaned
+    except Exception:
+        pass
+    if found.lower() == before:
+        return False
+    raw["mpn"] = found[:64]
+    raw["part_number"] = found[:64]
+    opp.raw_evidence = raw
+    return True
+
+
+def _refresh_supplier_then_value(db: Session, opp: Opportunity) -> None:
+    """After new identity appears, re-run supplier matching then valuation."""
+    try:
+        _step_supplier(db, opp)
+    except Exception:
+        pass
+    _step_value_research(opp)
 
 
 def _extract_package_text(db: Session, opp: Opportunity) -> dict[str, Any]:
@@ -2561,7 +2647,8 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 existing["ok"] = True
                 raw_det["dual_pass"] = existing
                 opp.raw_evidence = raw_det
-            _step_value_research(opp)
+            _promote_identity_from_dual_pass(opp)
+            _refresh_supplier_then_value(db, opp)
             _refresh_display_title(opp)
             return {
                 "ok": True,
@@ -2670,7 +2757,8 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             rec["at"] = _utc()
             raw["dual_pass"] = rec
             opp.raw_evidence = raw
-            _step_value_research(opp)
+            _promote_identity_from_dual_pass(opp)
+            _refresh_supplier_then_value(db, opp)
             _refresh_display_title(opp)
             return {
                 "ok": True,
@@ -2717,7 +2805,8 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             dual_record["queued_for_budget"] = True
         raw["dual_pass"] = dual_record
         opp.raw_evidence = raw
-        _step_value_research(opp)
+        _promote_identity_from_dual_pass(opp)
+        _refresh_supplier_then_value(db, opp)
         _refresh_display_title(opp)
         return {
             "ok": True,

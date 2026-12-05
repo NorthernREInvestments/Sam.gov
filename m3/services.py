@@ -591,8 +591,33 @@ def ingest_catalog(
     return upload
 
 
+def _normalize_mpn_key(mpn: str) -> str:
+    """Case/punctuation-insensitive key for catalog matching; evidence keeps original."""
+    import re
+
+    return re.sub(r"[^a-z0-9]", "", (mpn or "").strip().lower())
+
+
 def exact_mpn_matches(db: Session, mpn: str) -> list[CatalogProduct]:
     q = (mpn or "").strip()
     if not q:
         return []
-    return db.query(CatalogProduct).filter(CatalogProduct.mpn.ilike(q)).limit(50).all()
+    # Prefer exact case-insensitive match first.
+    hits = db.query(CatalogProduct).filter(CatalogProduct.mpn.ilike(q)).limit(50).all()
+    if hits:
+        return hits
+    # Fall back to punctuation-normalized equality (EEHD-754 vs EEHD754).
+    key = _normalize_mpn_key(q)
+    if len(key) < 3:
+        return []
+    # Bounded scan of likely candidates sharing an alphanumeric prefix.
+    prefix = key[:4]
+    candidates = (
+        db.query(CatalogProduct)
+        .filter(CatalogProduct.mpn.isnot(None))
+        .filter(CatalogProduct.mpn != "")
+        .filter(CatalogProduct.mpn.ilike(f"%{prefix}%"))
+        .limit(200)
+        .all()
+    )
+    return [p for p in candidates if _normalize_mpn_key(p.mpn or "") == key][:50]

@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Honest pricing audit + dual-pass identity refresh
+
+- SAM notice IDs must be 32-hex; solicitation numbers are no longer passed to the resources API.
+- Dual-pass line-item MPNs promote to canonical `raw.mpn` and re-trigger supplier + value.
+- `sources_checked` no longer claims catalog/commercial “searched” merely because a stage object exists.
+- Catalog MPN match normalizes punctuation (EEHD-754 ≡ EEHD754).
+
 ## 2026-12-05 — Calibration root-cause fixes (same bar as GPT)
 
 - MPN extraction: support `Part Number` / `P/N` / `Mfr Part No`; stop capturing the word `Number`; promote title/body bare PNs (e.g. PV90-4, KRSC325MPBO); reject solicitation-shaped tokens.
