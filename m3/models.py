@@ -237,6 +237,15 @@ class Supplier(Base):
     catalog_login_required: Mapped[bool] = mapped_column(Boolean, default=False)
     catalog_username: Mapped[str | None] = mapped_column(String(255), nullable=True)
     catalog_password: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Supplier pricing/API access (Sam-entered). Plaintext by owner choice —
+    # e.g. TD SYNNEX Digital Bridge / StreamOne key (+ optional secret).
+    api_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_base_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    api_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    api_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_configured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verification_status: Mapped[str] = mapped_column(String(32), default="unverified")
     source_urls: Mapped[list] = mapped_column(JSONB, default=list)
     next_action: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -17,6 +17,18 @@
   <p class="muted" style="margin:.35rem 0">No online catalog URL saved yet.</p>
   {% endif %}
 
+  {% if supplier.api_enabled and supplier.api_key %}
+  <p style="margin:.75rem 0 .25rem">
+    <strong>Supplier API configured.</strong>
+    <span class="badge">API key on file</span>
+    {% if supplier.api_configured_at %}<span class="muted">· saved {{ supplier.api_configured_at }}</span>{% endif %}
+  </p>
+  {% if supplier.api_base_url %}<p class="muted" style="margin:0;word-break:break-all">Base URL: {{ supplier.api_base_url }}</p>{% endif %}
+  {% if supplier.api_account_id %}<p class="muted" style="margin:0">Account ID: {{ supplier.api_account_id }}</p>{% endif %}
+  {% elif supplier.api_enabled %}
+  <p class="muted" style="margin:.75rem 0 0">API access marked enabled, but no key saved yet.</p>
+  {% endif %}
+
   {% if uploads %}
   <h3 style="margin:1rem 0 .35rem;font-size:1rem">Uploaded price lists</h3>
   <ul style="margin:0;padding-left:1.2rem">

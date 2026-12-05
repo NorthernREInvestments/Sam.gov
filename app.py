@@ -2612,6 +2612,85 @@ def supplier_add_note(
     return RedirectResponse(f"/suppliers/{supplier_id}", status_code=303)
 
 
+@app.post("/suppliers/{supplier_id}/api-access")
+async def supplier_api_access(
+    supplier_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Save supplier pricing API credentials (e.g. TD SYNNEX) for Sam."""
+    if not user or not has_perm(user.role, user.extra_permissions, "suppliers.write"):
+        return RedirectResponse("/login", status_code=303)
+    supplier = db.get(Supplier, supplier_id)
+    if not supplier:
+        return RedirectResponse("/suppliers", status_code=303)
+    form = await request.form()
+    return_to = str(form.get("return_to") or "").strip()
+    if not return_to.startswith("/"):
+        return_to = f"/suppliers/{supplier.id}"
+    before = {
+        "api_enabled": supplier.api_enabled,
+        "api_key_set": bool(supplier.api_key),
+        "api_secret_set": bool(supplier.api_secret),
+        "api_base_url": supplier.api_base_url,
+        "api_account_id": supplier.api_account_id,
+    }
+    from m3.ops.services import log_activity, update_supplier_profile
+
+    update_supplier_profile(
+        db,
+        supplier=supplier,
+        actor=user,
+        api_enabled=str(form.get("api_enabled") or "") == "1",
+        api_key=str(form.get("api_key") or ""),
+        api_secret=str(form.get("api_secret") or ""),
+        api_base_url=str(form.get("api_base_url") or ""),
+        api_account_id=str(form.get("api_account_id") or ""),
+        api_notes=str(form.get("api_notes") or ""),
+    )
+    record_audit(
+        db,
+        action="supplier.api_access",
+        entity_type="supplier",
+        entity_id=str(supplier.id),
+        actor_user_id=user.id,
+        actor_label=user.email,
+        before=before,
+        after={
+            "api_enabled": supplier.api_enabled,
+            "api_key_set": bool(supplier.api_key),
+            "api_secret_set": bool(supplier.api_secret),
+            "api_base_url": supplier.api_base_url,
+            "api_account_id": supplier.api_account_id,
+        },
+    )
+    if supplier.api_enabled and supplier.api_key:
+        log_activity(
+            db,
+            supplier=supplier,
+            actor=user,
+            activity_type="note",
+            summary="Supplier API key saved for pricing lookups",
+            outcome="api_key_saved",
+            meta={
+                "api_enabled": True,
+                "api_base_url": supplier.api_base_url,
+                "api_account_id": supplier.api_account_id,
+            },
+            commit=False,
+        )
+    db.commit()
+    if supplier.api_enabled and supplier.api_key:
+        msg = f"API access saved for {supplier.name}."
+    elif supplier.api_enabled:
+        msg = f"API enabled for {supplier.name}, but no key was entered."
+        return _flash_redirect(return_to, msg, "warn")
+    else:
+        msg = f"API access disabled for {supplier.name}."
+    return _flash_redirect(return_to, msg)
+
+
 @app.post("/suppliers/{supplier_id}/catalog-access")
 async def supplier_catalog_access(
     supplier_id: uuid.UUID,

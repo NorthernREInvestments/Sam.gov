@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Supplier API key entry (TD SYNNEX)
+
+- Sam can paste a distributor API key (and optional secret / base URL / account ID) on the supplier page — starting with TD SYNNEX. Stored on the supplier record, shown as “API key on file,” and listed as an API pricing source in supplier research. Live price-call client comes next once the key is in.
+
 ## 2026-12-05 — Catalogs wired for existing + future pricing
 
 - Sam’s role lacked `catalogs.write` (file uploads bounced). Catalogs hub and supplier lists now show every saved URL (starting with Wynn Depot) plus upload/product counts; supplier research prefers catalog-wired suppliers and records online catalog sources for pricing; saves/uploads write activity history.

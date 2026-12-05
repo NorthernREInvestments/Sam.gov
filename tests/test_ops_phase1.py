@@ -627,6 +627,28 @@ def test_main_supplier_page_has_catalog_url_and_file_upload(db_ready):
         # Sam (supplier_manager) must be able to upload price-list files.
         assert has_perm("supplier_manager", None, "catalogs.write")
         assert has_perm("supplier_manager", None, "catalogs.read")
+
+        api = client.post(
+            f"/suppliers/{sid}/api-access",
+            data={
+                "api_enabled": "1",
+                "api_key": f"test-key-{unique}",
+                "api_secret": f"test-secret-{unique}",
+                "api_base_url": "https://developer.api.tdsynnex.com",
+                "api_account_id": "acct-1",
+                "api_notes": "Digital Bridge test",
+            },
+            follow_redirects=False,
+        )
+        assert api.status_code == 303
+        db.refresh(row)
+        assert row.api_enabled is True
+        assert row.api_key == f"test-key-{unique}"
+        assert row.api_secret == f"test-secret-{unique}"
+        assert row.api_base_url.startswith("https://")
+        assert row.api_configured_at is not None
+        detail = client.get(f"/suppliers/{sid}")
+        assert "Supplier API configured" in detail.text or "API key on file" in detail.text
     finally:
         try:
             _cleanup_synthetic(db)

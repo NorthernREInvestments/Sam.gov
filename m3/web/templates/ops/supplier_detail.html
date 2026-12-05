@@ -232,6 +232,18 @@
       <input type="hidden" name="return_to" value="/ops/suppliers/{{ supplier.id }}?tab=products">
       <div class="form-actions form-span-all"><button type="submit">Upload price list</button></div>
     </form>
+    <form method="post" action="/suppliers/{{ supplier.id }}/api-access" class="panel form-grid cols-2" style="margin-top:1rem">
+      <h2 class="form-span-all" style="margin:0">Supplier API access</h2>
+      <p class="muted form-span-all" style="margin:0">TD SYNNEX and similar distributors: paste the API key (and secret if they give one). Used for live product/price lookups before we bid.</p>
+      <input type="hidden" name="return_to" value="/ops/suppliers/{{ supplier.id }}?tab=products">
+      <label class="checks form-span-all"><input type="checkbox" name="api_enabled" value="1" {% if supplier.api_enabled %}checked{% endif %}> Enable supplier API pricing for this account</label>
+      <label class="field form-span-all"><span>API key / bearer token</span><input type="text" name="api_key" value="" placeholder="{% if supplier.api_key %}Saved — enter only to change{% else %}Paste API key{% endif %}" autocomplete="off"></label>
+      <label class="field form-span-all"><span>API secret <span class="muted">(optional)</span></span><input type="text" name="api_secret" value="" placeholder="{% if supplier.api_secret %}Saved — enter only to change{% else %}Only if the portal gives a secret{% endif %}" autocomplete="off"></label>
+      <label class="field"><span>API base URL <span class="muted">(optional)</span></span><input type="url" name="api_base_url" value="{{ supplier.api_base_url or '' }}" placeholder="https://…"></label>
+      <label class="field"><span>Account / reseller ID <span class="muted">(optional)</span></span><input type="text" name="api_account_id" value="{{ supplier.api_account_id or '' }}"></label>
+      <label class="field form-span-all"><span>Notes</span><textarea name="api_notes" rows="2" placeholder="Digital Bridge, StreamOne, sandbox vs production">{{ supplier.api_notes or '' }}</textarea></label>
+      <div class="form-actions form-span-all"><button type="submit">Save API access</button></div>
+    </form>
     {% endif %}
   </section>
 

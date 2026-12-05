@@ -1263,6 +1263,25 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "catalog_login_required": bool(m.get("catalog_login_required")),
             }
         )
+    api_sources: list[dict[str, Any]] = []
+    for s in (
+        db.query(Supplier)
+        .filter(Supplier.api_enabled.is_(True))
+        .filter(Supplier.api_key.isnot(None))
+        .filter(Supplier.api_key != "")
+        .order_by(Supplier.updated_at.desc())
+        .limit(25)
+        .all()
+    ):
+        api_sources.append(
+            {
+                "supplier_id": str(s.id),
+                "name": s.name,
+                "api_configured": True,
+                "api_base_url": s.api_base_url,
+                "api_account_id": s.api_account_id,
+            }
+        )
     if not online_sources:
         for s in (
             db.query(Supplier)
@@ -1297,13 +1316,15 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         ],
         "catalog_matches": catalog_matches,
         "online_catalog_sources": online_sources[:15],
+        "api_pricing_sources": api_sources[:15],
         "imported_catalog_product_count": imported_product_count,
         "at": _utc(),
         "contacted": False,
         "note": (
             "Leads only — no automatic supplier outreach. "
             "Imported CSV/Excel rows provide MPN unit prices; "
-            "saved catalog URLs are manual pricing sources until imported."
+            "saved catalog URLs are manual pricing sources until imported; "
+            "supplier API keys (e.g. TD SYNNEX) are on file for live price lookups."
         ),
     }
     opp.raw_evidence = raw
@@ -1313,6 +1334,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         "match_count": len(matches),
         "catalog_match_count": len(catalog_matches),
         "online_catalog_sources": len(online_sources),
+        "api_pricing_sources": len(api_sources),
     }
 
 

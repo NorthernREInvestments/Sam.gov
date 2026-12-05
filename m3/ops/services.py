@@ -910,6 +910,12 @@ def update_supplier_profile(
     catalog_login_required: bool | None = None,
     catalog_username: str | None = None,
     catalog_password: str | None = None,
+    api_enabled: bool | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    api_base_url: str | None = None,
+    api_account_id: str | None = None,
+    api_notes: str | None = None,
 ) -> Supplier:
     if name is not None and name.strip():
         supplier.name = name.strip()
@@ -943,6 +949,43 @@ def update_supplier_profile(
             supplier.catalog_username = catalog_username.strip() or None
         if catalog_password is not None and catalog_password.strip():
             supplier.catalog_password = catalog_password.strip()
+    api_changed = False
+    if api_enabled is not None:
+        supplier.api_enabled = bool(api_enabled)
+        api_changed = True
+        if not supplier.api_enabled:
+            # Keep stored secrets unless cleared explicitly via blank overwrite below.
+            pass
+    if api_key is not None:
+        # Blank means "leave unchanged" when a key already exists; "clear" when disabled.
+        stripped = api_key.strip()
+        if stripped:
+            supplier.api_key = stripped
+            api_changed = True
+        elif not supplier.api_enabled:
+            supplier.api_key = None
+            api_changed = True
+    if api_secret is not None:
+        stripped = api_secret.strip()
+        if stripped:
+            supplier.api_secret = stripped
+            api_changed = True
+        elif not supplier.api_enabled:
+            supplier.api_secret = None
+            api_changed = True
+    if api_base_url is not None:
+        supplier.api_base_url = api_base_url.strip() or None
+        api_changed = True
+    if api_account_id is not None:
+        supplier.api_account_id = api_account_id.strip() or None
+        api_changed = True
+    if api_notes is not None:
+        supplier.api_notes = api_notes.strip() or None
+        api_changed = True
+    if api_changed and supplier.api_enabled and (supplier.api_key or "").strip():
+        from datetime import datetime, timezone
+
+        supplier.api_configured_at = datetime.now(timezone.utc)
     if relationship_status is not None and relationship_status.strip():
         supplier.relationship_status = relationship_status.strip()
     if category_ids is not None:

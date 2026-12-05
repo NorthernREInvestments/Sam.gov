@@ -47,6 +47,7 @@
       <span>Follow-up {{ s.follow_up_on or '—' }}</span>
       {% if s.general_phone %}<span>{{ s.general_phone }}</span>{% endif %}
       {% if s.catalog_url %}<span class="badge">Catalog URL</span> <a href="{{ s.catalog_url }}" target="_blank" rel="noopener">Open</a>{% endif %}
+      {% if s.api_enabled and s.api_key %}<span class="badge">API key</span>{% endif %}
       {% if st.products %}<span>{{ st.products }} products</span> <a href="/suppliers/{{ s.id }}/catalog">View</a>{% elif st.uploads %}<span>{{ st.uploads }} upload{{ 's' if st.uploads != 1 else '' }}</span>{% endif %}
     </div>
   </article>
