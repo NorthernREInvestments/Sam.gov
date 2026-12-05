@@ -67,7 +67,10 @@ _auto_pipe_scheduler_lock = threading.Lock()
 _auto_pipe_scheduler_started = False
 _auto_pipe_stop_event = threading.Event()
 _auto_pipe_last_result: dict[str, Any] | None = None
-_AUTO_PIPE_INTERVAL_SEC = 5 * 60  # owner (2026-12-03): faster cycle; budgets still hard-cap spend
+# Shorter cadence: long single drains were monopolizing the worker 30+ min
+# and starving the next cycle. Budgets still hard-cap spend.
+_AUTO_PIPE_INTERVAL_SEC = 90
+_AUTO_PIPE_WALL_CLOCK_SEC = 210  # hard stop so cycles stay snappy
 
 
 def _status_path() -> Path:
@@ -755,47 +758,92 @@ def _run_post_acquisition_auto_pipeline(
     allow_openai: bool = True,
     focus_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Drain the commercial funnel after a discovery slot so new keeps hit the UI."""
+    """Drain the commercial funnel after a discovery slot so new keeps hit the UI.
+
+    Speed layout (owner 30–40 Worth/day):
+      1) bulk reopen empty dual_pass → doc_capture (DB only)
+      2) free worth-path pass (docs + deterministic profiles)
+      3) short free general pass if wall-clock remains
+      4) bounded OpenAI dual-pass if wall-clock + budget remain
+    Wall-clock cap prevents 30+ minute monopolizing drains.
+    """
+    import time as _time
+
     from m3.db import SessionLocal as _SL
-    from m3.research.auto_pipeline import run_auto_pipeline_pass
+    from m3.research.auto_pipeline import (
+        bulk_reopen_empty_dual_pass_for_docs,
+        run_auto_pipeline_pass,
+    )
 
     round_results: list[dict[str, Any]] = []
+    bulk: dict[str, Any] = {}
+    stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
     try:
         adb = _SL()
         try:
-            for i in range(max(1, int(rounds))):
-                # First round free/deterministic-heavy; later rounds may use OpenAI.
-                use_ai = bool(allow_openai) and i >= 1
-                # Free rounds must clear the huge value/historical backlog;
-                # OpenAI rounds stay small so a $1/day cap + slow dual-pass
-                # cannot stall the whole 5-minute cycle.
-                base_focus = int(focus_limit) if focus_limit is not None else 25
-                # Free rounds: push docs + deterministic buying profiles hard —
-                # that is the volume path to 30–40 Worth/day under the OpenAI cap.
-                # OpenAI rounds stay bounded so dual-pass cannot stall the cycle.
-                round_focus = max(120, base_focus * 5) if not use_ai else min(24, max(16, base_focus))
+            bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=200)
+            base_focus = int(focus_limit) if focus_limit is not None else 25
+            # 1) Worth path only — PDFs + free buying-profile recovery.
+            round_results.append(
+                run_auto_pipeline_pass(
+                    adb,
+                    limit=max(limit, 120),
+                    max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
+                    allow_openai=False,
+                    focus_limit=max(80, base_focus * 3),
+                    worth_path_only=True,
+                    stop_at_monotonic=stop_at,
+                )
+            )
+            # 2) Short free general pass if time left (value/historical catch-up).
+            if _time.monotonic() < stop_at - 20:
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
-                        limit=limit if use_ai else max(limit, 250),
-                        max_steps_per_opp=max_steps_per_opp,
-                        allow_openai=use_ai,
-                        focus_limit=round_focus,
+                        limit=max(limit, 100),
+                        max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
+                        allow_openai=False,
+                        focus_limit=max(40, base_focus * 2),
+                        worth_path_only=False,
+                        stop_at_monotonic=stop_at,
+                    )
+                )
+            # 3) Bounded OpenAI dual-pass — never let AI stall the cycle.
+            if allow_openai and _time.monotonic() < stop_at - 15:
+                round_results.append(
+                    run_auto_pipeline_pass(
+                        adb,
+                        limit=min(limit, 80),
+                        max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
+                        allow_openai=True,
+                        focus_limit=min(20, max(12, base_focus)),
+                        worth_path_only=False,
+                        stop_at_monotonic=stop_at,
                     )
                 )
         finally:
             adb.close()
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], "rounds": round_results}
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}:{exc}"[:200],
+            "bulk_reopen": bulk,
+            "rounds": round_results,
+        }
     return {
         "ok": True,
         "rounds": len(round_results),
+        "bulk_reopen": bulk,
+        "wall_clock_sec": _AUTO_PIPE_WALL_CLOCK_SEC,
         "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results),
         "round_results": [
             {
                 "advanced_steps": r.get("advanced_steps"),
                 "detail_count": r.get("detail_count"),
+                "focused": r.get("focused"),
                 "allow_openai": r.get("allow_openai"),
+                "worth_path_only": r.get("worth_path_only"),
+                "timed_out": r.get("timed_out"),
             }
             for r in round_results
         ],
@@ -877,7 +925,7 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     )
     print(f"auto_pipeline_drain starting forced={force} at={started_at}", flush=True)
     result = _run_post_acquisition_auto_pipeline(
-        rounds=3, limit=150, max_steps_per_opp=12, allow_openai=True, focus_limit=25
+        rounds=3, limit=120, max_steps_per_opp=6, allow_openai=True, focus_limit=25
     )
     print(
         f"auto_pipeline_drain ok={result.get('ok')} advanced={result.get('advanced_steps_total')} "

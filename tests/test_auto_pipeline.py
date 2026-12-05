@@ -730,6 +730,44 @@ def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
     assert evaluate_commercial_promise(opp).get("promising") is True
 
 
+def test_bulk_reopen_empty_dual_pass_for_docs(monkeypatch):
+    from m3.research import auto_pipeline as ap
+
+    class _Q:
+        def filter(self, *a, **k):
+            return self
+
+        def order_by(self, *a, **k):
+            return self
+
+        def limit(self, n):
+            return self
+
+        def all(self):
+            return [
+                _opp(
+                    raw_evidence={
+                        "auto_pipeline": {"next_action": ap.ACTION_DUAL_PASS},
+                        "dual_pass": {"reason": "no_extracted_text_yet"},
+                        "package_retrieval": {"downloaded_count": 0},
+                    }
+                )
+            ]
+
+    class _DB:
+        def query(self, *a, **k):
+            return _Q()
+
+        def add(self, o):
+            return None
+
+        def commit(self):
+            return None
+
+    out = ap.bulk_reopen_empty_dual_pass_for_docs(_DB(), limit=10)
+    assert out["reopened"] == 1
+
+
 def test_dual_pass_free_movable_for_docs_and_incomplete_profile():
     from m3.research.auto_pipeline import _dual_pass_free_movable
 

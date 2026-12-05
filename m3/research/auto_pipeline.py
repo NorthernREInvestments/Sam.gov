@@ -14,6 +14,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from m3.models import Opportunity, Task, User
@@ -1630,6 +1631,50 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
         return {"ok": False, "action": ACTION_PACKAGE, "error": str(exc)[:200]}
 
 
+def bulk_reopen_empty_dual_pass_for_docs(
+    db: Session, *, limit: int = 250
+) -> dict[str, Any]:
+    """Cheap DB-only reopen: dual_pass_review with no downloads → doc_capture.
+
+    Avoids spending a full drain cycle discovering empty packages one-by-one.
+    Does not download; the next worth-path pass pulls PDFs under SAM budget.
+    """
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            Opportunity.raw_evidence.contains(
+                {"auto_pipeline": {"next_action": ACTION_DUAL_PASS}}
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(1, int(limit)) * 3)
+        .all()
+    )
+    reopened = 0
+    scanned = 0
+    for opp in rows:
+        if reopened >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        empty = (
+            dual.get("reason") == "no_extracted_text_yet"
+            or int(pr.get("downloaded_count") or 0) <= 0
+        )
+        if not empty:
+            continue
+        _reopen_doc_pipeline_for_empty_package(opp)
+        enqueue_auto_pipeline(opp, reason="bulk_reopen_empty_dual_for_docs")
+        db.add(opp)
+        reopened += 1
+    if reopened:
+        db.commit()
+    return {"ok": True, "scanned": scanned, "reopened": reopened}
+
+
 def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
     """Send empty-package dual_pass rows back to doc download / capture.
 
@@ -2542,21 +2587,54 @@ def run_auto_pipeline_pass(
     only_worth_deep: bool = False,
     include_all_active: bool = False,
     focus_limit: int | None = None,
+    worth_path_only: bool = False,
+    stop_at_monotonic: float | None = None,
 ) -> dict[str, Any]:
-    """Advance queued Active opportunities. Free steps first; OpenAI gated per step."""
+    """Advance queued Active opportunities. Free steps first; OpenAI gated per step.
+
+    worth_path_only: only doc_capture / package / free-movable dual_pass — the
+    volume path to Worth Reviewing. stop_at_monotonic: wall-clock cap so one
+    pass cannot monopolize the worker for tens of minutes.
+    """
+    import time as _time
+
     # Free rounds need a wider deadline window: earliest-deadline rows are often
     # stuck on dual_pass without docs, which used to make free focused=0 while
     # thousands of value_research rows sat just outside a 5000 cut.
-    candidate_limit = 12000 if not allow_openai else 5000
-    rows = (
-        db.query(Opportunity)
-        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
-        # Deadline-ordered window: the most urgent contracts are always in
-        # the candidate set, never starved behind recently-touched rows.
-        .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
-        .limit(candidate_limit)
-        .all()
-    )
+    # Worth-path-only scans the doc/dual queues — not 12k value_research rows.
+    if worth_path_only:
+        candidate_limit = 2500
+        rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .filter(
+                or_(
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_DUAL_PASS}}
+                    ),
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_DOC_CAPTURE}}
+                    ),
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_PACKAGE}}
+                    ),
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
+            .limit(candidate_limit)
+            .all()
+        )
+    else:
+        candidate_limit = 12000 if not allow_openai else 5000
+        rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            # Deadline-ordered window: the most urgent contracts are always in
+            # the candidate set, never starved behind recently-touched rows.
+            .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
+            .limit(candidate_limit)
+            .all()
+        )
 
     def _priority(o: Opportunity) -> tuple:
         raw = _raw(o)
@@ -2631,7 +2709,11 @@ def run_auto_pipeline_pass(
     advanced = 0
     details: list[dict[str, Any]] = []
     focused = 0
+    timed_out = False
     for opp in rows:
+        if stop_at_monotonic is not None and _time.monotonic() >= float(stop_at_monotonic):
+            timed_out = True
+            break
         # Completion-first (owner, 2026-12-03): a pass works a focused
         # batch of contracts to a gated/terminal state before touching
         # new ones — 20 finished packages beat 5,000 partial ones.
@@ -2664,6 +2746,11 @@ def run_auto_pipeline_pass(
         # slots re-confirming that; contracts behind it with free steps
         # keep advancing ("API exhausted ≠ everything stops").
         first_action = decide_next_action(opp)
+        if worth_path_only:
+            if first_action == ACTION_DUAL_PASS and not _dual_pass_free_movable(raw):
+                continue
+            if first_action not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS}:
+                continue
         # Stale outstanding dual_pass can win priority while decide() already
         # returns idle — those slots must not consume the focus batch (OpenAI
         # rounds were logging focused=12 advanced=0).
@@ -2722,6 +2809,9 @@ def run_auto_pipeline_pass(
         steps = 0
         focused += 1
         while steps < max_steps_per_opp:
+            if stop_at_monotonic is not None and _time.monotonic() >= float(stop_at_monotonic):
+                timed_out = True
+                break
             before = decide_next_action(opp)
             if before in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
                 break
@@ -2736,12 +2826,13 @@ def run_auto_pipeline_pass(
                 break
             if out.get("action") == before and out.get("error"):
                 break
-        if len(details) >= limit * max_steps_per_opp:
+        if timed_out or len(details) >= limit * max_steps_per_opp:
             break
     db.commit()
     print(
         f"auto_pipeline_pass advanced_steps={advanced} details={len(details)} "
-        f"focused={focused} allow_openai={allow_openai}",
+        f"focused={focused} allow_openai={allow_openai} worth_path_only={worth_path_only} "
+        f"timed_out={timed_out}",
         flush=True,
     )
     return {
@@ -2752,6 +2843,8 @@ def run_auto_pipeline_pass(
         "sample": details[:40],
         "allow_openai": allow_openai,
         "include_all_active": include_all_active,
+        "worth_path_only": worth_path_only,
+        "timed_out": timed_out,
     }
 
 
