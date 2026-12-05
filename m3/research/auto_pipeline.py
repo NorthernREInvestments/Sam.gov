@@ -581,7 +581,12 @@ _LICENSE_DISQUALIFY_RE = re.compile(
 )
 
 
-def _pursuit_text_blob(opp: Opportunity) -> str:
+def _pursuit_text_blob(opp: Opportunity, *, include_summary: bool = False) -> str:
+    """Title + dual-pass lines for bid-fit. Summary is opt-in (scope/license only).
+
+    Research-package summaries often repeat FAR 'non-personal services' contract
+    boilerplate even on pure product buys — that must not kill Worth Reviewing.
+    """
     title = (getattr(opp, "display_title", None) or opp.title or "").strip()
     raw = _raw(opp)
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
@@ -590,17 +595,16 @@ def _pursuit_text_blob(opp: Opportunity) -> str:
         for li in (dual.get("line_items") or [])[:25]
         if isinstance(li, dict)
     )
-    pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
-    summary = str(pkg.get("summary") or "")[:2000]
-    return "\n".join(
-        [
-            title,
-            getattr(opp, "title", None) or "",
-            getattr(opp, "product_category", None) or "",
-            lines,
-            summary,
-        ]
-    )
+    parts = [
+        title,
+        getattr(opp, "title", None) or "",
+        getattr(opp, "product_category", None) or "",
+        lines,
+    ]
+    if include_summary:
+        pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
+        parts.append(str(pkg.get("summary") or "")[:2000])
+    return "\n".join(parts)
 
 
 def _title_non_product_blocker(opp: Opportunity) -> str | None:
@@ -608,7 +612,7 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
 
     Uses title + dual-pass line text — display titles alone are not enough.
     """
-    blob = _pursuit_text_blob(opp)
+    blob = _pursuit_text_blob(opp, include_summary=False)
     if not blob.strip():
         return None
     try:
@@ -645,7 +649,7 @@ def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
     from m3.research.product_discovery_config import excluded_scope_reason
 
     raw = _raw(opp)
-    blob = _pursuit_text_blob(opp)
+    blob = _pursuit_text_blob(opp, include_summary=True)
     out: list[str] = []
     scope = excluded_scope_reason(blob) or perishable_food_reason(blob)
     if scope:

@@ -138,7 +138,7 @@ SERVICE_ONLY = re.compile(
     r"installation\s+services?|furniture\s+installation|booth\s+installation|"
     r"equipment maintenance\b|facility maintenance\b|"
     r"therapy|refuse.{0,20}collection|recyclable materials collection|"
-    r"personal services?|design services?|engineering services?|"
+    r"(?<!non-)personal services?|design services?|engineering services?|"
     r"engineering\s+and\s+traffic\s+surveys?|traffic\s+surveys?|"
     r"survey(?:ing)?\s+services?|"
     r"transport services?|helicopter\s+transport|medical services?|"
@@ -180,7 +180,7 @@ CONSTRUCTION_ONLY = re.compile(
     r")\b"
 )
 
-CATEGORY_SERVICE = re.compile(r"personal services|(?<!product )services", re.I)
+CATEGORY_SERVICE = re.compile(r"(?<!non-)personal services|(?<!product )services", re.I)
 CATEGORY_CONSTRUCTION = re.compile(r"construction", re.I)
 CATEGORY_COMMODITY = re.compile(r"commodity|goods|supplies|equipment|materials", re.I)
 

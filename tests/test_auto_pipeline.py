@@ -677,6 +677,57 @@ def test_line_blob_service_software_construction_block_worth():
         assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False, title
 
 
+def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
+    """FAR 'non-personal services' in a package summary must not block a product pump buy."""
+    from datetime import datetime, timedelta, timezone
+
+    from m3.research.auto_pipeline import (
+        _title_non_product_blocker,
+        evaluate_commercial_promise,
+    )
+
+    dual = {
+        "review_complete": True,
+        "coverage": {
+            "pages_total": 1,
+            "pages_analyzed": 1,
+            "pages_independent_review": 1,
+            "pass1_complete": True,
+            "pass2_complete": True,
+            "inventory_complete": True,
+        },
+        "line_items": [
+            {
+                "description": "Vanton Chem-Gard non-metallic horizontal centrifugal pump assembly",
+                "quantity": "1",
+                "uom": "ea",
+            },
+            {"description": "Two spare impellers", "quantity": "2", "uom": "ea"},
+        ],
+        "line_items_complete": True,
+        "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+        "shipping_delivery": {
+            "fob": "destination",
+            "freight_paid_by": "seller",
+            "evidence": "FOB destination",
+        },
+    }
+    opp = _opp(
+        title="Vanton Chem-Gard pump assembly",
+        deadline_at=datetime.now(timezone.utc) + timedelta(days=20),
+        raw_evidence={
+            "dual_pass": dual,
+            "requirement_class": "product_supply",
+            "research_package": {
+                "summary": "Non-personal services contract for supply of pump assembly."
+            },
+        },
+    )
+    opp.requirement_class = "product_supply"
+    assert _title_non_product_blocker(opp) is None
+    assert evaluate_commercial_promise(opp).get("promising") is True
+
+
 def test_empty_package_dual_pass_reopens_doc_capture():
     from m3.research.auto_pipeline import (
         ACTION_DOC_CAPTURE,

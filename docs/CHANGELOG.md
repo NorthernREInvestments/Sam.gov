@@ -4,7 +4,7 @@ Concise running log of material product changes. Prefer updating this file over 
 
 ## 2026-12-04 — Worth Reviewing bid-fit audit (can bid + would bid)
 
-- Sticky Worth rows that were services, software licenses, construction/mobilization, rentals, aviation fuel, milk, or service contracts had entered via complete buying profiles while only the short display title was classified. Pursuit gate now classifies title + dual-pass line text, expands service/software/rental/construction kills, and commits scrubbed sticky flags on list load.
+- Sticky Worth rows that were services, software licenses, construction/mobilization, rentals, aviation fuel, milk, or service contracts had entered via complete buying profiles while only the short display title was classified. Pursuit gate now classifies title + dual-pass line text, expands service/software/rental/construction kills, and commits scrubbed sticky flags on list load. FAR “non-personal services” boilerplate no longer false-rejects product buys (e.g. Vanton pump).
 
 ## 2026-12-04 — Opportunity detail 500 + Worth list scrub
 
