@@ -1,14 +1,24 @@
 # M3 Supply — Owner Acceptance & Operational Readiness
 
-**Updated:** 2026-12-02 (controlled Railway production deployment)  
+**Updated:** 2026-12-05 (GPT-10 calibration Worth-path fix)  
 **Production URL:** https://app.m3supplyllc.com  
-**Deployed commit:** `eb7802e` (hotfix) on baseline `2e81fda`  
-**Deployment ID:** `9ad2243c-2203-4705-8977-b76c5ed57761`  
-**Health build:** `20261202-controlled-production-2e81fda`  
+**Deployed commit:** `d4f555c` (historical keyword + unit-price derivation)  
 **NextBid:** Locked (`NEXTBID_ENABLED=false`, `NEXTBID_EMERGENCY_STOP=true`)  
 **OpenAI paid web_search:** Disabled  
 
 This is the **single current** owner acceptance / deployment report.
+
+### GPT-10 calibration (2026-12-05)
+
+Root cause of 0/10 Worth was execution, not the gate: USAspending keywords used full titles/sol numbers (0 hits), solicitation numbers were treated as MPNs, and award-description quantities were never turned into unit prices.
+
+After fix + re-value on production:
+| Sol | Result |
+|---|---|
+| FA486127Q0003 (Keysight FieldFox ×2) | **Worth** — supported estimate ≈ **$115,610** |
+| W912CH27QA005 (Snap-on scan tools ×4) | Value ≈ **$67,058** — still blocked on research-complete (OpenAI dual-pass / line items) |
+| W912CH27RA053 (Miller welders) | Historical unit ≈ **$17.6k** — firm qty still missing |
+| Others | Docs/FedConnect/identity gaps remain; no gate bypass |
 
 ---
 
