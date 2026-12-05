@@ -778,6 +778,11 @@ def _run_post_acquisition_auto_pipeline(
     round_results: list[dict[str, Any]] = []
     bulk: dict[str, Any] = {}
     stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
+    # Reserve wall-clock for OpenAI: overnight audits showed PDF worth-path
+    # consuming the full 210s so dual_pass rows with docs never spent the
+    # remaining daily OpenAI budget (stuck at ~$0.60/$1.00).
+    openai_reserve_sec = 75.0 if allow_openai else 0.0
+    free_stop_at = stop_at - openai_reserve_sec
     try:
         adb = _SL()
         try:
@@ -792,11 +797,11 @@ def _run_post_acquisition_auto_pipeline(
                     allow_openai=False,
                     focus_limit=max(80, base_focus * 3),
                     worth_path_only=True,
-                    stop_at_monotonic=stop_at,
+                    stop_at_monotonic=free_stop_at,
                 )
             )
             # 2) Short free general pass if time left (value/historical catch-up).
-            if _time.monotonic() < stop_at - 20:
+            if _time.monotonic() < free_stop_at - 15:
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
@@ -805,11 +810,12 @@ def _run_post_acquisition_auto_pipeline(
                         allow_openai=False,
                         focus_limit=max(40, base_focus * 2),
                         worth_path_only=False,
-                        stop_at_monotonic=stop_at,
+                        stop_at_monotonic=free_stop_at,
                     )
                 )
-            # 3) Bounded OpenAI dual-pass — never let AI stall the cycle.
-            if allow_openai and _time.monotonic() < stop_at - 15:
+            # 3) Reserved OpenAI dual-pass window — spend remaining daily budget
+            # on rows that already have docs, before the next 90s cycle.
+            if allow_openai and _time.monotonic() < stop_at - 5:
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
