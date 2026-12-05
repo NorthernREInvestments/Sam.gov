@@ -119,14 +119,18 @@ SOFTWARE_ONLY = re.compile(
     r"(?i)\b("
     r"software license|saas|subscription software|cloud subscription|"
     r"microsoft 365|office 365|software as a service|erp software|"
-    r"software only|annual software|software maintenance agreement"
+    r"software only|annual software|software maintenance agreement|"
+    r"floating\s+perpetual|concurrent\s*\(shareable\)|abaqus|"
+    r"perpetual\s+with\s+tier"
     r")\b"
 )
 
 SERVICE_ONLY = re.compile(
     r"(?i)\b("
-    r"tree trimming|tree removal|landscap(?:e|ing) services?|lawn (?:care|maintenance)|"
+    r"tree trimming|tree pruning|tree removal|landscap(?:e|ing) services?|lawn (?:care|maintenance)|"
     r"janitorial services?|custodial services?|collection services?|"
+    r"cleaning services?|general cleaning|carpet deep cleaning|"
+    r"vocational training|service contract|"
     r"lodging\s+support|hotel\s+lodging|billeting|"
     r"professional services?|consulting|staffing|"
     r"legal services?|audit services?|training services?|"

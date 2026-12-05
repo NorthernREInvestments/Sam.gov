@@ -550,17 +550,73 @@ def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
     return worth_reviewing_prerequisites_from_completion(evaluate_research_completion(opp))
 
 
-def _title_non_product_blocker(opp: Opportunity) -> str | None:
-    """Catch service/construction titles mis-stored as product_supply."""
+# Display titles are often "1 EA — …"; real service/construction language
+# lives in dual_pass line items. Audit both before Worth Reviewing.
+_NOT_BIDDABLE_PRODUCT_RE = re.compile(
+    r"(?i)\b("
+    r"janitorial|custodial|lodging|billeting|renovation|renovations|"
+    r"roof replacement|fire truck rental|equipment rental|lease of|"
+    r"alarm installation|fume hood(?:\s+alarm)?\s+installation|"
+    r"tree pruning|pruning services|cleaning services|general cleaning|"
+    r"carpet deep cleaning|vocational training|service contract|"
+    r"services,\s*non-personal|non-personal\s+services|"
+    r"mobilization|selective demolition|"
+    r"heating,\s*ventilating|air conditioning|"
+    r"software license|saas|perpetual(?:\s+with)?\s+tier|"
+    r"concurrent\s*\(shareable\)|maintenance and support|"
+    r"aviation fuel|jet fuel|diesel fuel|"
+    r"\brental\b"
+    r")\b"
+)
+
+_LICENSE_DISQUALIFY_RE = re.compile(
+    r"(?i)\b("
+    r"contractor'?s?\s*license\s*required|"
+    r"must\s*hold\s*(?:a\s*)?(?:valid\s*)?(?:class\s*)?[abc]\-?\s*license|"
+    r"licensed\s*contractor\s*only|gc\s*license\s*required|"
+    r"dea\s*license|pharmacy\s*license|hazmat\s*endorsement|"
+    r"security\s*clearance\s*required|facility\s*clearance\s*required|"
+    r"must\s*be\s*licensed\s*(?:and\s*)?bonded"
+    r")\b"
+)
+
+
+def _pursuit_text_blob(opp: Opportunity) -> str:
     title = (getattr(opp, "display_title", None) or opp.title or "").strip()
-    if not title:
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    lines = " ".join(
+        str((li or {}).get("description") or "")
+        for li in (dual.get("line_items") or [])[:25]
+        if isinstance(li, dict)
+    )
+    pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
+    summary = str(pkg.get("summary") or "")[:2000]
+    return "\n".join(
+        [
+            title,
+            getattr(opp, "title", None) or "",
+            getattr(opp, "product_category", None) or "",
+            lines,
+            summary,
+        ]
+    )
+
+
+def _title_non_product_blocker(opp: Opportunity) -> str | None:
+    """Catch service/construction/software/rental buys mis-stored as product_supply.
+
+    Uses title + dual-pass line text — display titles alone are not enough.
+    """
+    blob = _pursuit_text_blob(opp)
+    if not blob.strip():
         return None
     try:
         from m3.research.classify import classify_requirement
 
-        clf = classify_requirement(title)
+        clf = classify_requirement(blob[:1500])
     except Exception:
-        return None
+        clf = {}
     cls = str(clf.get("requirement_class") or "")
     if cls in {
         "services",
@@ -578,29 +634,9 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
         "",
     }:
         return f"title_requirement_{cls}"
-    # Classifier sometimes leaves rentals/renovations as unknown_mixed; block
-    # those title shapes so Worth stays product-quote focused.
-    low = title.lower()
-    if re.search(
-        r"\b(janitorial|custodial|lodging|billeting|renovation|renovations|"
-        r"roof replacement|fire truck rental|equipment rental|lease of|"
-        r"alarm installation|fume hood|installation)\b",
-        low,
-    ):
+    if _NOT_BIDDABLE_PRODUCT_RE.search(blob):
         return "title_requirement_service_shape"
     return None
-
-
-_LICENSE_DISQUALIFY_RE = re.compile(
-    r"(?i)\b("
-    r"contractor'?s?\s*license\s*required|"
-    r"must\s*hold\s*(?:a\s*)?(?:valid\s*)?(?:class\s*)?[abc]\-?\s*license|"
-    r"licensed\s*contractor\s*only|gc\s*license\s*required|"
-    r"dea\s*license|pharmacy\s*license|hazmat\s*endorsement|"
-    r"security\s*clearance\s*required|facility\s*clearance\s*required|"
-    r"must\s*be\s*licensed\s*(?:and\s*)?bonded"
-    r")\b"
-)
 
 
 def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
@@ -608,27 +644,20 @@ def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
     from m3.research.opportunity_checklist_triage import perishable_food_reason
     from m3.research.product_discovery_config import excluded_scope_reason
 
-    title = (getattr(opp, "display_title", None) or opp.title or "").strip()
     raw = _raw(opp)
-    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    blob_parts = [
-        title,
-        getattr(opp, "product_category", None) or "",
-        " ".join(
-            str((li or {}).get("description") or "")
-            for li in (dual.get("line_items") or [])[:20]
-            if isinstance(li, dict)
-        ),
-    ]
-    # Cheap extra text from research package summary if present.
-    pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
-    if pkg.get("summary"):
-        blob_parts.append(str(pkg.get("summary"))[:2000])
-    blob = "\n".join(blob_parts)
+    blob = _pursuit_text_blob(opp)
     out: list[str] = []
     scope = excluded_scope_reason(blob) or perishable_food_reason(blob)
     if scope:
         out.append(scope)
+    # Bare milk / fuel commodities that regex lists can miss in short titles.
+    if re.search(r"(?i)\bmilk\b", blob) and not re.search(
+        r"(?i)milk\s+(?:crate|jug|carton|dispenser|cooler)\b", blob
+    ):
+        if not any(str(x).startswith("perishable_food:") for x in out):
+            out.append("perishable_food:milk")
+    if re.search(r"(?i)\b(aviation\s+fuel|jet\s+fuel)\b", blob):
+        out.append("excluded_scope:regulated_fuel")
     if raw.get("known_disqualifying_obligation"):
         out.append("known_disqualifying_obligation")
     if _LICENSE_DISQUALIFY_RE.search(blob):

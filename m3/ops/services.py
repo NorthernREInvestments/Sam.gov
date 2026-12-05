@@ -634,6 +634,7 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
 
     now = datetime.now(timezone.utc)
     out: list[dict[str, Any]] = []
+    scrubbed = 0
     for o in rows:
         raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
         stage = (o.readiness_stage or "").strip()
@@ -643,14 +644,15 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
             continue
         if not (commercial or advanced_done):
             continue
-        # Drop sticky Worth flags on service titles / out-of-scope commodities
-        # so fast JSONB list views stay honest after classifier catch-up.
+        # Drop sticky Worth flags on service / software / rental / construction /
+        # perishable / license buys so JSONB list views stay honest after gate catch-up.
         if not advanced_done:
             from m3.research.auto_pipeline import _scope_and_license_blockers
 
             if _title_non_product_blocker(o) or _scope_and_license_blockers(o):
                 apply_worth_reviewing_flag(o)
                 db.add(o)
+                scrubbed += 1
                 continue
         if stage not in {"submitted", "awarded"} and o.deadline_at is not None:
             dl = o.deadline_at
@@ -703,6 +705,11 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
         )
         if len(out) >= limit:
             break
+    if scrubbed:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
     return out
 
 

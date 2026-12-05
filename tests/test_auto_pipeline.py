@@ -618,12 +618,62 @@ def test_chemicals_perishables_and_license_block_worth():
     for title, needle in [
         ("Chlorine and cleaning chemicals supply", "excluded_scope:"),
         ("FCI Leavenworth QTR 2 Milk Requirement", "perishable_food:"),
+        ("Milk for FCI Florence", "perishable_food:"),
         ("Lab stools — contractor's license required", "license_or_clearance_required"),
     ]:
         opp = _opp(title=title, raw_evidence={"dual_pass": dual_ok})
         c = evaluate_commercial_promise(opp)
         assert c.get("promising") is False, title
         assert any(needle in str(b) for b in (c.get("blockers") or [])), (title, c.get("blockers"))
+        assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False, title
+
+
+def test_line_blob_service_software_construction_block_worth():
+    """Display titles are often '1 EA — …'; service/software lives in lines."""
+    from m3.research.auto_pipeline import evaluate_commercial_promise, evaluate_worth_reviewing
+
+    dual_base = {
+        "review_complete": True,
+        "coverage": {
+            "pages_total": 1,
+            "pages_analyzed": 1,
+            "pages_independent_review": 1,
+            "pass1_complete": True,
+            "pass2_complete": True,
+            "inventory_complete": True,
+        },
+        "line_items_complete": True,
+        "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+        "shipping_delivery": {"fob": "destination", "evidence": "FOB destination"},
+    }
+    cases = [
+        (
+            "1 EA — Package XF",
+            [{"description": "Floating Perpetual Tier Concurrent (Shareable) Abaqus"}],
+        ),
+        (
+            "1 LOT — Site Work",
+            [{"description": "Mobilization and selective demolition for HVAC renovation"}],
+        ),
+        (
+            "1 JB — Campus Support",
+            [{"description": "Tree pruning and vocational training services, non-personal"}],
+        ),
+        (
+            "1 EA — Optics",
+            [{"description": "Zeiss microscope annual service contract"}],
+        ),
+    ]
+    for title, lines in cases:
+        dual = {**dual_base, "line_items": lines}
+        opp = _opp(title=title, raw_evidence={"dual_pass": dual, "requirement_class": "product_supply"})
+        opp.requirement_class = "product_supply"
+        c = evaluate_commercial_promise(opp)
+        assert c.get("promising") is False, (title, c.get("blockers"))
+        assert any(str(b).startswith("title_requirement_") for b in (c.get("blockers") or [])), (
+            title,
+            c.get("blockers"),
+        )
         assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False, title
 
 
