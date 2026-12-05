@@ -867,28 +867,22 @@ def queue_open_inventory_reassessment(
             _maybe_commit(stats["rejected_reopened"])
 
     if include_undervalued:
-        # Prefer rows that already look undervalued / incomplete in evidence.
-        from sqlalchemy import String, cast, or_
-
-        needles = or_(
-            cast(Opportunity.raw_evidence, String).ilike("%confirmed_below_threshold%"),
-            cast(Opportunity.raw_evidence, String).ilike('%"estimate_partial": true%'),
-            cast(Opportunity.raw_evidence, String).ilike("%below_threshold_unconfirmed%"),
-            cast(Opportunity.raw_evidence, String).ilike("%incomplete_rows%"),
-        )
-        undervalued = list(
+        # Avoid JSONB::text ILIKE (full-table sequential scans hang production).
+        # Walk a deadline-ordered Active window and classify in Python.
+        candidates = list(
             db.execute(
                 select(Opportunity)
                 .where(
                     Opportunity.status.in_(("saved", "pursuing", "researching")),
                     Opportunity.requirement_class.in_(product_classes),
-                    needles,
                 )
                 .order_by(Opportunity.deadline_at.asc().nulls_last())
-                .limit(undervalued_limit)
+                .limit(max(undervalued_limit * 4, 1200))
             ).scalars()
         )
-        for opp in undervalued:
+        for opp in candidates:
+            if stats["undervalued_queued"] >= undervalued_limit:
+                break
             if not _deadline_still_open(opp):
                 stats["skipped_closed_deadline"] += 1
                 continue
@@ -896,12 +890,26 @@ def queue_open_inventory_reassessment(
             reass = raw.get("reassessment") if isinstance(raw.get("reassessment"), dict) else {}
             if reass.get("status") == "queued" and reass.get("eligible"):
                 continue
-            reasons = ["owner_open_inventory_undervalued"]
             vr = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+            dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+            incomplete = bool(dual.get("incomplete_rows")) or bool(
+                isinstance(dual.get("incomplete_rows"), list) and dual.get("incomplete_rows")
+            )
+            undervalued_hit = bool(
+                vr.get("class") == "confirmed_below_threshold"
+                or vr.get("estimate_partial")
+                or vr.get("below_threshold_unconfirmed")
+                or incomplete
+            )
+            if not undervalued_hit:
+                continue
+            reasons = ["owner_open_inventory_undervalued"]
             if vr.get("class") == "confirmed_below_threshold":
                 reasons.append(_REASSESSMENT_REASON_BELOW)
             if vr.get("estimate_partial") or vr.get("below_threshold_unconfirmed"):
                 reasons.append("partial_or_unconfirmed_value")
+            if incomplete:
+                reasons.append("incomplete_schedule_rows")
             mark_reassessment_eligible(
                 opp,
                 reasons=reasons,
@@ -916,29 +924,43 @@ def queue_open_inventory_reassessment(
             _maybe_commit(stats["undervalued_queued"])
 
     if enqueue_active:
-        active = list(
-            db.execute(
-                select(Opportunity)
-                .where(Opportunity.status.in_(("saved", "pursuing", "researching")))
-                .order_by(Opportunity.deadline_at.asc().nulls_last())
-                .limit(active_limit)
-            ).scalars()
-        )
-        for opp in active:
-            req = (opp.requirement_class or "").lower()
-            if req in {"services", "service", "construction"}:
-                stats["skipped_non_product"] += 1
-                continue
-            if not _deadline_still_open(opp):
-                stats["skipped_closed_deadline"] += 1
-                continue
-            if _mark_high_value_priority(opp):
-                stats["high_value_marked"] += 1
+        # Stream in batches so a 5k enqueue cannot hold one giant result set.
+        batch = max(100, min(500, commit_every * 2))
+        offset = 0
+        while stats["active_enqueued"] < active_limit:
+            chunk = list(
+                db.execute(
+                    select(Opportunity)
+                    .where(Opportunity.status.in_(("saved", "pursuing", "researching")))
+                    .order_by(Opportunity.deadline_at.asc().nulls_last())
+                    .offset(offset)
+                    .limit(batch)
+                ).scalars()
+            )
+            if not chunk:
+                break
+            offset += len(chunk)
+            for opp in chunk:
+                if stats["active_enqueued"] >= active_limit:
+                    break
+                req = (opp.requirement_class or "").lower()
+                if req in {"services", "service", "construction"}:
+                    stats["skipped_non_product"] += 1
+                    continue
+                if not _deadline_still_open(opp):
+                    stats["skipped_closed_deadline"] += 1
+                    continue
+                if _mark_high_value_priority(opp):
+                    stats["high_value_marked"] += 1
+                enqueue_auto_pipeline(opp, reason="open_inventory_active")
                 _touch(opp)
-            enqueue_auto_pipeline(opp, reason="open_inventory_active")
-            _touch(opp)
-            stats["active_enqueued"] += 1
-            _maybe_commit(stats["active_enqueued"])
+                stats["active_enqueued"] += 1
+                _maybe_commit(stats["active_enqueued"])
+            print(
+                f"open_inventory_reassess progress active_enqueued={stats['active_enqueued']} "
+                f"undervalued={stats['undervalued_queued']} rejected={stats['rejected_reopened']}",
+                flush=True,
+            )
 
     db.commit()
     stats["ok"] = True
