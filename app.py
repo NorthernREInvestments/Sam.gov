@@ -500,7 +500,20 @@ def healthz():
         }
     except Exception as exc:  # noqa: BLE001
         quality_audit = {"started": False, "error": f"{type(exc).__name__}:{exc}"[:120]}
-    return {"ok": True, "build": BUILD_ID, "auto_pipeline": auto_pipeline, "quality_audit": quality_audit}
+    sam_pdf: dict = {}
+    try:
+        from m3.research import sam_budget as _sb
+
+        sam_pdf = _sb.pdf_snapshot()
+    except Exception as exc:  # noqa: BLE001
+        sam_pdf = {"error": f"{type(exc).__name__}:{exc}"[:120]}
+    return {
+        "ok": True,
+        "build": BUILD_ID,
+        "auto_pipeline": auto_pipeline,
+        "quality_audit": quality_audit,
+        "sam_pdf": sam_pdf,
+    }
 
 
 @app.get("/api/m3/procurement/queues")

@@ -2850,7 +2850,10 @@ def run_parallel_doc_capture_batch(
     advanced = sum(int(r.get("advanced_steps") or 0) for r in results)
     files_downloaded = 0
     portal_or_empty = 0
+    skip_counts: dict[str, int] = {}
     for r in results:
+        sk = str(r.get("skipped") or "") or ("error" if r.get("error") else "ok")
+        skip_counts[sk] = int(skip_counts.get(sk) or 0) + 1
         for d in r.get("details") or []:
             if not isinstance(d, dict):
                 continue
@@ -2862,10 +2865,20 @@ def run_parallel_doc_capture_batch(
             st2 = str(r.get("doc_status") or "")
             if "external_portal" in st2 or "no_attachments" in st2:
                 portal_or_empty += 1
+    try:
+        from m3.research import sam_budget as _sb_log
+
+        _pdf_rem = _sb_log.remaining_today(
+            _sb_log.KIND_PDF, ceiling=_sb_log.pdf_daily_budget()
+        )
+        _pdf_ceil = _sb_log.pdf_daily_budget()
+    except Exception:
+        _pdf_rem, _pdf_ceil = None, None
     print(
         f"parallel_doc_capture workers={workers} candidates={len(ids)} "
         f"advanced_steps={advanced} files_downloaded={files_downloaded} "
-        f"portal_or_empty={portal_or_empty} "
+        f"portal_or_empty={portal_or_empty} skips={skip_counts} "
+        f"pdf_remain={_pdf_rem}/{_pdf_ceil} "
         f"elapsed={_time_mod.monotonic() - started:.1f}s",
         flush=True,
     )
