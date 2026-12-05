@@ -292,6 +292,21 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
     local_docs = _existing_local_docs(notice_id)
     urls = list(item.get("document_urls") or [])
     resource_ids: list[tuple[str, str | None]] = []
+    external_links: list[dict[str, Any]] = []
+
+    def _is_external_link_resource(res: dict[str, Any]) -> bool:
+        """FedConnect / portal pointers are type=link with size 0 — not files."""
+        rtype = str(res.get("type") or "").strip().lower()
+        if rtype in {"link", "url", "external", "external_link"}:
+            return True
+        try:
+            size = int(res.get("size") or 0)
+        except Exception:
+            size = 0
+        uri = str(res.get("uri") or res.get("url") or res.get("href") or "")
+        if size <= 0 and uri.startswith("http") and "sam.gov" not in uri.lower():
+            return True
+        return False
 
     if not urls and not local_docs:
         # Last resort — list resources (1 attachment credit)
@@ -300,8 +315,28 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             for res in listed.get("resources") or []:
                 if not isinstance(res, dict):
                     continue
+                href = (
+                    res.get("uri")
+                    or res.get("url")
+                    or res.get("href")
+                    or res.get("downloadUrl")
+                )
+                if _is_external_link_resource(res):
+                    if isinstance(href, str) and href.startswith("http"):
+                        external_links.append(
+                            {
+                                "url": href,
+                                "resource_id": res.get("resourceId") or res.get("id"),
+                                "attachment_id": res.get("attachmentId"),
+                                "description": res.get("description") or res.get("name"),
+                                "type": res.get("type") or "link",
+                                "portal": urlparse(href).hostname,
+                            }
+                        )
+                    continue
                 rid = str(
                     res.get("resourceId")
+                    or res.get("attachmentId")
                     or res.get("id")
                     or res.get("fileId")
                     or ""
@@ -309,8 +344,7 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
                 name = res.get("name") or res.get("fileName") or res.get("title")
                 if rid:
                     resource_ids.append((rid, str(name) if name else None))
-                href = res.get("url") or res.get("href") or res.get("downloadUrl")
-                if isinstance(href, str) and href.startswith("http"):
+                if isinstance(href, str) and href.startswith("http") and "sam.gov" in href.lower():
                     urls.append(href)
         except SamBudgetExhausted as exc:
             failed.append({"error": f"list_resources_budget:{exc}"})
@@ -318,6 +352,11 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             failed.append({"error": f"list_resources:{type(exc).__name__}:{exc}"})
 
     for url in urls:
+        # Never treat FedConnect/portal HTML shells as SAM file downloads.
+        host = (urlparse(url).hostname or "").lower()
+        if host and "sam.gov" not in host:
+            external_links.append({"url": url, "type": "document_url", "portal": host})
+            continue
         rid = _resource_id_from_url(url)
         if rid:
             resource_ids.append((rid, unquote(urlparse(url).path.split("/")[-1]) or None))
@@ -330,6 +369,17 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             continue
         seen_rid.add(rid)
         unique_resources.append((rid, name))
+
+    # Dedupe external links
+    seen_ext: set[str] = set()
+    unique_external: list[dict[str, Any]] = []
+    for link in external_links:
+        u = str(link.get("url") or "").strip()
+        if not u or u in seen_ext:
+            continue
+        seen_ext.add(u)
+        unique_external.append(link)
+    external_links = unique_external
 
     # Start with reused locals mirrored into keep layout
     for doc in local_docs:
@@ -409,6 +459,11 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
         **item,
         "saved_documents": saved,
         "failed_documents": failed,
+        "external_attachment_links": external_links,
         "keep_dir": str(dest_dir),
-        "documents_available": "yes" if saved else item.get("documents_available") or "unknown",
+        "documents_available": (
+            "yes"
+            if saved
+            else ("external_portal" if external_links else item.get("documents_available") or "unknown")
+        ),
     }

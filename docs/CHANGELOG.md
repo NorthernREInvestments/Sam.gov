@@ -2,6 +2,20 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Calibration root-cause fixes (same bar as GPT)
+
+- MPN extraction: support `Part Number` / `P/N` / `Mfr Part No`; stop capturing the word `Number`; promote title/body bare PNs (e.g. PV90-4, KRSC325MPBO); reject solicitation-shaped tokens.
+- Wire extracted MPN onto `raw.mpn` and re-run supplier + value after doc capture; feed live supplier API prices into valuation; use doc_capture line items / firm qty+MPN as priced lines.
+- SAM `type=link` resources (FedConnect etc.): stop downloading as files (was HTTP 400); persist external portal URLs; mark `researched_external_portal` instead of spinning.
+
+## 2026-12-05 — GPT-10 calibration: extraction + pipeline methodology fixes
+
+- Baseline + independent pipeline run for the Dec 3 SAM calibration set (10 sols). None reached Worth Reviewing; evidence-backed gaps documented.
+- Fixed bare `NTE` matching inside brand names (e.g. Interacoustics → false $8.6M ceiling on a product number).
+- Reject SF-1449 form header `QUANTITY 22. UNIT` as an ordered quantity.
+- Doc-capture now stores the scalar quantity (not the boolean `quantity_extracted` flag) and does not write `"True"` onto `opportunity.quantity`.
+- Dual-pass no longer spins when OpenAI page budget is paused with 0 pages analyzed.
+
 ## 2026-12-05 — Site freeze from DB lock pile-up
 
 - Root cause: idle-in-transaction on `users` plus concurrent `ALTER TABLE` from bootstrap/`railway run` blocked every login SELECT. Cleared stuck backends; bootstrap now uses an advisory lock and skips existing columns; DB connections set `idle_in_transaction_session_timeout=30s`.

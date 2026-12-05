@@ -13,6 +13,55 @@ def test_extract_quantity_explicit():
     assert r["quantity_is_ordered"]
 
 
+def test_sf1449_form_header_quantity_22_rejected():
+    """Federal form column labels must not become ordered quantity 22."""
+    sf = (
+        "ITEM NO. SCHEDULE OF SUPPLIES/SERVICES 20. See CONTINUATION Page "
+        "21. QUANTITY 22. UNIT 23. UNIT PRICE 24. AMOUNT"
+    )
+    r = extract_quantity_fields(sf, title="PV90-4 Ground Power Unit (GPU)")
+    assert not r.get("quantity_is_ordered")
+    assert r.get("quantity") != "22"
+    assert not any(
+        str(c.get("value")) == "22.0" and c.get("counts_as_ordered")
+        for c in (r.get("quantity_candidates") or [])
+    )
+
+
+def test_mpn_labels_and_title_part_numbers():
+    from m3.research.extract_fields import extract_identity_fields
+
+    assert (
+        extract_identity_fields("Part Number: KRSC325MPBO").get("manufacturer_part_number")
+        == "KRSC325MPBO"
+    )
+    assert extract_identity_fields("P/N PV90-4").get("manufacturer_part_number") == "PV90-4"
+    assert (
+        extract_identity_fields("Mfr Part No: N9913C").get("manufacturer_part_number")
+        == "N9913C"
+    )
+    assert (
+        extract_identity_fields(
+            "Manufacturer Part Number: ABC-123"
+        ).get("manufacturer_part_number")
+        == "ABC-123"
+    )
+    # Title bare PN; solicitation number in title must not win.
+    assert (
+        extract_identity_fields(
+            "", title="PV90-4 Ground Power Unit (GPU)"
+        ).get("manufacturer_part_number")
+        == "PV90-4"
+    )
+    assert (
+        extract_identity_fields(
+            "Snap-on KRSC325MPBO workstation",
+            title="Solicitation for Diagnostic Scan Tools W912CH27QA005",
+        ).get("manufacturer_part_number")
+        == "KRSC325MPBO"
+    )
+
+
 def test_extract_does_not_invent():
     r = extract_quantity_fields("Office supplies under an indefinite quantity / requirements contract.")
     assert not r["quantity_extracted"]

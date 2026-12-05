@@ -34,11 +34,17 @@ from typing import Any
 _CTX_VALUE = (
     r"(?:estimated\s+(?:contract\s+)?(?:value|cost|amount|price)|"
     r"contract\s+(?:value|ceiling)|estimated\s+budget|budget(?:ed)?\s+(?:amount|of)?|"
-    r"not[\s-]to[\s-]exceed|NTE|ceiling\s+(?:price|amount|value)|"
+    # \bNTE\b — bare NTE previously matched inside brand names (Interacoustics).
+    r"not[\s-]to[\s-]exceed|\bNTE\b|ceiling\s+(?:price|amount|value)|"
     r"maximum\s+(?:contract\s+)?(?:value|amount|price|ceiling)|"
     r"anticipated\s+(?:contract\s+)?value|"
-    r"independent\s+government\s+(?:cost\s+)?estimate|IGCE|government\s+estimate|"
+    r"independent\s+government\s+(?:cost\s+)?estimate|\bIGCE\b|government\s+estimate|"
     r"total\s+estimated)"
+)
+# Digits that are product/part/model/catalog identifiers are never budgets.
+_IDENTIFIER_NEAR_MONEY_RE = re.compile(
+    r"(?i)(?:product|part|model|catalog|stock|item|sku|mpn|nsn|manufacturer)\s*"
+    r"(?:number|no\.?|#|id)?\s*[:#-]?\s*$"
 )
 _MONEY = r"\$?\s*([\d][\d,]*(?:\.\d{1,2})?)\s*(k|m|mm|thousand|million)?"
 
@@ -91,7 +97,11 @@ def extract_published_estimates(
 
     def _kind(m: re.Match[str]) -> str:
         head = m.group(0).lower()
-        if "not" in head and "exceed" in head or "nte" in head or "ceiling" in head or "maximum" in head:
+        if (
+            ("not" in head and "exceed" in head)
+            or "ceiling" in head
+            or re.search(r"\b(?:maximum|nte)\b", head)
+        ):
             return "contract_ceiling"
         if "budget" in head:
             return "buyer_published_budget"
@@ -104,10 +114,28 @@ def extract_published_estimates(
             return True
         return value >= 10_000
 
+    def _looks_like_identifier(m: re.Match[str]) -> bool:
+        """Reject Product Number / MPN / NSN digits mistaken for dollars."""
+        before = body[max(0, m.start()) : m.start(1) if m.lastindex else m.end()]
+        # Immediate left of the captured digits.
+        digit_start = m.start(1) if m.lastindex and m.group(1) is not None else m.start()
+        left = body[max(0, digit_start - 48) : digit_start]
+        if _IDENTIFIER_NEAR_MONEY_RE.search(left):
+            return True
+        # Whole match spanned a product-number label (NTE-inside-brand case).
+        if re.search(
+            r"(?i)\b(?:product|part|model|catalog|stock)\s*(?:number|no\.?|#)\b",
+            m.group(0),
+        ):
+            return True
+        return False
+
     for m in _RANGE_RE.finditer(body):
         lo = _money_value(m.group(1), m.group(2))
         hi = _money_value(m.group(3), m.group(4))
         if not _plausible(m, lo, m.group(2)) or not _plausible(m, hi, m.group(4)):
+            continue
+        if _looks_like_identifier(m):
             continue
         if hi < lo:
             lo, hi = hi, lo
@@ -127,6 +155,8 @@ def extract_published_estimates(
     for m in _SINGLE_RE.finditer(body):
         v = _money_value(m.group(1), m.group(2))
         if not _plausible(m, v, m.group(2)):
+            continue
+        if _looks_like_identifier(m):
             continue
         if (v, None) in seen or any(o["amount_min"] == v for o in out):
             continue

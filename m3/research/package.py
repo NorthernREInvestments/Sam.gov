@@ -1578,7 +1578,9 @@ def _acquire_solicitation_package_inner(
             document_text=evidence_text,
         )
         qty = extract_quantity_fields(evidence_text, title=pkg.title or "")
-        ident = extract_identity_fields(evidence_text)
+        ident = extract_identity_fields(
+            evidence_text, title=str(pkg.title or item.get("title") or "")
+        )
         pkg.classification_hint = _sanitize_jsonable(
             {
                 "requirement_class": cls.get("requirement_class"),

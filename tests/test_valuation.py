@@ -85,6 +85,23 @@ def test_extract_rejects_solicitation_numbers_and_fsc_codes():
     assert extract_published_estimates("PVS-14 tubes, maximum 14 per system") == []
 
 
+def test_extract_rejects_nte_inside_brand_and_product_numbers():
+    # Bare NTE previously matched inside "Interacoustics" and treated the
+    # Product Number as an $8.6M contract ceiling.
+    brand = (
+        "Brand Name: Interacoustics Equinox EVO o Product Number: 8604244 "
+        "Quantity: 1 For additional systems"
+    )
+    assert extract_published_estimates(brand) == []
+    assert extract_published_estimates(
+        "estimated contract value Product Number: 8604244 for the system"
+    ) == []
+    # Real NTE with a dollar amount still counts.
+    out = extract_published_estimates("NTE $250,000 for the base period.")
+    assert out and out[0]["amount_min"] == 250_000.0
+    assert out[0]["kind"] == "contract_ceiling"
+
+
 def test_quantity_basis_distinguishes_estimated_volumes():
     assert classify_quantity_basis("100 EA") == "firm"
     assert classify_quantity_basis("Estimated quantity: 100 EA (IDIQ)") == "estimated"

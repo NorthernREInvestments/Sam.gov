@@ -95,8 +95,35 @@ BARE_EA_RE = re.compile(
     r"(each|ea\.?|units?|pcs?|pieces|sets?|boxes|cases|kits?)\b"
 )
 
+# Labeled part numbers. Require number/no/# after "part" so "Manufacturer Part
+# Number: X" does not capture the word "Number" as the MPN.
 MPN_RE = re.compile(
-    r"(?i)(?:mfr\.?\s*part|manufacturer\s*part|mpn|part\s*#|model\s*(?:#|no\.?))\s*[:\s]*([A-Z0-9][A-Z0-9\-/.]{2,})"
+    r"(?i)(?:"
+    r"(?:mfr\.?|manufacturer)\s*part(?:\s*(?:number|no\.?|#))?|"
+    r"part\s*(?:number|no\.?|#)|"
+    r"model\s*(?:number|no\.?|#)|"
+    r"\bmpn\b|\bp\s*/\s*n\b|\bpn\b"
+    r")\s*[:#=\-\s]*([A-Z0-9][A-Z0-9\-/.]{2,})"
+)
+# Reject label leftovers / solicitation-shaped tokens mistaken for MPNs.
+_MPN_REJECT_RE = re.compile(
+    r"(?i)^(number|no|model|part|mpn|pn|none|n/?a|unknown|tbd)$"
+)
+_SOLICITATION_SHAPED_RE = re.compile(
+    r"(?i)^(?:"
+    r"W\d{3}[A-Z0-9]{4,}|"  # W912CH27QA005
+    r"FA\d{2,}[A-Z0-9]+|"  # FA486127Q0003
+    r"SPE[A-Z0-9\-]+|"
+    r"N[A-Z]?\d{6,}|"
+    r"\d{5,}[A-Z]{2,}\d{2,}|"  # 89503227QWA000760
+    r"[A-Z]{1,3}\d{4,}[A-Z]\d{3,}"  # mixed agency solicitation forms
+    r")$"
+)
+# Title / schedule bare commercial PNs: mixed alnum token with a digit, not a sol#.
+_TITLE_MPN_RE = re.compile(
+    r"(?i)\b([A-Z]{1,6}\d{1,4}[A-Z0-9\-]{0,12}\d[A-Z0-9\-]{0,12}"
+    r"|\d{1,3}[A-Z]{2,6}\d{0,4}[A-Z0-9\-]{2,16}"
+    r"|[A-Z]{2,}\d{2,}[A-Z0-9\-]{1,16})\b"
 )
 NSN_RE = re.compile(r"(?i)\bNSN\s*[:\s]*(\d{4}-\d{2}-\d{3}-\d{4})\b")
 DEADLINE_RE = re.compile(
@@ -213,6 +240,16 @@ NON_QUANTITY_CONTEXT_RE = re.compile(
     r"24\s*/\s*7|24x7|"
     r"\$\s*[\d,]+|\d+\s*(?:million|billion)\b|"
     r"option\s*(?:year|period|term)s?|renewal\s+options?"
+    r")"
+)
+# SF-1449 / standard federal form column headers: "21. QUANTITY 22. UNIT 23. UNIT PRICE"
+# The form field number 22 must never become the ordered quantity.
+SF1449_FORM_QTY_HEADER_RE = re.compile(
+    r"(?i)(?:"
+    r"\b2[01]\.\s*QUANTITY\s*22\b|"
+    r"\bQUANTITY\s*22\s*\.?\s*UNIT(?:\s*PRICE|\s*23\.|\b)|"
+    r"SCHEDULE\s+OF\s+SUPPLIES.{0,60}?\bQUANTITY\s*22\b|"
+    r"\bITEM\s+NO\.?\b.{0,80}?\bQUANTITY\s*22\b"
     r")"
 )
 PACKAGE_UNITS = {
@@ -343,6 +380,9 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             return
         if re.search(r"(?i)\b\d+\s*k\s*v\b|\b\d+kv\b", snippet or ""):
             return
+        # SF-1449 column header "QUANTITY 22. UNIT" is a form label, not a buy qty.
+        if SF1449_FORM_QTY_HEADER_RE.search(snippet or ""):
+            return
         if title and SERVICE_TITLE_REJECT_RE.search(title) and ordered:
             return
         candidates.append(
@@ -370,8 +410,15 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         unit = m.group(2)
         if val is None:
             continue
+        # Expand snippet so SF-1449 header rejection can see surrounding labels.
+        snip = blob[max(0, m.start() - 40) : min(len(blob), m.end() + 24)]
+        if SF1449_FORM_QTY_HEADER_RE.search(snip):
+            continue
+        after = blob[m.end() : m.end() + 16]
+        if re.match(r"(?i)^\s*\.?\s*UNIT\b", after):
+            continue
         sem = "ESTIMATED_QUANTITY" if qty_kind == "estimated" else "ORDERED_QUANTITY"
-        _add(val, unit, m.group(0), sem, ordered=True)
+        _add(val, unit, snip, sem, ordered=True)
 
     # 3) "furnish/purchase N units" / "purchase of N ..."
     for m in FURNISH_QTY_RE.finditer(blob):
@@ -482,15 +529,20 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         val = _num(m.group(2))
         if val is None:
             continue
+        snip = m.group(0)[:160]
+        if SF1449_FORM_QTY_HEADER_RE.search(snip) or SF1449_FORM_QTY_HEADER_RE.search(
+            blob[max(0, m.start() - 20) : min(len(blob), m.end() + 20)]
+        ):
+            continue
         line_items.append(
             {
                 "line_ref": m.group(1),
                 "quantity": val,
-                "snippet": m.group(0)[:160],
+                "snippet": snip,
                 "semantic": "LINE_ITEM_QUANTITY",
             }
         )
-        _add(val, None, m.group(0), "LINE_ITEM_QUANTITY", ordered=True)
+        _add(val, None, snip, "LINE_ITEM_QUANTITY", ordered=True)
         if len(line_items) >= 20:
             break
 
@@ -502,7 +554,13 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             continue
         if 1900 <= val <= 2100:
             continue
-        _add(val, "EA", m.group(0), "LINE_ITEM_QUANTITY", ordered=True)
+        snip = blob[max(0, m.start() - 40) : min(len(blob), m.end() + 24)]
+        if SF1449_FORM_QTY_HEADER_RE.search(snip):
+            continue
+        after = blob[m.end() : m.end() + 16]
+        if re.match(r"(?i)^\s*\.?\s*UNIT\b", after):
+            continue
+        _add(val, "EA", snip, "LINE_ITEM_QUANTITY", ordered=True)
 
     # 5) Ambiguous parenthetical "(300 UNIT)" — NOT ordered without more evidence
     # Exception: title-only "(N units)" on a product purchase title is ordered.
@@ -768,14 +826,44 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
     return result
 
 
-def extract_identity_fields(text: str) -> dict[str, Any]:
+def _clean_mpn_candidate(raw: str | None) -> str | None:
+    tok = re.sub(r"^[^A-Z0-9]+|[^A-Z0-9]+$", "", str(raw or "").strip(), flags=re.I)
+    if len(tok) < 3 or len(tok) > 40:
+        return None
+    if not re.search(r"\d", tok):
+        return None
+    if _MPN_REJECT_RE.search(tok):
+        return None
+    if _SOLICITATION_SHAPED_RE.search(tok):
+        return None
+    return tok[:64]
+
+
+def extract_identity_fields(text: str, *, title: str = "") -> dict[str, Any]:
     """Evidence-backed identity/admin fields from solicitation body. Never invents."""
     out: dict[str, Any] = {}
     blob = text or ""
-    m = MPN_RE.search(blob)
+    title_blob = title or ""
+    search_blob = f"{title_blob}\n{blob}" if title_blob else blob
+    m = MPN_RE.search(search_blob)
     if m:
-        out["manufacturer_part_number"] = m.group(1)[:64]
-        out["mpn_evidence"] = m.group(0)[:100]
+        cleaned = _clean_mpn_candidate(m.group(1))
+        if cleaned:
+            out["manufacturer_part_number"] = cleaned
+            out["mpn_evidence"] = m.group(0)[:100]
+    if not out.get("manufacturer_part_number"):
+        # Bare commercial PN in title first, then body (e.g. PV90-4 / KRSC325MPBO).
+        for source_name, region in (("title", title_blob), ("body", blob)):
+            if not region or out.get("manufacturer_part_number"):
+                continue
+            for tm in _TITLE_MPN_RE.finditer(region):
+                cleaned = _clean_mpn_candidate(tm.group(1))
+                if not cleaned:
+                    continue
+                if re.search(r"[A-Za-z]", cleaned) and re.search(r"\d", cleaned):
+                    out["manufacturer_part_number"] = cleaned
+                    out["mpn_evidence"] = f"{source_name}:{tm.group(0)[:80]}"
+                    break
     m = NSN_RE.search(blob)
     if m:
         out["nsn"] = m.group(1)
@@ -820,7 +908,7 @@ def enrich_item_from_text(item: dict[str, Any], text: str, *, source: str = "doc
     """Return copy of item with extracted fields when missing. Does not overwrite verified values."""
     out = dict(item)
     qty = extract_quantity_fields(text, title=str(out.get("title") or ""))
-    ident = extract_identity_fields(text)
+    ident = extract_identity_fields(text, title=str(out.get("title") or ""))
     if qty.get("quantity_semantic") == "MULTI_LINE_ITEM" and qty.get("quantity_extracted"):
         out["quantity"] = None  # never collapse multi-line into one scalar
         out["quantity_unit"] = None

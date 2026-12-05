@@ -150,17 +150,31 @@ Quote-worthy still does **not** require a firm supplier quote. Bid-ready does.
 
 ---
 
-## 12. Remaining owner actions
+## 12. GPT-10 calibration audit (2026-12-05)
+
+Independent screen of the Dec 3 SAM CSV (10 sols). Baseline audited before any status change; normal pipeline re-run without seeding GPT pricing.
+
+| Result | Count |
+|---|---|
+| Imported | 10/10 |
+| Worth Reviewing after independent research | **0/10** (correct under current evidence) |
+| Docs retrieved after re-run | 8/10 (#4/#9 still SAM resource HTTP 400) |
+| SAM PDF credits this pass | 52 (114→166 of 900) |
+
+Material methodology bugs found and fixed in-code: SF-1449 `QUANTITY 22` false qty; bare `NTE` matching inside brand names (false $8.6M ceiling); boolean `"True"` written as quantity; dual-pass spin when OpenAI page budget paused. False values scrubbed on the calibration set. Open gaps: notice-level dedup, multi-line BOM parsing, title→MPN, commercial public-price depth, SAM 400 downloads. Evidence under `data/calibration_*_20261205.json`. Canvas: `calibration-gpt10-audit`.
+
+## 13. Remaining owner actions
 
 1. Review https://app.m3supplyllc.com `/ops` and value-research queues.
 2. Decide whether to install `beautifulsoup4` for free HTML portals (optional dependency fix).
 3. Authorize deeper PDF / dual-pass spend only per-opportunity within $1/day.
 4. Continue supplier catalog intake for Sam sourcing.
 5. Keep NextBid locked until a deliberate retain/cancel decision.
+6. Deploy the calibration extraction fixes so production code matches the scrubbed data.
 
 ---
 
-## 13. Rollback readiness
+## 14. Rollback readiness
 
 **Ready.** Prior image/commit documented in `docs/DEPLOYMENT.md`. DB backup + volume intact. Do not wipe `/data` on rollback.
 

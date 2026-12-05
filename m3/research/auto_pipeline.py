@@ -126,6 +126,30 @@ def _desc_tokens(text: Any) -> set[str]:
     }
 
 
+def _opportunity_mpn(opp: Opportunity) -> str | None:
+    """Canonical MPN from raw / doc_capture — never invent."""
+    raw = _raw(opp)
+    for key in ("mpn", "part_number", "manufacturer_part_number"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:64]
+    dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    val = dc.get("manufacturer_part_number")
+    if isinstance(val, str) and val.strip():
+        return val.strip()[:64]
+    # Last resort: title-only extraction (e.g. PV90-4 in the listing title).
+    try:
+        from m3.research.extract_fields import extract_identity_fields
+
+        ident = extract_identity_fields("", title=str(opp.title or opp.display_title or ""))
+        mpn = ident.get("manufacturer_part_number")
+        if mpn:
+            return str(mpn)[:64]
+    except Exception:
+        pass
+    return None
+
+
 def _line_item_value_estimates(
     opp: Opportunity, hist: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
@@ -141,7 +165,25 @@ def _line_item_value_estimates(
     """
     raw = _raw(opp)
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    lines = dual.get("line_items") or []
+    lines = list(dual.get("line_items") or [])
+    if not lines:
+        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        lines = list(dc.get("line_items") or [])
+    # Single firm qty + known product: synthesize one priced line so catalog/API
+    # unit prices can form a ballpark without waiting on dual-pass AI.
+    if not lines:
+        qty = _parse_qty(opp.quantity)
+        mpn = _opportunity_mpn(opp)
+        title = str(opp.display_title or opp.title or "").strip()
+        if qty and (mpn or title):
+            lines = [
+                {
+                    "description": title[:160] or (mpn or "product"),
+                    "quantity": qty,
+                    "mpn": mpn,
+                    "uom": "EA",
+                }
+            ]
     if not lines:
         return []
     hist = hist or {}
@@ -391,14 +433,24 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
                 ),
             }
         )
-    # Whole-quantity fallback unit sources: catalog, then commercial profile.
+    # Whole-quantity fallback unit sources: catalog, live supplier API, then
+    # commercial profile. Live API hits are paid/metered responses already kept.
+    suppliers = raw.get("supplier_research") or {}
     if unit is None:
-        suppliers = raw.get("supplier_research") or {}
         for m in suppliers.get("catalog_matches") or []:
             if isinstance(m, dict) and m.get("published_price") not in (None, ""):
                 unit = float(m["published_price"])
                 unit_source = "catalog_published_price"
                 break
+    if unit is None:
+        for hit in suppliers.get("api_price_lookups") or []:
+            if not isinstance(hit, dict) or not hit.get("ok"):
+                continue
+            if hit.get("unit_price") in (None, ""):
+                continue
+            unit = float(hit["unit_price"])
+            unit_source = "commercial_or_manufacturer_price"
+            break
     if unit is None:
         for c in profile.get("commercial_prices") or []:
             if isinstance(c, dict) and (c.get("unit_price") or c.get("price")):
@@ -1022,6 +1074,10 @@ def decide_next_action(opp: Opportunity) -> str:
     lines_ok, award_ok, ship_ok = _profile_fields_ok(dual_now) if dual_now else (False, False, False)
     if dual_now and not (lines_ok and award_ok and ship_ok):
         retry = int(dual_now.get("profile_retry_count") or 0)
+        cov = dual_now.get("coverage") if isinstance(dual_now.get("coverage"), dict) else {}
+        # OpenAI page budget exhausted with zero pages read: park — do not spin.
+        if cov.get("budget_paused") and int(cov.get("pages_analyzed") or 0) <= 0:
+            return ACTION_DONE
         # After free retries + reserved OpenAI retry, stop re-entering dual_pass
         # (that starved PDF downloads and froze overnight OpenAI spend).
         exhausted = bool(dual_now.get("openai_reserved_retry_at")) and retry >= 3
@@ -1164,7 +1220,7 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         "buyer_name": opp.buyer_name,
         "quantity": opp.quantity,
         "nsn": (_raw(opp).get("nsn") or _raw(opp).get("NSN")),
-        "mpn": (_raw(opp).get("mpn") or _raw(opp).get("part_number")),
+        "mpn": _opportunity_mpn(opp),
         "solicitation_number": opp.solicitation_number,
     }
     hist = research_historical_for_item(
@@ -1240,8 +1296,8 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
     raw = _raw(opp)
     item = {
         "title": opp.title,
-        "mpn": raw.get("mpn"),
-        "nsn": raw.get("nsn"),
+        "mpn": _opportunity_mpn(opp),
+        "nsn": raw.get("nsn") or (raw.get("doc_capture") or {}).get("nsn"),
         "what_they_want": raw.get("what_they_want"),
     }
     try:
@@ -1614,6 +1670,44 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "status": "researched_no_attachments",
                 "text_chars": 0,
             }
+        # SAM listed only external portal links (FedConnect etc.) — not file bytes.
+        if pr.get("ok") and pr.get("external_portal_required"):
+            raw = _raw(opp)
+            links = pr.get("external_attachment_links") or raw.get("external_attachment_links") or []
+            raw["doc_capture"] = {
+                "at": _utc(),
+                "status": "researched_external_portal",
+                "downloaded_count": 0,
+                "identified_count": int(pr.get("identified_count") or 0),
+                "text_chars": 0,
+                "documents": [],
+                "external_attachment_links": links[:12],
+                "failure_reason": "attachments_hosted_on_external_portal",
+            }
+            opp.raw_evidence = raw
+            # Still run identity from title + value with whatever we have.
+            from m3.research.extract_fields import extract_identity_fields
+
+            ident = extract_identity_fields(
+                "", title=str(opp.title or opp.display_title or "")
+            )
+            mpn = ident.get("manufacturer_part_number")
+            if mpn and not (raw.get("mpn") or raw.get("part_number")):
+                raw["mpn"] = str(mpn)[:64]
+                raw["part_number"] = str(mpn)[:64]
+                opp.raw_evidence = raw
+            try:
+                _step_supplier(db, opp)
+            except Exception:
+                pass
+            _step_value_research(opp)
+            return {
+                "ok": True,
+                "action": ACTION_DOC_CAPTURE,
+                "status": "researched_external_portal",
+                "text_chars": 0,
+                "external_links": len(links),
+            }
         pkg_res = _step_package(db, opp)
         if not pkg_res.get("ok"):
             # Budget-blocked or retrieval failure: stay queued, reason kept.
@@ -1638,6 +1732,41 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         pr = raw.get("package_retrieval") or {}
         # Package step succeeded but still zero bytes: never fake "researched".
         if int(pr.get("downloaded_count") or 0) <= 0:
+            if pr.get("external_portal_required"):
+                links = pr.get("external_attachment_links") or []
+                raw["doc_capture"] = {
+                    "at": _utc(),
+                    "status": "researched_external_portal",
+                    "reason": "attachments_hosted_on_external_portal",
+                    "downloaded_count": 0,
+                    "identified_count": int(pr.get("identified_count") or 0),
+                    "text_chars": 0,
+                    "documents": [],
+                    "external_attachment_links": links[:12],
+                    "failure_reason": "attachments_hosted_on_external_portal",
+                }
+                opp.raw_evidence = raw
+                from m3.research.extract_fields import extract_identity_fields
+
+                ident = extract_identity_fields(
+                    "", title=str(opp.title or opp.display_title or "")
+                )
+                mpn = ident.get("manufacturer_part_number")
+                if mpn and not (raw.get("mpn") or raw.get("part_number")):
+                    raw["mpn"] = str(mpn)[:64]
+                    raw["part_number"] = str(mpn)[:64]
+                    opp.raw_evidence = raw
+                try:
+                    _step_supplier(db, opp)
+                except Exception:
+                    pass
+                _step_value_research(opp)
+                return {
+                    "ok": True,
+                    "action": ACTION_DOC_CAPTURE,
+                    "status": "researched_external_portal",
+                    "text_chars": 0,
+                }
             status = (
                 "researched_no_attachments"
                 if pr.get("no_attachments")
@@ -1679,7 +1808,11 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
 
     text = extracted.get("text") or ""
     qty = extract_quantity_fields(text, title=str(opp.title or "")) if text else {}
-    ident = extract_identity_fields(text) if text else {}
+    ident = (
+        extract_identity_fields(text, title=str(opp.title or opp.display_title or ""))
+        if text
+        else extract_identity_fields("", title=str(opp.title or opp.display_title or ""))
+    )
     estimates = (
         extract_published_estimates(text, source="solicitation_documents") if text else []
     )
@@ -1691,10 +1824,11 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         "text_chars": len(text),
         "documents": extracted.get("docs") or [],
         "failure_reason": None if extracted.get("ok") else extracted.get("reason"),
-        "quantity": qty.get("quantity_extracted"),
+        "quantity": qty.get("quantity"),
         "quantity_unit": qty.get("quantity_unit"),
         "quantity_kind": qty.get("quantity_kind"),
         "quantity_semantic": qty.get("quantity_semantic"),
+        "quantity_extracted": bool(qty.get("quantity_extracted")),
         "line_items": (qty.get("line_items") or [])[:40],
         "manufacturer_part_number": ident.get("manufacturer_part_number"),
         "nsn": ident.get("nsn"),
@@ -1707,16 +1841,36 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
     raw["doc_capture"] = capture
     if estimates:
         raw["published_estimates"] = estimates
+    # Promote identity onto canonical raw keys used by historical/supplier/value.
+    mpn = ident.get("manufacturer_part_number")
+    if mpn and not (raw.get("mpn") or raw.get("part_number")):
+        raw["mpn"] = str(mpn)[:64]
+        raw["part_number"] = str(mpn)[:64]
+        if ident.get("mpn_evidence"):
+            raw["mpn_evidence"] = str(ident["mpn_evidence"])[:160]
+    if ident.get("nsn") and not raw.get("nsn"):
+        raw["nsn"] = str(ident["nsn"])[:32]
+    if ident.get("set_aside_extracted") and not (opp.set_aside or "").strip():
+        opp.set_aside = str(ident["set_aside_extracted"])[:80]
     # Bridge a verified single quantity onto the opportunity (never
     # overwrite an existing quantity, never collapse multi-line buys).
+    # quantity_extracted is a bool flag — the scalar lives in quantity.
+    qty_scalar = qty.get("quantity")
     if (
         qty.get("quantity_extracted")
         and qty.get("quantity_is_ordered")
+        and qty_scalar not in (None, "")
+        and not isinstance(qty_scalar, bool)
         and not (opp.quantity or "").strip()
     ):
-        opp.quantity = str(qty["quantity_extracted"])[:120]
+        opp.quantity = str(qty_scalar)[:120]
     opp.raw_evidence = raw
     _refresh_display_title(opp)
+    # Docs often reveal MPN/qty after the first supplier/value pass — refresh both.
+    try:
+        _step_supplier(db, opp)
+    except Exception:
+        pass
     _step_value_research(opp)
     return {
         "ok": True,
@@ -1751,6 +1905,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
         sam_failed: list[dict[str, Any]] = []
         sam_saved_n = 0
         sam_attempted = False
+        sam_external_links: list[dict[str, Any]] = []
         if (opp.source_key or "") == "sam_gov" and not (pkg.downloaded_count or 0):
             # The portal package engine cannot see SAM.gov attachments. Pull
             # them through the SAM document API (PDF-budgeted, bytes kept on
@@ -1774,6 +1929,11 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 f for f in (dl.get("failed_documents") or []) if isinstance(f, dict)
             ]
             sam_saved_n = len(dl.get("saved_documents") or [])
+            sam_external_links = [
+                l
+                for l in (dl.get("external_attachment_links") or [])
+                if isinstance(l, dict) and str(l.get("url") or "").startswith("http")
+            ]
             sam_budget_blocked = any(
                 "pdf_budget" in str(f.get("error") or "") for f in sam_failed
             )
@@ -1811,6 +1971,15 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "saved": sam_saved_n,
                 "failed": len(sam_failed),
                 "budget_blocked": sam_budget_blocked,
+                "external_attachment_links": [
+                    {
+                        "url": str(l.get("url") or "")[:300],
+                        "portal": l.get("portal"),
+                        "description": str(l.get("description") or "")[:160],
+                        "type": l.get("type"),
+                    }
+                    for l in sam_external_links[:12]
+                ],
                 # Persist why downloads miss — counts alone made 6k rows opaque.
                 "failed_documents": [
                     {
@@ -1822,23 +1991,63 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 ],
                 "at": _utc(),
             }
+            if sam_external_links:
+                raw_dl["external_attachment_links"] = [
+                    {
+                        "url": str(l.get("url") or "")[:300],
+                        "portal": l.get("portal"),
+                        "description": str(l.get("description") or "")[:160],
+                        "type": l.get("type"),
+                    }
+                    for l in sam_external_links[:12]
+                ]
+                # Keep portal URLs visible for owner / next retrieval adapter.
+                prior = [
+                    u
+                    for u in (raw_dl.get("document_urls") or [])
+                    if isinstance(u, str) and u.startswith("http")
+                ]
+                for l in sam_external_links:
+                    u = str(l.get("url") or "")
+                    if u.startswith("http") and u not in prior:
+                        prior.append(u)
+                raw_dl["document_urls"] = prior[:30]
             opp.raw_evidence = raw_dl
         raw = _raw(opp)
+        if not sam_external_links:
+            sam_external_links = [
+                l
+                for l in (raw.get("external_attachment_links") or [])
+                if isinstance(l, dict)
+            ]
         downloaded = int(pkg.downloaded_count or 0)
+        external_portal_only = bool(
+            sam_attempted
+            and downloaded <= 0
+            and sam_saved_n <= 0
+            and sam_external_links
+            and not sam_budget_blocked
+        )
         no_attachments = bool(
             sam_attempted
             and downloaded <= 0
             and sam_saved_n <= 0
             and not sam_failed
             and not sam_budget_blocked
+            and not sam_external_links
         )
         raw["package_retrieval"] = {
-            "ok": downloaded > 0 or no_attachments,
+            "ok": downloaded > 0 or no_attachments or external_portal_only,
             "package_id": str(pkg.id),
             "package_status": pkg.package_status,
             "downloaded_count": downloaded,
             "identified_count": pkg.identified_count,
             "no_attachments": no_attachments,
+            "external_portal_required": external_portal_only,
+            "external_attachment_links": [
+                {"url": str(l.get("url") or "")[:300], "portal": l.get("portal")}
+                for l in sam_external_links[:8]
+            ],
             "at": _utc(),
         }
         if sam_budget_blocked and downloaded <= 0:
@@ -1851,7 +2060,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "error": "sam_pdf_budget_exhausted_retry_next_day",
                 "queued": True,
             }
-        if downloaded <= 0 and not no_attachments:
+        if downloaded <= 0 and not no_attachments and not external_portal_only:
             # Download errors / empty portal package: stay queued so drain
             # retries instead of marking doc_capture "researched" with 0 bytes.
             err = "sam_document_download_failed"
