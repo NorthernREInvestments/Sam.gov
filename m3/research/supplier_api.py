@@ -21,7 +21,9 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 DEFAULT_TD_API_BASE = "https://api.us.tdsynnex.com"
+# Partner OpenAPI lists /oauth2/v1/token on sso.us; /oauth2/token also works in prod.
 DEFAULT_TD_SSO_TOKEN = "https://sso.us.tdsynnex.com/oauth2/token"
+DEFAULT_TD_SSO_TOKEN_V1 = "https://sso.us.tdsynnex.com/oauth2/v1/token"
 
 # Paths that confirm the OAuth app can reach TD SYNNEX (Stellr/cloud surface).
 _TD_AUTH_PROBE_PATHS = (
@@ -30,13 +32,11 @@ _TD_AUTH_PROBE_PATHS = (
     "/api/v1/cloud/customers",
 )
 
-# Partner Reseller API (cis-partner-api) — documented under
-# /api/v1/webservice/json/GetPriceAvailability on developer.tdsynnex.com.
+# Official Partner API (openapi: TD SYNNEX Partner API).
+# Spec checked into m3/research/vendor/td_synnex_partner_openapi.json.
 _TD_PRICE_PATH = "/api/v1/webservice/json/GetPriceAvailability"
-_TD_PRICE_PATHS = (
-    _TD_PRICE_PATH,
-    "/api/v1/GetPriceAvailability",
-)
+_TD_AVAIL_PATH = "/api/v1/webservice/json/GetAvailability"
+_TD_PRICE_PATHS = (_TD_PRICE_PATH,)
 
 
 @dataclass(frozen=True)
@@ -139,39 +139,45 @@ def _jwt_claims(token: str) -> dict[str, Any]:
 
 
 def fetch_td_access_token(creds: SupplierApiCredentials) -> dict[str, Any]:
-    token_url = sso_token_url_for_api_base(creds.api_base_url)
-    status, parsed, raw = _http_json(
-        "POST",
-        token_url,
-        form={
-            "grant_type": "client_credentials",
-            "client_id": creds.client_id,
-            "client_secret": creds.client_secret,
-        },
-    )
-    if status == 200 and isinstance(parsed, dict) and parsed.get("access_token"):
-        token = str(parsed["access_token"])
-        claims = _jwt_claims(token)
-        return {
-            "ok": True,
-            "token_url": token_url,
-            "access_token": token,
-            "token_type": parsed.get("token_type") or "Bearer",
-            "expires_in": parsed.get("expires_in"),
-            "scope": claims.get("scope"),
-            "client_id": claims.get("client_id") or claims.get("oauth_client_id"),
-        }
-    err = ""
-    if isinstance(parsed, dict):
-        err = str(parsed.get("error_description") or parsed.get("error") or parsed)[:300]
-    else:
-        err = raw.decode("utf-8", errors="replace")[:300]
-    return {
-        "ok": False,
-        "token_url": token_url,
-        "status": status,
-        "error": err or "token_request_failed",
+    primary = sso_token_url_for_api_base(creds.api_base_url)
+    # OpenAPI documents /oauth2/v1/token; keep /oauth2/token as first try (known-good).
+    token_urls = [primary]
+    if primary.endswith("/oauth2/token"):
+        token_urls.append(primary.replace("/oauth2/token", "/oauth2/v1/token"))
+    elif primary == DEFAULT_TD_SSO_TOKEN:
+        token_urls.append(DEFAULT_TD_SSO_TOKEN_V1)
+    form = {
+        "grant_type": "client_credentials",
+        "client_id": creds.client_id,
+        "client_secret": creds.client_secret,
     }
+    last: dict[str, Any] = {"ok": False, "token_url": primary, "error": "token_request_failed"}
+    for token_url in token_urls:
+        status, parsed, raw = _http_json("POST", token_url, form=form)
+        if status == 200 and isinstance(parsed, dict) and parsed.get("access_token"):
+            token = str(parsed["access_token"])
+            claims = _jwt_claims(token)
+            return {
+                "ok": True,
+                "token_url": token_url,
+                "access_token": token,
+                "token_type": parsed.get("token_type") or "Bearer",
+                "expires_in": parsed.get("expires_in"),
+                "scope": claims.get("scope"),
+                "client_id": claims.get("client_id") or claims.get("oauth_client_id"),
+            }
+        err = ""
+        if isinstance(parsed, dict):
+            err = str(parsed.get("error_description") or parsed.get("error") or parsed)[:300]
+        else:
+            err = raw.decode("utf-8", errors="replace")[:300]
+        last = {
+            "ok": False,
+            "token_url": token_url,
+            "status": status,
+            "error": err or "token_request_failed",
+        }
+    return last
 
 
 def _error_code(parsed: Any, raw: bytes) -> str:
@@ -219,17 +225,34 @@ def _td_authed_post(
 
 
 def _price_payloads(sku_or_mpn: str, account_id: str | None = None) -> list[dict[str, Any]]:
-    """Partner API expects skuList entries with synnexSKU and/or mfgPN."""
+    """Build GetPriceAvailability bodies per Partner OpenAPI (version 3.0).
+
+    OAuth callers omit customerNo/userName/password — account comes from the token.
+    skuList items use synnexSKU (int) and/or mfgPN; up to 100 lines.
+    """
     part = sku_or_mpn.strip()
     numeric = part.isdigit()
     payloads: list[dict[str, Any]] = []
     if numeric:
+        payloads.append(
+            {
+                "version": "3.0",
+                "skuList": [
+                    {"synnexSKU": int(part), "lineNumber": 1, "priceType": "REGULAR"}
+                ],
+            }
+        )
+    payloads.append(
+        {
+            "version": "3.0",
+            "skuList": [{"mfgPN": part, "lineNumber": 1}],
+        }
+    )
+    # Compatibility fallbacks used before OpenAPI alignment.
+    if numeric:
         payloads.append({"skuList": [{"synnexSKU": part, "qty": 1}]})
-        payloads.append({"skuList": [{"synnexSKU": part, "mfgPN": "", "custPN": "", "upcCode": "", "qty": 1}]})
-    payloads.append({"skuList": [{"mfgPN": part, "qty": 1}]})
-    payloads.append({"skuList": [{"synnexSKU": "", "mfgPN": part, "qty": 1}]})
-    if not numeric:
-        payloads.append({"skuList": [{"synnexSKU": part, "qty": 1}]})
+    else:
+        payloads.append({"skuList": [{"mfgPN": part, "qty": 1}]})
     return payloads
 
 

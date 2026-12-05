@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — TD SYNNEX Partner OpenAPI wired
+
+- Owner-exported `openapi.json` kept as `m3/research/vendor/td_synnex_partner_openapi.json`. Client payloads match GetPriceAvailability version `3.0` (`skuList` + `lineNumber` + `priceType`).
+
 ## 2026-12-05 — TD SYNNEX Price & Availability live
 
 - Correct Partner path is `POST /api/v1/webservice/json/GetPriceAvailability` with `skuList` (`synnexSKU` / `mfgPN`). Live probe returns real reseller prices (e.g. SKU 5500012 → $2190). Supplier API status flips to `ready`.
