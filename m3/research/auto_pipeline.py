@@ -3834,10 +3834,27 @@ def run_auto_pipeline_pass(
         # keep advancing ("API exhausted ≠ everything stops").
         first_action = decide_next_action(opp)
         if worth_path_only:
+            from m3.config import get_settings as _gs
+
+            case_wp = raw.get("case") if isinstance(raw.get("case"), dict) else {}
+            # Four-phase rows still need Understand/docs even when the legacy
+            # ladder already decided "idle" / value_research for the same opp.
+            four_phase_open = bool(
+                _gs().four_phase_research_enabled
+                and not case_wp.get("closed")
+                and not (
+                    case_wp.get("find_done")
+                    and case_wp.get("understand_done")
+                    and case_wp.get("research_done")
+                    and case_wp.get("decide_done")
+                )
+            )
             if first_action == ACTION_DUAL_PASS and not _dual_pass_free_movable(raw):
-                continue
+                if not four_phase_open:
+                    continue
             if first_action not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS}:
-                continue
+                if not four_phase_open:
+                    continue
         # Stale outstanding dual_pass can win priority while decide() already
         # returns idle — those slots must not consume the focus batch (OpenAI
         # rounds were logging focused=12 advanced=0).
