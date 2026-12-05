@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Post-deploy throughput: portal noise vs real downloads
+
+- Measured burst “20 opps / ~7–12s” is almost entirely FedConnect/external-portal terminals (0 files). Sustained file rate must count `package_documents` downloads, not `advanced_steps`.
+- Skip OpenAI dual-pass when no analyzable local package; stop empty-package reopen loops on portal/no-attachment terminals.
+- Parallel free commercial batch (value/historical/competitive/supplier/prelim) across opportunities; healthz exposes `phase_timings` / `parallel_docs` / `parallel_free`; idle sleep cuts to 45s after productive/timed-out cycles.
+- Build: `20261205-postdeploy-throughput`.
+
 ## 2026-12-05 — Four-phase calls dual-pass OpenAI
 
 - Audit follow-up: four-phase Research now invokes `_step_dual_pass` (production path). Cases stay open with `openai_coverage_pending` until OpenAI coverage completes; Worth still cannot pass on deterministic-only schedules.

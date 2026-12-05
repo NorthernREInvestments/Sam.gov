@@ -7,28 +7,27 @@
 **OpenAI paid web_search:** Disabled  
 **OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
 **Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
-**Build:** `20261205-openai-roi` (Railway SUCCESS `af615790…` / commit `44fa30d`, `/healthz` confirmed)
+**Build:** `20261205-postdeploy-throughput`
 
 This is the **single current** owner acceptance / deployment report.
 
-### Production capacity assessment (2026-12-05 ~17:07 Denver) — measured
+### Post-deploy capacity (openai-roi → throughput fix) — measured vs corrected
 
-Evidence: `data/capacity_assessment_20261205.json`, `data/openai_roi_benchmark_20261205.json`.
+Evidence: `data/postdeploy_capacity_20261205.json`, `data/postdeploy_doc_diagnose.json`.
 
-| Metric | Measured | Notes |
+**Metric correction:** day-average ~5.1 files/hr mixed pre-fix malfunction. Post-`20261205-openai-roi` (~23:07 UTC) window initially showed **0 new file downloads** while batches reported ~20 advances/12s — those advances were **FedConnect/external-portal terminals** (`downloaded_count=0`), not productive PDF capture.
+
+| Metric | Post-deploy measurement | Notes |
 |---|---|---|
-| Doc files downloaded today | **83** | Peak **31/hr**; day average **~5/hr** over 16h |
-| OpenAI dual-related spend today | **$0.64** of ~$0.84 total | 756 calls; avg **~$0.00084/call** |
-| Est. full packages analyzable / $1 | **~74–86** | Benchmark structure ~$0.0135; today spend proxy ~$0.012 |
-| OpenAI docs-read (strict) | **179** active | Dual queue now **138** (was ~719 earlier today) |
-| Research-complete flagged | **2** | Commercial/value gates, not doc capture |
-| Worth Reviewing | **5** | Unchanged vs morning target progress |
-| Doc queue `next_action=doc_capture` | **~8.3k** | Grew vs morning ~5.5k after requeues/repairs |
-| Incoming today / quiet-day baseline | **45** / **~18–45** | Dec 3 **13.5k** spike skews 7-day average |
+| Files downloaded post-deploy (pre-fix window) | **0** | Portal terminals dominated queue head |
+| Parallel probe | **20 contracts / 12s → 40 steps** | All sampled SPE* → `researched_external_portal` |
+| Same-cohort OpenAI docs-read → research-complete | **18 → 4 (22%)** | Top blockers: award_basis / line_item / shipping extraction failed |
+| Same-cohort → Worth | **1 / 18** | Standards held |
+| Durable `actual_cost_usd` completes | **n≈0–1** | Field new; incomplete packages in window |
+| Quiet-day unique inflow (excl. >500 bulk days) | **~41–166 distinct sols/day** | ≤100-create days ~18–59; Dec 2 discovery ~461 |
+| Reopen not_worth lacking OpenAI | **Partial** | 7 `openai_coverage_pending` open; **25** still `not_worth` with docs blocker |
 
-**24-hour turnaround verdict:** Achievable for **new promising arrivals** on quiet days if worth-path is prioritized (intake ≪ OpenAI day capacity). **Not** achievable for clearing the full ~8k doc backlog under $1–2/day OpenAI while keeping full-page coverage. Hard ceiling remains the daily OpenAI budget, not Railway CPU.
-
-Economy model: **not activated**.
+Throughput fixes in this build: skip dual-pass without local pages; parallel free commercial batch; healthz download/phase metrics; shorter idle after productive cycles. Economy model: **not activated**.
 
 ### OpenAI document-coverage absolute (2026-12-05) — audit + corrections
 

@@ -458,6 +458,10 @@ def healthz():
             "started_at": last.get("started_at"),
             "finished_at": last.get("finished_at") or st.get("finished_at"),
             "advanced_steps_total": last.get("advanced_steps_total"),
+            "any_timed_out": last.get("any_timed_out"),
+            "phase_timings": last.get("phase_timings"),
+            "parallel_docs": last.get("parallel_docs"),
+            "parallel_free": last.get("parallel_free"),
             "skipped": last.get("skipped"),
             "last_error": st.get("last_error"),
         }

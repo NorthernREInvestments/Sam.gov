@@ -1087,6 +1087,25 @@ def request_historical_refresh(opp: Opportunity, *, reason: str) -> bool:
     return True
 
 
+def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
+    """True when doc stage finished with no local bytes OpenAI can read."""
+    cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    status = str(cap.get("status") or "")
+    if status in {
+        "researched_external_portal",
+        "researched_no_attachments",
+        "researched_no_extractable_text",
+        "skipped_not_product_or_out_of_scope",
+    }:
+        return True
+    if int(pr.get("downloaded_count") or 0) > 0:
+        return False
+    if pr.get("external_portal_required") or pr.get("external_portal_only") or pr.get("no_attachments"):
+        return True
+    return False
+
+
 def decide_next_action(opp: Opportunity) -> str:
     state = pipeline_state(opp)
     done = set(state.get("completed") or [])
@@ -1154,6 +1173,10 @@ def decide_next_action(opp: Opportunity) -> str:
         return ACTION_DONE
 
     if ACTION_DUAL_PASS not in done:
+        # External-portal / empty listings have no local pages — never queue
+        # OpenAI dual-pass (burns focus + budget on zero-byte packages).
+        if _no_analyzable_local_package(raw):
+            return ACTION_DONE
         return ACTION_DUAL_PASS
     # Dual-pass ran but buying-profile extraction failed (blank line items /
     # shipping / award basis). Answers are likely in the docs — retry, don't stop.
@@ -2642,6 +2665,8 @@ def run_parallel_doc_capture_batch(
 
     workers = doc_capture_worker_count() if max_workers is None else max(1, min(20, int(max_workers)))
     db = SessionLocal()
+    pending_rows: list[Opportunity] = []
+    fallback_rows: list[Opportunity] = []
     try:
         # Prefer true retrieval backlog over terminal rows that still show
         # next_action=doc_capture (those used to monopolize deadline-ordered slots).
@@ -2723,9 +2748,13 @@ def run_parallel_doc_capture_batch(
                         st == "queued_retrieval_pending"
                         and _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0
                     ):
-                        break
+                        # Skip this row; do not abort the whole pending batch.
+                        continue
                 except Exception:
                     pass
+                # Prefer rows that are not already known portal/empty terminals.
+                if _no_analyzable_local_package(_raw(opp)) and not allow_terminal:
+                    continue
                 out.append(str(opp.id))
             return out
 
@@ -2744,11 +2773,19 @@ def run_parallel_doc_capture_batch(
         db.close()
 
     if not ids:
+        print(
+            f"parallel_doc_capture workers={workers} candidates=0 advanced_steps=0 "
+            f"pending_query={len(pending_rows)} fallback_query={len(fallback_rows)} "
+            f"(no selectable downloadable backlog)",
+            flush=True,
+        )
         return {
             "ok": True,
             "workers": workers,
             "candidates": 0,
             "advanced_steps": 0,
+            "files_downloaded": 0,
+            "portal_or_empty_terminals": 0,
             "results": [],
         }
 
@@ -2807,8 +2844,233 @@ def run_parallel_doc_capture_batch(
         # Critical: do not block drain exit waiting on leftover PDF threads.
         pool.shutdown(wait=False, cancel_futures=True)
     advanced = sum(int(r.get("advanced_steps") or 0) for r in results)
+    files_downloaded = 0
+    portal_or_empty = 0
+    for r in results:
+        for d in r.get("details") or []:
+            if not isinstance(d, dict):
+                continue
+            files_downloaded += int(d.get("downloaded_count") or 0)
+            st = str(d.get("status") or "")
+            if "external_portal" in st or "no_attachments" in st:
+                portal_or_empty += 1
+        if r.get("skipped") == "already_terminal_doc_capture":
+            st2 = str(r.get("doc_status") or "")
+            if "external_portal" in st2 or "no_attachments" in st2:
+                portal_or_empty += 1
     print(
         f"parallel_doc_capture workers={workers} candidates={len(ids)} "
+        f"advanced_steps={advanced} files_downloaded={files_downloaded} "
+        f"portal_or_empty={portal_or_empty} "
+        f"elapsed={_time_mod.monotonic() - started:.1f}s",
+        flush=True,
+    )
+    return {
+        "ok": True,
+        "workers": workers,
+        "candidates": len(ids),
+        "completed": len(results),
+        "advanced_steps": advanced,
+        "files_downloaded": files_downloaded,
+        "portal_or_empty_terminals": portal_or_empty,
+        "elapsed_sec": round(_time_mod.monotonic() - started, 2),
+        "results": [
+            {
+                "opportunity_id": r.get("opportunity_id"),
+                "sol": r.get("solicitation_number"),
+                "advanced_steps": r.get("advanced_steps"),
+                "ok": r.get("ok"),
+                "skipped": r.get("skipped"),
+                "error": r.get("error"),
+                "doc_status": r.get("doc_status"),
+                "next_action": r.get("next_action"),
+            }
+            for r in results[:40]
+        ],
+    }
+
+
+def run_parallel_free_research_batch(
+    *,
+    limit: int = 40,
+    max_workers: int | None = None,
+    max_steps_per_opp: int = 4,
+    stop_at_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Advance value/historical/competitive/supplier/prelim concurrently (no OpenAI).
+
+    Document capture stays on its own worker pool. Commercial free steps are
+    mostly local DB + USAspending/catalog — safe to fan out across opportunities
+    with isolated sessions so a 4k value_research queue is not serial-only.
+    """
+    import time as _time_mod
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import TimeoutError as FuturesTimeout
+
+    from m3.db import SessionLocal
+
+    workers = doc_capture_worker_count() if max_workers is None else max(1, min(20, int(max_workers)))
+    free_actions = {
+        ACTION_VALUE,
+        ACTION_HISTORICAL,
+        ACTION_COMPETITIVE,
+        ACTION_SUPPLIER,
+        ACTION_PRELIM_FINANCIAL,
+        ACTION_WORTH_GATE,
+    }
+    db = SessionLocal()
+    ids: list[str] = []
+    try:
+        # Prefer rows already parked on free commercial actions (JSON next_action).
+        rows: list[Opportunity] = []
+        for action in (
+            ACTION_VALUE,
+            ACTION_HISTORICAL,
+            ACTION_COMPETITIVE,
+            ACTION_SUPPLIER,
+            ACTION_PRELIM_FINANCIAL,
+        ):
+            chunk = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+                .filter(
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": action}}
+                    )
+                )
+                .order_by(Opportunity.deadline_at.asc().nulls_last())
+                .limit(max(8, int(limit) // 2))
+                .all()
+            )
+            rows.extend(chunk)
+        seen: set[str] = set()
+        _far = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        for opp in sorted(
+            rows,
+            key=lambda o: (
+                0 if (_raw(o).get("worth_reviewing_commercial") or _raw(o).get("high_value_priority")) else 1,
+                (o.deadline_at.replace(tzinfo=timezone.utc) if o.deadline_at and o.deadline_at.tzinfo is None else o.deadline_at)
+                or _far,
+            ),
+        ):
+            oid = str(opp.id)
+            if oid in seen:
+                continue
+            req = (opp.requirement_class or "").lower()
+            if req in {"services", "service", "construction"}:
+                continue
+            na = str((pipeline_state(opp).get("next_action") or ""))
+            if na not in free_actions:
+                continue
+            seen.add(oid)
+            ids.append(oid)
+            if len(ids) >= max(1, int(limit)):
+                break
+    finally:
+        db.close()
+
+    if not ids:
+        print(
+            f"parallel_free_research workers={workers} candidates=0 advanced_steps=0",
+            flush=True,
+        )
+        return {"ok": True, "workers": workers, "candidates": 0, "advanced_steps": 0, "results": []}
+
+    def _one_safe(oid: str) -> dict[str, Any]:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        if not _claim_doc_opp(oid):
+            return {"ok": True, "opportunity_id": oid, "advanced_steps": 0, "skipped": "opp_inflight"}
+        sdb = SessionLocal()
+        advanced = 0
+        try:
+            try:
+                uuid_oid = UUID(str(oid))
+            except Exception:
+                uuid_oid = oid  # type: ignore[assignment]
+            opp = sdb.get(Opportunity, uuid_oid)
+            if opp is None:
+                return {"ok": False, "opportunity_id": oid, "advanced_steps": 0, "error": "missing"}
+            steps = max(1, min(6, int(max_steps_per_opp)))
+            for _ in range(steps):
+                if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
+                    break
+                out = advance_one(sdb, opp, allow_openai=False)
+                if out.get("ok") or out.get("advanced"):
+                    advanced += 1
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                sdb.add(opp)
+                try:
+                    sdb.commit()
+                except Exception:
+                    try:
+                        sdb.rollback()
+                    except Exception:
+                        pass
+                    break
+                na = decide_next_action(opp)
+                if na not in free_actions or out.get("queued") or out.get("skipped") in {
+                    "openai_disabled",
+                    "wall_clock",
+                }:
+                    break
+                if na in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS, ACTION_DONE}:
+                    break
+            return {
+                "ok": True,
+                "opportunity_id": oid,
+                "advanced_steps": advanced,
+                "next_action": decide_next_action(opp),
+                "solicitation_number": getattr(opp, "solicitation_number", None),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "opportunity_id": oid,
+                "advanced_steps": advanced,
+                "error": f"{type(exc).__name__}:{exc}"[:200],
+            }
+        finally:
+            try:
+                sdb.close()
+            except Exception:
+                pass
+            _release_doc_opp(oid)
+
+    started = _time_mod.monotonic()
+    ids = ids[: max(1, min(len(ids), workers * 6))]
+    results: list[dict[str, Any]] = []
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futs = {pool.submit(_one_safe, oid): oid for oid in ids}
+    try:
+        remain = None
+        if stop_at_monotonic is not None:
+            remain = max(1.0, float(stop_at_monotonic) - _time_mod.monotonic())
+        try:
+            for fut in as_completed(futs, timeout=remain):
+                if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
+                    break
+                try:
+                    results.append(fut.result(timeout=0.1))
+                except Exception as exc:  # noqa: BLE001
+                    results.append(
+                        {
+                            "ok": False,
+                            "opportunity_id": futs[fut],
+                            "advanced_steps": 0,
+                            "error": f"{type(exc).__name__}:{exc}"[:160],
+                        }
+                    )
+        except FuturesTimeout:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    advanced = sum(int(r.get("advanced_steps") or 0) for r in results)
+    print(
+        f"parallel_free_research workers={workers} candidates={len(ids)} "
         f"advanced_steps={advanced} elapsed={_time_mod.monotonic() - started:.1f}s",
         flush=True,
     )
@@ -2826,6 +3088,7 @@ def run_parallel_doc_capture_batch(
                 "advanced_steps": r.get("advanced_steps"),
                 "ok": r.get("ok"),
                 "skipped": r.get("skipped"),
+                "next_action": r.get("next_action"),
                 "error": r.get("error"),
             }
             for r in results[:40]
@@ -2840,6 +3103,8 @@ def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
     work (candidate window filled with OpenAI-only no-ops) and burned OpenAI
     focus without calling the API. Re-open while SAM PDF credits remain.
     """
+    if _no_analyzable_local_package(_raw(opp)):
+        return {"ok": False, "skipped": "no_analyzable_local_package"}
     state = pipeline_state(opp)
     state["completed"] = [
         a
@@ -4275,6 +4540,32 @@ def run_auto_pipeline_pass(
             if dual0.get("parked_incomplete") and dual0.get("technical_blocker"):
                 continue
             pr0 = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+            # Portal / confirmed-empty terminals cannot grow local pages — reopening
+            # them into doc_capture↔dual_pass spins the focus batch with 0 downloads.
+            if _no_analyzable_local_package(raw):
+                state_park = pipeline_state(opp)
+                _mark_done(state_park, ACTION_DUAL_PASS)
+                state_park["next_action"] = ACTION_DONE
+                state_park["outstanding"] = [
+                    a for a in (state_park.get("outstanding") or []) if a != ACTION_DUAL_PASS
+                ]
+                save_pipeline_state(opp, state_park)
+                raw_park = _raw(opp)
+                dual_park = dict(raw_park.get("dual_pass") or {})
+                dual_park.update(
+                    {
+                        "at": _utc(),
+                        "ok": False,
+                        "complete": False,
+                        "review_complete": False,
+                        "skipped_reason": "no_analyzable_local_package",
+                        "doc_status": (raw_park.get("doc_capture") or {}).get("status"),
+                    }
+                )
+                raw_park["dual_pass"] = dual_park
+                opp.raw_evidence = raw_park
+                db.add(opp)
+                continue
             empty_pkg = (
                 dual0.get("reason") == "no_extracted_text_yet"
                 or int(pr0.get("downloaded_count") or 0) <= 0

@@ -779,6 +779,7 @@ def _run_post_acquisition_auto_pipeline(
     round_results: list[dict[str, Any]] = []
     bulk: dict[str, Any] = {}
     parallel_docs: dict[str, Any] = {}
+    parallel_free: dict[str, Any] = {}
     phase_timings: dict[str, float] = {}
     stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
     # Fixed slice so free PDF work and OpenAI cannot starve each other.
@@ -790,15 +791,17 @@ def _run_post_acquisition_auto_pipeline(
         adb = _SL()
         try:
             t_bulk = _time.monotonic()
-            bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=200)
+            bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=100)
             phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
             from m3.research.auto_pipeline import (
                 bulk_repair_stale_next_action_docs_first,
                 run_parallel_doc_capture_batch,
+                run_parallel_free_research_batch,
             )
 
+            # Keep reopen/repair short so the download + commercial windows are not eaten.
             t_repair = _time.monotonic()
-            stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=400)
+            stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=200)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
             base_focus = int(focus_limit) if focus_limit is not None else 25
@@ -817,6 +820,30 @@ def _run_post_acquisition_auto_pipeline(
                     stop_at_monotonic=doc_slice,
                 )
                 phase_timings["parallel_docs_sec"] = round(_time.monotonic() - t_docs, 2)
+                phase_timings["parallel_docs_files"] = int(
+                    parallel_docs.get("files_downloaded") or 0
+                )
+                phase_timings["parallel_docs_portal_or_empty"] = int(
+                    parallel_docs.get("portal_or_empty_terminals") or 0
+                )
+                try:
+                    adb.expire_all()
+                except Exception:
+                    pass
+            # Parallel free commercial research across many opps (no OpenAI).
+            if _time.monotonic() < free_stop_at - 8:
+                t_free_p = _time.monotonic()
+                free_slice = min(free_stop_at, _time.monotonic() + 55.0)
+                parallel_free = run_parallel_free_research_batch(
+                    limit=40,
+                    max_workers=None,
+                    max_steps_per_opp=4,
+                    stop_at_monotonic=free_slice,
+                )
+                phase_timings["parallel_free_sec"] = round(_time.monotonic() - t_free_p, 2)
+                phase_timings["parallel_free_advanced"] = int(
+                    parallel_free.get("advanced_steps") or 0
+                )
                 try:
                     adb.expire_all()
                 except Exception:
@@ -904,6 +931,8 @@ def _run_post_acquisition_auto_pipeline(
             "error": f"{type(exc).__name__}:{exc}"[:200],
             "bulk_reopen": bulk,
             "parallel_docs": parallel_docs,
+            "parallel_free": parallel_free,
+            "phase_timings": phase_timings,
             "rounds": round_results,
         }
     openai_rounds = [r for r in round_results if r.get("allow_openai")]
@@ -911,13 +940,26 @@ def _run_post_acquisition_auto_pipeline(
         "ok": True,
         "rounds": len(round_results),
         "bulk_reopen": bulk,
-        "parallel_docs": parallel_docs,
+        "parallel_docs": {
+            "candidates": parallel_docs.get("candidates"),
+            "advanced_steps": parallel_docs.get("advanced_steps"),
+            "files_downloaded": parallel_docs.get("files_downloaded"),
+            "portal_or_empty_terminals": parallel_docs.get("portal_or_empty_terminals"),
+            "elapsed_sec": parallel_docs.get("elapsed_sec"),
+        },
+        "parallel_free": {
+            "candidates": parallel_free.get("candidates"),
+            "advanced_steps": parallel_free.get("advanced_steps"),
+            "elapsed_sec": parallel_free.get("elapsed_sec"),
+        },
         "phase_timings": phase_timings,
         "wall_clock_sec": _AUTO_PIPE_WALL_CLOCK_SEC,
         "openai_reserve_sec": openai_reserve_sec,
         "openai_round_ran": bool(openai_rounds),
         "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results)
-        + int(parallel_docs.get("advanced_steps") or 0),
+        + int(parallel_docs.get("advanced_steps") or 0)
+        + int(parallel_free.get("advanced_steps") or 0),
+        "any_timed_out": any(bool(r.get("timed_out")) for r in round_results),
         "round_results": [
             {
                 "advanced_steps": r.get("advanced_steps"),
@@ -1147,7 +1189,16 @@ def start_auto_pipeline_scheduler() -> bool:
                         ),
                         encoding="utf-8",
                     )
-                for _ in range(_AUTO_PIPE_INTERVAL_SEC):
+                # When a cycle timed out with backlog remaining, cut idle sleep
+                # so productive time is not dominated by the fixed 90s pause.
+                idle_sec = _AUTO_PIPE_INTERVAL_SEC
+                try:
+                    last = _auto_pipe_last_result or {}
+                    if last.get("any_timed_out") or int(last.get("advanced_steps_total") or 0) > 0:
+                        idle_sec = min(idle_sec, 45)
+                except Exception:
+                    idle_sec = _AUTO_PIPE_INTERVAL_SEC
+                for _ in range(int(idle_sec)):
                     if _auto_pipe_stop_event.is_set():
                         break
                     time.sleep(1)

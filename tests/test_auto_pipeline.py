@@ -913,6 +913,54 @@ def test_dual_pass_free_movable_for_docs_and_incomplete_profile():
     )
 
 
+def test_external_portal_terminal_skips_openai_dual_pass():
+    """FedConnect / external-portal terminals must not enter dual_pass."""
+    from m3.research.auto_pipeline import (
+        ACTION_COMPETITIVE,
+        ACTION_DOC_CAPTURE,
+        ACTION_DONE,
+        ACTION_DUAL_PASS,
+        ACTION_HISTORICAL,
+        ACTION_PACKAGE,
+        ACTION_PRELIM_FINANCIAL,
+        ACTION_SUPPLIER,
+        ACTION_VALUE,
+        ACTION_WORTH_GATE,
+        decide_next_action,
+    )
+
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    ACTION_COMPETITIVE,
+                    ACTION_SUPPLIER,
+                    ACTION_PRELIM_FINANCIAL,
+                    ACTION_WORTH_GATE,
+                ],
+                "outstanding": [],
+                "next_action": ACTION_DUAL_PASS,
+            },
+            "commercial_promise": {"promising": True},
+            "doc_research": {"eligible": True},
+            "doc_capture": {
+                "status": "researched_external_portal",
+                "downloaded_count": 0,
+            },
+            "package_retrieval": {
+                "ok": True,
+                "downloaded_count": 0,
+                "external_portal_required": True,
+            },
+        }
+    )
+    assert decide_next_action(opp) == ACTION_DONE
+
+
 def test_incomplete_buying_profile_does_not_idle_after_dual_pass_done():
     """Blank award/shipping after dual-pass must re-enter dual_pass, not idle."""
     from m3.research.auto_pipeline import (
