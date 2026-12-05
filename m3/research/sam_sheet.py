@@ -28,6 +28,7 @@ materializes in memory.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -186,6 +187,10 @@ def last_import_path() -> Path:
     return sheet_store_dir() / "last_import.json"
 
 
+def solicitation_fingerprint_path() -> Path:
+    return sheet_store_dir() / "solicitation_fingerprints.json"
+
+
 def load_last_import() -> dict[str, Any] | None:
     p = last_import_path()
     if not p.exists():
@@ -194,6 +199,92 @@ def load_last_import() -> dict[str, Any] | None:
         return json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def file_sha256(path: Path) -> str:
+    """Content hash for identical-file short-circuit on daily re-uploads."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def solicitation_change_fingerprint(item: dict[str, Any]) -> str:
+    """Stable hash of fields that mean the solicitation itself changed."""
+    parts = [
+        str(item.get("notice_id") or ""),
+        str(item.get("solicitation_number") or ""),
+        str(item.get("title") or ""),
+        str(item.get("posted_at") or ""),
+        str(item.get("deadline_at") or ""),
+        str(item.get("naics") or item.get("naics_code") or ""),
+        str(item.get("set_aside") or ""),
+        str(item.get("notice_type") or item.get("base_type") or ""),
+        str(item.get("department") or item.get("agency") or ""),
+        str(item.get("official_url") or item.get("detail_url") or ""),
+        str(item.get("award_number") or ""),
+        str(item.get("award_date") or ""),
+        str(item.get("award_amount") or ""),
+        # Description can be large; hash a bounded prefix so amendments register.
+        str(item.get("description_text") or item.get("body_text") or "")[:4000],
+    ]
+    blob = "\n".join(parts)
+    return hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()
+
+
+def load_solicitation_fingerprints() -> dict[str, str]:
+    path = solicitation_fingerprint_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    fps = data.get("fingerprints") if isinstance(data, dict) else None
+    if not isinstance(fps, dict):
+        return {}
+    return {str(k): str(v) for k, v in fps.items() if k and v}
+
+
+def save_solicitation_fingerprints(fingerprints: dict[str, str], *, file_sha: str | None = None) -> None:
+    payload = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "file_sha256": file_sha,
+        "count": len(fingerprints),
+        "fingerprints": fingerprints,
+    }
+    solicitation_fingerprint_path().write_text(
+        json.dumps(payload, indent=2, default=str),
+        encoding="utf-8",
+    )
+
+
+def filter_changed_solicitations(
+    items: list[dict[str, Any]],
+    prior: dict[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, str], int, int]:
+    """Keep only new or changed solicitations; return (delta, merged_fps, new_n, changed_n)."""
+    merged = dict(prior)
+    delta: list[dict[str, Any]] = []
+    new_n = changed_n = 0
+    for it in items:
+        nid = str(it.get("notice_id") or it.get("external_key") or "")
+        if not nid:
+            continue
+        fp = solicitation_change_fingerprint(it)
+        prev = prior.get(nid)
+        if prev is None:
+            new_n += 1
+            delta.append(it)
+        elif prev != fp:
+            changed_n += 1
+            delta.append(it)
+        merged[nid] = fp
+    return delta, merged, new_n, changed_n
 
 
 # ---------------------------------------------------------------- parsing
@@ -594,7 +685,41 @@ def run_sheet_import_file(
     mapping_override: dict[str, str] | None = None,
     max_new: int | None = None,
 ) -> dict[str, Any]:
-    """Streaming two-pass import of a saved upload. Zero SAM API calls."""
+    """Streaming two-pass import of a saved upload. Zero SAM API calls.
+
+    Owner rule: identical file content is a no-op. Otherwise only new or
+    changed solicitations enter the pipeline — unchanged notices are skipped.
+    """
+    content_sha = file_sha256(path)
+    prior_import = load_last_import() or {}
+    prior_fps = load_solicitation_fingerprints()
+    prior_file_sha = str(prior_import.get("file_sha256") or "")
+    try:
+        fp_raw = json.loads(solicitation_fingerprint_path().read_text(encoding="utf-8"))
+        if isinstance(fp_raw, dict) and fp_raw.get("file_sha256"):
+            prior_file_sha = str(fp_raw.get("file_sha256") or prior_file_sha)
+    except Exception:
+        pass
+    if prior_file_sha and prior_file_sha == content_sha and prior_fps:
+        summary = {
+            "ok": True,
+            "identical_file_skipped": True,
+            "file": filename,
+            "file_sha256": content_sha,
+            "imported_at": datetime.now(timezone.utc).isoformat(),
+            "rows_in_file": prior_import.get("rows_in_file"),
+            "shortlisted": 0,
+            "unchanged_skipped": len(prior_fps),
+            "new_solicitations": 0,
+            "changed_solicitations": 0,
+            "kept_count": 0,
+            "trashed_count": 0,
+            "sam_search_calls_used": 0,
+            "note": "Identical to last import — no solicitation changes processed.",
+        }
+        last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+        return summary
+
     preview = preview_from_saved(path)
     mapping, inv = _resolve_mapping(preview["headers"], preview["samples"], mapping_override)
 
@@ -618,53 +743,66 @@ def run_sheet_import_file(
             skeletons.append(item)
     award_ledger_total = _append_award_ledger(award_records)
     skeletons, dup_removed = dedupe_items(skeletons)
-    ranked = rank_items(skeletons)
+    # Attach descriptions before fingerprinting so amendments in body text count.
+    wanted_all = {str(it.get("notice_id")) for it in skeletons if it.get("notice_id")}
+    if wanted_all and "description_text" in inv:
+        by_notice_all: dict[str, dict[str, Any]] = {}
+        for row in iter_file_rows(path):
+            nid = _cell(row, inv, "notice_id")
+            if nid in wanted_all and nid not in by_notice_all:
+                by_notice_all[nid] = row
+                if len(by_notice_all) >= len(wanted_all):
+                    break
+        for it in skeletons:
+            row = by_notice_all.get(str(it.get("notice_id") or ""))
+            if row:
+                full = row_to_item(row, inv, include_description=True)
+                it["description_text"] = full["description_text"]
+                it["body_text"] = full["body_text"]
+
+    delta, merged_fps, new_n, changed_n = filter_changed_solicitations(skeletons, prior_fps)
+    unchanged_skipped = max(0, len(skeletons) - len(delta))
+    ranked = rank_items(delta)
     if max_new:  # owner rule: no cap by default — take everything the file offers
         cap = max(1, int(max_new))
         shortlist, deferred = ranked[:cap], ranked[cap:]
     else:
         shortlist, deferred = ranked, []
 
-    # Pass 2: attach descriptions/links for the shortlist only.
-    wanted = {str(it.get("notice_id")) for it in shortlist if it.get("notice_id")}
-    if wanted and "description_text" in inv:
-        by_notice: dict[str, dict[str, Any]] = {}
-        for row in iter_file_rows(path):
-            nid = _cell(row, inv, "notice_id")
-            if nid in wanted and nid not in by_notice:
-                by_notice[nid] = row
-                if len(by_notice) >= len(wanted):
-                    break
-        for it in shortlist:
-            row = by_notice.get(str(it.get("notice_id") or ""))
-            if row:
-                full = row_to_item(row, inv, include_description=True)
-                it["description_text"] = full["description_text"]
-                it["body_text"] = full["body_text"]
-
     from m3.research.free_source_step_pipeline import continue_free_source_steps_after_list
 
-    pipeline = continue_free_source_steps_after_list(
-        shortlist,
-        source_key=SOURCE_KEY,
-        read_docs=False,
-        allow_openai=False,
-        list_meta={
-            "strategy": "owner_uploaded_sam_sheet",
-            "file": filename,
-            "rows_in_file": total,
-            "inactive_skipped": inactive,
-            "award_records_kept": len(award_records),
-            "rows_with_key": keyed,
-            "duplicates_removed": dup_removed,
-            "shortlisted": len(shortlist),
-            "deferred_low_priority": len(deferred),
-            "sam_search_calls_used": 0,
-        },
+    pipeline = (
+        continue_free_source_steps_after_list(
+            shortlist,
+            source_key=SOURCE_KEY,
+            read_docs=False,
+            allow_openai=False,
+            list_meta={
+                "strategy": "owner_uploaded_sam_sheet",
+                "file": filename,
+                "file_sha256": content_sha,
+                "rows_in_file": total,
+                "inactive_skipped": inactive,
+                "award_records_kept": len(award_records),
+                "rows_with_key": keyed,
+                "duplicates_removed": dup_removed,
+                "unchanged_skipped": unchanged_skipped,
+                "new_solicitations": new_n,
+                "changed_solicitations": changed_n,
+                "shortlisted": len(shortlist),
+                "deferred_low_priority": len(deferred),
+                "sam_search_calls_used": 0,
+            },
+        )
+        if shortlist
+        else {"kept_count": 0, "trashed_count": 0, "steps": []}
     )
+    save_solicitation_fingerprints(merged_fps, file_sha=content_sha)
     summary = {
         "ok": True,
+        "identical_file_skipped": False,
         "file": filename,
+        "file_sha256": content_sha,
         "imported_at": datetime.now(timezone.utc).isoformat(),
         "rows_in_file": total,
         "inactive_skipped": inactive,
@@ -672,6 +810,9 @@ def run_sheet_import_file(
         "award_ledger_total": award_ledger_total,
         "rows_with_key": keyed,
         "duplicates_removed": dup_removed,
+        "unchanged_skipped": unchanged_skipped,
+        "new_solicitations": new_n,
+        "changed_solicitations": changed_n,
         "shortlisted": len(shortlist),
         "deferred_low_priority": len(deferred),
         "kept_count": pipeline.get("kept_count"),

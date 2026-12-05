@@ -52,7 +52,9 @@ def test_ranking_soonest_deadline_first():
     assert ranked[0]["solicitation_number"] == "SOL-002"  # Dec 2026 before Jan 2027
 
 
-def test_import_uses_zero_search_calls_and_caps_shortlist(monkeypatch):
+def test_import_uses_zero_search_calls_and_caps_shortlist(tmp_path, monkeypatch):
+    monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
     captured = {}
 
     def fake_pipeline(items, **kwargs):
@@ -147,6 +149,55 @@ def test_awarded_rows_become_intel_not_bids(tmp_path, monkeypatch):
     assert "ACME INC" in ledger and "1760095.85" in ledger
 
 
+def test_identical_file_and_unchanged_solicitation_skip(tmp_path, monkeypatch):
+    monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
+    captured = {}
+
+    def fake_pipeline(items, **kwargs):
+        captured["items"] = list(items)
+        return {"kept_count": len(items), "trashed_count": 0, "steps": []}
+
+    monkeypatch.setattr(
+        "m3.research.free_source_step_pipeline.continue_free_source_steps_after_list",
+        fake_pipeline,
+    )
+    csv_v1 = (
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,Active,Description\n"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Alpha,SOL-A,12/01/2026,12/30/2999,Yes,Body one\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Beta,SOL-B,12/01/2026,12/30/2999,Yes,Body two\n"
+    )
+    p1 = tmp_path / "inbox" / "day1.csv"
+    p1.write_text(csv_v1, encoding="utf-8")
+    first = sam_sheet.run_sheet_import_file(p1, p1.name)
+    assert first["identical_file_skipped"] is False
+    assert first["new_solicitations"] == 2
+    assert first["shortlisted"] == 2
+
+    # Bit-identical re-upload must not re-enter the pipeline.
+    captured.clear()
+    second = sam_sheet.run_sheet_import_file(p1, p1.name)
+    assert second["identical_file_skipped"] is True
+    assert second["shortlisted"] == 0
+    assert "items" not in captured
+
+    # Changed solicitation only — Beta title/body amended.
+    csv_v2 = (
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,Active,Description\n"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Alpha,SOL-A,12/01/2026,12/30/2999,Yes,Body one\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Beta AMENDED,SOL-B,12/02/2026,12/30/2999,Yes,Body two changed\n"
+    )
+    p2 = tmp_path / "inbox" / "day2.csv"
+    p2.write_text(csv_v2, encoding="utf-8")
+    third = sam_sheet.run_sheet_import_file(p2, p2.name)
+    assert third["identical_file_skipped"] is False
+    assert third["changed_solicitations"] == 1
+    assert third["new_solicitations"] == 0
+    assert third["unchanged_skipped"] == 1
+    assert len(captured["items"]) == 1
+    assert captured["items"][0]["title"] == "Beta AMENDED"
+
+
 def test_dedupe_merges_same_notice_keeping_latest():
     csv_text = (
         "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,Active\n"
@@ -164,7 +215,9 @@ def test_dedupe_merges_same_notice_keeping_latest():
     assert kept["title"] == "Amended notice"  # latest posting wins
 
 
-def test_uncapped_import_takes_everything(monkeypatch):
+def test_uncapped_import_takes_everything(tmp_path, monkeypatch):
+    monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
     captured = {}
 
     def fake_pipeline(items, **kwargs):

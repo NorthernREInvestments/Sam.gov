@@ -2,6 +2,18 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Purge Phase 1 harness users from production team list
+
+- Archived all `@example.invalid` ops/HTTP/template/smoke harness accounts (`team_status=archived`, sessions invalidated).
+- Kept Owner, Sam (`sammyjustine17@gmail.com`), and `sam.supplier@m3.local` invite shell.
+- Cleanup classifier now flags `.invalid` / phase1 naming and no longer auto-flags real Sam accounts; Settings cleanup apply archives team rows (not just `is_active=false`).
+- Phase 1 tests now archive harness users after synthetic supplier cleanup so re-runs do not litter Settings.
+
+## 2026-12-05 — SAM sheet uploads: identical-file skip + solicitation deltas only
+
+- Daily SAM.gov file import hashes content first: bit-identical re-uploads are a no-op.
+- Otherwise only **new or changed** solicitations enter the pipeline; unchanged notices are skipped via durable fingerprints.
+
 ## 2026-12-05 — Four-phase production activation + open-inventory reassessment
 
 - Owner authorized: `FOUR_PHASE_RESEARCH_ENABLED=true` on Railway; NextBid remains locked; paid web_search off.
