@@ -582,12 +582,16 @@ _LICENSE_DISQUALIFY_RE = re.compile(
 
 
 def _pursuit_text_blob(opp: Opportunity, *, include_summary: bool = False) -> str:
-    """Title + dual-pass lines for bid-fit. Summary is opt-in (scope/license only).
+    """Display title + dual-pass lines for bid-fit. Summary is opt-in (scope/license).
 
-    Research-package summaries often repeat FAR 'non-personal services' contract
-    boilerplate even on pure product buys — that must not kill Worth Reviewing.
+    Prefer display_title (built from extracted lines) over raw listing title —
+    stale/wrong titles sometimes carry unrelated FAR 'non-personal services' or
+    renovation language that must not kill a clear product buy. Package
+    summaries are also opt-in for the same boilerplate reason.
     """
-    title = (getattr(opp, "display_title", None) or opp.title or "").strip()
+    display = (getattr(opp, "display_title", None) or "").strip()
+    raw_title = (getattr(opp, "title", None) or "").strip()
+    primary = display or raw_title
     raw = _raw(opp)
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     lines = " ".join(
@@ -595,12 +599,7 @@ def _pursuit_text_blob(opp: Opportunity, *, include_summary: bool = False) -> st
         for li in (dual.get("line_items") or [])[:25]
         if isinstance(li, dict)
     )
-    parts = [
-        title,
-        getattr(opp, "title", None) or "",
-        getattr(opp, "product_category", None) or "",
-        lines,
-    ]
+    parts = [primary, getattr(opp, "product_category", None) or "", lines]
     if include_summary:
         pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
         parts.append(str(pkg.get("summary") or "")[:2000])

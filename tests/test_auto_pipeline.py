@@ -678,7 +678,7 @@ def test_line_blob_service_software_construction_block_worth():
 
 
 def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
-    """FAR 'non-personal services' in a package summary must not block a product pump buy."""
+    """FAR boilerplate / stale listing titles must not block a product pump buy."""
     from datetime import datetime, timedelta, timezone
 
     from m3.research.auto_pipeline import (
@@ -713,7 +713,8 @@ def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
         },
     }
     opp = _opp(
-        title="Vanton Chem-Gard pump assembly",
+        # Stale wrong listing title (seen in prod) must not override display+lines.
+        title="Non-personal services Seawater Pump Renovation",
         deadline_at=datetime.now(timezone.utc) + timedelta(days=20),
         raw_evidence={
             "dual_pass": dual,
@@ -724,6 +725,7 @@ def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
         },
     )
     opp.requirement_class = "product_supply"
+    opp.display_title = "1 — Vanton Chem-Gard non-metallic horizontal centrifugal pump assembly"
     assert _title_non_product_blocker(opp) is None
     assert evaluate_commercial_promise(opp).get("promising") is True
 
