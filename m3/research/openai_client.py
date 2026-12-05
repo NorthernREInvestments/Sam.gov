@@ -625,7 +625,7 @@ def web_research(
     try:
         from openai import OpenAI
 
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=settings.openai_api_key, timeout=60.0)
         user_content = prompt
         if json_schema_hint:
             user_content += (
