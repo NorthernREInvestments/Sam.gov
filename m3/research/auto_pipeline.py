@@ -2524,26 +2524,40 @@ def run_parallel_doc_capture_batch(
             }
 
     started = _time_mod.monotonic()
-    # map_parallel fails closed on first error — use safe wrapper instead.
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+    from concurrent.futures import as_completed
 
     results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(_one_safe, oid): oid for oid in ids}
-        for fut in as_completed(futs):
-            if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
-                break
-            try:
-                results.append(fut.result())
-            except Exception as exc:  # noqa: BLE001
-                results.append(
-                    {
-                        "ok": False,
-                        "opportunity_id": futs[fut],
-                        "error": f"{type(exc).__name__}:{exc}"[:160],
-                        "advanced_steps": 0,
-                    }
-                )
+    # Cap batch size so a slow PDF cannot monopolize the drain wall-clock.
+    ids = ids[: max(1, min(len(ids), workers * 4))]
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futs = {pool.submit(_one_safe, oid): oid for oid in ids}
+    try:
+        remain = None
+        if stop_at_monotonic is not None:
+            remain = max(1.0, float(stop_at_monotonic) - _time_mod.monotonic())
+        try:
+            for fut in as_completed(futs, timeout=remain):
+                if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
+                    stop_at_monotonic
+                ):
+                    break
+                try:
+                    results.append(fut.result(timeout=0.1))
+                except Exception as exc:  # noqa: BLE001
+                    results.append(
+                        {
+                            "ok": False,
+                            "opportunity_id": futs[fut],
+                            "error": f"{type(exc).__name__}:{exc}"[:160],
+                            "advanced_steps": 0,
+                        }
+                    )
+        except FuturesTimeout:
+            pass
+    finally:
+        # Critical: do not block drain exit waiting on leftover PDF threads.
+        pool.shutdown(wait=False, cancel_futures=True)
     advanced = sum(int(r.get("advanced_steps") or 0) for r in results)
     print(
         f"parallel_doc_capture workers={workers} candidates={len(ids)} "

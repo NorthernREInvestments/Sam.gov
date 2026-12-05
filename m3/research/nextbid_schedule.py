@@ -795,10 +795,10 @@ def _run_post_acquisition_auto_pipeline(
             # Bounded workers; SAM PDF ledger is process-locked; busy mutex per opp.
             if _time.monotonic() < free_stop_at - 5:
                 parallel_docs = run_parallel_doc_capture_batch(
-                    limit=36,
+                    limit=12,
                     max_workers=None,  # env/default 3, cap 5
-                    max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
-                    stop_at_monotonic=min(free_stop_at, _time.monotonic() + 90.0),
+                    max_steps_per_opp=2,
+                    stop_at_monotonic=min(free_stop_at, _time.monotonic() + 60.0),
                 )
             # 1) Worth path only — PDFs + free buying-profile recovery.
             if _time.monotonic() < free_stop_at - 5:
