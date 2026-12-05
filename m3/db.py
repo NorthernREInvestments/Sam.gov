@@ -26,7 +26,18 @@ def get_engine():
             raise RuntimeError("DATABASE_URL is required")
         # Drain + UI share one process; tiny pools made page loads wait on
         # long funnel transactions. Keep overflow bounded.
-        _engine = create_engine(url, pool_pre_ping=True, pool_size=10, max_overflow=20)
+        # idle_in_transaction_session_timeout: a stuck open txn previously
+        # held AccessShareLock on users for 10+ minutes and froze the site
+        # behind stacked ALTER TABLE / login SELECTs.
+        _engine = create_engine(
+            url,
+            pool_pre_ping=True,
+            pool_size=10,
+            max_overflow=20,
+            connect_args={
+                "options": "-c idle_in_transaction_session_timeout=30000 -c statement_timeout=120000"
+            },
+        )
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, expire_on_commit=False)
     return _engine
 
@@ -41,7 +52,12 @@ def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
+        # close() returns the connection to the pool after rollback of any
+        # open transaction — critical so idle-in-transaction cannot linger.
         db.close()
 
 

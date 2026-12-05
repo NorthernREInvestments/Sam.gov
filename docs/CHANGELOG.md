@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Site freeze from DB lock pile-up
+
+- Root cause: idle-in-transaction on `users` plus concurrent `ALTER TABLE` from bootstrap/`railway run` blocked every login SELECT. Cleared stuck backends; bootstrap now uses an advisory lock and skips existing columns; DB connections set `idle_in_transaction_session_timeout=30s`.
+
 ## 2026-12-05 — TD SYNNEX Partner OpenAPI wired
 
 - Owner-exported `openapi.json` kept as `m3/research/vendor/td_synnex_partner_openapi.json`. Client payloads match GetPriceAvailability version `3.0` (`skuList` + `lineNumber` + `priceType`).
