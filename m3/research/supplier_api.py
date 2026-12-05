@@ -30,15 +30,12 @@ _TD_AUTH_PROBE_PATHS = (
     "/api/v1/cloud/customers",
 )
 
-# Candidate Partner hardware Price & Availability routes. The correct one is
-# only routable after GetPriceAvailability is enabled on the Developer Portal app.
+# Partner Reseller API (cis-partner-api) — documented under
+# /api/v1/webservice/json/GetPriceAvailability on developer.tdsynnex.com.
+_TD_PRICE_PATH = "/api/v1/webservice/json/GetPriceAvailability"
 _TD_PRICE_PATHS = (
+    _TD_PRICE_PATH,
     "/api/v1/GetPriceAvailability",
-    "/api/v1/priceAvailability",
-    "/api/v1/PriceAvailability",
-    "/api/v1/priceAndAvailability",
-    "/api/hardware/v1/GetPriceAvailability",
-    "/api/pna/v1/getPriceAvailability",
 )
 
 
@@ -221,56 +218,50 @@ def _td_authed_post(
     )
 
 
-def _price_payloads(sku_or_mpn: str, account_id: str | None) -> list[dict[str, Any]]:
+def _price_payloads(sku_or_mpn: str, account_id: str | None = None) -> list[dict[str, Any]]:
+    """Partner API expects skuList entries with synnexSKU and/or mfgPN."""
     part = sku_or_mpn.strip()
-    payloads: list[dict[str, Any]] = [
-        {"sku": [part]},
-        {"skus": [part]},
-        {"mfgPartNumbers": [part]},
-        {"manufPartNumber": [part]},
-        {"tdsynnexPartNumber": [part], "includePrice": True, "page": 0, "pageSize": 10},
-        {
-            "skuDetail": [{"synnexSKU": part, "mfgPN": "", "qty": 1}],
-        },
-    ]
-    if account_id:
-        payloads.insert(
-            0,
-            {
-                "customerNumber": account_id,
-                "skuDetail": [{"synnexSKU": part, "mfgPN": "", "qty": 1}],
-            },
-        )
+    numeric = part.isdigit()
+    payloads: list[dict[str, Any]] = []
+    if numeric:
+        payloads.append({"skuList": [{"synnexSKU": part, "qty": 1}]})
+        payloads.append({"skuList": [{"synnexSKU": part, "mfgPN": "", "custPN": "", "upcCode": "", "qty": 1}]})
+    payloads.append({"skuList": [{"mfgPN": part, "qty": 1}]})
+    payloads.append({"skuList": [{"synnexSKU": "", "mfgPN": part, "qty": 1}]})
+    if not numeric:
+        payloads.append({"skuList": [{"synnexSKU": part, "qty": 1}]})
     return payloads
+
+
+def _pa_rows(parsed: Any) -> list[dict[str, Any]]:
+    if not isinstance(parsed, dict):
+        return []
+    for key in ("PriceAvailabilityList", "priceAvailabilityList", "items", "records"):
+        rows = parsed.get(key)
+        if isinstance(rows, list):
+            return [r for r in rows if isinstance(r, dict)]
+    data = parsed.get("data")
+    if isinstance(data, dict):
+        for key in ("PriceAvailabilityList", "priceAvailabilityList", "records", "items"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                return [r for r in rows if isinstance(r, dict)]
+    return []
 
 
 def _extract_unit_price(parsed: Any) -> float | None:
     if not isinstance(parsed, dict):
         return None
+    if parsed.get("errorMessage"):
+        return None
     candidates: list[Any] = []
     for key in ("price", "unitPrice", "resellerPrice", "cost", "netPrice", "yourPrice"):
         if key in parsed:
             candidates.append(parsed.get(key))
-    data = parsed.get("data")
-    if isinstance(data, dict):
-        for key in ("price", "unitPrice", "resellerPrice"):
-            if key in data:
-                candidates.append(data.get(key))
-        records = data.get("records") or data.get("priceAvailabilityList") or data.get("items")
-        if isinstance(records, list):
-            for row in records[:5]:
-                if isinstance(row, dict):
-                    for key in ("price", "unitPrice", "resellerPrice", "cost"):
-                        if key in row:
-                            candidates.append(row.get(key))
-    for key in ("priceAvailabilityList", "items", "records", "products"):
-        rows = parsed.get(key)
-        if isinstance(rows, list):
-            for row in rows[:5]:
-                if isinstance(row, dict):
-                    for k in ("price", "unitPrice", "resellerPrice", "cost"):
-                        if k in row:
-                            candidates.append(row.get(k))
+    for row in _pa_rows(parsed)[:10]:
+        for key in ("price", "unitPrice", "resellerPrice", "cost", "msrp"):
+            if key in row:
+                candidates.append(row.get(key))
     for c in candidates:
         try:
             v = float(c)
@@ -281,8 +272,17 @@ def _extract_unit_price(parsed: Any) -> float | None:
     return None
 
 
-def probe_td_synnex(creds: SupplierApiCredentials, *, probe_sku: str = "439866") -> dict[str, Any]:
-    """Live connection check: token + Stellr reachability + hardware PA entitlement."""
+def _pa_response_ok(parsed: Any) -> bool:
+    """HTTP 200 can still carry Server.RuntimeError — require a real list or price."""
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("errorMessage"):
+        return False
+    return bool(_pa_rows(parsed)) or _extract_unit_price(parsed) is not None
+
+
+def probe_td_synnex(creds: SupplierApiCredentials, *, probe_sku: str = "5500012") -> dict[str, Any]:
+    """Live connection check: token + Stellr reachability + hardware PA."""
     out: dict[str, Any] = {
         "ok": False,
         "provider": "td_synnex",
@@ -323,7 +323,6 @@ def probe_td_synnex(creds: SupplierApiCredentials, *, probe_sku: str = "439866")
             break
         code = _error_code(parsed, raw)
         if code and code not in {"no_upstream_api_found", "static_not_found"}:
-            # Reachable but errored still proves the gateway accepted the token.
             stellr_hits.append(f"{path}@{status}:{code}")
             break
     out["stellr_ok"] = bool(stellr_hits)
@@ -335,28 +334,38 @@ def probe_td_synnex(creds: SupplierApiCredentials, *, probe_sku: str = "439866")
             status, parsed, raw = _td_authed_post(creds, token, path, body)
             code = _error_code(parsed, raw)
             pa_detail["tried"].append({"path": path, "status": status, "error": code or None})
-            if status and status < 400:
+            if status and status < 400 and _pa_response_ok(parsed):
                 price = _extract_unit_price(parsed)
+                row = (_pa_rows(parsed) or [{}])[0]
                 pa_detail["hit_path"] = path
                 pa_detail["unit_price"] = price
+                pa_detail["sample"] = {
+                    "synnexSKU": row.get("synnexSKU"),
+                    "mfgPN": row.get("mfgPN"),
+                    "status": row.get("status"),
+                    "description": row.get("description"),
+                }
                 out["hardware_pa_ok"] = True
                 break
-            if code not in {"no_upstream_api_found", "static_not_found", ""}:
-                # Entitled but rejected payload / SKU — still counts as PA surface present.
-                pa_detail["hit_path"] = path
-                pa_detail["reject"] = {"status": status, "error": code}
-                out["hardware_pa_ok"] = True
-                break
+            if status and status < 400 and isinstance(parsed, dict) and parsed.get("errorMessage"):
+                pa_detail["reject"] = {
+                    "status": status,
+                    "error": str(parsed.get("errorMessage")),
+                    "detail": str(parsed.get("errorDetail") or "")[:200],
+                }
         if out["hardware_pa_ok"]:
             break
-    # Cap tried list for storage
     pa_detail["tried"] = pa_detail["tried"][:8]
     out["price_probe"] = pa_detail
 
     if out["hardware_pa_ok"]:
         out["ok"] = True
         out["status"] = "ready"
-        out["message"] = "TD SYNNEX auth OK and Price & Availability is reachable."
+        price = pa_detail.get("unit_price")
+        out["message"] = (
+            f"TD SYNNEX Price & Availability OK"
+            + (f" (sample ${price:,.2f})." if isinstance(price, (int, float)) else ".")
+        )
         out["next_step"] = "Live hardware price lookups can run during value research."
         return out
 
@@ -364,13 +373,11 @@ def probe_td_synnex(creds: SupplierApiCredentials, *, probe_sku: str = "439866")
         out["ok"] = True
         out["status"] = "auth_ok_pa_missing"
         out["message"] = (
-            "TD SYNNEX Client ID/Secret work (Stellr/cloud APIs respond), "
-            "but hardware Price & Availability is not enabled on this application."
+            "TD SYNNEX login works, but GetPriceAvailability did not return usable data."
         )
         out["next_step"] = (
-            "In developer.tdsynnex.com open the app → add GetPriceAvailability "
-            "(Price & Availability) → wait for approval. Or ask helpdeskus@tdsynnex.com "
-            "to enable Partner hardware PA. EC Express XML user/password is a separate path."
+            "Confirm Partner API docs path POST /api/v1/webservice/json/GetPriceAvailability "
+            "or ask helpdeskus@tdsynnex.com / xmlgroup@tdsynnex.com."
         )
         return out
 
@@ -380,7 +387,7 @@ def probe_td_synnex(creds: SupplierApiCredentials, *, probe_sku: str = "439866")
         "Use the Default Application credentials for your region, or add API products "
         "on the Developer Portal application and retry."
     )
-    out["ok"] = True  # credentials themselves are valid
+    out["ok"] = True
     return out
 
 
@@ -395,31 +402,53 @@ def lookup_td_synnex_price(
     if not tok.get("ok"):
         return {"ok": False, "error": "auth_failed", "detail": tok.get("error")}
     token = str(tok["access_token"])
+    last_detail: dict[str, Any] = {}
     for path in _TD_PRICE_PATHS:
         for body in _price_payloads(part, creds.account_id):
             status, parsed, raw = _td_authed_post(creds, token, path, body)
-            if status and status < 400:
-                price = _extract_unit_price(parsed)
-                if price is not None:
-                    return {
-                        "ok": True,
-                        "unit_price": price,
-                        "path": path,
-                        "currency": "USD",
-                        "part": part,
-                        "source": "td_synnex_api",
-                    }
-                return {
-                    "ok": False,
-                    "error": "no_price_in_response",
-                    "path": path,
-                    "status": status,
-                }
-            code = _error_code(parsed, raw)
-            if code in {"no_upstream_api_found", "static_not_found"}:
-                break  # try next path
             if status == 401:
                 return {"ok": False, "error": "unauthorized", "path": path}
+            code = _error_code(parsed, raw)
+            if code in {"no_upstream_api_found", "static_not_found"}:
+                break
+            if not (status and status < 400):
+                continue
+            if isinstance(parsed, dict) and parsed.get("errorMessage"):
+                last_detail = {
+                    "error": "api_error",
+                    "detail": str(parsed.get("errorDetail") or parsed.get("errorMessage"))[:240],
+                    "path": path,
+                }
+                continue
+            if not _pa_response_ok(parsed):
+                continue
+            row = (_pa_rows(parsed) or [{}])[0]
+            price = _extract_unit_price(parsed)
+            row_status = str(row.get("status") or "")
+            if price is not None:
+                return {
+                    "ok": True,
+                    "unit_price": price,
+                    "path": path,
+                    "currency": "USD",
+                    "part": part,
+                    "synnex_sku": row.get("synnexSKU"),
+                    "mfg_pn": row.get("mfgPN"),
+                    "description": row.get("description"),
+                    "availability_status": row_status,
+                    "source": "td_synnex_api",
+                }
+            return {
+                "ok": False,
+                "error": "no_price_in_response",
+                "path": path,
+                "availability_status": row_status,
+                "synnex_sku": row.get("synnexSKU"),
+                "mfg_pn": row.get("mfgPN"),
+                "description": row.get("description"),
+            }
+    if last_detail:
+        return {"ok": False, **last_detail, "part": part}
     return {"ok": False, "error": "hardware_pa_not_entitled", "part": part}
 
 

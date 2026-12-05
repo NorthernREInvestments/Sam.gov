@@ -44,7 +44,7 @@ def test_fetch_token_uses_oauth2_path():
     assert out["access_token"] == "tok"
 
 
-def test_probe_auth_ok_pa_missing():
+def test_probe_ready_with_webservice_price():
     creds = SupplierApiCredentials(
         client_id="cid",
         client_secret="sec",
@@ -61,15 +61,24 @@ def test_probe_auth_ok_pa_missing():
             )
         if "/api/v1/cloud/vendors" in url or "/api/v1/customers" in url:
             return 200, {"data": []}, b'{"data":[]}'
-        # Hardware PA paths: gateway says not entitled
+        if "/api/v1/webservice/json/GetPriceAvailability" in url:
+            body = {
+                "version": 2.0,
+                "customerNo": 824619,
+                "PriceAvailabilityList": [
+                    {
+                        "synnexSKU": 5500012,
+                        "mfgPN": "PB-GXT34-1500VA",
+                        "status": "Active",
+                        "description": "UPS",
+                        "price": "2190.00",
+                    }
+                ],
+            }
+            return 200, body, json.dumps(body).encode()
         return (
             404,
-            {
-                "data": {
-                    "errorCode": "no_upstream_api_found",
-                    "errorMessage": "no upstream api found",
-                }
-            },
+            {"data": {"errorCode": "no_upstream_api_found"}},
             b'{"data":{"errorCode":"no_upstream_api_found"}}',
         )
 
@@ -78,6 +87,6 @@ def test_probe_auth_ok_pa_missing():
             out = probe_td_synnex(creds)
     assert out["auth_ok"] is True
     assert out["stellr_ok"] is True
-    assert out["hardware_pa_ok"] is False
-    assert out["status"] == "auth_ok_pa_missing"
-    assert "GetPriceAvailability" in (out.get("next_step") or "")
+    assert out["hardware_pa_ok"] is True
+    assert out["status"] == "ready"
+    assert out["price_probe"]["unit_price"] == 2190.0

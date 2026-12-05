@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — TD SYNNEX Price & Availability live
+
+- Correct Partner path is `POST /api/v1/webservice/json/GetPriceAvailability` with `skuList` (`synnexSKU` / `mfgPN`). Live probe returns real reseller prices (e.g. SKU 5500012 → $2190). Supplier API status flips to `ready`.
+
 ## 2026-12-05 — Catalog uploads always visible
 
 - Upload failures (too large / wrong type / parse error) now flash a clear message instead of silently bouncing. Upload rows are saved even when parsing finds 0 products. Size limit 50MB; more column aliases for distributor CSVs/Excel. Catalogs hub includes API-wired suppliers and “catalog available” marks so Global Industrial / TD SYNNEX / Wynn Depot all show.
