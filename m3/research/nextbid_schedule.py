@@ -855,11 +855,10 @@ def _run_post_acquisition_auto_pipeline(
                     f"remain={max(0.0, openai_stop - now_m):.0f}s",
                     flush=True,
                 )
-                from concurrent.futures import ThreadPoolExecutor
-                from concurrent.futures import TimeoutError as FuturesTimeout
-
-                def _openai_pass() -> dict[str, Any]:
-                    return run_auto_pipeline_pass(
+                # Keep on the same DB session/thread — SQLAlchemy sessions are not
+                # thread-safe; wall-clock + OpenAI HTTP timeout bound the slice.
+                round_results.append(
+                    run_auto_pipeline_pass(
                         adb,
                         limit=min(limit, 40),
                         max_steps_per_opp=2,
@@ -868,25 +867,7 @@ def _run_post_acquisition_auto_pipeline(
                         worth_path_only=False,
                         stop_at_monotonic=openai_stop,
                     )
-
-                remain = max(5.0, openai_stop - _time.monotonic())
-                try:
-                    with ThreadPoolExecutor(max_workers=1) as _pool:
-                        _fut = _pool.submit(_openai_pass)
-                        round_results.append(_fut.result(timeout=remain + 5.0))
-                except FuturesTimeout:
-                    print("auto_pipeline_drain openai_window hard_timeout", flush=True)
-                    round_results.append(
-                        {
-                            "ok": False,
-                            "advanced_steps": 0,
-                            "detail_count": 0,
-                            "focused": 0,
-                            "allow_openai": True,
-                            "timed_out": True,
-                            "skipped": "openai_hard_timeout",
-                        }
-                    )
+                )
                 print(
                     f"auto_pipeline_drain openai_window done "
                     f"advanced={(round_results[-1] or {}).get('advanced_steps')}",
