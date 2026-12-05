@@ -36,20 +36,30 @@ _UOM_WORDS = (
     "rolls?|gallons?|gal|lbs?|pounds?|ft|feet|yards?|yds?|sheets?|reams?|pairs?|dozen"
 )
 
+# Thousands must use groups of 3 ("1,200") — never treat "350,2 EACH"
+# (model XMT 350, qty 2) as quantity 3502.
+_NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+
 _QTY_PATTERNS = [
     # "Quantity: 1,200 EA" / "Qty 500" / "Quantity of 30 each"
     re.compile(
         rf"\b(?:quantity|qty\.?|estimated qty\.?)\s*(?:of|:|is)?\s*"
-        rf"(\d[\d,]*(?:\.\d+)?)\s*({_UOM_WORDS})?\b",
+        rf"({_NUM})\s*({_UOM_WORDS})?\b",
         re.IGNORECASE,
     ),
     # CLIN style: "0001  LAPTOP COMPUTER  30 EA  $500.00"
     re.compile(
-        rf"^\s*\d{{4}}[A-Z]?\s+.*?\s(\d[\d,]*(?:\.\d+)?)\s+({_UOM_WORDS})\b",
+        rf"^\s*\d{{4}}[A-Z]?\s+.*?\s({_NUM})\s+({_UOM_WORDS})\b",
         re.IGNORECASE | re.MULTILINE,
     ),
+    # "model 350, 2 EACH" / "XMT 350,2 EACH" — comma before a *small* qty + UOM.
+    # Restrict to 1–2 digits so "1,200 each" is not misread as qty 200.
+    re.compile(
+        rf",\s*(\d{{1,2}}(?:\.\d+)?)\s+({_UOM_WORDS})\b",
+        re.IGNORECASE,
+    ),
     # "500 EA" / "1,200 each" standing quantities
-    re.compile(rf"\b(\d[\d,]*(?:\.\d+)?)\s+({_UOM_WORDS})\b", re.IGNORECASE),
+    re.compile(rf"\b({_NUM})\s+({_UOM_WORDS})\b", re.IGNORECASE),
 ]
 
 

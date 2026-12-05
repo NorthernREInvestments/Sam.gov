@@ -127,20 +127,24 @@ def _desc_tokens(text: Any) -> set[str]:
 
 
 def _opportunity_mpn(opp: Opportunity) -> str | None:
-    """Canonical MPN from raw / doc_capture — never invent."""
+    """Canonical MPN from raw / doc_capture — never invent; never a solicitation #."""
+    from m3.research.extract_fields import _clean_mpn_candidate, extract_identity_fields
+
     raw = _raw(opp)
     for key in ("mpn", "part_number", "manufacturer_part_number"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()[:64]
+            cleaned = _clean_mpn_candidate(val)
+            if cleaned:
+                return cleaned[:64]
     dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
     val = dc.get("manufacturer_part_number")
     if isinstance(val, str) and val.strip():
-        return val.strip()[:64]
+        cleaned = _clean_mpn_candidate(val)
+        if cleaned:
+            return cleaned[:64]
     # Last resort: title-only extraction (e.g. PV90-4 in the listing title).
     try:
-        from m3.research.extract_fields import extract_identity_fields
-
         ident = extract_identity_fields("", title=str(opp.title or opp.display_title or ""))
         mpn = ident.get("manufacturer_part_number")
         if mpn:
@@ -257,9 +261,15 @@ def _line_item_value_estimates(
             # Catalog published price (supplier step) — MPN match first,
             # then shared description tokens. Labeled, never a firm quote.
             line_mpn = str(line.get("mpn") or "").strip().lower()
+            from m3.services import _normalize_mpn_key
+
+            line_mpn_key = _normalize_mpn_key(line_mpn) if line_mpn else ""
             for m in catalog_matches:
                 m_mpn = str(m.get("mpn") or "").strip().lower()
-                if line_mpn and m_mpn and line_mpn == m_mpn:
+                if line_mpn and m_mpn and (
+                    line_mpn == m_mpn
+                    or (line_mpn_key and line_mpn_key == _normalize_mpn_key(m_mpn))
+                ):
                     unit = float(m["published_price"])
                     source = f"catalog_published_price:{m.get('price_basis') or 'list'}"
                     break
@@ -1243,13 +1253,22 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
 def _step_historical(opp: Opportunity) -> dict[str, Any]:
     from m3.research.historical_intelligence import research_historical_for_item
 
+    raw0 = _raw(opp)
+    dual0 = raw0.get("dual_pass") if isinstance(raw0.get("dual_pass"), dict) else {}
+    mfr = raw0.get("manufacturer") or raw0.get("brand")
+    if not mfr:
+        for line in dual0.get("line_items") or []:
+            if isinstance(line, dict) and line.get("manufacturer"):
+                mfr = line.get("manufacturer")
+                break
     item = {
-        "title": opp.title,
+        "title": opp.display_title or opp.title,
         "buyer": opp.buyer_name,
         "buyer_name": opp.buyer_name,
         "quantity": opp.quantity,
-        "nsn": (_raw(opp).get("nsn") or _raw(opp).get("NSN")),
+        "nsn": (raw0.get("nsn") or raw0.get("NSN")),
         "mpn": _opportunity_mpn(opp),
+        "manufacturer": mfr,
         "solicitation_number": opp.solicitation_number,
     }
     hist = research_historical_for_item(
@@ -1614,7 +1633,11 @@ def _promote_identity_from_dual_pass(opp: Opportunity) -> bool:
 
 
 def _refresh_supplier_then_value(db: Session, opp: Opportunity) -> None:
-    """After new identity appears, re-run supplier matching then valuation."""
+    """After new identity appears, re-run historical + supplier + valuation."""
+    try:
+        _step_historical(opp)
+    except Exception:
+        pass
     try:
         _step_supplier(db, opp)
     except Exception:

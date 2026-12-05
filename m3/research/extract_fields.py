@@ -101,6 +101,7 @@ MPN_RE = re.compile(
     r"(?i)(?:"
     r"(?:mfr\.?|manufacturer)\s*part(?:\s*(?:number|no\.?|#))?|"
     r"part\s*(?:number|no\.?|#)|"
+    r"product\s*(?:number|no\.?|#)|"
     r"model\s*(?:number|no\.?|#)|"
     r"\bmpn\b|\bp\s*/\s*n\b|\bpn\b"
     r")\s*[:#=\-\s]*([A-Z0-9][A-Z0-9\-/.]{2,})"
@@ -116,6 +117,7 @@ _SOLICITATION_SHAPED_RE = re.compile(
     r"SPE[A-Z0-9\-]+|"
     r"N[A-Z]?\d{6,}|"
     r"\d{5,}[A-Z]{2,}[\dA-Z\-]+|"  # 89503227QWA000760
+    r"\d{2}[A-Z]{2,4}\d{2}[A-Z]\d{3,}|"  # 47QMCA27Q0006 (GSA-style)
     r"[A-Z]{1,3}\d{4,}[A-Z]\d{3,}"  # mixed agency solicitation forms
     r")$"
 )

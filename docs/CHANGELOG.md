@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Historical keyword + unit-price derivation fix (Worth path)
+
+- USAspending keywords no longer use full titles or solicitation numbers (they returned 0 hits).
+- Strong product tokens are searched one-at-a-time and merged; manufacturer + family combos added.
+- Award descriptions that name the product family and a firm qty (e.g. `3 EA KEYSIGHT FIELDFOX`) promote match class and derive historical unit prices.
+- Model-comma quantities (`XMT 350,2 EACH`) no longer parse as thousands (3502).
+- Sol-shaped MPNs expanded (GSA `47QMCA…`); `_opportunity_mpn` always cleans; dual-pass refresh re-runs historical.
+
 ## 2026-12-05 — Honest pricing audit + dual-pass identity refresh
 
 - SAM notice IDs must be 32-hex; solicitation numbers are no longer passed to the resources API.
