@@ -48,6 +48,27 @@ def db_ready():
         pytest.skip(f"database unavailable for Phase 1 ops tests: {exc}")
 
 
+def _cleanup_harness_users(db):
+    """Archive disposable harness accounts so re-runs do not litter Settings."""
+    from m3.models import User
+
+    rows = (
+        db.query(User)
+        .filter(
+            User.is_primary_owner.is_(False),
+            User.email.ilike("%@example.invalid"),
+        )
+        .all()
+    )
+    for u in rows:
+        u.is_active = False
+        u.team_status = "archived"
+        u.pending_email = None
+        db.add(u)
+    if rows:
+        db.commit()
+
+
 def _cleanup_synthetic(db):
     from m3.models import (
         Supplier,
@@ -65,29 +86,29 @@ def _cleanup_synthetic(db):
         .all()
     )
     ids = [s.id for s in syn]
-    if not ids:
-        return
-    apps = db.query(SupplierApplication).filter(SupplierApplication.supplier_id.in_(ids)).all()
-    app_ids = [a.id for a in apps]
-    if app_ids:
-        db.query(SupplierApplicationEvent).filter(
-            SupplierApplicationEvent.application_id.in_(app_ids)
-        ).delete(synchronize_session=False)
-    db.query(SupplierApplication).filter(SupplierApplication.supplier_id.in_(ids)).delete(
-        synchronize_session=False
-    )
-    db.query(SupplierActivity).filter(SupplierActivity.supplier_id.in_(ids)).delete(
-        synchronize_session=False
-    )
-    db.query(Task).filter(Task.supplier_id.in_(ids)).delete(synchronize_session=False)
-    db.query(SupplierContact).filter(SupplierContact.supplier_id.in_(ids)).delete(
-        synchronize_session=False
-    )
-    db.query(SupplierCategoryLink).filter(SupplierCategoryLink.supplier_id.in_(ids)).delete(
-        synchronize_session=False
-    )
-    db.query(Supplier).filter(Supplier.id.in_(ids)).delete(synchronize_session=False)
-    db.commit()
+    if ids:
+        apps = db.query(SupplierApplication).filter(SupplierApplication.supplier_id.in_(ids)).all()
+        app_ids = [a.id for a in apps]
+        if app_ids:
+            db.query(SupplierApplicationEvent).filter(
+                SupplierApplicationEvent.application_id.in_(app_ids)
+            ).delete(synchronize_session=False)
+        db.query(SupplierApplication).filter(SupplierApplication.supplier_id.in_(ids)).delete(
+            synchronize_session=False
+        )
+        db.query(SupplierActivity).filter(SupplierActivity.supplier_id.in_(ids)).delete(
+            synchronize_session=False
+        )
+        db.query(Task).filter(Task.supplier_id.in_(ids)).delete(synchronize_session=False)
+        db.query(SupplierContact).filter(SupplierContact.supplier_id.in_(ids)).delete(
+            synchronize_session=False
+        )
+        db.query(SupplierCategoryLink).filter(SupplierCategoryLink.supplier_id.in_(ids)).delete(
+            synchronize_session=False
+        )
+        db.query(Supplier).filter(Supplier.id.in_(ids)).delete(synchronize_session=False)
+        db.commit()
+    _cleanup_harness_users(db)
 
 
 def test_ops_service_workflow(db_ready):

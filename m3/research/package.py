@@ -27,6 +27,7 @@ from m3.research.documents import (
     extract_xlsx_text,
     find_attachment_urls,
     guess_format,
+    sniff_container_format,
 )
 from m3.research.http_util import fetch_bytes, fetch_text, validate_public_https_url
 
@@ -923,29 +924,142 @@ def _safe_extract_zip(data: bytes, dest: Path, *, max_files: int = 40, max_total
     return written
 
 
+def _resolve_doc_storage_path(storage_path: str | None) -> Path | None:
+    if not storage_path:
+        return None
+    raw = str(storage_path).strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.exists():
+        return p
+    # Stored paths sometimes keep a leading /data or \data from another host layout.
+    name = raw.replace("\\", "/").lstrip("/")
+    for prefix in ("data/",):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    if "package_blobs/" in name:
+        name = name[name.index("package_blobs/") :]
+    candidates = [
+        get_settings().data_root() / name,
+        get_settings().data_root() / Path(name).name,
+        Path("/data") / name,
+        Path("/data") / Path(raw).name,
+    ]
+    # Prefer content-hash layout when path embeds the hash filename.
+    ch = Path(raw).name.split(".")[0]
+    if len(ch) >= 40:
+        candidates.append(blob_path_for_hash(ch, Path(raw).suffix.lstrip(".")))
+        candidates.append(blob_path_for_hash(ch, ""))
+    for c in candidates:
+        try:
+            if c.exists():
+                return c
+        except Exception:
+            continue
+    return None
+
+
+def _reattempt_doc_extraction(doc: PackageDocument) -> bool:
+    """Retry text extract for an already-downloaded doc (fixes .bin OOXML mislabels)."""
+    if (doc.extraction_status or "") == "extracted":
+        return True
+    if (doc.download_status or "") != "downloaded":
+        return False
+    path = _resolve_doc_storage_path(doc.storage_path)
+    if not path:
+        return False
+    try:
+        data = path.read_bytes()
+    except Exception:
+        return False
+    fmt = (doc.file_format or "").strip().lower() or "unknown"
+    if fmt in {"unknown", "bin", "zip", ""}:
+        sniffed = sniff_container_format(data)
+        if sniffed in {"pdf", "docx", "xlsx"}:
+            fmt = sniffed
+        elif not fmt or fmt == "unknown":
+            fmt = sniffed or "unknown"
+    ex = extract_document_bytes(data, fmt)
+    if not ex.get("ok"):
+        if ex.get("reason") and not (doc.failure_reason or "").endswith(str(ex.get("reason"))):
+            doc.failure_reason = ((doc.failure_reason or "") + f";extract:{ex.get('reason')}").strip(";")
+        return False
+    doc.extraction_status = "extracted"
+    doc.file_format = ex.get("format") or fmt
+    doc.extracted_excerpt = (ex.get("text") or "")[:8000]
+    doc.failure_reason = None
+    return True
+
+
+def reattempt_package_extractions(db: Session, pkg: SolicitationPackage) -> dict[str, Any]:
+    """Re-sniff and extract downloaded docs that were marked unsupported/failed."""
+    recovered = 0
+    considered = 0
+    for doc in list(pkg.documents or []):
+        if (doc.download_status or "") != "downloaded":
+            continue
+        if (doc.extraction_status or "") == "extracted":
+            continue
+        considered += 1
+        if _reattempt_doc_extraction(doc):
+            recovered += 1
+    extracted = sum(1 for d in (pkg.documents or []) if d.extraction_status == "extracted")
+    downloaded = sum(1 for d in (pkg.documents or []) if d.download_status == "downloaded")
+    pkg.extracted_count = extracted
+    pkg.downloaded_count = downloaded
+    if downloaded and extracted >= downloaded:
+        pkg.extraction_status = "READY"
+    elif extracted:
+        pkg.extraction_status = "PARTIAL"
+    else:
+        pkg.extraction_status = pkg.extraction_status or "NOT_READY"
+    pkg.last_verified_at = _now()
+    db.add(pkg)
+    return {
+        "package_id": str(pkg.id),
+        "considered": considered,
+        "recovered": recovered,
+        "extracted_count": extracted,
+        "downloaded_count": downloaded,
+        "extraction_status": pkg.extraction_status,
+    }
+
+
 def extract_document_bytes(data: bytes, fmt: str) -> dict[str, Any]:
     from m3.research.document_quality import classify_document_text, classify_raw_bytes
+    from m3.research.documents import sniff_container_format
+
+    # URL/extension often wrong (.bin from SAM) — sniff OOXML/PDF from bytes first.
+    fmt_norm = (fmt or "unknown").strip().lower() or "unknown"
+    if fmt_norm in {"unknown", "bin", "zip", "ole", "pptx", ""}:
+        sniffed = sniff_container_format(data)
+        if sniffed in {"pdf", "docx", "xlsx"}:
+            fmt_norm = sniffed
+        elif sniffed:
+            fmt = sniffed
+            fmt_norm = sniffed
 
     # Reject portal/login HTML before counting as a solicitation document
-    pre = classify_raw_bytes(data, fmt=fmt)
-    if pre.get("is_junk") and fmt in {"html", "unknown", ""}:
+    pre = classify_raw_bytes(data, fmt=fmt_norm)
+    if pre.get("is_junk") and fmt_norm in {"html", "unknown", ""}:
         return {
             "ok": False,
             "text": "",
-            "format": fmt or "html",
+            "format": fmt_norm or "html",
             "reason": pre.get("reason") or "junk_portal_or_error_page",
             "is_junk": True,
         }
 
-    if fmt == "pdf":
+    if fmt_norm == "pdf":
         result = extract_pdf_text(data)
-    elif fmt == "docx":
+    elif fmt_norm == "docx":
         result = extract_docx_text(data)
-    elif fmt == "xlsx":
+    elif fmt_norm == "xlsx":
         result = extract_xlsx_text(data)
-    elif fmt in {"text", "csv", "txt"}:
+    elif fmt_norm in {"text", "csv", "txt"}:
         result = extract_csv_or_txt(data)
-    elif fmt == "html":
+    elif fmt_norm == "html":
         text = extract_html_text(data.decode("utf-8", errors="replace"))
         result = {
             "ok": len(text) >= 40,
@@ -953,22 +1067,31 @@ def extract_document_bytes(data: bytes, fmt: str) -> dict[str, Any]:
             "format": "html",
             "reason": None if len(text) >= 40 else "html_too_thin",
         }
-    elif fmt == "zip":
+    elif fmt_norm == "zip":
         return {"ok": False, "reason": "zip_preserved_not_flattened", "text": "", "format": "zip"}
+    elif fmt_norm in {"ole", "pptx"}:
+        return {
+            "ok": False,
+            "reason": f"unsupported_extraction:{fmt_norm}",
+            "text": "",
+            "format": fmt_norm,
+        }
     else:
-        return {"ok": False, "reason": f"unsupported_extraction:{fmt}", "text": "", "format": fmt}
+        return {"ok": False, "reason": f"unsupported_extraction:{fmt_norm}", "text": "", "format": fmt_norm}
 
     if result.get("ok") and result.get("text"):
-        quality = classify_document_text(str(result.get("text") or ""), fmt=fmt)
+        quality = classify_document_text(str(result.get("text") or ""), fmt=fmt_norm)
         if quality.get("is_junk"):
             return {
                 "ok": False,
                 "text": "",
-                "format": fmt,
+                "format": fmt_norm,
                 "reason": quality.get("reason") or "junk_portal_content",
                 "is_junk": True,
             }
         result["is_solicitation_body"] = quality.get("is_solicitation_body")
+    if isinstance(result, dict):
+        result["format"] = result.get("format") or fmt_norm
     return result
 
 
@@ -1358,6 +1481,8 @@ def _acquire_solicitation_package_inner(
             storage_bytes += int(doc.file_size or 0)
             if doc.extraction_status == "extracted":
                 extracted += 1
+            elif _reattempt_doc_extraction(doc):
+                extracted += 1
             continue
         # Download
         try:
@@ -1378,6 +1503,10 @@ def _acquire_solicitation_package_inner(
                 access_issues.append("authentication_required")
                 continue
             fmt = guess_format(final, ctype, data[:64])
+            if fmt in {"unknown", "zip", "bin"}:
+                sniffed = sniff_container_format(data)
+                if sniffed in {"pdf", "docx", "xlsx"}:
+                    fmt = sniffed
             bad = _is_empty_or_corrupt(data, fmt if fmt != "unknown" else "")
             if bad:
                 doc.download_status = "failed"
@@ -1421,6 +1550,7 @@ def _acquire_solicitation_package_inner(
             ex = extract_document_bytes(data, fmt)
             if ex.get("ok"):
                 doc.extraction_status = "extracted"
+                doc.file_format = ex.get("format") or fmt
                 doc.extracted_excerpt = (ex.get("text") or "")[:8000]
                 extracted += 1
             else:
@@ -1455,6 +1585,10 @@ def _acquire_solicitation_package_inner(
         doc.meta = {"provenance": "manual_upload", "note": "does_not_establish_authoritative_completeness"}
         ch = _sha256(data)
         fmt = guess_format(name, up.get("content_type") or "", data[:64])
+        if fmt in {"unknown", "zip", "bin"}:
+            sniffed = sniff_container_format(data)
+            if sniffed in {"pdf", "docx", "xlsx"}:
+                fmt = sniffed
         path = blob_path_for_hash(ch, fmt if fmt != "unknown" else "bin")
         if not path.exists():
             path.write_bytes(data)
@@ -1470,15 +1604,36 @@ def _acquire_solicitation_package_inner(
         ex = extract_document_bytes(data, fmt)
         if ex.get("ok"):
             doc.extraction_status = "extracted"
+            doc.file_format = ex.get("format") or fmt
             doc.extracted_excerpt = (ex.get("text") or "")[:8000]
             extracted += 1
         else:
             doc.extraction_status = "unsupported"
+            if ex.get("reason"):
+                doc.failure_reason = f"extract:{ex.get('reason')}"
         # Manual upload never alone proves inventory completeness
         inventory_verified = False
         access_issues.append("manual_upload_supplement_only")
 
-    identified_count = len(identified_docs)
+    # Re-sniff stored blobs still marked unsupported (SAM .bin OOXML, prior mislabels)
+    try:
+        db.flush()
+    except Exception:
+        pass
+    for doc in list(pkg.documents or []):
+        if (doc.download_status or "") != "downloaded":
+            continue
+        if (doc.extraction_status or "") == "extracted":
+            continue
+        if _reattempt_doc_extraction(doc):
+            extracted += 1
+
+    live_docs = list(pkg.documents or [])
+    live_downloaded = sum(1 for d in live_docs if (d.download_status or "") == "downloaded")
+    live_extracted = sum(1 for d in live_docs if (d.extraction_status or "") == "extracted")
+    downloaded = max(downloaded, live_downloaded)
+    extracted = max(extracted, live_extracted)
+    identified_count = max(len(identified_docs), len(live_docs))
     missing = max(0, identified_count - downloaded)
     pkg.identified_count = identified_count
     pkg.downloaded_count = downloaded

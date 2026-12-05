@@ -49,13 +49,12 @@ def explain_document_cost(*, pages: int, text_chars: int, model: str = "gpt-4o-m
         "actual_usd": None,
         "actual_basis": "unset_until_response_usage_is_committed",
         "discrepancy": (
-            "The ~$0.01 figure is one structured call on local text at mini-model "
-            "token rates (about 4 characters per token, plus a short JSON answer). "
-            "The $0.18–$0.32 figure is `_estimate_job_usd`: a flat $0.08 plus "
-            "$0.012 per page, doubled when both passes run. That planner pads a "
-            "page-by-page loop. It is not a measurement of one text extract. "
-            "Local PDF text, a deterministic schedule parse, and a corpus-hash "
-            "cache make the model call optional. A call that does run is billed "
-            "from token usage on the existing $1 day and $0.50 job ceilings."
+            "structured_text_usd is one Responses call on local text at published "
+            "mini-model rates. planner_dual_pass_usd is calibrated from production "
+            "dual_pass averages (~$0.00073/call, padded), not the obsolete "
+            "$0.012/page planner that false-blocked large packages. Actual spend "
+            "is whatever commit_spend records from response usage against the "
+            "$1 day / $0.50 job ceilings. Segment content-hash cache and package "
+            "hash reuse avoid re-buying unchanged analysis."
         ),
     }

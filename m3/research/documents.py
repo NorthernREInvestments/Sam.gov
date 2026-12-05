@@ -31,11 +31,17 @@ _PDF_EXTRACT_TIMEOUT_SEC = 45
 _PDF_MAX_PAGES = 80
 
 
-def _pdf_text_any(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> str:
-    """PDF text via pdfminer when present, else pypdf (both pure extractors)."""
+def _pdf_text_any(data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES) -> str:
+    """PDF text via pdfminer when present, else pypdf (both pure extractors).
+
+    ``max_pages=None`` extracts the full document (dual-pass / package analysis).
+    Classification callers keep the default cap so one corrupt PDF cannot thrash.
+    """
     try:
         from pdfminer.high_level import extract_text as pdf_extract
 
+        if max_pages is None:
+            return pdf_extract(io.BytesIO(data)) or ""
         # page_numbers caps work on huge/corrupt streams that otherwise thrash.
         pages = list(range(max(1, int(max_pages))))
         try:
@@ -47,30 +53,130 @@ def _pdf_text_any(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> str:
 
         reader = PdfReader(io.BytesIO(data))
         out: list[str] = []
+        limit = len(reader.pages) if max_pages is None else max(1, int(max_pages))
         for i, page in enumerate(reader.pages):
-            if i >= max(1, int(max_pages)):
+            if i >= limit:
                 break
             out.append(page.extract_text() or "")
         return "\n".join(out)
 
 
-def _pdf_text_any_timed(data: bytes, *, max_pages: int = _PDF_MAX_PAGES) -> str:
+def _pdf_text_any_timed(
+    data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES, timeout_sec: float | None = None
+) -> str:
     """Run PDF extract in a worker thread; raise TimeoutError if it exceeds budget."""
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 
     # wait=False on timeout so a stuck pdfminer thread cannot freeze the drain.
     pool = ThreadPoolExecutor(max_workers=1)
+    wait_s = float(timeout_sec if timeout_sec is not None else _PDF_EXTRACT_TIMEOUT_SEC)
     try:
         fut = pool.submit(_pdf_text_any, data, max_pages=max_pages)
         try:
-            return fut.result(timeout=_PDF_EXTRACT_TIMEOUT_SEC)
+            return fut.result(timeout=wait_s)
         except FuturesTimeout as exc:
             fut.cancel()
-            raise TimeoutError(
-                f"pdf_extract_timeout_{_PDF_EXTRACT_TIMEOUT_SEC}s"
-            ) from exc
+            raise TimeoutError(f"pdf_extract_timeout_{int(wait_s)}s") from exc
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+def extract_pdf_pages_for_analysis(
+    data: bytes,
+    *,
+    allow_ocr: bool = True,
+    ocr_max_pages: int = 40,
+    timeout_sec: float = 90.0,
+) -> dict[str, Any]:
+    """Split a PDF into 1-indexed page texts for OpenAI dual-pass.
+
+    Does not apply a silent character ceiling. Page/OCR limits are reported in
+    ``meta`` so incomplete extraction remains a blocker, never a silent pass.
+    """
+    content_hash = hashlib.sha256(data).hexdigest()
+    pages: dict[int, str] = {}
+    method = "pdfminer"
+    failed_pages: list[int] = []
+    ocr_meta: dict[str, Any] = {}
+    pdf_page_count: int | None = None
+    truncated_pages = False
+
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        pdf_page_count = len(reader.pages)
+    except Exception:
+        pdf_page_count = None
+
+    try:
+        text = _pdf_text_any_timed(data, max_pages=None, timeout_sec=timeout_sec)
+        method = "pdfminer"
+    except Exception as exc:
+        text = ""
+        method = f"extract_error:{type(exc).__name__}"
+
+    # Prefer form-feed page breaks; else keep a single blob as page 1.
+    parts = [p for p in (text or "").split("\f")]
+    if len(parts) == 1 and pdf_page_count and pdf_page_count > 1:
+        # No form feeds — fall back to per-page extract when available.
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(data))
+            parts = [(page.extract_text() or "") for page in reader.pages]
+            method = "pypdf_pages"
+        except Exception:
+            parts = [text or ""]
+
+    for i, part in enumerate(parts, start=1):
+        cleaned = _clean(part, limit=0)
+        pages[i] = cleaned
+        if not cleaned.strip():
+            failed_pages.append(i)
+
+    thin = sum(len(v) for v in pages.values()) < 40
+    if thin and allow_ocr:
+        try:
+            from m3.research.extract_fields import ocr_pdf_bytes
+
+            ocr = ocr_pdf_bytes(data, max_pages=max(1, int(ocr_max_pages)))
+            ocr_meta = {k: ocr.get(k) for k in ("pages_ocrd", "method", "reason") if k in (ocr or {})}
+            if ocr.get("ok") and ocr.get("text"):
+                ocr_parts = [p for p in str(ocr["text"]).split("\f") if p is not None]
+                if not ocr_parts:
+                    ocr_parts = [str(ocr["text"])]
+                pages = {i: _clean(p, limit=0) for i, p in enumerate(ocr_parts, start=1)}
+                method = "ocr_fallback"
+                failed_pages = [i for i, v in pages.items() if not str(v).strip()]
+                if pdf_page_count and int(ocr.get("pages_ocrd") or 0) < pdf_page_count:
+                    truncated_pages = True
+                    for pno in range(int(ocr.get("pages_ocrd") or 0) + 1, pdf_page_count + 1):
+                        if pno not in pages:
+                            pages[pno] = ""
+                            failed_pages.append(pno)
+        except Exception as ocr_exc:
+            ocr_meta = {"error": type(ocr_exc).__name__}
+
+    if pdf_page_count and len(pages) < pdf_page_count:
+        truncated_pages = True
+        for pno in range(len(pages) + 1, pdf_page_count + 1):
+            pages.setdefault(pno, "")
+            if pno not in failed_pages:
+                failed_pages.append(pno)
+
+    return {
+        "ok": bool(any(str(v).strip() for v in pages.values())),
+        "pages": pages,
+        "page_count": pdf_page_count or len(pages),
+        "pages_extracted": sum(1 for v in pages.values() if str(v).strip()),
+        "pages_failed": sorted(set(failed_pages)),
+        "method": method,
+        "content_hash": content_hash,
+        "truncated_pages": truncated_pages,
+        "ocr_meta": ocr_meta,
+        "char_count": sum(len(v) for v in pages.values()),
+    }
 
 
 def extract_pdf_text(
@@ -684,6 +790,34 @@ def extract_csv_or_txt(data: bytes) -> dict[str, Any]:
     return {"ok": bool(cleaned), "text": cleaned, "format": "text", "reason": None if cleaned else "empty_text"}
 
 
+def sniff_container_format(data: bytes) -> str | None:
+    """Detect pdf/docx/xlsx/zip from bytes when URL/extension/content-type are missing or .bin."""
+    if not data:
+        return None
+    if data.startswith(b"%PDF"):
+        return "pdf"
+    if data.startswith(b"PK"):
+        try:
+            import zipfile
+
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                names = zf.namelist()
+            lower = [n.lower() for n in names]
+            if any(n.startswith("word/") for n in lower) or "word/document.xml" in lower:
+                return "docx"
+            if any(n.startswith("xl/") for n in lower) or "xl/workbook.xml" in lower:
+                return "xlsx"
+            if any(n.startswith("ppt/") for n in lower):
+                return "pptx"
+            return "zip"
+        except Exception:
+            return "zip"
+    # Legacy OLE compound (.doc / .xls) — no text extractor wired yet
+    if data.startswith(b"\xd0\xcf\x11\xe0"):
+        return "ole"
+    return None
+
+
 def guess_format(url: str, content_type: str = "", magic: bytes = b"") -> str:
     path = urlparse(url or "").path.lower()
     ct = (content_type or "").lower()
@@ -697,6 +831,16 @@ def guess_format(url: str, content_type: str = "", magic: bytes = b"") -> str:
         return "text"
     if "html" in ct or path.endswith((".html", ".htm")) or (magic[:1] == b"<" or b"<html" in magic[:200].lower()):
         return "html"
+    # SAM / portal downloads often land as .bin with a correct body — sniff when we have enough bytes.
+    if magic:
+        sniffed = sniff_container_format(magic) if len(magic) >= 128 else (
+            "pdf" if magic.startswith(b"%PDF") else None
+        )
+        if sniffed and sniffed not in {"ole", "pptx"}:
+            return sniffed
+        if sniffed == "zip" and len(magic) < 128:
+            # Short PK prefix alone is ambiguous; caller should re-sniff full bytes.
+            pass
     return "unknown"
 
 

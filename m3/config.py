@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     openai_capable_model: str = "gpt-6-luna"
     openai_default_model_replacement: str = "gpt-6-luna"
     openai_capable_model_replacement: str = "gpt-6.1-terra"
+    # Optional cheaper dual-pass Pass1 model (e.g. gpt-5-nano). Empty = use default.
+    # Pass2 (independent review) always uses openai_default_model unless overridden.
+    openai_dual_pass_economy_model: str = ""
     openai_search_context_size: str = "low"
     # Research budget ceilings (owner-overridable in DB policy; not spending targets)
     # Restored operating defaults after one-time $5 acceptance-test allowance.

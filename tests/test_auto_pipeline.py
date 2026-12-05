@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from m3.research.auto_pipeline import (
+    ACTION_DOC_CAPTURE,
     ACTION_DONE,
     ACTION_HISTORICAL,
     ACTION_PACKAGE,
@@ -147,30 +148,45 @@ def test_enqueue_clears_premature_pursuit_flag():
     assert opp.raw_evidence.get("owner_pursuit_review") is False
     assert opp.raw_evidence.get("openai_product_fit") is True
     state = pipeline_state(opp)
-    assert state["next_action"] == ACTION_VALUE
+    assert state["next_action"] == ACTION_DOC_CAPTURE
 
 
-def test_decide_next_skips_to_historical_after_value():
+def test_decide_next_docs_before_value_then_historical():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE, ACTION_PACKAGE
+
+    # Docs first even if value was previously marked done (owner rule).
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {"completed": [ACTION_VALUE], "next_action": ACTION_HISTORICAL}
         }
     )
-    assert decide_next_action(opp) == ACTION_HISTORICAL
+    assert decide_next_action(opp) == ACTION_DOC_CAPTURE
+    opp2 = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_VALUE],
+                "next_action": ACTION_HISTORICAL,
+            }
+        }
+    )
+    assert decide_next_action(opp2) == ACTION_HISTORICAL
 
 
 def test_historical_refresh_requeues_completed_historical():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE, ACTION_PACKAGE
+
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {
                 "completed": [
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
                     ACTION_VALUE,
                     ACTION_HISTORICAL,
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
-                    "doc_capture",
                 ]
             },
             "worth_reviewing_commercial": False,
@@ -182,17 +198,20 @@ def test_historical_refresh_requeues_completed_historical():
 
 
 def test_historical_refresh_not_pending_after_research_ran():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE, ACTION_PACKAGE
+
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {
                 "completed": [
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
                     ACTION_VALUE,
                     ACTION_HISTORICAL,
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
-                    "doc_capture",
                 ]
             },
             "worth_reviewing_commercial": False,
@@ -204,18 +223,21 @@ def test_historical_refresh_not_pending_after_research_ran():
     assert decide_next_action(opp) == ACTION_DONE
 
 
-def test_non_worth_stops_before_package():
+def test_non_worth_stops_before_dual_pass():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE, ACTION_PACKAGE
+
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {
                 "completed": [
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
                     ACTION_VALUE,
                     ACTION_HISTORICAL,
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
-                    "doc_capture",
                 ]
             },
             "worth_reviewing_commercial": False,
@@ -226,17 +248,19 @@ def test_non_worth_stops_before_package():
 
 
 def test_promising_flows_to_package_still_not_worth():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE
+
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {
                 "completed": [
+                    ACTION_DOC_CAPTURE,
                     ACTION_VALUE,
                     ACTION_HISTORICAL,
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
-                    "doc_capture",
                 ]
             },
             "commercial_promise": {"promising": True, "reasons": ["value_supported"]},
@@ -244,22 +268,24 @@ def test_promising_flows_to_package_still_not_worth():
             "owner_pursuit_review": False,
         }
     )
-    # Docs/OpenAI spend happens before the Worth Reviewing flag can exist.
+    # Free package retrieval still runs before OpenAI dual-pass / Worth flag.
     assert decide_next_action(opp) == ACTION_PACKAGE
 
 
 def test_doc_eligible_but_not_promising_still_gets_docs_first():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE
+
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {
                 "completed": [
+                    ACTION_DOC_CAPTURE,
                     ACTION_VALUE,
                     ACTION_HISTORICAL,
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
-                    "doc_capture",
                 ]
             },
             "commercial_promise": {"promising": False},
@@ -268,7 +294,7 @@ def test_doc_eligible_but_not_promising_still_gets_docs_first():
             "owner_pursuit_review": False,
         }
     )
-    # Docs/OpenAI run on base criteria; Worth flag waits for the final gate.
+    # Package/OpenAI run on base criteria; Worth flag waits for the final gate.
     assert decide_next_action(opp) == ACTION_PACKAGE
 
 
@@ -581,17 +607,20 @@ def test_unaccounted_line_items_block_worth_reviewing():
 
 
 def test_neither_promising_nor_doc_eligible_stops():
+    from m3.research.auto_pipeline import ACTION_DOC_CAPTURE, ACTION_PACKAGE
+
     opp = _opp(
         raw_evidence={
             "auto_pipeline": {
                 "completed": [
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
                     ACTION_VALUE,
                     ACTION_HISTORICAL,
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
                     "worth_reviewing_gate",
-                    "doc_capture",
                 ]
             },
             "commercial_promise": {"promising": False},
@@ -1050,3 +1079,133 @@ def test_auto_pipeline_drain_skips_weekend(monkeypatch):
     )
     out = sched.run_auto_pipeline_drain(force=False)
     assert out.get("skipped") == "weekend"
+
+
+def test_dual_review_complete_requires_openai_coverage():
+    from m3.research.auto_pipeline import _dual_review_complete
+
+    assert (
+        _dual_review_complete(
+            {
+                "verified_local_schedule": True,
+                "review_complete": True,
+                "document_understanding_method": "deterministic",
+                "openai_skipped_reason": "deterministic_profile_complete",
+                "line_items": [{"description": "electrode stand", "quantity": "9"}],
+                "award_basis": {"type": "all_or_none"},
+                "shipping_delivery": {
+                    "fob": "destination",
+                    "freight_paid_by": "contractor_prices_include_delivery",
+                },
+            }
+        )
+        is False
+    )
+    assert (
+        _dual_review_complete(
+            {
+                "review_complete": True,
+                "document_understanding_method": "openai_dual_pass",
+                "coverage": {
+                    "pages_total": 2,
+                    "pages_analyzed": 2,
+                    "pages_independent_review": 2,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "inventory_complete": True,
+                    "budget_paused": False,
+                },
+            }
+        )
+        is True
+    )
+
+
+def test_deterministic_profile_does_not_skip_openai(monkeypatch):
+    """Owner rule: complete local schedule still requires OpenAI package analysis."""
+    from m3.research.auto_pipeline import ACTION_DUAL_PASS, _step_dual_pass
+    from tests.test_buying_profile_extract import TNTECH
+
+    pages = {1: TNTECH}
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {},
+            "package_retrieval": {"downloaded_count": 1, "ok": True},
+        }
+    )
+    opp.external_key = "test:deterministic-still-needs-openai"
+    opp.solicitation_number = "TNTECH-TEST"
+    pkg = SimpleNamespace(updated_at=None)
+    openai_calls = {"n": 0}
+
+    def _fake_dual(*_a, **_k):
+        openai_calls["n"] += 1
+        return {
+            "ok": True,
+            "paused": False,
+            "coverage": {
+                "pages_total": 1,
+                "pages_analyzed": 1,
+                "pages_independent_review": 1,
+                "pass1_complete": True,
+                "pass2_complete": True,
+                "inventory_complete": True,
+                "budget_paused": False,
+                "complete_document_review": True,
+            },
+            "line_items": [{"description": "stand", "quantity": "9"}],
+            "line_items_complete": True,
+            "award_basis": {"type": "all_or_none"},
+            "shipping_delivery": {
+                "fob": "destination",
+                "freight_paid_by": "contractor_prices_include_delivery",
+            },
+            "clarifications": [],
+            "actual_cost_usd": 0.02,
+            "model": "gpt-4o-mini",
+        }
+
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._load_package_pages",
+        lambda *_a, **_k: (
+            pkg,
+            pages,
+            {
+                "documents_identified": 1,
+                "documents_downloaded": 1,
+                "documents_extracted": 1,
+                "documents_failed": 0,
+                "docs_omitted": 0,
+                "pages_total": 1,
+                "pages_extracted": 1,
+                "pages_failed": 0,
+                "char_count": len(TNTECH),
+                "truncated": False,
+                "document_rows": [],
+                "package_content_hash": "abc",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._bridge_package_quantity", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._promote_identity_from_dual_pass", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._refresh_supplier_then_value", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._refresh_display_title", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(
+        "m3.research.dual_pass_analysis.run_dual_pass_on_text_pages", _fake_dual
+    )
+
+    result = _step_dual_pass(None, opp, allow_openai=True)
+    assert result.get("action") == ACTION_DUAL_PASS
+    assert openai_calls["n"] == 1
+    dual = opp.raw_evidence["dual_pass"]
+    assert dual.get("document_understanding_method") == "openai_dual_pass"
+    assert dual.get("review_complete") is True
+    assert dual.get("openai_skipped_reason") is None

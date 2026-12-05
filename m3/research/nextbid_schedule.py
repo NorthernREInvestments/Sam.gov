@@ -3,7 +3,8 @@
 Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver, DST-aware):
 - Free portals: 08:00 and 15:00 — state/local board + change-watch + OpenAI within budget
 - SAM.gov federal: 05:00, 12:00, 17:00 — discovery + OpenAI triage; PDFs only after OpenAI authorizes
-- Auto funnel drain: every ~15 min weekdays — advances UI-ready keeps through commercial pipeline
+- Auto funnel drain: every ~90s — advances UI-ready keeps through commercial pipeline
+- Production quality audit: hourly — re-extract stuck .bin/OOXML docs + scrub stale missing-field UI
 - Paid (NextBid): 08:00 — budgeted API calls only (locked unless owner unlocks)
 
 Deterministic screening runs before OpenAI. Daily budget exhaustion queues remaining
@@ -778,6 +779,7 @@ def _run_post_acquisition_auto_pipeline(
     round_results: list[dict[str, Any]] = []
     bulk: dict[str, Any] = {}
     parallel_docs: dict[str, Any] = {}
+    phase_timings: dict[str, float] = {}
     stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
     # Fixed slice so free PDF work and OpenAI cannot starve each other.
     # 210s wall ≈ worth-path + optional general free + guaranteed OpenAI.
@@ -787,25 +789,41 @@ def _run_post_acquisition_auto_pipeline(
     try:
         adb = _SL()
         try:
+            t_bulk = _time.monotonic()
             bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=200)
+            phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
+            from m3.research.auto_pipeline import (
+                bulk_repair_stale_next_action_docs_first,
+                run_parallel_doc_capture_batch,
+            )
+
+            t_repair = _time.monotonic()
+            stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=400)
+            phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
+            phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
             base_focus = int(focus_limit) if focus_limit is not None else 25
-            from m3.research.auto_pipeline import run_parallel_doc_capture_batch
 
             # Parallel doc retrieve/extract (four-phase + legacy share advance_one).
             # Bounded workers; SAM PDF ledger is process-locked; busy mutex per opp.
+            # Use most of the free window (not a 60s toy slice) — Railway CPU was ~2–4%
+            # while 5k+ docs sat queued; artificial time caps were the limiter.
             if _time.monotonic() < free_stop_at - 5:
+                t_docs = _time.monotonic()
+                doc_slice = min(free_stop_at, _time.monotonic() + 100.0)
                 parallel_docs = run_parallel_doc_capture_batch(
-                    limit=12,
-                    max_workers=None,  # env/default 3, cap 5
+                    limit=60,
+                    max_workers=None,  # env/default 10, cap 20
                     max_steps_per_opp=2,
-                    stop_at_monotonic=min(free_stop_at, _time.monotonic() + 60.0),
+                    stop_at_monotonic=doc_slice,
                 )
+                phase_timings["parallel_docs_sec"] = round(_time.monotonic() - t_docs, 2)
                 try:
                     adb.expire_all()
                 except Exception:
                     pass
             # 1) Worth path only — PDFs + free buying-profile recovery.
             if _time.monotonic() < free_stop_at - 5:
+                t_worth = _time.monotonic()
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
@@ -817,9 +835,11 @@ def _run_post_acquisition_auto_pipeline(
                         stop_at_monotonic=free_stop_at,
                     )
                 )
+                phase_timings["worth_path_sec"] = round(_time.monotonic() - t_worth, 2)
             # 2) Short free general pass only if a real slice remains before OpenAI.
             free_left = free_stop_at - _time.monotonic()
             if free_left >= min_free_general_sec:
+                t_free = _time.monotonic()
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
@@ -831,6 +851,7 @@ def _run_post_acquisition_auto_pipeline(
                         stop_at_monotonic=free_stop_at,
                     )
                 )
+                phase_timings["free_general_sec"] = round(_time.monotonic() - t_free, 2)
             else:
                 round_results.append(
                     {
@@ -855,6 +876,7 @@ def _run_post_acquisition_auto_pipeline(
                     f"remain={max(0.0, openai_stop - now_m):.0f}s",
                     flush=True,
                 )
+                t_oai = _time.monotonic()
                 # Keep on the same DB session/thread — SQLAlchemy sessions are not
                 # thread-safe; wall-clock + OpenAI HTTP timeout bound the slice.
                 round_results.append(
@@ -868,6 +890,7 @@ def _run_post_acquisition_auto_pipeline(
                         stop_at_monotonic=openai_stop,
                     )
                 )
+                phase_timings["openai_sec"] = round(_time.monotonic() - t_oai, 2)
                 print(
                     f"auto_pipeline_drain openai_window done "
                     f"advanced={(round_results[-1] or {}).get('advanced_steps')}",
@@ -889,6 +912,7 @@ def _run_post_acquisition_auto_pipeline(
         "rounds": len(round_results),
         "bulk_reopen": bulk,
         "parallel_docs": parallel_docs,
+        "phase_timings": phase_timings,
         "wall_clock_sec": _AUTO_PIPE_WALL_CLOCK_SEC,
         "openai_reserve_sec": openai_reserve_sec,
         "openai_round_ran": bool(openai_rounds),
@@ -1264,4 +1288,99 @@ def start_sam_daily_scheduler() -> bool:
             ),
             encoding="utf-8",
         )
+        return True
+
+
+# --- Hourly production quality audit (free catch+fix; no metered spend) ---
+_quality_audit_lock = threading.Lock()
+_quality_audit_started = False
+_quality_audit_stop_event = threading.Event()
+_QUALITY_AUDIT_INTERVAL_SEC = 3600
+
+
+def production_quality_audit_scheduler_status() -> dict[str, Any]:
+    from m3.research.production_quality_audit import audit_status
+
+    base = {
+        "started": _quality_audit_started,
+        "paused": _quality_audit_stop_event.is_set(),
+        "interval_sec": _QUALITY_AUDIT_INTERVAL_SEC,
+    }
+    stored = audit_status()
+    base["last_ok"] = stored.get("last_ok")
+    base["last_result"] = stored.get("last_result")
+    base["at"] = stored.get("at")
+    return base
+
+
+def run_production_quality_audit_pass(*, force: bool = False) -> dict[str, Any]:
+    """Hourly free repair: re-extract .bin OOXML, scrub stale missing-field reasons."""
+    if not force and not (free_scheduler_enabled() or sam_scheduler_enabled()):
+        return {"ok": True, "skipped": "schedulers_disabled"}
+    from m3.research.production_quality_audit import run_production_quality_audit
+    from m3.research.scheduler_locks import release_run_lock, try_acquire_run_lock
+
+    lock = try_acquire_run_lock("production_quality_audit", stale_seconds=45 * 60)
+    if not lock.get("acquired") and not force:
+        return {"ok": True, "skipped": "audit_already_running", "lock": lock}
+    try:
+        result = run_production_quality_audit(max_packages=50, max_opps=100)
+        print(
+            "production_quality_audit "
+            f"ok={result.get('ok')} fixed={result.get('fixed_anything')} "
+            f"docs={((result.get('extract_repair') or {}).get('docs_recovered'))} "
+            f"fields={((result.get('field_scrub') or {}).get('opps_repaired'))}",
+            flush=True,
+        )
+        return result
+    finally:
+        release_run_lock("production_quality_audit")
+
+
+def start_production_quality_audit_scheduler() -> bool:
+    """Start hourly catch-and-fix daemon (unsupported extracts + stale field UI)."""
+    global _quality_audit_started
+    with _quality_audit_lock:
+        if _quality_audit_started:
+            return False
+        if not (free_scheduler_enabled() or sam_scheduler_enabled()):
+            return False
+        _quality_audit_stop_event.clear()
+
+        def _loop() -> None:
+            # First pass shortly after boot so deploy residuals get cleaned.
+            time.sleep(120)
+            while not _quality_audit_stop_event.is_set():
+                try:
+                    run_production_quality_audit_pass(force=False)
+                except Exception as exc:  # noqa: BLE001
+                    from m3.research.production_quality_audit import write_audit_status
+
+                    write_audit_status(
+                        {
+                            "at": datetime.now(timezone.utc).isoformat(),
+                            "last_ok": False,
+                            "last_error": f"{type(exc).__name__}:{exc}"[:240],
+                        }
+                    )
+                for _ in range(_QUALITY_AUDIT_INTERVAL_SEC):
+                    if _quality_audit_stop_event.is_set():
+                        break
+                    time.sleep(1)
+
+        th = threading.Thread(target=_loop, name="production-quality-audit", daemon=True)
+        th.start()
+        _quality_audit_started = True
+        from m3.research.production_quality_audit import write_audit_status
+
+        write_audit_status(
+            {
+                "started": True,
+                "paused": False,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "interval_sec": _QUALITY_AUDIT_INTERVAL_SEC,
+                "mode": "hourly_catch_and_fix",
+            }
+        )
+        print("production_quality_audit_scheduler started interval_sec=3600", flush=True)
         return True

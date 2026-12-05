@@ -349,6 +349,7 @@ def _startup() -> None:
                 start_auto_pipeline_scheduler,
                 start_free_source_daily_scheduler,
                 start_nextbid_scheduler,
+                start_production_quality_audit_scheduler,
                 start_sam_daily_scheduler,
             )
 
@@ -363,8 +364,10 @@ def _startup() -> None:
             start_free_source_daily_scheduler()
             start_sam_daily_scheduler()
             started_drain = start_auto_pipeline_scheduler()
+            started_audit = start_production_quality_audit_scheduler()
             print(
-                f"startup auto_pipeline_scheduler started={started_drain}",
+                f"startup auto_pipeline_scheduler started={started_drain} "
+                f"quality_audit={started_audit}",
                 flush=True,
             )
         except Exception as exc:
@@ -460,7 +463,24 @@ def healthz():
         }
     except Exception as exc:  # noqa: BLE001
         auto_pipeline = {"started": False, "error": f"{type(exc).__name__}:{exc}"[:120]}
-    return {"ok": True, "build": BUILD_ID, "auto_pipeline": auto_pipeline}
+    quality_audit: dict = {}
+    try:
+        from m3.research.nextbid_schedule import production_quality_audit_scheduler_status
+
+        qa = production_quality_audit_scheduler_status()
+        last = qa.get("last_result") or {}
+        quality_audit = {
+            "started": qa.get("started"),
+            "interval_sec": qa.get("interval_sec"),
+            "last_ok": qa.get("last_ok"),
+            "fixed_anything": last.get("fixed_anything"),
+            "docs_recovered": ((last.get("extract_repair") or {}).get("docs_recovered")),
+            "fields_repaired": ((last.get("field_scrub") or {}).get("opps_repaired")),
+            "at": qa.get("at"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        quality_audit = {"started": False, "error": f"{type(exc).__name__}:{exc}"[:120]}
+    return {"ok": True, "build": BUILD_ID, "auto_pipeline": auto_pipeline, "quality_audit": quality_audit}
 
 
 @app.get("/api/m3/procurement/queues")
@@ -1560,7 +1580,16 @@ async def opportunity_package_acquire(
     if not opp:
         return RedirectResponse("/opportunities", status_code=303)
     item = _opp_item_from_model(opp)
-    refresh = request.url.path.endswith("/refresh") or request.url.path.endswith("/retry")
+    is_retry = request.url.path.endswith("/retry")
+    refresh = request.url.path.endswith("/refresh") or is_retry
+    if is_retry:
+        # Prefer re-extracting stored blobs (fixes .bin DOCX mislabels) before re-download.
+        from m3.research.package import reattempt_package_extractions
+
+        pkg = _find_package(db, item, opportunity_id=opp.id)
+        if pkg:
+            reattempt_package_extractions(db, pkg)
+            db.commit()
     _run_package_acquire(db, item, opportunity_id=opp.id, refresh=refresh)
     return RedirectResponse(f"/opportunities/{opportunity_id}", status_code=303)
 

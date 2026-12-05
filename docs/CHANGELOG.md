@@ -2,6 +2,49 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Four-phase calls dual-pass OpenAI
+
+- Audit follow-up: four-phase Research now invokes `_step_dual_pass` (production path). Cases stay open with `openai_coverage_pending` until OpenAI coverage completes; Worth still cannot pass on deterministic-only schedules.
+
+## 2026-12-05 — OpenAI ROI: more complete contracts per dollar
+
+- Fixed false preflight block: obsolete `$0.012/page×2` planner stopped large packages at 0 pages analyzed; gate now uses one segment-pair estimate and calibrated averages.
+- Larger segments (20k chars) + leaner Pass2 prompt (no repeated buying-profile teaching) → ~44% fewer calls / ~27% lower estimated token $ on the 8-package benchmark (all pages still covered).
+- Segment content-hash cache (`ResearchCache`, analysis versioned) + skip redundant `line_item_profile` when profile already complete; spend meta includes `identity_key` / content hash.
+- Optional `openai_dual_pass_economy_model` for Pass1 with escalate-on-parse-failure (default off).
+- Evidence: `data/openai_roi_benchmark_20261205.json`. Coverage standards unchanged.
+
+## 2026-12-05 — OpenAI full-package coverage required (owner absolute)
+
+- Reversed deterministic-only document understanding. Python may assist extract/prep; OpenAI must analyze the solicitation package before documents-read / research-complete / Worth.
+- Removed silent dual-pass truncations: 30-doc query cap, 28k/doc char cap, 40 synthetic-page cap, and `max_segments=40` omission. Budget pause + resume only.
+- Package prep now records per-doc hashes/pages/methods; incomplete prep or OpenAI coverage is an explicit blocker.
+- Opportunity detail shows downloaded/extracted/OpenAI-analyzed page coverage + cost/model.
+- Benchmark evidence: `data/document_coverage_benchmark_10_20261205.json`.
+
+## 2026-12-05 — Scale doc workers 5→10 (cap 20)
+
+- `M3_DOC_CAPTURE_WORKERS` default **10**, hard cap **20**; API semaphore scales with workers (max 12 in-flight).
+- Parallel doc batch limit **60**; measure queue outflow before considering 20.
+
+## 2026-12-05 — Throughput: clear stuck doc queue + use idle Railway capacity
+
+- Root cause: parallel doc workers never marked `doc_capture` complete → same deadline rows re-ran every cycle; batch capped at 12/60s while CPU sat ~2–4% of 32 vCPU.
+- Isolated workers now update pipeline completed/next_action; prefer `queued_retrieval_pending`; default 5 workers; batch 40 / ~100s free slice.
+- Restore docs→package before value/historical (owner rule); unknown value is not a priority penalty.
+- Drain reports `phase_timings` for audit.
+
+## 2026-12-05 — Hourly production quality audit (catch + fix)
+
+- New free hourly daemon: re-extract downloaded docs stuck as unsupported/failed (`.bin` OOXML), scrub stale `unavailable_reasons`, backfill geo from shipping destination.
+- Wired into existing research schedule + `/healthz` (`quality_audit`); CLI: `python -m m3.research.jobs production-quality-audit`.
+
+## 2026-12-05 — Extract .bin OOXML + stop lying about missing fields
+
+- SAM/portal attachments saved as `.bin` are sniffed as DOCX/XLSX/PDF from bytes; package acquire/retry re-extracts stored unsupported blobs without re-buying.
+- Detail “Why fields may be missing” drops stale reasons once a field is verified (e.g. deadline already on the opportunity).
+- City/state backfill from dual-pass `shipping_delivery.destination` when the listing left geo blank.
+
 ## 2026-12-05 — Purge Phase 1 harness users from production team list
 
 - Archived all `@example.invalid` ops/HTTP/template/smoke harness accounts (`team_status=archived`, sessions invalidated).

@@ -34,6 +34,26 @@
     {% else %}<span class="badge">Research in progress</span> Automated research still running or incomplete.
     {% endif %}
   </p>
+  {% set pc = research_completion.checks.package_coverage if research_completion.checks else None %}
+  {% set dr = research_completion.checks.documents_read if research_completion.checks else None %}
+  {% if pc or dr %}
+  <dl class="kv" style="margin:.6rem 0 0">
+    <dt>Document coverage</dt>
+    <dd>
+      {% if pc %}
+      {{ pc.documents_downloaded or 0 }}/{{ pc.documents_identified or 0 }} docs downloaded ·
+      {{ pc.documents_extracted or 0 }} extracted ·
+      {{ pc.pages_submitted_analyzed or dr.pages_analyzed or 0 }}/{{ pc.pages_prepared or dr.pages_total or 0 }} pages OpenAI-analyzed
+      {% if pc.truncated_prep %}<span class="badge warn">prep truncated</span>{% endif %}
+      {% if pc.budget_paused %}<span class="badge warn">budget paused</span>{% endif %}
+      {% else %}
+      {{ dr.pages_analyzed or 0 }}/{{ dr.pages_total or 0 }} pages OpenAI-analyzed
+      {% endif %}
+      {% if dr and dr.actual_cost_usd is not none %} · cost ${{ '%.4f'|format(dr.actual_cost_usd|float) }}{% endif %}
+      {% if dr and dr.model %} · {{ dr.model }}{% endif %}
+    </dd>
+  </dl>
+  {% endif %}
   {% if research_completion.missing %}
   <p class="muted" style="margin:.4rem 0 0">Still needed: {{ research_completion.missing|join(', ') }}</p>
   {% endif %}

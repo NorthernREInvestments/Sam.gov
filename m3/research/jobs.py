@@ -7,6 +7,7 @@ Usage:
   python -m m3.research.jobs qualify
   python -m m3.research.jobs qualification-repair
   python -m m3.research.jobs document-reconcile
+  python -m m3.research.jobs production-quality-audit
   python -m m3.research.jobs acquisition-quality-repair
   python -m m3.research.jobs controlled-source-reset
   python -m m3.research.jobs nextbid-product-class-audit
@@ -3721,6 +3722,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("qualify")
     sub.add_parser("qualification-repair")
     sub.add_parser("document-reconcile")
+    p_pqa = sub.add_parser(
+        "production-quality-audit",
+        help=(
+            "Hourly catch+fix (free): re-extract unsupported .bin/OOXML package docs "
+            "and scrub stale unavailable_reasons / backfill geo from shipping"
+        ),
+    )
+    p_pqa.add_argument("--max-packages", type=int, default=50)
+    p_pqa.add_argument("--max-opps", type=int, default=100)
     p_aqr = sub.add_parser("acquisition-quality-repair")
     p_aqr.add_argument(
         "--skip-recovery",
@@ -4075,6 +4085,15 @@ def main(argv: list[str] | None = None) -> int:
             cmd_qualification_repair(db)
         elif args.cmd == "document-reconcile":
             cmd_document_reconcile(db)
+        elif args.cmd == "production-quality-audit":
+            from m3.research.production_quality_audit import run_production_quality_audit
+
+            result = run_production_quality_audit(
+                max_packages=int(getattr(args, "max_packages", 50) or 50),
+                max_opps=int(getattr(args, "max_opps", 100) or 100),
+                db=db,
+            )
+            print(json.dumps(result, default=str), flush=True)
         elif args.cmd == "acquisition-quality-repair":
             cmd_acquisition_quality_repair(
                 db, skip_recovery=bool(getattr(args, "skip_recovery", False))

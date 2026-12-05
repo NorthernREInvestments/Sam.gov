@@ -55,36 +55,40 @@ def _deadline_open(opp: Opportunity) -> bool:
 
 
 def _documents_read(dual: dict[str, Any]) -> bool:
-    """True when dual-pass page coverage finished (documents read — not research-complete)."""
+    """True when OpenAI dual-pass coverage finished (not research-complete).
+
+    Owner rule 2026-12-05: deterministic / local schedule extraction is assist
+    only. Documents are "read" only after comprehensive OpenAI analysis of the
+    solicitation package with verifiable page coverage.
+    """
     if not isinstance(dual, dict) or not dual:
         return False
-    # Local schedule read: every kept line has its quantity on that same line.
-    # This is document understanding. It is not research completion.
-    if dual.get("verified_local_schedule") and _usable_line_items(dual):
-        return True
-    if dual.get("review_complete") is True:
-        return True
-    if dual.get("complete") is True and not dual.get("coverage") and not _as_dict(
-        dual.get("summary")
-    ).get("coverage"):
-        # Legacy rows that only stored complete=True without coverage ledger.
-        return True
+    if dual.get("document_understanding_method") == "deterministic":
+        return False
+    if dual.get("openai_skipped_reason"):
+        return False
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    if prep.get("truncated") or prep.get("docs_omitted"):
+        return False
     cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
     if not cov:
         summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
         cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
-    if not isinstance(cov, dict) or not cov:
-        return bool(dual.get("complete") is True)
-    pages_total = int(cov.get("pages_total") or 0)
-    return bool(
-        pages_total > 0
-        and cov.get("pass1_complete")
-        and cov.get("pass2_complete")
-        and cov.get("inventory_complete")
-        and not cov.get("budget_paused")
-        and int(cov.get("pages_analyzed") or 0) >= pages_total
-        and int(cov.get("pages_independent_review") or 0) >= pages_total
-    )
+    if isinstance(cov, dict) and cov:
+        pages_total = int(cov.get("pages_total") or 0)
+        return bool(
+            pages_total > 0
+            and cov.get("pass1_complete")
+            and cov.get("pass2_complete")
+            and cov.get("inventory_complete")
+            and not cov.get("budget_paused")
+            and int(cov.get("pages_analyzed") or 0) >= pages_total
+            and int(cov.get("pages_independent_review") or 0) >= pages_total
+            and dual.get("document_understanding_method") != "deterministic"
+        )
+    # Legacy OpenAI stamp without coverage ledger — require explicit review_complete
+    # from the OpenAI path (never bare complete=True / verified_local_schedule).
+    return bool(dual.get("review_complete") is True)
 
 
 def _usable_line_items(dual: dict[str, Any]) -> list[dict[str, Any]]:
@@ -345,15 +349,50 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
 
     # --- Documents read (OpenAI dual-pass coverage) ---
     docs_read = _documents_read(dual)
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
     checks["documents_read"] = {
         "status": "pass" if docs_read else ("incomplete" if dual else "missing"),
         "review_complete": bool(dual.get("review_complete")),
         "dual_complete_flag": bool(dual.get("complete")),
-        "note": "Documents read ≠ research complete",
+        "document_understanding_method": dual.get("document_understanding_method"),
+        "pages_total": cov.get("pages_total"),
+        "pages_analyzed": cov.get("pages_analyzed"),
+        "pages_independent_review": cov.get("pages_independent_review"),
+        "actual_cost_usd": dual.get("actual_cost_usd"),
+        "model": dual.get("model"),
+        "note": "OpenAI package analysis required — deterministic assist is not documents-read",
+    }
+    checks["package_coverage"] = {
+        "status": (
+            "pass"
+            if docs_read
+            else (
+                "incomplete"
+                if prep or cov
+                else "missing"
+            )
+        ),
+        "documents_identified": prep.get("documents_identified"),
+        "documents_downloaded": prep.get("documents_downloaded"),
+        "documents_extracted": prep.get("documents_extracted"),
+        "documents_failed": prep.get("documents_failed"),
+        "pages_prepared": prep.get("pages_total"),
+        "pages_extracted": prep.get("pages_extracted"),
+        "pages_failed": prep.get("pages_failed"),
+        "pages_submitted_analyzed": cov.get("pages_analyzed"),
+        "truncated_prep": bool(prep.get("truncated")),
+        "budget_paused": bool(cov.get("budget_paused")),
+        "package_content_hash": dual.get("package_content_hash") or prep.get("package_content_hash"),
+        "analyzed_at": dual.get("analyzed_at") or dual.get("at"),
     }
     if not docs_read:
         missing.append("full_solicitation_analysis")
         blockers.append("documents_not_openai_reviewed")
+        if prep.get("truncated"):
+            blockers.append("package_prep_truncated")
+        if cov.get("budget_paused"):
+            blockers.append("openai_coverage_budget_paused")
 
     # --- Line items / award / shipping (buying profile) ---
     # Owner correction: blanks here after dual-pass are extraction failures.

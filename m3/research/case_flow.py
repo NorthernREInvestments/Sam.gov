@@ -210,11 +210,30 @@ def _next_phase(case: dict[str, Any]) -> str:
         return "find"
     if not case.get("understand_done"):
         return "understand"
+    # Owner absolute (2026-12-05): OpenAI package analysis is required before
+    # research-complete / Worth. Keep returning to Research until dual-pass
+    # coverage finishes (or the package is genuinely empty).
+    if case.get("openai_coverage_pending"):
+        return "research"
     if not case.get("research_done"):
         return "research"
     if not case.get("decide_done"):
         return "decide"
     return "idle"
+
+
+def _package_has_analyzable_docs(opp: Any) -> bool:
+    raw = _raw(opp)
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    if int(pr.get("downloaded_count") or 0) > 0:
+        return True
+    if int(prep.get("pages_total") or prep.get("documents_extracted") or 0) > 0:
+        return True
+    if dual.get("verified_local_schedule") and dual.get("line_items"):
+        return True
+    return bool(_source_text(opp))
 
 
 def _find(opp: Any) -> dict[str, Any]:
@@ -497,12 +516,36 @@ def _research(
     *,
     runners: dict[str, Callable[..., Any]] | None,
     fetch_text: Callable[..., Any] | None,
+    allow_openai: bool = True,
 ) -> dict[str, Any]:
     case = _case(opp)
     if case.get("understand_blocker") == "external_package_not_public" and not _source_text(opp):
         case["research_done"] = True
         case["research_blocker"] = "documents_not_in_hand"
+        case.pop("openai_coverage_pending", None)
         return {"phase": "research", "advanced": True, "skipped": "waiting_on_documents", "phase_now": "decide"}
+
+    dual_pass_result: dict[str, Any] | None = None
+    # Production path only (runners is the offline test harness).
+    if runners is None and _package_has_analyzable_docs(opp):
+        from m3.research.auto_pipeline import _dual_review_complete, _step_dual_pass
+
+        if db is not None and allow_openai:
+            dual_pass_result = _step_dual_pass(db, opp, allow_openai=True)
+        dual_now = _raw(opp).get("dual_pass") if isinstance(_raw(opp).get("dual_pass"), dict) else {}
+        if _dual_review_complete(dual_now):
+            case.pop("openai_coverage_pending", None)
+            case["openai_coverage_at"] = _utc_iso()
+        else:
+            case["openai_coverage_pending"] = True
+            case["openai_coverage_last"] = {
+                "at": _utc_iso(),
+                "paused": bool((dual_pass_result or {}).get("paused")),
+                "complete": bool((dual_pass_result or {}).get("complete")),
+                "pages_analyzed": (dual_pass_result or {}).get("pages_analyzed"),
+                "pages_total": (dual_pass_result or {}).get("pages_total"),
+                "allow_openai": allow_openai,
+            }
 
     dual = _raw(opp).get("dual_pass") if isinstance(_raw(opp).get("dual_pass"), dict) else {}
     lines = list(dual.get("line_items") or [])
@@ -621,13 +664,16 @@ def _research(
 
     case["research_done"] = True
     case["suppliers_searched"] = [str(getattr(s, "name", "") or "") for s in suppliers][:20]
+    phase_now = "research" if case.get("openai_coverage_pending") else "decide"
     return {
         "phase": "research",
         "advanced": True,
         "prices_found": site.get("prices_found") or 0,
         "attempted": site.get("attempted_count") or 0,
         "suppliers_searched": len(suppliers),
-        "phase_now": "decide",
+        "dual_pass": dual_pass_result,
+        "openai_coverage_pending": bool(case.get("openai_coverage_pending")),
+        "phase_now": phase_now,
     }
 
 
@@ -637,6 +683,22 @@ def _decide(opp: Any) -> dict[str, Any]:
     case = _case(opp)
     raw = _raw(opp)
     decision = evaluate_worth_reviewing(opp)
+    # Do not close the case while OpenAI package coverage is still outstanding.
+    if (
+        case.get("openai_coverage_pending")
+        and not decision.get("documents_read")
+        and _package_has_analyzable_docs(opp)
+    ):
+        case["decide_done"] = False
+        case.pop("closed", None)
+        case["decide_waiting"] = "documents_not_openai_reviewed"
+        return {
+            "phase": "decide",
+            "advanced": False,
+            "waiting": "openai_document_coverage",
+            "documents_read": False,
+            "phase_now": "research",
+        }
     value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
     # Partial line coverage under the retention floor is "not established yet",
     # not a confirmed below-threshold reject. If the partial ballpark is already
@@ -731,6 +793,23 @@ def advance_four_phase(
             "advanced": False,
             "skipped": "four_phase_in_progress",
         }
+    # Re-open rows that closed only because OpenAI coverage was missing so the
+    # dual-pass path can run under the owner absolute (2026-12-05).
+    if case.get("closed") == "not_worth":
+        decide = case.get("decide") if isinstance(case.get("decide"), dict) else {}
+        blockers = list(decide.get("blockers") or []) + list(
+            (_raw(opp).get("worth_reviewing_blockers") or [])
+        )
+        if (
+            "documents_not_openai_reviewed" in blockers
+            or case.get("openai_coverage_pending")
+            or case.get("decide_waiting") == "documents_not_openai_reviewed"
+        ) and _package_has_analyzable_docs(opp):
+            case.pop("closed", None)
+            case["decide_done"] = False
+            case["research_done"] = False
+            case["openai_coverage_pending"] = True
+
     _set_busy(case, "four_phase")
     case["workflow"] = "four_phase"
     opp.raw_evidence = _raw(opp)
@@ -757,7 +836,13 @@ def advance_four_phase(
                 from m3.research.http_util import fetch_text as live_text
 
                 fetch_text = live_text
-            result = _research(db, opp, runners=runners, fetch_text=fetch_text)
+            result = _research(
+                db,
+                opp,
+                runners=runners,
+                fetch_text=fetch_text,
+                allow_openai=allow_openai,
+            )
         elif phase == "decide":
             result = _decide(opp)
         else:

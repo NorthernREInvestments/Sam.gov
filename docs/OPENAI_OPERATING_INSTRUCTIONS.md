@@ -130,6 +130,13 @@ Explain recommendations with supporting evidence. Continue enforcing eligibility
 - Manual owner approval, signing, and bid submission only.
 - Quote-worthy ≠ bid-ready (firm supplier quote required for bid-ready, not for Sam sourcing).
 
+## Document understanding (absolute)
+
+- Every potentially viable product contract requires comprehensive OpenAI dual-pass analysis of the solicitation package.
+- Deterministic Python extraction may download, OCR, organize, and pre-fill fields — it does **not** satisfy documents-read, research-complete, or Worth Reviewing.
+- Analyze actual document content by segment; consolidate findings; never silently omit pages/attachments.
+- Incomplete coverage (prep truncated, budget paused, unread pages) must remain outstanding with an explicit blocker.
+
 ## What AI may do
 
 - Analyze retrieved solicitation text (dual-pass) within budget.
@@ -141,6 +148,7 @@ Explain recommendations with supporting evidence. Continue enforcing eligibility
 ## What AI must not do
 
 - Skip pages, truncate packages, or mark incomplete requirements satisfied when budget pauses.
+- Treat deterministic schedule extraction as finished document understanding.
 - Invent unit prices, firm supplier quotes, inventory, financing approval, or eligibility.
 - Contact contracting officers or submit bids.
 - Treat historical IDIQ ceilings or unrelated award totals as unit prices.
@@ -149,10 +157,11 @@ Explain recommendations with supporting evidence. Continue enforcing eligibility
 
 ## Budget behavior
 
-1. Estimate before substantial jobs.
-2. Reserve against remaining daily / per-job headroom (account for concurrent work).
-3. On exhaustion: pause, preserve checkpoints/coverage, continue free work; resume later.
-4. Meter actual token usage into `ResearchSpendEvent` (application estimate — not invoice).
+1. Estimate before substantial jobs using calibrated segment-pair gates (do not false-block large packages with obsolete per-page pads).
+2. Reserve against remaining daily / per-job headroom (account for concurrent work); reserves should track measured call cost, not inflated pads.
+3. On exhaustion: pause, preserve checkpoints/coverage, continue free work; resume later without re-buying unchanged segments (content-hash cache + analysis version).
+4. Meter actual token usage into `ResearchSpendEvent` (application estimate — not invoice) with objective, identity, and content hash when available.
+5. Prefer leaner Pass2 miss-hunt prompts and larger segments that still cover every page; never omit pages to save money.
 
 ## Related modules
 

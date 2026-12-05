@@ -163,9 +163,9 @@ def test_unknown_value_is_not_below_retention_and_primary_is_a_preference():
 
 def test_planner_pad_is_not_the_structured_text_cost():
     explained = explain_document_cost(pages=12, text_chars=24000, model="gpt-4o-mini")
-    assert explained["planner_single_pass_usd"] > explained["structured_text_usd"]
+    assert explained["planner_dual_pass_usd"] >= explained["structured_text_usd"]
     assert explained["structured_text_usd"] < 0.05
-    assert "page-by-page" in explained["discrepancy"]
+    assert "calibrated" in explained["discrepancy"].lower() or "commit_spend" in explained["discrepancy"]
     assert explained["actual_usd"] is None
 
 
@@ -189,6 +189,85 @@ def test_four_phase_order_reads_documents_before_research():
     assert opp.raw_evidence["case"]["find"]["unknown_value_rejected"] is False
     assert opp.raw_evidence["dual_pass"]["verified_local_schedule"] is True
     assert opp.raw_evidence["case"]["document_cost"]["actual_usd"] == 0
+
+
+def test_four_phase_research_invokes_dual_pass_openai(monkeypatch):
+    """Production four-phase must call dual-pass; deterministic schedule is not enough."""
+    calls = {"n": 0}
+
+    def _fake_dual(db, opp, *, allow_openai):
+        calls["n"] += 1
+        raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+        raw["dual_pass"] = {
+            "review_complete": True,
+            "document_understanding_method": "openai_dual_pass",
+            "coverage": {
+                "pages_total": 1,
+                "pages_analyzed": 1,
+                "pages_independent_review": 1,
+                "pass1_complete": True,
+                "pass2_complete": True,
+                "inventory_complete": True,
+                "budget_paused": False,
+            },
+            "line_items": [{"description": "ALPHA PUMP ASSEMBLY", "quantity": "20"}],
+            "award_basis": {"type": "all_or_none"},
+            "shipping_delivery": {
+                "fob": "destination",
+                "freight_paid_by": "contractor_prices_include_delivery",
+            },
+            "verified_local_schedule": True,
+        }
+        opp.raw_evidence = raw
+        return {"ok": True, "complete": True, "action": "dual_pass_review"}
+
+    monkeypatch.setattr("m3.research.auto_pipeline._step_dual_pass", _fake_dual)
+    for name in (
+        "_step_historical",
+        "_step_competitive",
+        "_step_supplier",
+        "_step_value_research",
+        "_step_prelim_financial",
+    ):
+        monkeypatch.setattr(f"m3.research.auto_pipeline.{name}", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(
+        "m3.research.supplier_site_search.search_suppliers_for_lines",
+        lambda **k: {"hits": [], "prices_found": 0, "attempted": [], "attempted_count": 0, "blockers": []},
+    )
+    opp = _opp(
+        raw_evidence={
+            "case": {
+                "find_done": True,
+                "understand_done": True,
+                "source_text": SCHEDULE,
+            },
+            "package_retrieval": {"downloaded_count": 1, "ok": True},
+            "dual_pass": {
+                "verified_local_schedule": True,
+                "line_items": [{"description": "ALPHA PUMP ASSEMBLY", "quantity": "20"}],
+            },
+        }
+    )
+    opp.buyer_name = "Agency"
+    opp.external_key = "test:four-phase-dual"
+
+    class _Q:
+        def filter(self, *_a, **_k):
+            return self
+
+        def all(self):
+            return []
+
+    class _DB:
+        def query(self, *_a, **_k):
+            return _Q()
+
+    # Fake db so production dual-pass branch runs (runners=None).
+    result = advance_four_phase(_DB(), opp, allow_openai=True, runners=None)
+    assert result.get("phase") == "research"
+    assert calls["n"] == 1
+    assert opp.raw_evidence["case"].get("openai_coverage_pending") is None
+    assert opp.raw_evidence["dual_pass"]["document_understanding_method"] == "openai_dual_pass"
 
 
 def test_legacy_does_not_run_while_four_phase_is_busy():

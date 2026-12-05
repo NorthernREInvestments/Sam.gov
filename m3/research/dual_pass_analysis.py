@@ -2,10 +2,15 @@
 
 Budget exhaustion pauses with checkpoints — never skips pages or false-passes.
 Paid OpenAI web_search is not used here.
+
+Cost discipline (owner 2026-12-05): every call must advance uncovered package
+content. Cache unchanged segments; do not re-buy completed analysis; prefer
+calibrated estimates so large packages are not falsely blocked before work starts.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,35 +31,72 @@ from m3.research.document_coverage import (
 )
 from m3.research.openai_client import _extract_usage, _output_text, require_json_object
 from m3.research.valuation import extract_published_estimates
+
+# Bump when prompts / segment policy change so caches do not serve stale analysis.
+ANALYSIS_VERSION = "dual_pass_v3_20261205_roi"
+# Production avg ~$0.00073/call; pad for variance. ~3–6 pages per 20k-char segment.
+_USD_PER_CALL_PAD = 0.0015
+_SEGMENT_MAX_CHARS = 20000
+
+
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _estimate_segments(pages: int, *, max_chars: int = _SEGMENT_MAX_CHARS) -> int:
+    """Rough segment count when page texts are unknown (planning only)."""
+    # Historical synthetic pages ~3.5k chars; real PDF pages vary. Assume ~3.5k.
+    chars = max(1, int(pages)) * 3500
+    return max(1, (chars + max_chars - 1) // max_chars)
+
+
 def _estimate_job_usd(*, pages: int, dual: bool = True) -> float:
-    # Conservative planning before dispatch; actual cost measured from usage.
-    per_page = 0.012
-    base = 0.08 + pages * per_page
-    return round(base * (2.0 if dual else 1.0), 4)
+    """Calibrated planner from production dual_pass averages (not the old $0.012/page)."""
+    segments = _estimate_segments(pages)
+    calls = segments * (2 if dual else 1)
+    return round(0.005 + calls * _USD_PER_CALL_PAD, 4)
 
 
-def preflight_budget(*, pages: int, dual: bool = True, db=None, user_id=None) -> dict[str, Any]:
+def _estimate_segment_pair_usd() -> float:
+    return round(2 * _USD_PER_CALL_PAD, 4)
+
+
+def preflight_budget(
+    *,
+    pages: int,
+    dual: bool = True,
+    db=None,
+    user_id=None,
+    require_full_job: bool = False,
+) -> dict[str, Any]:
+    """Budget gate before OpenAI work.
+
+    Default: allow work to start when at least one segment pair fits remaining
+    daily + per-job headroom. Full-package estimates are recorded for planning
+    but must not false-block large solicitations (owner ROI 2026-12-05).
+    Mid-job checks still pause cleanly without omitting pages.
+    """
     from m3.policy.owner_settings import load_owner_settings
     from m3.research.budget import ensure_budget_policy
 
     settings = load_owner_settings()
     daily = float(settings.get("openai_daily_budget_usd") or 1.0)
     per_job = float(settings.get("openai_per_job_budget_usd") or 0.50)
-    est = _estimate_job_usd(pages=pages, dual=dual)
+    full_est = _estimate_job_usd(pages=pages, dual=dual)
+    slice_est = _estimate_segment_pair_usd() if dual else _USD_PER_CALL_PAD
+    gate_est = full_est if require_full_job else slice_est
     snap = None
     remaining = daily
     if db is not None:
         ensure_budget_policy(db)
         snap = spending_snapshot(db, user_id=user_id)
         remaining = float(snap.get("today_remaining_usd") or daily)
-    ok = est <= per_job and est <= remaining
+    ok = gate_est <= per_job and gate_est <= remaining
     return {
         "ok": ok,
-        "estimated_usd": est,
+        "estimated_usd": full_est,
+        "gate_estimated_usd": gate_est,
+        "require_full_job": require_full_job,
         "per_job_ceiling": per_job,
         "daily_remaining_usd": remaining,
         "daily_ceiling": daily,
@@ -62,10 +104,13 @@ def preflight_budget(*, pages: int, dual: bool = True, db=None, user_id=None) ->
         "blockers": []
         if ok
         else [
-            *(["exceeds_per_job_ceiling"] if est > per_job else []),
-            *(["insufficient_daily_remaining"] if est > remaining else []),
+            *(["exceeds_per_job_ceiling"] if gate_est > per_job else []),
+            *(["insufficient_daily_remaining"] if gate_est > remaining else []),
         ],
-        "note": "Estimate only — actual token costs measured after calls. Absolute ceilings, not targets.",
+        "note": (
+            "Gate uses one segment-pair estimate so large packages can start; "
+            "full-package estimate is planning-only. Actual token costs measured after calls."
+        ),
     }
 
 
@@ -129,26 +174,29 @@ Return JSON:
 Do not invent missing facts. Unknown stays unknown.
 """
 
+# Pass2 is an independent miss-hunt. It does NOT repeat the full buying-profile
+# teaching block (Pass1 already extracts schedule/award/FOB). That cut alone
+# removes ~1.5–2k input tokens per segment without dropping coverage duty.
 PASS2_PROMPT = """INDEPENDENT SECOND PASS. You are NOT given the first-pass findings.
-Re-read the solicitation excerpt and actively search for missed requirements:
-hidden obligations, footnotes, amendments, UOM issues, delivery restrictions,
-eligibility, insurance, bonding, installation, training, warranty, packaging,
-inspection/acceptance, payment restrictions, certifications, penalties, conflicts.
-Also hunt for priced line items, award-basis clauses (per-line vs all-or-none), and
-shipping/FOB clauses the first pass typically misses — check instructions, terms,
-and footnotes, not just the schedule table.
+Re-read this solicitation excerpt and search ONLY for items a first skim misses:
+hidden obligations, footnotes, amendments, UOM traps, delivery restrictions,
+eligibility/set-asides, insurance, bonding, installation, training, warranty,
+packaging, inspection/acceptance, payment restrictions, certifications,
+penalties, brand-name-or-equal, and conflicts between clauses.
+Also list any priced line items, award-basis, or FOB/shipping clauses that appear
+in THIS excerpt (brief structured fields only — do not restate long teaching rules).
 Return JSON:
 {
   "additional_requirements": [{"source_wording": str, "page_ref": str, "category": str, "mandatory": bool}],
   "additional_line_items": [{"line_ref": str|null, "description": str, "quantity": str, "uom": str|null, "specs": str|null, "nsn": str|null, "mpn": str|null, "manufacturer": str|null, "page_ref": str}],
-""" + _LINE_ITEM_SCHEMA.split("\n", 1)[1] + """
+  "award_basis": {"type": "per_line_item|all_or_none|lot_or_group|single_total_price|unknown", "evidence": str, "page_ref": str},
+  "shipping_delivery": {"fob": "destination|origin|unknown", "freight_paid_by": "contractor_prices_include_delivery|government|prepaid_and_add|unknown", "destination": str|null, "delivery_days": str|null, "partial_shipments": "allowed|not_allowed|unknown", "evidence": str, "page_ref": str},
   "discrepancies": [{"issue": str, "page_ref": str, "severity": str}],
   "missed_by_typical_skim": [str],
   "unknowns": [{"what": str, "why": str, "page_ref": str}],
   "notes": str
 }
-""" + _PROFILE_RULES + """
-Do not invent. Do not mark incomplete text as complete.
+Do not invent. Do not mark incomplete text as complete. Unknown stays unknown.
 """
 
 LINE_ITEM_PROFILE_PROMPT = """You are extracting the complete buying profile from a solicitation
@@ -262,6 +310,55 @@ def apply_deterministic_buying_profile(
     }
 
 
+def _segment_text_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _dual_pass_cache_key(*, pass_name: str, model: str, content_hash: str) -> str:
+    return f"dual_pass:{ANALYSIS_VERSION}:{pass_name}:{model}:{content_hash}"
+
+
+def _load_segment_cache(db, cache_key: str) -> dict[str, Any] | None:
+    if db is None:
+        return None
+    try:
+        from m3.models import ResearchCache
+
+        row = db.query(ResearchCache).filter_by(cache_key=cache_key).one_or_none()
+        if not row or not isinstance(row.payload, dict):
+            return None
+        row.hit_count = int(row.hit_count or 0) + 1
+        db.add(row)
+        db.commit()
+        return dict(row.payload)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return None
+
+
+def _save_segment_cache(db, cache_key: str, payload: dict[str, Any]) -> None:
+    if db is None:
+        return
+    try:
+        from m3.models import ResearchCache
+
+        row = db.query(ResearchCache).filter_by(cache_key=cache_key).one_or_none()
+        if not row:
+            row = ResearchCache(cache_key=cache_key, kind="dual_pass_segment", payload=payload)
+        else:
+            row.payload = payload
+        db.add(row)
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def _call_openai_json(
     *,
     system: str,
@@ -271,6 +368,9 @@ def _call_openai_json(
     user_id=None,
     objective: str = "dual_pass_analysis",
     job_spent_usd: float = 0.0,
+    content_hash: str | None = None,
+    identity_key: str | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     from decimal import Decimal
 
@@ -283,7 +383,38 @@ def _call_openai_json(
     if not s.openai_enabled or not (s.openai_api_key or "").strip():
         return {"ok": False, "error": "openai_disabled", "usage": {}, "cost_usd": 0.0}
     model = model or s.openai_default_model or "gpt-4o-mini"
+    pass_name = "pass1" if "pass1" in objective else ("pass2" if "pass2" in objective else objective)
+    cache_key = None
+    if use_cache and content_hash and db is not None:
+        cache_key = _dual_pass_cache_key(
+            pass_name=pass_name, model=model, content_hash=content_hash
+        )
+        cached = _load_segment_cache(db, cache_key)
+        if cached and isinstance(cached.get("data"), dict):
+            return {
+                "ok": True,
+                "data": cached["data"],
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cached": True,
+                },
+                "cost_usd": 0.0,
+                "model": model,
+                "cached": True,
+                "cache_key": cache_key,
+            }
+
     reservation = None
+    # Reserve near measured average (~$0.0007) with modest pad — $0.05 was
+    # starving end-of-day headroom and blocking useful segment work.
+    reserve_usd = Decimal("0.01")
+    meta = {
+        "objective": objective,
+        "analysis_version": ANALYSIS_VERSION,
+        "content_hash": content_hash,
+        "identity_key": identity_key,
+    }
     if db is not None:
         try:
             reservation = reserve_budget(
@@ -291,9 +422,9 @@ def _call_openai_json(
                 user_id=user_id,
                 objective=objective,
                 model=model,
-                estimated_usd=Decimal("0.05"),
+                estimated_usd=reserve_usd,
                 job_spent_usd=Decimal(str(job_spent_usd or 0)),
-                meta={"objective": objective},
+                meta=meta,
             )
         except BudgetDenied as exc:
             return {
@@ -337,7 +468,29 @@ def _call_openai_json(
             input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
             response_id=getattr(resp, "id", None),
-            meta={"objective": objective},
+            meta=meta,
+        )
+    if (
+        use_cache
+        and cache_key
+        and db is not None
+        and isinstance(data, dict)
+        and not data.get("parse_error")
+    ):
+        _save_segment_cache(
+            db,
+            cache_key,
+            {
+                "data": data,
+                "model": model,
+                "objective": objective,
+                "analysis_version": ANALYSIS_VERSION,
+                "content_hash": content_hash,
+                "input_tokens": int(usage.get("input_tokens") or 0),
+                "output_tokens": int(usage.get("output_tokens") or 0),
+                "cost_usd": float(cost),
+                "saved_at": _utc(),
+            },
         )
     return {"ok": True, "data": data, "usage": usage, "cost_usd": float(cost), "model": model}
 
@@ -351,6 +504,7 @@ def run_dual_pass_on_text_pages(
     db=None,
     user_id=None,
     max_segments: int | None = None,
+    package_prep: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Analyze every page segment twice (independent prompts)."""
     owns_db = False
@@ -372,6 +526,7 @@ def run_dual_pass_on_text_pages(
             db=db,
             user_id=user_id,
             max_segments=max_segments,
+            package_prep=package_prep,
         )
     finally:
         if owns_db and db is not None:
@@ -387,20 +542,61 @@ def _run_dual_pass_on_text_pages_inner(
     db=None,
     user_id=None,
     max_segments: int | None = None,
+    package_prep: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     total_pages = max(pages_text.keys()) if pages_text else 0
     pre = preflight_budget(pages=max(total_pages, 1), dual=True, db=db, user_id=user_id)
     ledger = load_ledger(identity_key)
     ledger["solicitation_number"] = solicitation_number
-    doc = empty_document_row(name=document_name, doc_type="solicitation")
+    package_hash = str((package_prep or {}).get("package_content_hash") or "")
+    prior_docs = [
+        d
+        for d in (ledger.get("documents") or [])
+        if isinstance(d, dict) and d.get("name") == document_name
+    ]
+    prior = prior_docs[0] if prior_docs else None
+    reuse_prior = bool(
+        prior
+        and package_hash
+        and prior.get("content_hash") == package_hash
+        and int(prior.get("pages_ai_analyzed") or 0) > 0
+    )
+    if reuse_prior and prior is not None:
+        doc = dict(prior)
+    else:
+        doc = empty_document_row(name=document_name, doc_type="solicitation")
     doc["pages_total"] = total_pages
     doc["pages_extracted"] = sum(1 for v in pages_text.values() if v)
     doc["download_status"] = "downloaded"
     doc["extraction_status"] = "extracted"
+    if package_hash:
+        doc["content_hash"] = package_hash
+    if package_prep:
+        doc["package_prep"] = {
+            k: package_prep.get(k)
+            for k in (
+                "documents_identified",
+                "documents_downloaded",
+                "documents_extracted",
+                "documents_failed",
+                "truncated",
+                "pages_failed",
+                "char_count",
+            )
+        }
+        if package_prep.get("truncated"):
+            ledger["inventory_complete"] = False
+            ledger["inventory_complete_unknown"] = True
+            ledger["prep_truncated"] = True
+        else:
+            ledger["inventory_complete"] = True
+            ledger["inventory_complete_unknown"] = False
+            ledger.pop("prep_truncated", None)
+    else:
+        ledger["inventory_complete"] = True
+        ledger["inventory_complete_unknown"] = False
     ledger["documents"] = [d for d in ledger.get("documents") or [] if d.get("name") != document_name]
     ledger["documents"].append(doc)
-    ledger["inventory_complete"] = True
-    ledger["inventory_complete_unknown"] = False
 
     if not pre.get("ok"):
         mark_budget_paused(
@@ -422,11 +618,25 @@ def _run_dual_pass_on_text_pages_inner(
         document_version=None,
         total_pages=total_pages,
         pages_text=pages_text,
+        max_chars=_SEGMENT_MAX_CHARS,
     )
-    if max_segments is not None:
-        segments = segments[: max(0, int(max_segments))]
+    # Owner rule: never silently omit segments. max_segments is ignored when set;
+    # budget pause + resume is the only lawful stop.
+    if max_segments is not None and int(max_segments) < len(segments):
+        ledger["max_segments_ignored"] = {
+            "requested": int(max_segments),
+            "actual_segments": len(segments),
+            "reason": "silent_segment_cap_forbidden",
+        }
+
+    prior_segs = {
+        (int(s.get("page_start") or 0), int(s.get("page_end") or 0)): s
+        for s in (doc.get("segments") or [])
+        if isinstance(s, dict) and s.get("analyzed") and s.get("independent_checked")
+    }
 
     ledger["pass1"]["status"] = "running"
+    ledger["analysis_version"] = ANALYSIS_VERSION
     save_ledger(ledger)
 
     total_cost = 0.0
@@ -434,6 +644,8 @@ def _run_dual_pass_on_text_pages_inner(
     total_out = 0
     pass1_reqs = 0
     pass2_extra = 0
+    cache_hits = 0
+    paid_calls = 0
     discrepancies: list[dict[str, Any]] = []
     unknowns: list[dict[str, Any]] = []
     clarifications: list[dict[str, Any]] = []
@@ -441,15 +653,33 @@ def _run_dual_pass_on_text_pages_inner(
     award_basis: dict[str, Any] = {}
     shipping_delivery: dict[str, Any] = {}
     seg_line_flags: list[bool] = []
+    model_used: str | None = None
 
     for i, seg in enumerate(segments):
+        key = (int(seg["page_start"]), int(seg["page_end"]))
+        prior_seg = prior_segs.get(key) if reuse_prior else None
+        if prior_seg is not None:
+            # Reuse valid prior OpenAI analysis for unchanged package bytes.
+            seg["analyzed"] = True
+            seg["independent_checked"] = True
+            seg["reused_prior_analysis"] = True
+            doc["pages_ai_analyzed"] = max(
+                int(doc.get("pages_ai_analyzed") or 0), int(seg["page_end"])
+            )
+            doc["pages_independently_checked"] = max(
+                int(doc.get("pages_independently_checked") or 0), int(seg["page_end"])
+            )
+            doc["pages_submitted_to_ai"] = doc["pages_ai_analyzed"]
+            seg_line_flags.append(True)
+            continue
+
         # Re-check remaining budget before each segment pair
         pre_seg = preflight_budget(pages=2, dual=True, db=db, user_id=user_id)
         if db is not None and not pre_seg.get("ok"):
             mark_budget_paused(
                 ledger,
                 reason="mid_job_budget_exhausted",
-                estimated_remaining_usd=pre_seg.get("estimated_usd"),
+                estimated_remaining_usd=pre_seg.get("daily_remaining_usd"),
             )
             doc["budget_paused"] = True
             save_ledger(ledger)
@@ -458,26 +688,74 @@ def _run_dual_pass_on_text_pages_inner(
         user_blob = (
             f"Document: {document_name}\nPages {seg['page_start']}-{seg['page_end']}\n\n{seg['text'][:50000]}"
         )
+        seg_hash = _segment_text_hash(user_blob)
+        from m3.config import get_settings as _gs
+
+        _s = _gs()
+        pass1_model = (
+            (_s.openai_dual_pass_economy_model or "").strip()
+            or _s.openai_default_model
+            or "gpt-4o-mini"
+        )
+        pass2_model = _s.openai_default_model or "gpt-4o-mini"
         p1 = _call_openai_json(
             system=PASS1_PROMPT,
             user=user_blob,
+            model=pass1_model,
             db=db,
             user_id=user_id,
             objective="dual_pass_pass1",
             job_spent_usd=total_cost,
+            content_hash=seg_hash,
+            identity_key=identity_key,
         )
+        pass1_prior_cost = 0.0
+        pass1_prior_in = 0
+        pass1_prior_out = 0
+        # Escalate Pass1 once if economy model returned unusable JSON.
+        if (
+            p1.get("ok")
+            and isinstance(p1.get("data"), dict)
+            and p1["data"].get("parse_error")
+            and pass1_model != pass2_model
+        ):
+            pass1_prior_cost = float(p1.get("cost_usd") or 0)
+            pass1_prior_in = int((p1.get("usage") or {}).get("input_tokens") or 0)
+            pass1_prior_out = int((p1.get("usage") or {}).get("output_tokens") or 0)
+            if p1.get("cached"):
+                cache_hits += 1
+            else:
+                paid_calls += 1
+            p1 = _call_openai_json(
+                system=PASS1_PROMPT,
+                user=user_blob,
+                model=pass2_model,
+                db=db,
+                user_id=user_id,
+                objective="dual_pass_pass1",
+                job_spent_usd=total_cost + pass1_prior_cost,
+                content_hash=seg_hash,
+                identity_key=identity_key,
+                use_cache=False,
+            )
         if p1.get("budget_denied"):
             mark_budget_paused(
                 ledger,
                 reason="mid_job_budget_denied_pass1",
-                estimated_remaining_usd=pre_seg.get("estimated_usd"),
+                estimated_remaining_usd=pre_seg.get("daily_remaining_usd"),
             )
             doc["budget_paused"] = True
             save_ledger(ledger)
             break
-        total_cost += float(p1.get("cost_usd") or 0)
-        total_in += int((p1.get("usage") or {}).get("input_tokens") or 0)
-        total_out += int((p1.get("usage") or {}).get("output_tokens") or 0)
+        if p1.get("cached"):
+            cache_hits += 1
+        else:
+            paid_calls += 1
+        total_cost += pass1_prior_cost + float(p1.get("cost_usd") or 0)
+        total_in += pass1_prior_in + int((p1.get("usage") or {}).get("input_tokens") or 0)
+        total_out += pass1_prior_out + int((p1.get("usage") or {}).get("output_tokens") or 0)
+        if p1.get("model"):
+            model_used = str(p1.get("model"))
         p1_data = p1.get("data") if isinstance(p1.get("data"), dict) else {}
         if p1.get("ok") and p1_data:
             for req in p1_data.get("requirements") or []:
@@ -514,20 +792,27 @@ def _run_dual_pass_on_text_pages_inner(
         p2 = _call_openai_json(
             system=PASS2_PROMPT,
             user=user_blob,
+            model=pass2_model,
             db=db,
             user_id=user_id,
             objective="dual_pass_pass2",
             job_spent_usd=total_cost,
+            content_hash=seg_hash,
+            identity_key=identity_key,
         )
         if p2.get("budget_denied"):
             mark_budget_paused(
                 ledger,
                 reason="mid_job_budget_denied_pass2",
-                estimated_remaining_usd=pre_seg.get("estimated_usd"),
+                estimated_remaining_usd=pre_seg.get("daily_remaining_usd"),
             )
             doc["budget_paused"] = True
             save_ledger(ledger)
             break
+        if p2.get("cached"):
+            cache_hits += 1
+        else:
+            paid_calls += 1
         total_cost += float(p2.get("cost_usd") or 0)
         total_in += int((p2.get("usage") or {}).get("input_tokens") or 0)
         total_out += int((p2.get("usage") or {}).get("output_tokens") or 0)
@@ -576,7 +861,10 @@ def _run_dual_pass_on_text_pages_inner(
         save_ledger(ledger)
 
     # Clarifications for genuine unknowns (after both passes attempted)
-    if not ledger.get("budget_paused"):
+    all_segments_done = bool(segments) and all(
+        s.get("analyzed") and s.get("independent_checked") for s in segments
+    )
+    if not ledger.get("budget_paused") and all_segments_done and not ledger.get("prep_truncated"):
         ledger["pass1"]["status"] = "complete"
         ledger["pass2"]["status"] = "complete"
         doc["pass1_complete"] = True
@@ -594,6 +882,10 @@ def _run_dual_pass_on_text_pages_inner(
             )
             clarifications.append(q)
         ledger["clarifications"] = (ledger.get("clarifications") or []) + clarifications
+    elif not ledger.get("budget_paused"):
+        ledger["pass1"]["status"] = "incomplete_coverage"
+        ledger["pass2"]["status"] = "incomplete_coverage"
+        doc["review_status"] = "incomplete_coverage"
 
     save_ledger(ledger)
     summary = assert_no_false_complete(ledger)
@@ -613,7 +905,11 @@ def _run_dual_pass_on_text_pages_inner(
     out_dir = get_settings().data_root() / "dual_pass" / (safe_id or "unknown")
     out_dir.mkdir(parents=True, exist_ok=True)
     result = {
-        "ok": not ledger.get("budget_paused"),
+        "ok": bool(
+            not ledger.get("budget_paused")
+            and all_segments_done
+            and not ledger.get("prep_truncated")
+        ),
         "paused": bool(ledger.get("budget_paused")),
         "identity_key": identity_key,
         "solicitation_number": solicitation_number,
@@ -643,6 +939,13 @@ def _run_dual_pass_on_text_pages_inner(
         "actual_cost_usd": round(total_cost, 6),
         "input_tokens": total_in,
         "output_tokens": total_out,
+        "model": model_used,
+        "analysis_version": ANALYSIS_VERSION,
+        "package_prep": package_prep,
+        "segments_reused": sum(1 for s in segments if s.get("reused_prior_analysis")),
+        "cache_hits": cache_hits,
+        "paid_calls": paid_calls,
+        "segment_max_chars": _SEGMENT_MAX_CHARS,
         "coverage": summary,
         "ledger_path": str(save_ledger(ledger)),
         "finished_at": _utc(),
@@ -679,9 +982,9 @@ def extract_line_item_profile(
         document_version=None,
         total_pages=total_pages,
         pages_text=pages_text,
+        max_chars=_SEGMENT_MAX_CHARS,
     )
-    if max_segments is not None:
-        segments = segments[: max(0, int(max_segments))]
+    # Never silently truncate profile segments — budget pause is the stop.
     line_items: list[dict[str, Any]] = []
     award_basis: dict[str, Any] = {}
     shipping_delivery: dict[str, Any] = {}
@@ -700,6 +1003,8 @@ def extract_line_item_profile(
             user_id=user_id,
             objective="line_item_profile",
             job_spent_usd=total_cost,
+            content_hash=_segment_text_hash(user_blob),
+            identity_key=identity_key,
         )
         if r.get("budget_denied"):
             paused = True
@@ -746,6 +1051,7 @@ def extract_line_item_profile(
         "award_basis": det["award_basis"],
         "shipping_delivery": det["shipping_delivery"],
         "deterministic_buying_profile": det.get("deterministic"),
+        "actual_cost_usd": round(total_cost, 6),
         "unknowns": unknowns,
         "clarifications": clarifications,
         "actual_cost_usd": round(total_cost, 6),

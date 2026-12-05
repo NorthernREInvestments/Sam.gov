@@ -113,11 +113,26 @@ def classify_supplier_origin(s: Supplier) -> dict[str, Any]:
 def classify_user_origin(u: User) -> dict[str, Any] | None:
     if u.is_primary_owner:
         return None
-    email = (u.email or "").lower()
-    reasons = []
+    email = (u.email or "").lower().strip()
+    # Real Sam accounts / invite shells — never auto-flag for cleanup.
+    if email == "sammyjustine17@gmail.com" or (
+        email.startswith("sam.supplier@") and not email.endswith("@example.invalid")
+    ):
+        return None
+    reasons: list[str] = []
+    if email.endswith("@example.invalid"):
+        reasons.append("reserved .invalid test domain")
+    if (
+        ".phase1." in email
+        or email.startswith("sam.ops.")
+        or email.startswith("sam.http.")
+        or email.startswith("sam.template.")
+        or email.startswith("smoke.forms.")
+    ):
+        reasons.append("phase1/harness test account naming")
     if email.endswith("@m3.local") or email.endswith(".local"):
         reasons.append("local test domain")
-    if "test" in email or "demo" in email or email.startswith("sam.supplier"):
+    if "test" in email or "demo" in email:
         reasons.append("test/demo naming")
     if not reasons:
         return None

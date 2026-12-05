@@ -76,7 +76,22 @@ def _full_raw(**extra):
             "at": "2026-12-04T00:00:00+00:00",
         },
         "package_retrieval": {"ok": True, "downloaded_count": 2, "identified_count": 2},
-        "dual_pass": {"ok": True, "complete": True, **_PROFILE},
+        "dual_pass": {
+            "ok": True,
+            "complete": True,
+            "review_complete": True,
+            "document_understanding_method": "openai_dual_pass",
+            "coverage": {
+                "pages_total": 2,
+                "pages_analyzed": 2,
+                "pages_independent_review": 2,
+                "pass1_complete": True,
+                "pass2_complete": True,
+                "inventory_complete": True,
+                "budget_paused": False,
+            },
+            **_PROFILE,
+        },
     }
     raw.update(extra)
     return raw
@@ -85,7 +100,22 @@ def _full_raw(**extra):
 def test_dual_pass_alone_is_not_research_complete():
     opp = _opp(
         raw_evidence={
-            "dual_pass": {"ok": True, "complete": True, **_PROFILE},
+            "dual_pass": {
+                "ok": True,
+                "complete": True,
+                "review_complete": True,
+                "document_understanding_method": "openai_dual_pass",
+                "coverage": {
+                    "pages_total": 2,
+                    "pages_analyzed": 2,
+                    "pages_independent_review": 2,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "inventory_complete": True,
+                    "budget_paused": False,
+                },
+                **_PROFILE,
+            },
             "package_retrieval": {"ok": True, "downloaded_count": 1},
         }
     )
@@ -94,6 +124,24 @@ def test_dual_pass_alone_is_not_research_complete():
     assert c["research_complete"] is False
     assert "historical_pricing_not_searched" in c["blockers"]
     assert "supplier_research_missing" in c["blockers"]
+
+
+def test_verified_local_schedule_alone_is_not_documents_read():
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {
+                **_PROFILE,
+                "verified_local_schedule": True,
+                "document_understanding_method": "deterministic",
+                "review_complete": True,
+                "openai_skipped_reason": "deterministic_profile_complete",
+            },
+            "package_retrieval": {"ok": True, "downloaded_count": 1},
+        }
+    )
+    c = evaluate_research_completion(opp)
+    assert c["documents_read"] is False
+    assert "documents_not_openai_reviewed" in c["blockers"]
 
 
 def test_durable_local_package_counts_when_ledger_says_zero():

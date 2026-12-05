@@ -1,14 +1,56 @@
 # M3 Supply — Owner Acceptance & Operational Readiness
 
-**Updated:** 2026-12-05 (**owner activated** four-phase + open-inventory reassessment)  
+**Updated:** 2026-12-05 (**OpenAI full-package coverage absolute**)  
 **Production URL:** https://app.m3supplyllc.com  
 **Four-phase flag:** `FOUR_PHASE_RESEARCH_ENABLED=true` (production)  
 **NextBid:** Locked (`NEXTBID_ENABLED=false`, `NEXTBID_EMERGENCY_STOP=true`)  
 **OpenAI paid web_search:** Disabled  
 **OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
-**Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable
+**Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
+**Build:** `20261205-openai-full-coverage`
 
 This is the **single current** owner acceptance / deployment report.
+
+### OpenAI document-coverage absolute (2026-12-05) — audit + corrections
+
+**Owner rule:** Deterministic extraction is assist-only. Every potentially viable product contract requires comprehensive OpenAI analysis of the solicitation package before documents-read / research-complete / Worth Reviewing.
+
+**Production audit (10-contract benchmark)** — evidence `data/document_coverage_benchmark_10_20261205.json`:
+
+| Sol | Docs extracted | Pages prepared now | Stored OpenAI pages analyzed | Documents-read (new gate) | Primary gap |
+|---|---:|---:|---:|---|---|
+| W912CH27RA053 | 5 | 77 | 0 (budget paused) | No | OpenAI not run; 1 doc excerpt-only |
+| 89503227QWA000760 | 1 | 65 | none | No | OpenAI not run; prior path silently capped ~28k of ~162k chars |
+| 89503227QWA000759 | 1 | 68 | 0 | No | OpenAI not run; same silent-cap class |
+| 89503427QWA001352 | 0 | 0 | none | No | Empty / FedConnect |
+| FA486127Q0003 | 2 | 2 (excerpt fallback) | 9/9 claimed | Yes (stale stamp) | Prior “9 pages” were synthetic chunks; full-file re-prep still needed on service volume |
+| 36C24W27Q0015 | 2 | 43 | 0 | No | Budget paused at 0 analyzed |
+| 47QMCA27Q0006 | partial of 16 | 65 | 0 | No | Several attachments unreadable (xlsx/empty); budget paused |
+| W912NW27QA006 | 1 | 34 | 0 | No | Budget paused at 0 analyzed |
+| 89503427QWA001354 | 0 | 0 | none | No | Empty package |
+| W912CH27QA005 | 5 | 59 | 0 | No | Budget paused; some excerpt truncation |
+
+**Summary:** 1/10 currently passes documents-read under stored stamps; 7/10 have prepared pages with **0** OpenAI pages analyzed; 2/10 empty packages. Prior loader silently dropped the majority of text on large PDFs (28k char / 40 “page” caps). Four-phase `verified_local_schedule` could previously satisfy documents-read without OpenAI — **removed**.
+
+**Corrections shipped:** OpenAI-required gates; full-package page prep + coverage ledger; no silent segment/doc caps; reuse prior OpenAI analysis only when package content hash matches; opportunity detail coverage panel.
+
+**Cost:** No durable per-contract `actual_cost_usd` on most benchmark rows (spend meta rarely keyed to opp id). Only FA486127Q0003 has a completed dual-pass coverage stamp; day dual-pass/line-item spend earlier was ~$0.84 aggregate — not a trustworthy per-contract figure until new dual_pass writes `actual_cost_usd` + model (now persisted).
+
+**Remaining limits:** Daily OpenAI ceiling still pauses mid-package (correct — incomplete stays blocked). XLSX/image-only attachments and missing blob files fall back to excerpt and mark prep truncated. OCR still bounded (`ocr_max_pages=40`) with truncation flagged. Deploy build to Railway before production drain uses the new loader.
+
+### OpenAI ROI (2026-12-05) — more contracts per dollar, same coverage
+
+Evidence: `data/openai_roi_benchmark_20261205.json` · Build `20261205-openai-roi`
+
+| Finding | Result |
+|---|---|
+| Old preflight blocked large packages | 7/8 benchmark packages estimated >$0.50/job before any analysis; real avg call ~$0.00073 |
+| New segment-gate + calibrated planner | Those 7 packages can start; mid-job pause still preserves incomplete coverage |
+| Token structure (12k seg + heavy Pass2 → 20k seg + lean Pass2) | **~44% fewer calls**, **~27% lower estimated $/package** on real package text |
+| Cache / dedupe | Segment hash cache + skip `line_item_profile` when buying profile already complete |
+| Quality constraint | Every page still segmented and dual-passed; no silent omission |
+
+Optional next lever (not enabled): set `openai_dual_pass_economy_model=gpt-5-nano` for Pass1 only after a live accuracy sample; Pass2 stays on default.
 
 ### Unattended recovery validation (2026-12-05) — PASS
 

@@ -26,6 +26,11 @@ _BUDGET = re.compile(
     r"[^\d$]{0,20}(?:\$\s*)?([\d,]+(?:\.\d+)?)\s*(k|m|million|thousand)?"
 )
 _MPN = re.compile(r"\b([A-Z]{1,6}[-/]?\d{2,}[A-Z0-9\-/]*)\b")
+# "... Buffalo, NY 14202" from dual_pass shipping_delivery.destination
+_DEST_CITY_STATE = re.compile(
+    r",\s*([^,]+?),\s*([A-Z]{2})\s+(\d{5}(?:-\d{4})?)\s*$",
+    re.I,
+)
 
 FIELD_STATUS = {
     "verified": "Verified",
@@ -112,6 +117,21 @@ def human_datetime(dt: datetime | None, tz_label: str | None = None) -> dict[str
     }
 
 
+def _city_state_from_destination(dest: str) -> tuple[str | None, str | None]:
+    """Parse City, ST ZIP from a shipping destination line. Never invents."""
+    text = (dest or "").strip()
+    if not text:
+        return None, None
+    m = _DEST_CITY_STATE.search(text)
+    if not m:
+        return None, None
+    city = (m.group(1) or "").strip(" ,")
+    state = (m.group(2) or "").strip().upper()
+    if not city or len(city) > 80 or city.lower() in {"floor", "suite", "room", "bldg", "building"}:
+        return None, None
+    return city, state
+
+
 def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
     """
     Fill gaps from title/listing evidence already present on the item.
@@ -122,12 +142,15 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
     field_status: dict[str, str] = dict(evidence.get("field_status") or {})
     reasons: dict[str, str] = dict(evidence.get("unavailable_reasons") or {})
     title = str(out.get("title") or "")
+    dual = evidence.get("dual_pass") if isinstance(evidence.get("dual_pass"), dict) else {}
+    shipping = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
 
     # Buyer
     buyer = resolve_buyer_display(out.get("buyer_name"), source_name=evidence.get("source_name"))
     if buyer:
         out["buyer_name"] = buyer
         field_status["buyer_name"] = "verified"
+        reasons.pop("buyer_name", None)
     else:
         field_status.setdefault("buyer_name", "not_published")
         reasons.setdefault("buyer_name", "Purchasing entity not published on the listing retrieved by M3.")
@@ -139,11 +162,13 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
             out["solicitation_number"] = m.group(1).replace(" ", "-").upper()
             field_status["solicitation_number"] = "verified"
             evidence["solicitation_from"] = "title_pattern"
+            reasons.pop("solicitation_number", None)
         else:
             field_status["solicitation_number"] = "not_published"
             reasons["solicitation_number"] = "No solicitation number on the listing title or fields retrieved."
     else:
         field_status["solicitation_number"] = "verified"
+        reasons.pop("solicitation_number", None)
 
     # Closing from structured field or title
     dt, tz_label, st = _parse_deadline(out.get("deadline_at"))
@@ -170,18 +195,31 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
         out["deadline_at"] = dt.isoformat()
         out["deadline_timezone"] = tz_label or out.get("deadline_timezone") or "UTC"
         field_status["deadline_at"] = st
+        reasons.pop("deadline_at", None)
     else:
         field_status["deadline_at"] = "not_published"
         reasons["deadline_at"] = "Closing date/time was not present on the listing fields M3 retrieved."
 
-    # City / state
+    # City / state — listing fields first, then shipping destination from document read
+    if not out.get("geo_city") or not out.get("geo_state"):
+        dest = str(shipping.get("destination") or "").strip()
+        city, state = _city_state_from_destination(dest)
+        if city and not out.get("geo_city"):
+            out["geo_city"] = city
+            evidence["geo_city_from"] = "shipping_delivery_destination"
+        if state and not out.get("geo_state"):
+            out["geo_state"] = state
+            evidence["geo_state_from"] = "shipping_delivery_destination"
+
     if out.get("geo_state"):
         field_status["geo_state"] = "verified"
+        reasons.pop("geo_state", None)
     else:
         field_status["geo_state"] = "not_published"
         reasons["geo_state"] = "State not published on the retrieved listing."
     if out.get("geo_city"):
         field_status["geo_city"] = "verified"
+        reasons.pop("geo_city", None)
     else:
         field_status["geo_city"] = "not_published"
         reasons["geo_city"] = "City not published on the retrieved listing."
@@ -191,6 +229,7 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
     if product:
         out["product_description"] = product
         field_status["product_description"] = "verified"
+        reasons.pop("product_description", None)
     else:
         field_status["product_description"] = "not_yet_researched"
         reasons["product_description"] = "Product description not yet extracted beyond the official title."
@@ -202,16 +241,19 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
             out["quantity"] = next((g for g in qm.groups() if g), "1")
             field_status["quantity"] = "verified"
             evidence["quantity_from"] = "title_pattern"
+            reasons.pop("quantity", None)
         else:
             field_status["quantity"] = "not_published"
             reasons["quantity"] = "Quantity not published on the listing retrieved by M3."
     else:
         field_status["quantity"] = "verified"
+        reasons.pop("quantity", None)
 
     # Category readable
     cat = out.get("product_category")
     if cat and str(cat).lower() not in {"unknown", "none"}:
         field_status["product_category"] = "verified"
+        reasons.pop("product_category", None)
     else:
         field_status["product_category"] = "not_yet_researched"
         reasons["product_category"] = "Category not classified beyond listing text."
@@ -219,6 +261,8 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
     # Set-aside
     if out.get("set_aside") and str(out.get("set_aside")).lower() not in {"unknown", "none"}:
         field_status["set_aside"] = "verified" if out.get("set_aside_verified") else "not_yet_researched"
+        if field_status["set_aside"] == "verified":
+            reasons.pop("set_aside", None)
     else:
         field_status["set_aside"] = "not_published"
         reasons["set_aside"] = "Set-aside not published on the retrieved listing."
@@ -262,6 +306,7 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
             out["value_evidence_class"] = "published_estimate"
             field_status["estimated_value"] = "verified"
             evidence["value_from"] = "listing_text_pattern"
+            reasons.pop("estimated_value", None)
         else:
             out["estimated_value_unknown"] = True
             field_status["estimated_value"] = "not_published"
@@ -271,14 +316,17 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
             )
     else:
         field_status["estimated_value"] = "verified"
+        reasons.pop("estimated_value", None)
 
     # Documents
     url = out.get("official_url") or ""
     if url.lower().endswith((".pdf", ".doc", ".docx", ".xlsx", ".xls")):
         out["documents_available"] = "yes"
         field_status["documents"] = "verified"
+        reasons.pop("documents", None)
     elif out.get("documents_available") in {"yes", "available"}:
         field_status["documents"] = "verified"
+        reasons.pop("documents", None)
     elif url:
         out["documents_available"] = out.get("documents_available") or "unknown"
         field_status["documents"] = "not_yet_researched"
@@ -294,11 +342,20 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
         if mm:
             out["manufacturer"] = mm.group(1).strip()
             field_status["manufacturer"] = "verified"
+            reasons.pop("manufacturer", None)
         else:
             field_status["manufacturer"] = "not_published"
             reasons["manufacturer"] = "Manufacturer not stated on the retrieved listing title."
     else:
         field_status["manufacturer"] = "verified"
+        reasons.pop("manufacturer", None)
+
+    # Never keep "missing" notes for fields we already verified from listing or documents.
+    reasons = {
+        k: v
+        for k, v in reasons.items()
+        if field_status.get(k) not in {"verified", "research_in_progress"}
+    }
 
     evidence["field_status"] = field_status
     evidence["unavailable_reasons"] = reasons

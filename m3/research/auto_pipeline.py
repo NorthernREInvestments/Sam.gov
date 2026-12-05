@@ -60,7 +60,7 @@ def pipeline_state(opp: Opportunity) -> dict[str, Any]:
     state.setdefault("completed", [])
     state.setdefault("outstanding", [])
     state.setdefault("blocked_reason", None)
-    state.setdefault("next_action", ACTION_VALUE)
+    state.setdefault("next_action", ACTION_DOC_CAPTURE)
     state.setdefault("enqueued_at", None)
     state.setdefault("updated_at", None)
     state.setdefault("last_error", None)
@@ -81,8 +81,6 @@ def enqueue_auto_pipeline(opp: Opportunity, *, reason: str = "promoted_ui_ready"
     if not state.get("enqueued_at"):
         state["enqueued_at"] = _utc()
     state["enqueue_reason"] = reason
-    if not state.get("next_action") or state.get("next_action") == ACTION_DONE:
-        state["next_action"] = ACTION_VALUE
     state["blocked_reason"] = None
     # Preserve OpenAI product-fit separately from commercial Worth Reviewing.
     raw = _raw(opp)
@@ -92,6 +90,10 @@ def enqueue_auto_pipeline(opp: Opportunity, *, reason: str = "promoted_ui_ready"
     if raw.get("owner_pursuit_review") and not raw.get("worth_reviewing_commercial"):
         raw["owner_pursuit_review"] = False
     opp.raw_evidence = raw
+    # Docs-first: compute from completed set (default empty → doc_capture).
+    state["next_action"] = decide_next_action(opp) if state.get("completed") else ACTION_DOC_CAPTURE
+    if not state.get("next_action") or state.get("next_action") == ACTION_DONE:
+        state["next_action"] = ACTION_DOC_CAPTURE
     save_pipeline_state(opp, state)
     return state
 
@@ -632,31 +634,41 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
 
 
 def _dual_review_complete(dual: dict[str, Any]) -> bool:
-    """True when every document page went through both OpenAI passes.
+    """True when OpenAI dual-pass coverage finished for the package.
 
-    Unresolved requirements found by the review do NOT block this — they are
-    findings for humans. What matters is the review actually ran to coverage.
+    Deterministic extractors may assist buying-profile fields, but they never
+    satisfy document understanding. Owner rule 2026-12-05: every viable product
+    contract requires comprehensive OpenAI analysis of the solicitation package.
     """
     if not isinstance(dual, dict) or not dual:
         return False
-    if dual.get("review_complete") is True:
-        return True
+    if dual.get("document_understanding_method") == "deterministic":
+        return False
+    if dual.get("openai_skipped_reason"):
+        return False
     cov = dual.get("coverage")
     if not isinstance(cov, dict):
         summary = dual.get("summary")
         cov = summary.get("coverage") if isinstance(summary, dict) else None
-    if not isinstance(cov, dict):
-        return dual.get("complete") is True
-    pages_total = int(cov.get("pages_total") or 0)
-    return bool(
-        pages_total > 0
-        and cov.get("pass1_complete")
-        and cov.get("pass2_complete")
-        and cov.get("inventory_complete")
-        and not cov.get("budget_paused")
-        and int(cov.get("pages_analyzed") or 0) >= pages_total
-        and int(cov.get("pages_independent_review") or 0) >= pages_total
-    )
+    if isinstance(cov, dict) and cov:
+        pages_total = int(cov.get("pages_total") or 0)
+        package_prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+        if package_prep.get("truncated") or package_prep.get("docs_omitted"):
+            return False
+        return bool(
+            pages_total > 0
+            and cov.get("pass1_complete")
+            and cov.get("pass2_complete")
+            and cov.get("inventory_complete")
+            and not cov.get("budget_paused")
+            and int(cov.get("pages_analyzed") or 0) >= pages_total
+            and int(cov.get("pages_independent_review") or 0) >= pages_total
+        )
+    # Legacy OpenAI stamp without coverage ledger — accept only explicit review_complete
+    # from the OpenAI path (never deterministic skip stamps).
+    if dual.get("review_complete") is True:
+        return True
+    return False
 
 
 def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
@@ -1089,6 +1101,25 @@ def decide_next_action(opp: Opportunity) -> str:
         if dl < datetime.now(timezone.utc):
             return ACTION_DONE
 
+    # Decoupled document capture (owner, 2026-12-02): every accessible
+    # active product solicitation gets the low-cost document + deterministic
+    # extraction pass BEFORE value/promise judgment. Prior code incorrectly
+    # ran VALUE→WORTH_GATE first, which burned cycles on unknown-value churn
+    # while the PDF queue stalled.
+    if ACTION_DOC_CAPTURE not in done:
+        return ACTION_DOC_CAPTURE
+    if ACTION_PACKAGE not in done:
+        # Package is part of the free document path; do not wait on value first.
+        # Terminal doc outcomes with nothing to download should not loop on package.
+        cap_now = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        if str(cap_now.get("status") or "") not in {
+            "researched_external_portal",
+            "researched_no_attachments",
+            "researched_no_extractable_text",
+            "skipped_not_product_or_out_of_scope",
+        }:
+            return ACTION_PACKAGE
+
     if ACTION_VALUE not in done:
         return ACTION_VALUE
     if ACTION_HISTORICAL not in done:
@@ -1104,19 +1135,9 @@ def decide_next_action(opp: Opportunity) -> str:
     if ACTION_WORTH_GATE not in done:
         return ACTION_WORTH_GATE
 
-    # Decoupled document capture (owner, 2026-12-02): every accessible
-    # active product solicitation gets the low-cost document + deterministic
-    # extraction pass BEFORE any value/promise judgment — an opportunity can
-    # no longer be required to prove financial potential before we obtain
-    # the documents that determine it. Expensive AI dual-pass stays gated
-    # downstream; this stage is downloads + deterministic extraction only.
-    if ACTION_DOC_CAPTURE not in done:
-        return ACTION_DOC_CAPTURE
-
-    # Commercial promise decides the final Worth flag; document research
-    # (package + OpenAI dual-pass) runs on base criteria — product-verified,
-    # open, in-scope — because quantities/pricing often exist only in docs.
-    # The Worth Reviewing flag itself is only set after dual-pass.
+    # Commercial promise decides the final Worth flag; OpenAI dual-pass runs on
+    # base criteria — product-verified, open, in-scope — because quantities /
+    # pricing often exist only in docs. Worth Reviewing is only set after dual-pass.
     promise = raw.get("commercial_promise")
     if isinstance(promise, dict):
         promising = bool(promise.get("promising"))
@@ -1128,12 +1149,10 @@ def decide_next_action(opp: Opportunity) -> str:
         base_eligible = bool(doc_elig.get("eligible"))
     else:
         base_eligible = promising
+    # Docs already ran above; this gate only blocks expensive dual-pass.
     if not (promising or base_eligible):
-        # Out of scope / not product-verified / closed: no doc or OpenAI spend.
         return ACTION_DONE
 
-    if ACTION_PACKAGE not in done:
-        return ACTION_PACKAGE
     if ACTION_DUAL_PASS not in done:
         return ACTION_DUAL_PASS
     # Dual-pass ran but buying-profile extraction failed (blank line items /
@@ -2320,21 +2339,114 @@ def bulk_reopen_empty_dual_pass_for_docs(
     return {"ok": True, "scanned": scanned, "reopened": reopened}
 
 
+def bulk_repair_stale_next_action_docs_first(
+    db: Session, *, limit: int = 400
+) -> dict[str, Any]:
+    """Fix rows still parked on value_* after the docs-first order change.
+
+    ~8k opportunities kept ``next_action=value_research`` without ``doc_capture``
+    in completed — they never enter the parallel doc batch. Cheap DB-only repair.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            or_(
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": ACTION_VALUE}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": ACTION_HISTORICAL}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": "competitive_intel"}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": "supplier_research"}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": "prelim_financial"}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": "worth_reviewing_gate"}}
+                ),
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(1, int(limit)) * 2)
+        .all()
+    )
+    repaired = 0
+    scanned = 0
+    for opp in rows:
+        if repaired >= max(1, int(limit)):
+            break
+        scanned += 1
+        state = pipeline_state(opp)
+        completed = set(state.get("completed") or [])
+        if ACTION_DOC_CAPTURE in completed:
+            continue
+        nxt = decide_next_action(opp)
+        if nxt == state.get("next_action"):
+            continue
+        state["next_action"] = nxt
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        repaired += 1
+    if repaired:
+        db.commit()
+    return {"ok": True, "scanned": scanned, "repaired": repaired}
+
+
 def doc_capture_worker_count() -> int:
-    """Bounded concurrent document workers (default 3, hard cap 5)."""
-    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "3").strip()
+    """Bounded concurrent document workers (default 10, hard cap 20).
+
+    Scale via ``M3_DOC_CAPTURE_WORKERS``. Railway headroom is large (~3% of 32
+    vCPU observed); external SAM PDF budget + ``_DOC_API_SEMAPHORE`` remain the
+    real ceilings. Raise gradually (5 → 10 → 20) and watch PDF/API errors.
+    """
+    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "10").strip()
     try:
         n = int(float(raw))
     except ValueError:
-        n = 3
-    return max(1, min(5, n))
+        n = 10
+    return max(1, min(20, n))
 
 
-# Process-wide gate so parallel doc workers cannot stampede SAM attachment APIs
-# beyond a small in-flight set (daily PDF ledger remains the hard spend ceiling).
-_DOC_API_SEMAPHORE = threading.Semaphore(5)
+_DOC_CAPTURE_TERMINAL = frozenset(
+    {
+        "researched",
+        "researched_external_portal",
+        "researched_no_extractable_text",
+        "researched_no_attachments",
+        "skipped_not_product_or_out_of_scope",
+    }
+)
+
+
+# Process-wide gate so parallel doc workers cannot stampede SAM attachment APIs.
+# Sized from worker count (lazy); daily PDF ledger remains the hard spend ceiling.
+_DOC_API_SEMAPHORE: threading.Semaphore | None = None
+_DOC_API_SEMAPHORE_LOCK = threading.Lock()
 _DOC_OPP_INFLIGHT: set[str] = set()
 _DOC_OPP_INFLIGHT_LOCK = threading.Lock()
+
+
+def _doc_api_semaphore() -> threading.Semaphore:
+    global _DOC_API_SEMAPHORE
+    with _DOC_API_SEMAPHORE_LOCK:
+        if _DOC_API_SEMAPHORE is None:
+            # Allow roughly worker-count concurrent API pulls, hard-capped at 12
+            # so 20 workers still share a bounded outbound stampede.
+            n = min(12, max(4, doc_capture_worker_count()))
+            _DOC_API_SEMAPHORE = threading.Semaphore(n)
+        return _DOC_API_SEMAPHORE
 
 
 def _claim_doc_opp(opp_id: str) -> bool:
@@ -2359,9 +2471,9 @@ def _advance_doc_opp_isolated(
     """Retrieve/extract docs only (own DB session) — does not take four_phase busy.
 
     Calls the same ``_step_doc_capture`` / ``_step_package`` helpers the funnel
-    already uses. Leaves Find/Understand/Research/Decide to the normal
-    ``advance_one`` path so parallel workers cannot starve or lock the
-    orchestrator.
+    already uses, then updates pipeline ``completed`` / ``next_action`` the same
+    way ``advance_one`` would. Without that bookkeeping, deadline-first rows were
+    re-selected every drain cycle and never left the doc queue.
     """
     from m3.db import SessionLocal
     from sqlalchemy.orm.attributes import flag_modified
@@ -2371,6 +2483,7 @@ def _advance_doc_opp_isolated(
     db = SessionLocal()
     advanced = 0
     details: list[dict[str, Any]] = []
+    t0 = _time_mod.monotonic()
     try:
         try:
             oid = UUID(str(opp_id))
@@ -2387,6 +2500,33 @@ def _advance_doc_opp_isolated(
                 "advanced": False,
                 "skipped": "busy",
                 "opportunity_id": opp_id,
+            }
+        # Already finished document stage — advance pipeline pointer, do not re-hit APIs.
+        cap0 = raw0.get("doc_capture") if isinstance(raw0.get("doc_capture"), dict) else {}
+        cap_status = str(cap0.get("status") or "")
+        if cap_status in _DOC_CAPTURE_TERMINAL:
+            state = pipeline_state(opp)
+            _mark_done(state, ACTION_DOC_CAPTURE)
+            if cap_status.startswith("researched") and not str(cap_status).endswith("no_attachments"):
+                # Package pull already attempted inside doc_capture for these terminals.
+                _mark_done(state, ACTION_PACKAGE)
+            state["next_action"] = decide_next_action(opp)
+            save_pipeline_state(opp, state)
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            db.commit()
+            return {
+                "ok": True,
+                "opportunity_id": opp_id,
+                "advanced_steps": 1,
+                "skipped": "already_terminal_doc_capture",
+                "doc_status": cap_status,
+                "next_action": state.get("next_action"),
+                "elapsed_sec": round(_time_mod.monotonic() - t0, 3),
+                "solicitation_number": getattr(opp, "solicitation_number", None),
             }
         if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
             return {
@@ -2407,7 +2547,7 @@ def _advance_doc_opp_isolated(
                 }
         except Exception:
             pass
-        with _DOC_API_SEMAPHORE:
+        with _doc_api_semaphore():
             # At most one capture + one package pull per opp in this worker.
             steps = max(1, min(2, int(max_steps)))
             for fn in (_step_doc_capture, _step_package)[:steps]:
@@ -2415,10 +2555,32 @@ def _advance_doc_opp_isolated(
                     stop_at_monotonic
                 ):
                     break
+                step_t0 = _time_mod.monotonic()
                 out = fn(db, opp)
+                out = dict(out or {})
+                out["elapsed_sec"] = round(_time_mod.monotonic() - step_t0, 3)
                 details.append(out)
                 if out.get("ok") or out.get("downloaded_count") or out.get("advanced"):
                     advanced += 1
+                # Persist pipeline progress so this opp is not re-queued forever.
+                state = pipeline_state(opp)
+                action_name = str(out.get("action") or "")
+                if out.get("queued"):
+                    if action_name == ACTION_DOC_CAPTURE:
+                        state["outstanding"] = list(
+                            set(state.get("outstanding") or []) | {ACTION_DOC_CAPTURE}
+                        )
+                        state["next_action"] = ACTION_DOC_CAPTURE
+                    save_pipeline_state(opp, state)
+                elif out.get("ok") or out.get("skipped"):
+                    if action_name in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+                        _mark_done(state, action_name)
+                    elif fn is _step_doc_capture:
+                        _mark_done(state, ACTION_DOC_CAPTURE)
+                    elif fn is _step_package:
+                        _mark_done(state, ACTION_PACKAGE)
+                    state["next_action"] = decide_next_action(opp)
+                    save_pipeline_state(opp, state)
                 try:
                     flag_modified(opp, "raw_evidence")
                 except Exception:
@@ -2432,12 +2594,16 @@ def _advance_doc_opp_isolated(
                     except Exception:
                         pass
                     break
+                if out.get("queued"):
+                    break
         return {
             "ok": True,
             "opportunity_id": opp_id,
             "advanced_steps": advanced,
             "details": details[:6],
+            "elapsed_sec": round(_time_mod.monotonic() - t0, 3),
             "solicitation_number": getattr(opp, "solicitation_number", None),
+            "next_action": (pipeline_state(opp).get("next_action") if opp is not None else None),
         }
     except Exception as exc:  # noqa: BLE001
         try:
@@ -2449,6 +2615,7 @@ def _advance_doc_opp_isolated(
             "opportunity_id": opp_id,
             "error": f"{type(exc).__name__}:{exc}"[:200],
             "advanced_steps": advanced,
+            "elapsed_sec": round(_time_mod.monotonic() - t0, 3),
         }
     finally:
         try:
@@ -2460,7 +2627,7 @@ def _advance_doc_opp_isolated(
 
 def run_parallel_doc_capture_batch(
     *,
-    limit: int = 36,
+    limit: int = 60,
     max_workers: int | None = None,
     max_steps_per_opp: int = 3,
     stop_at_monotonic: float | None = None,
@@ -2473,10 +2640,24 @@ def run_parallel_doc_capture_batch(
     """
     from m3.db import SessionLocal
 
-    workers = doc_capture_worker_count() if max_workers is None else max(1, min(5, int(max_workers)))
+    workers = doc_capture_worker_count() if max_workers is None else max(1, min(20, int(max_workers)))
     db = SessionLocal()
     try:
-        rows = (
+        # Prefer true retrieval backlog over terminal rows that still show
+        # next_action=doc_capture (those used to monopolize deadline-ordered slots).
+        pending_rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .filter(
+                Opportunity.raw_evidence.contains(
+                    {"doc_capture": {"status": "queued_retrieval_pending"}}
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(max(1, int(limit)) * 3)
+            .all()
+        )
+        fallback_rows = (
             db.query(Opportunity)
             .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
             .filter(
@@ -2493,21 +2674,72 @@ def run_parallel_doc_capture_batch(
             .limit(max(1, int(limit)) * 2)
             .all()
         )
-        ids: list[str] = []
-        for opp in rows:
-            if len(ids) >= max(1, int(limit)):
-                break
-            req = (opp.requirement_class or "").lower()
-            if req in {"services", "service", "construction"}:
-                continue
-            try:
-                from m3.research import sam_budget as _sb
 
-                if _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0:
-                    break
+        def _doc_rank(o: Opportunity) -> tuple:
+            raw = _raw(o)
+            high = 0 if raw.get("high_value_priority") else 1
+            vr = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+            try:
+                if vr.get("amount") is not None and float(vr.get("amount")) >= 100_000:
+                    high = 0
             except Exception:
                 pass
-            ids.append(str(opp.id))
+            try:
+                if high == 1 and o.estimated_value_min is not None and float(o.estimated_value_min) >= 100_000:
+                    high = 0
+            except Exception:
+                pass
+            # Unknown value must NOT sink below known low values for doc work.
+            dl = getattr(o, "deadline_at", None)
+            if dl is not None:
+                if dl.tzinfo is None:
+                    dl = dl.replace(tzinfo=timezone.utc)
+                dl_rank = (dl - datetime.now(timezone.utc)).total_seconds()
+            else:
+                dl_rank = 1e12
+            return (high, dl_rank)
+
+        def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:
+            out: list[str] = []
+            terminal_n = 0
+            for opp in sorted(rows, key=_doc_rank):
+                if len(out) >= budget:
+                    break
+                req = (opp.requirement_class or "").lower()
+                if req in {"services", "service", "construction"}:
+                    continue
+                cap = _raw(opp).get("doc_capture") if isinstance(_raw(opp).get("doc_capture"), dict) else {}
+                st = str((cap or {}).get("status") or "")
+                if st in _DOC_CAPTURE_TERMINAL:
+                    if not allow_terminal:
+                        continue
+                    terminal_n += 1
+                    if terminal_n > max(3, workers // 2):
+                        continue
+                try:
+                    from m3.research import sam_budget as _sb
+
+                    if (
+                        st == "queued_retrieval_pending"
+                        and _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0
+                    ):
+                        break
+                except Exception:
+                    pass
+                out.append(str(opp.id))
+            return out
+
+        # Strict priority: real retrieval backlog first. Terminal clearers only fill remainder.
+        # (A joint sort previously let early-deadline terminals starve pending downloads.)
+        ids = _take(list(pending_rows), allow_terminal=False, budget=max(1, int(limit)))
+        if len(ids) < max(1, int(limit)):
+            seen = set(ids)
+            extra = _take(
+                [o for o in fallback_rows if str(o.id) not in seen],
+                allow_terminal=True,
+                budget=max(1, int(limit)) - len(ids),
+            )
+            ids.extend(extra)
     finally:
         db.close()
 
@@ -2544,8 +2776,8 @@ def run_parallel_doc_capture_batch(
     from concurrent.futures import as_completed
 
     results: list[dict[str, Any]] = []
-    # Cap batch size so a slow PDF cannot monopolize the drain wall-clock.
-    ids = ids[: max(1, min(len(ids), workers * 4))]
+    # Cap batch to worker depth × 6 (was ×4) — more of the free wall-clock is usable.
+    ids = ids[: max(1, min(len(ids), workers * 6))]
     pool = ThreadPoolExecutor(max_workers=workers)
     futs = {pool.submit(_one_safe, oid): oid for oid in ids}
     try:
@@ -2661,10 +2893,40 @@ def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
     }
 
 
-def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, str]]:
-    """Load local package text (excerpts + PDF/DOCX up to 100k) for dual-pass / det extract."""
-    from m3.models import PackageDocument, SolicitationPackage
+def _load_package_pages(
+    db: Session, opp: Opportunity
+) -> tuple[Any, dict[int, str], dict[str, Any]]:
+    """Load every local package document for dual-pass / deterministic assist.
 
+    Returns ``(package, pages, prep_meta)``. Pages are 1-indexed across the
+    whole package. Silent truncation is forbidden: any omission is recorded in
+    ``prep_meta`` so coverage gates can block research-complete / Worth.
+    """
+    import hashlib
+    from pathlib import Path
+
+    from m3.models import PackageDocument, SolicitationPackage
+    from m3.research.documents import (
+        extract_docx_text,
+        extract_pdf_pages_for_analysis,
+        extract_xlsx_text,
+    )
+
+    empty_meta: dict[str, Any] = {
+        "documents_identified": 0,
+        "documents_downloaded": 0,
+        "documents_extracted": 0,
+        "documents_failed": 0,
+        "docs_omitted": 0,
+        "pages_total": 0,
+        "pages_extracted": 0,
+        "pages_failed": 0,
+        "char_count": 0,
+        "truncated": False,
+        "document_rows": [],
+        "package_content_hash": None,
+        "prepared_at": _utc(),
+    }
     pkg = (
         db.query(SolicitationPackage)
         .filter(SolicitationPackage.opportunity_id == opp.id)
@@ -2672,49 +2934,120 @@ def _load_package_pages(db: Session, opp: Opportunity) -> tuple[Any, dict[int, s
         .first()
     )
     if not pkg:
-        return None, {}
-    pages: dict[int, str] = {}
+        return None, {}, empty_meta
+
     docs = (
         db.query(PackageDocument)
         .filter(PackageDocument.package_id == pkg.id)
-        .limit(30)
+        .order_by(PackageDocument.created_at.asc())
         .all()
     )
+    pages: dict[int, str] = {}
     idx = 1
+    hash_parts: list[str] = []
+    meta = dict(empty_meta)
+    meta["documents_identified"] = len(docs)
+    doc_rows: list[dict[str, Any]] = []
+
     for d in docs:
-        # Prefer full local file over short stored excerpts — classification
-        # excerpts are often capped (~8k) and cut off FOB/award clauses.
-        text = ""
+        row: dict[str, Any] = {
+            "document_id": str(d.id),
+            "name": (d.original_filename or d.document_title or d.source_url or "")[:160],
+            "download_status": d.download_status,
+            "content_hash": d.content_hash,
+            "is_amendment": bool(d.is_amendment),
+            "pages_total": 0,
+            "pages_extracted": 0,
+            "pages_failed": 0,
+            "char_count": 0,
+            "method": None,
+            "truncated_pages": False,
+        }
+        if str(d.download_status or "") == "downloaded" or d.storage_path:
+            meta["documents_downloaded"] += 1
+
+        doc_pages: dict[int, str] = {}
         if d.storage_path:
             try:
-                from pathlib import Path
-
-                from m3.research.documents import extract_docx_text, extract_pdf_text
-
                 p = Path(d.storage_path)
                 if p.is_file():
                     data = p.read_bytes()
-                    if p.suffix.lower() == ".pdf":
-                        text = str(
-                            (extract_pdf_text(data, max_chars=100_000) or {}).get("text") or ""
-                        )[:100000]
-                    elif p.suffix.lower() in {".docx", ".doc"}:
-                        text = str((extract_docx_text(data) or {}).get("text") or "")[:100000]
-            except Exception:
-                text = ""
-        if not text:
-            text = (d.extracted_excerpt or "").strip()
-        if not text:
+                    row["content_hash"] = row["content_hash"] or hashlib.sha256(data).hexdigest()
+                    suffix = p.suffix.lower()
+                    if suffix == ".pdf" or data[:4] == b"%PDF":
+                        extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
+                        raw_pages = extracted.get("pages") if isinstance(extracted.get("pages"), dict) else {}
+                        doc_pages = {
+                            int(k): str(v or "")
+                            for k, v in raw_pages.items()
+                        }
+                        row["method"] = extracted.get("method")
+                        row["truncated_pages"] = bool(extracted.get("truncated_pages"))
+                        row["pages_failed"] = len(extracted.get("pages_failed") or [])
+                        row["ocr_meta"] = extracted.get("ocr_meta") or {}
+                        if row["truncated_pages"]:
+                            meta["truncated"] = True
+                    elif suffix in {".xlsx", ".xlsm", ".xls"}:
+                        text = str((extract_xlsx_text(data) or {}).get("text") or "")
+                        if text.strip():
+                            doc_pages = {1: text}
+                            row["method"] = "xlsx"
+                    elif suffix in {".docx", ".doc"} or data[:2] == b"PK":
+                        if suffix in {".xlsx", ".xlsm"} or b"xl/" in data[:2000]:
+                            text = str((extract_xlsx_text(data) or {}).get("text") or "")
+                            if text.strip():
+                                doc_pages = {1: text}
+                                row["method"] = "xlsx"
+                        if not doc_pages:
+                            text = str((extract_docx_text(data) or {}).get("text") or "")
+                            if text.strip():
+                                doc_pages = {1: text}
+                                row["method"] = "docx"
+                    else:
+                        # Binary/unknown: try PDF sniff, else excerpt only.
+                        if data[:4] == b"%PDF":
+                            extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
+                            raw_pages = extracted.get("pages") if isinstance(extracted.get("pages"), dict) else {}
+                            doc_pages = {int(k): str(v or "") for k, v in raw_pages.items()}
+                            row["method"] = extracted.get("method")
+            except Exception as exc:  # noqa: BLE001
+                row["method"] = f"load_error:{type(exc).__name__}"
+
+        if not doc_pages:
+            excerpt = (d.extracted_excerpt or "").strip()
+            if excerpt:
+                doc_pages = {1: excerpt}
+                row["method"] = row["method"] or "stored_excerpt"
+                # Excerpts are classification-capped — treat as incomplete prep.
+                meta["truncated"] = True
+                row["truncated_pages"] = True
+
+        if not doc_pages:
+            meta["documents_failed"] += 1
+            row["failure"] = d.failure_reason or "no_extractable_text"
+            doc_rows.append(row)
             continue
-        chunk = 3500
-        for i in range(0, min(len(text), chunk * 8), chunk):
-            pages[idx] = text[i : i + chunk]
+
+        meta["documents_extracted"] += 1
+        row["pages_total"] = len(doc_pages)
+        row["pages_extracted"] = sum(1 for v in doc_pages.values() if str(v).strip())
+        row["char_count"] = sum(len(v) for v in doc_pages.values())
+        hash_parts.append(str(row.get("content_hash") or row["name"]))
+        for _local_i in sorted(doc_pages):
+            pages[idx] = doc_pages[_local_i]
             idx += 1
-            if idx > 40:
-                break
-        if idx > 40:
-            break
-    return pkg, pages
+        doc_rows.append(row)
+
+    meta["document_rows"] = doc_rows
+    meta["pages_total"] = len(pages)
+    meta["pages_extracted"] = sum(1 for v in pages.values() if str(v).strip())
+    meta["pages_failed"] = sum(1 for v in pages.values() if not str(v).strip())
+    meta["char_count"] = sum(len(v) for v in pages.values())
+    if hash_parts:
+        meta["package_content_hash"] = hashlib.sha256(
+            "|".join(hash_parts).encode("utf-8")
+        ).hexdigest()
+    return pkg, pages, meta
 
 
 def _profile_fields_ok(dual: dict[str, Any]) -> tuple[bool, bool, bool]:
@@ -2800,6 +3133,7 @@ def _apply_free_deterministic_profile(
         # Free recovery succeeded — do not burn a paid retry stamp.
         out["line_item_profile_attempted_at"] = out.get("line_item_profile_attempted_at") or _utc()
         out["profile_recovered_deterministic"] = True
+        out["verified_local_schedule"] = True
     return out
 
 
@@ -2925,7 +3259,7 @@ def backfill_deterministic_buying_profiles(
             continue
 
         updated = dict(existing)
-        _pkg, pages = _load_package_pages(db, opp)
+        _pkg, pages, _prep = _load_package_pages(db, opp)
         if pages:
             updated = _apply_free_deterministic_profile(opp, pages, existing)
         else:
@@ -2985,43 +3319,56 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     _bridge_package_quantity(db, opp)
     existing = _raw(opp).get("dual_pass")
     existing = existing if isinstance(existing, dict) else {}
+    # Clear illegal deterministic-only "review complete" stamps (owner 2026-12-05).
+    if existing.get("document_understanding_method") == "deterministic" or existing.get(
+        "openai_skipped_reason"
+    ):
+        existing = dict(existing)
+        existing["review_complete"] = False
+        existing.pop("openai_skipped_reason", None)
+        if existing.get("document_understanding_method") == "deterministic":
+            existing["document_understanding_method"] = "deterministic_assist_only"
+        raw_clr = _raw(opp)
+        raw_clr["dual_pass"] = existing
+        opp.raw_evidence = raw_clr
+
     review_done = _dual_review_complete(existing)
     lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
     profile_done = lines_ok and award_ok and ship_ok
     if review_done and profile_done:
-        # Already pushed through OpenAI with a real buying profile — never re-buy.
+        # OpenAI coverage + buying profile already durable — never re-buy.
         return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
 
-    pkg, pages = _load_package_pages(db, opp)
+    pkg, pages, prep = _load_package_pages(db, opp)
     if not pkg:
         return {"ok": False, "action": ACTION_DUAL_PASS, "error": "package_missing"}
 
-    # Free first: teachings from real FOB/award/qty text fill blanks without spend.
+    # Persist prep evidence on every dual_pass attempt (downloaded ≠ analyzed).
+    existing = dict(existing)
+    existing["package_prep"] = prep
+    prior_hash = str(existing.get("package_content_hash") or "")
+    new_hash = str(prep.get("package_content_hash") or "")
+    if new_hash and prior_hash and new_hash != prior_hash:
+        # Package bytes changed — prior OpenAI coverage is not reusable as-is.
+        existing["review_complete"] = False
+        existing["coverage_invalidated_reason"] = "package_content_hash_changed"
+        review_done = False
+    if new_hash:
+        existing["package_content_hash"] = new_hash
+    raw_prep = _raw(opp)
+    raw_prep["dual_pass"] = existing
+    opp.raw_evidence = raw_prep
+
+    # Free assist first: FOB/award/qty teachings fill blanks without spend.
+    # This never marks OpenAI document understanding complete.
     if pages and (not profile_done):
         existing = _apply_free_deterministic_profile(opp, pages, existing)
+        existing["package_prep"] = prep
         raw_det = _raw(opp)
         raw_det["dual_pass"] = existing
         opp.raw_evidence = raw_det
         lines_ok, award_ok, ship_ok = _profile_fields_ok(existing)
         profile_done = lines_ok and award_ok and ship_ok
-        if profile_done:
-            # Buying profile filled from local text — do not burn OpenAI even if
-            # the dual-pass review stamp was incomplete on older rows.
-            if not review_done:
-                existing["review_complete"] = bool(existing.get("review_complete"))
-                existing["ok"] = True
-                raw_det["dual_pass"] = existing
-                opp.raw_evidence = raw_det
-            _promote_identity_from_dual_pass(opp)
-            _refresh_supplier_then_value(db, opp)
-            _refresh_display_title(opp)
-            return {
-                "ok": True,
-                "action": ACTION_DUAL_PASS,
-                "complete": True,
-                "deterministic_recovered": True,
-                "review_was_complete": review_done,
-            }
 
     # Extraction failed after a prior attempt: clear the one-shot stamp so we retry
     # (bounded). Blanks are dual-pass failure, not Sam outreach.
@@ -3097,7 +3444,21 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
 
     try:
         if review_done:
-            # Review already kept; add the buying profile (new questions only).
+            # Review already kept. Only pay for profile extraction when dual-pass
+            # left blanks — never re-buy a complete buying profile.
+            if profile_done:
+                existing["package_prep"] = prep
+                existing["package_content_hash"] = prep.get("package_content_hash")
+                raw_ok = _raw(opp)
+                raw_ok["dual_pass"] = existing
+                opp.raw_evidence = raw_ok
+                return {
+                    "ok": True,
+                    "action": ACTION_DUAL_PASS,
+                    "complete": True,
+                    "reused": True,
+                    "profile_already_complete": True,
+                }
             prof = extract_line_item_profile(
                 identity_key=str(opp.external_key or opp.id),
                 solicitation_number=opp.solicitation_number,
@@ -3105,7 +3466,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 pages_text=pages,
                 db=db,
                 user_id=None,
-                max_segments=40,
+                max_segments=None,
             )
             raw = _raw(opp)
             rec = dict(raw.get("dual_pass") or {})
@@ -3113,6 +3474,9 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             rec["line_items_complete"] = bool(prof.get("line_items_complete"))
             rec["award_basis"] = prof.get("award_basis") or {}
             rec["shipping_delivery"] = prof.get("shipping_delivery") or {}
+            rec["package_prep"] = prep
+            rec["package_content_hash"] = prep.get("package_content_hash")
+            rec["actual_cost_usd"] = float(prof.get("actual_cost_usd") or rec.get("actual_cost_usd") or 0)
             if prof.get("clarifications"):
                 rec["clarifications"] = (rec.get("clarifications") or []) + prof["clarifications"]
             if prof.get("paused"):
@@ -3139,10 +3503,12 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             pages_text=pages,
             db=db,
             user_id=None,
-            max_segments=40,
+            max_segments=None,
+            package_prep=prep,
         )
         raw = _raw(opp)
         coverage = result.get("coverage") if isinstance(result.get("coverage"), dict) else {}
+        prior = dict(raw.get("dual_pass") or {})
         dual_record = {
             "ok": bool(result.get("ok", True)),
             # Bid-readiness completeness (all requirements verified) stays strict.
@@ -3153,21 +3519,39 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 if k in result
             },
             "coverage": coverage,
-            "line_items": result.get("line_items") or [],
+            "package_prep": prep,
+            "package_content_hash": prep.get("package_content_hash"),
+            "line_items": result.get("line_items") or prior.get("line_items") or [],
             "line_items_complete": bool(result.get("line_items_complete")),
-            "award_basis": result.get("award_basis") or {},
-            "shipping_delivery": result.get("shipping_delivery") or {},
+            "award_basis": result.get("award_basis") or prior.get("award_basis") or {},
+            "shipping_delivery": result.get("shipping_delivery")
+            or prior.get("shipping_delivery")
+            or {},
             "clarifications": result.get("clarifications") or [],
+            "deterministic_buying_profile": result.get("deterministic_buying_profile"),
+            "document_understanding_method": "openai_dual_pass",
+            "actual_cost_usd": float(result.get("actual_cost_usd") or 0),
+            "input_tokens": result.get("input_tokens"),
+            "output_tokens": result.get("output_tokens"),
+            "model": result.get("model"),
+            "analysis_version": result.get("analysis_version"),
+            "cache_hits": result.get("cache_hits"),
+            "paid_calls": result.get("paid_calls"),
+            "analyzed_at": _utc(),
             "at": _utc(),
         }
         if not result.get("paused"):
             dual_record["line_item_profile_attempted_at"] = _utc()
         # Owner prerequisite: documents pushed through OpenAI (both passes, all pages).
         dual_record["review_complete"] = _dual_review_complete(dual_record)
-        if result.get("paused") or result.get("budget_exhausted"):
+        if result.get("paused") or result.get("budget_exhausted") or prep.get("truncated"):
             dual_record["complete"] = False
             dual_record["review_complete"] = False
-            dual_record["queued_for_budget"] = True
+            dual_record["queued_for_budget"] = bool(
+                result.get("paused") or result.get("budget_exhausted")
+            )
+            if prep.get("truncated"):
+                dual_record["coverage_blocker"] = "package_prep_truncated"
         raw["dual_pass"] = dual_record
         opp.raw_evidence = raw
         _promote_identity_from_dual_pass(opp)
@@ -3179,6 +3563,9 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "result_ok": result.get("ok"),
             "paused": result.get("paused"),
             "complete": bool(dual_record["review_complete"]),
+            "actual_cost_usd": dual_record.get("actual_cost_usd"),
+            "pages_total": (coverage or {}).get("pages_total"),
+            "pages_analyzed": (coverage or {}).get("pages_analyzed"),
         }
     except Exception as exc:  # noqa: BLE001
         raw = _raw(opp)
@@ -3761,6 +4148,8 @@ def run_auto_pipeline_pass(
         # ~6k dual_pass_review rows sit without PDFs.
         worth_path = 0 if (free_dual_movable or doc_outstanding) else 1
         # Owner rule: prioritize promising $100k+ packages within each tier.
+        # Unknown value is NOT a penalty — nearly all inventory is unknown until
+        # docs land. Only a positive $100k+ signal boosts; unknowns stay equal.
         high_value = 1
         if raw.get("high_value_priority"):
             high_value = 0
@@ -3771,6 +4160,12 @@ def run_auto_pipeline_pass(
                     high_value = 0
             except Exception:
                 pass
+            if high_value == 1:
+                try:
+                    if o.estimated_value_min is not None and float(o.estimated_value_min) >= 100_000:
+                        high_value = 0
+                except Exception:
+                    pass
         # Owner rule (2026-12-03): deadlines drive the queue — soonest
         # deadline first within each tier, so contracts are fully worked
         # before they expire instead of expiring mid-funnel.
@@ -3781,11 +4176,13 @@ def run_auto_pipeline_pass(
             deadline_rank = (dl - datetime.now(timezone.utc)).total_seconds()
         else:
             deadline_rank = 1e12
+        # worth_path before high_value so document backlog is not starved by the
+        # tiny known-$100k set while 5k+ queued retrievals wait.
         return (
             refresh,
             product_rank,
-            high_value,
             worth_path,
+            high_value,
             resume,
             promising,
             deadline_rank,
