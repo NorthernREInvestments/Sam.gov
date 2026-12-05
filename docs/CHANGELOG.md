@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — GPT-10 calibration production baseline documented
+
+- Live audit of all 10 benchmark opps + supplier inventory (34 suppliers / 2 catalog URLs / 1 API / 2 synthetic catalog rows).
+- Selective reassess: scrub SF-1449 false qty 22; promote CDC multi-line items; refresh stale hist keywords; prelim financial after value.
+- Agent 2 blocker map recorded in owner acceptance report (no architecture redesign).
+
 ## 2026-12-05 — Historical keyword + unit-price derivation fix (Worth path)
 
 - USAspending keywords no longer use full titles or solicitation numbers (they returned 0 hits).

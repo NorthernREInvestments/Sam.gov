@@ -8,17 +8,38 @@
 
 This is the **single current** owner acceptance / deployment report.
 
-### GPT-10 calibration (2026-12-05)
+### GPT-10 calibration baseline (2026-12-05) — production facts
 
-Root cause of 0/10 Worth was execution, not the gate: USAspending keywords used full titles/sol numbers (0 hits), solicitation numbers were treated as MPNs, and award-description quantities were never turned into unit prices.
+Canvas: `calibration-gpt10-baseline.canvas.tsx` · Evidence: `data/calibration_baseline_live_20261205.json`
 
-After fix + re-value on production:
-| Sol | Result |
-|---|---|
-| FA486127Q0003 (Keysight FieldFox ×2) | **Worth** — supported estimate ≈ **$115,610** |
-| W912CH27QA005 (Snap-on scan tools ×4) | Value ≈ **$67,058** — still blocked on research-complete (OpenAI dual-pass / line items) |
-| W912CH27RA053 (Miller welders) | Historical unit ≈ **$17.6k** — firm qty still missing |
-| Others | Docs/FedConnect/identity gaps remain; no gate bypass |
+**Supplier inventory (production):** 34 active suppliers · 2 catalog URLs (Global Industrial, Wynn Depot) · 1 API (TD SYNNEX) · **2** imported catalog rows (synthetic smoke SKUs only) · **0** catalog_matches on all 10 calibration opps.
+
+| # | Sol | Product/qty | Docs | Hist / value | Worth | Primary blocker |
+|---|---|---|---|---|---|---|
+| 1 | W912CH27RA053 | Miller welders / qty missing | 5 | unit $14,847.45 (÷2) age-adj ~$17.6k; value unknown | No | firm qty + dual-pass |
+| 2 | 89503227QWA000760 | unidentified; false qty22 scrubbed | 1 (budget exhaust on list) | 0 | No | ID + docs/budget |
+| 3 | 89503227QWA000759 | unidentified; false qty22 scrubbed | 1 | 0 | No | ID + dual-pass |
+| 4 | 89503427QWA001352 | unidentified | **0** | 0 | No | FedConnect/empty package |
+| 5 | FA486127Q0003 | **N9950D ×2** | 2 + dual_pass | $155,742÷3=$51,914 → age-adj ×2 = **$115,610** | **YES** | — |
+| 6 | 36C24W27Q0015 | Eclipse 8531538 + Equinox 8604244 (1+1) | 2 | 0 | No | multi-line BOM + commercial |
+| 7 | 47QMCA27Q0006 | Mobile X-ray + spirometry (1+1) | 16 | 0 | No | no commercial/catalog price |
+| 8 | W912NW27QA006 | **PV90-4 ×2** | 1 | GPU awards w/o qty; TD miss | No | hist qty or list price |
+| 9 | 89503427QWA001354 | unidentified | **0** | 0 | No | empty package |
+| 10 | W912CH27QA005 | **EEHD754AISVP3 ×4** | 5 | $157,876÷12=$13,156 → age-adj ×4 = **$67,058** | No | OpenAI dual-pass / research-complete |
+
+**Why public pricing is missing:** no free list-price HTTP adapter; catalog URLs never fetched; only TD API wired; `commercial_prices` never populated (`H_current_commercial` = not_searched); paid web_search locked.
+
+**Agent 2 blocker map (code locs — do not redesign here):**
+- **B1** Public/commercial price path absent — `historical_intelligence.py` H_current_commercial; `_step_historical` passes no `commercial_prices`
+- **B2** Catalog URLs unused for prices — `_step_supplier` online_catalog_sources notes only; `dual_discovery.attach_catalog_matches_to_item`; `exact_mpn_matches`
+- **B3** Only TD SYNNEX live — `supplier_api.lookup_td_synnex_price`
+- **B4** Prelim financial lag after value — `_step_prelim_financial` sequencing
+- **B5** Worth needs OpenAI dual-pass even with docs+value — `research_complete.py` / `evaluate_worth_reviewing`
+- **B6** Multi-line BOM single-slot identity — `extract_fields.py`; `_line_item_value_estimates`
+- **B7** FedConnect / empty packages — `sam_documents.py` type=link skip; SAM PDF budget
+- **B8** SF-1449 qty-22 pollution — `extract_fields.py` + stale `doc_capture`
+- **B9** Persist priced hist awards preferentially — `_step_historical` `awards[:12]`
+- **B10** GPU hist without description qty — `historical_quantity.py` / promote_award_against_current
 
 ---
 
