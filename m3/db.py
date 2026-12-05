@@ -24,7 +24,9 @@ def get_engine():
         url = get_settings().resolved_database_url()
         if not url:
             raise RuntimeError("DATABASE_URL is required")
-        _engine = create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=10)
+        # Drain + UI share one process; tiny pools made page loads wait on
+        # long funnel transactions. Keep overflow bounded.
+        _engine = create_engine(url, pool_pre_ping=True, pool_size=10, max_overflow=20)
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, expire_on_commit=False)
     return _engine
 

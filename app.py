@@ -658,10 +658,12 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
     )
     from m3.ops.services import manual_action_queue, owner_pursuit_candidates
 
-    _all_pursuit = owner_pursuit_candidates(db, limit=200)
-    pursuit_candidates = _all_pursuit[:12]
-    _all_manual = manual_action_queue(db, limit=500)
-    manual_actions = _all_manual[:15]
+    # Keep these tight — prior 200/500 scans re-evaluated thousands of rows
+    # on every Home load and made the UI feel frozen next to the drain.
+    _pursuit = owner_pursuit_candidates(db, limit=40)
+    pursuit_candidates = _pursuit[:12]
+    pursuit_count = len(_pursuit)
+    manual_actions = manual_action_queue(db, limit=15)
     recent_activity = []
     if user.is_primary_owner or user.role == "owner":
         raw_events = db.query(AuditEvent).order_by(AuditEvent.at.desc()).limit(20).all()
@@ -691,9 +693,9 @@ def home(request: Request, db: Session = Depends(get_db), user: User | None = De
             recent_suppliers=recent_suppliers,
             recent_opps=recent_opps,
             pursuit_candidates=pursuit_candidates,
-            pursuit_count=len(_all_pursuit),
+            pursuit_count=pursuit_count,
             manual_actions=manual_actions,
-            manual_actions_count=len(_all_manual),
+            manual_actions_count=len(manual_actions),
             recent_activity=recent_activity,
         ),
     )
@@ -725,7 +727,21 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
     # gate-passed contracts are often older postings and a 300-row newest-first
     # window silently hid every one of them.
     if priority_filter == "pursuit":
-        items = q.order_by(Opportunity.updated_at.desc()).limit(5000).all()
+        # JSONB flag filter — do not pull 5k rows and re-gate in Python.
+        items = (
+            q.filter(
+                or_(
+                    Opportunity.raw_evidence.contains({"worth_reviewing_commercial": True}),
+                    Opportunity.raw_evidence.contains({"owner_pursuit_review": True}),
+                    Opportunity.readiness_stage.in_(
+                        ["bid_ready", "owner_approved", "submitted", "awarded"]
+                    ),
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
+            .limit(200)
+            .all()
+        )
     else:
         items = (
             q.order_by(
@@ -738,7 +754,6 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         )
     rows = []
     from m3.research.opportunity_ui_ready import opportunity_ui_ready
-    from m3.research.auto_pipeline import worth_reviewing_prerequisites
     from m3.web.display import opportunity_jurisdiction
 
     for o in items:
@@ -752,9 +767,15 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             continue
         if scope_filter == "state_local" and jurisdiction != "state_local":
             continue
-        row = enrich_discovery_item(item, saved=True, catalog_matches=_catalog_match_count(db, item))
-        _ev_amt = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
-        _amt = ((_ev_amt.get("value_research") or {}).get("amount"))
+        ev = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        # Use persisted supplier_research — exact MPN catalog scans per row
+        # were an N+1 that made /opportunities crawl.
+        _sup = ev.get("supplier_research") if isinstance(ev.get("supplier_research"), dict) else {}
+        catalog_n = int(_sup.get("match_count") or 0)
+        if _sup.get("catalog_matches"):
+            catalog_n = max(catalog_n, len(_sup.get("catalog_matches") or []))
+        row = enrich_discovery_item(item, saved=True, catalog_matches=catalog_n)
+        _amt = ((ev.get("value_research") or {}).get("amount"))
         if _amt is None:
             _amt = o.estimated_value_max if o.estimated_value_max is not None else o.estimated_value_min
         # Sanity: NSN/part numbers have been ingested as dollar figures
@@ -763,7 +784,7 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         if _amt is not None and not (0 < float(_amt) <= 10_000_000_000):
             _amt = None
         row["estimate_amount"] = float(_amt) if _amt is not None else None
-        _vr = _ev_amt.get("value_research") or {}
+        _vr = ev.get("value_research") or {}
         if row["estimate_amount"] is not None and _vr.get("estimate_partial"):
             row["value_state"] = "partial"
         elif row["estimate_amount"] is not None:
@@ -777,7 +798,6 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
         row["status_label"] = label(o.status)
-        ev = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
         lc = ev.get("listing_change_watch") or {}
         row["gov_change"] = bool(
             lc.get("change_unresolved") or ev.get("needs_owner_review") or ev.get("material_change_detected")
@@ -791,14 +811,10 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             "owner_approved",
         }
         commercial = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
+        # Trust persisted Worth flags on list views (funnel gate already ran).
         row["pursuit"] = bool(commercial or advanced) and not (
             ev.get("pursuit_dismissed_at") and not commercial and not advanced
         )
-        # Same strict gate as Worth Reviewing: docs downloaded + OpenAI
-        # doc-read + historical pricing, unless already past owner approval.
-        if row["pursuit"] and stage not in {"bid_ready", "owner_approved", "submitted", "awarded"}:
-            if not all(worth_reviewing_prerequisites(o).values()):
-                row["pursuit"] = False
         row["readiness_stage"] = o.readiness_stage
         if priority_filter == "pursuit" and not row["pursuit"]:
             continue

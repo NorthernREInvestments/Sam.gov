@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — UI list/dashboard speed (owner: app insanely slow)
+
+- Home / Worth / Hunt were scanning up to 5,000 opportunities and re-running research-complete + catalog MPN lookups on every page load. List views now filter on persisted Worth JSONB flags, trust the funnel gate for display, drop per-row catalog N+1s, and the DB pool is larger so drain + UI do not queue each other.
+
 ## 2026-12-04 — Free drain reopens empty packages + title service gate (no-slip)
 
 - Free rounds still logged `focused=0` because earliest-deadline dual_pass filled the 5k window; free candidate window widened to 12k and empty-package dual_pass now reopens into doc_capture on free rounds too (PDF budget permitting). Title classifier blocks janitorial/lodging/etc. mislabeled `product_supply` from Worth Reviewing.

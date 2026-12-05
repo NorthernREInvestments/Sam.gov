@@ -605,47 +605,51 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
     """Worth Reviewing: research-complete AND commercially promising.
 
     Documents-read alone never qualifies. Bid-ready+ rows that already passed
-    remain visible; everything else must clear the canonical research-complete
-    evaluator.
+    remain visible. List/dashboard views trust the persisted Worth flags (set by
+    the funnel gate) — they must not rescan thousands of rows + re-run the
+    research-complete evaluator on every page load.
     """
-    from m3.models import Opportunity
-    from m3.research.research_complete import (
-        build_research_package,
-        evaluate_research_completion,
-    )
+    from datetime import datetime, timezone
 
+    from m3.models import Opportunity
+
+    advanced_stages = ("bid_ready", "owner_approved", "submitted", "awarded")
+    # JSONB contains keeps this to the small Worth set instead of 5k full-table
+    # Python scans that made Home / Ops feel frozen while the drain ran.
     rows = (
         db.query(Opportunity)
         .filter(~Opportunity.status.in_(["archived", "not_interested", "lost", "cancelled"]))
-        .order_by(Opportunity.updated_at.desc())
-        .limit(5000)
+        .filter(
+            or_(
+                Opportunity.raw_evidence.contains({"worth_reviewing_commercial": True}),
+                Opportunity.raw_evidence.contains({"owner_pursuit_review": True}),
+                Opportunity.readiness_stage.in_(list(advanced_stages)),
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
+        .limit(max(80, int(limit) * 4))
         .all()
     )
+    now = datetime.now(timezone.utc)
     out: list[dict[str, Any]] = []
     for o in rows:
         raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
         stage = (o.readiness_stage or "").strip()
         commercial = bool(raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review"))
-        advanced_done = stage in {"bid_ready", "owner_approved", "submitted", "awarded"}
+        advanced_done = stage in advanced_stages
         if raw.get("pursuit_dismissed_at") and not commercial and not advanced_done:
             continue
         if not (commercial or advanced_done):
             continue
-        completion = evaluate_research_completion(o)
-        if not advanced_done and not completion.get("research_complete"):
-            continue
         if stage not in {"submitted", "awarded"} and o.deadline_at is not None:
-            from datetime import datetime, timezone
-
             dl = o.deadline_at
             if dl.tzinfo is None:
                 dl = dl.replace(tzinfo=timezone.utc)
-            if dl < datetime.now(timezone.utc):
+            if dl < now:
                 continue
         value = dict(raw.get("value_research") or {})
-        package = raw.get("research_package")
-        if not isinstance(package, dict):
-            package = build_research_package(o)
+        package = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
         out.append(
             {
                 "opportunity_id": str(o.id),
@@ -662,8 +666,15 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
                     or (raw.get("openai_match_reason") or raw.get("match_reason") or "")
                 )[:240],
                 "owner_pursuit_review": commercial,
-                "documents_read": bool(completion.get("documents_read")),
-                "research_complete": bool(completion.get("research_complete")),
+                "documents_read": bool(
+                    dual.get("review_complete")
+                    or (package.get("documents_read") if package else False)
+                ),
+                "research_complete": bool(
+                    package.get("research_complete")
+                    if package
+                    else commercial
+                ),
                 "value_class": value.get("class"),
                 "value_amount": value.get("amount"),
                 "value_display": (
@@ -671,14 +682,12 @@ def owner_pursuit_candidates(db: Session, *, limit: int = 40) -> list[dict[str, 
                     if value.get("amount")
                     else None
                 ),
-                "award_basis": ((raw.get("dual_pass") or {}).get("award_basis") or {}).get("type"),
-                "line_item_count": len((raw.get("dual_pass") or {}).get("line_items") or []),
-                "shipping_fob": (
-                    ((raw.get("dual_pass") or {}).get("shipping_delivery") or {}).get("fob")
-                ),
+                "award_basis": (dual.get("award_basis") or {}).get("type"),
+                "line_item_count": len(dual.get("line_items") or []),
+                "shipping_fob": (dual.get("shipping_delivery") or {}).get("fob"),
                 "next_action": (raw.get("auto_pipeline") or {}).get("next_action"),
                 "manual_actions": (package.get("remaining_manual_actions") or [])[:5],
-                "research_package": package,
+                "research_package": package or None,
             }
         )
         if len(out) >= limit:
@@ -787,11 +796,18 @@ def manual_action_queue(db: Session, *, limit: int = 40) -> list[dict[str, Any]]
         )
 
     # 5) Dual-pass complete with clarifications needing owner send
+    # Prefer JSONB flag hit; fall back to a small recent window (not 2k).
     opps = (
         db.query(Opportunity)
-        .filter(Opportunity.status.in_(["saved", "pursuing"]))
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            or_(
+                Opportunity.raw_evidence.contains({"needs_owner_review": True}),
+                Opportunity.raw_evidence.contains({"material_change_detected": True}),
+            )
+        )
         .order_by(Opportunity.updated_at.desc())
-        .limit(2000)
+        .limit(80)
         .all()
     )
     for o in opps:

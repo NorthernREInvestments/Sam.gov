@@ -21,8 +21,9 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from sqlalchemy import or_
+
 from m3.models import Opportunity, Task
-from m3.research.research_complete import evaluate_research_completion
 
 QUOTE_WORTHY_STAGES = {"quote_worthy", "commercially_verified", "financeable_candidate"}
 
@@ -59,7 +60,20 @@ def format_line_items(opp: Opportunity, *, max_lines: int = 5) -> list[str]:
 
 def format_hunt_row(opp: Opportunity, *, task_id: str | None, now: datetime) -> dict[str, Any]:
     raw = _raw(opp)
-    completion = evaluate_research_completion(opp)
+    # Prefer persisted research_package / dual_pass stamps for list speed.
+    package = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    docs_read = bool(
+        package.get("documents_read")
+        if package
+        else dual.get("review_complete") or dual.get("complete")
+    )
+    research_complete = bool(package.get("research_complete")) if package else False
+    if package.get("research_complete") is None and (
+        raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
+    ):
+        research_complete = True
+    missing = package.get("missing") or package.get("gaps") or []
     dl = opp.deadline_at
     if dl is not None and dl.tzinfo is None:
         dl = dl.replace(tzinfo=timezone.utc)
@@ -77,8 +91,8 @@ def format_hunt_row(opp: Opportunity, *, task_id: str | None, now: datetime) -> 
         "value_amount": value.get("amount"),
         "value_class": value.get("class"),
         "stage": opp.readiness_stage,
-        "documents_read": bool(completion.get("documents_read")),
-        "research_complete": bool(completion.get("research_complete")),
+        "documents_read": docs_read,
+        "research_complete": research_complete,
         "worth_reviewing": bool(
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
         ),
@@ -86,7 +100,7 @@ def format_hunt_row(opp: Opportunity, *, task_id: str | None, now: datetime) -> 
         "supplier_matches": int(supplier.get("match_count") or 0),
         "needs_supplier": int(supplier.get("match_count") or 0) == 0,
         "official_url": opp.official_url,
-        "research_missing": completion.get("missing") or [],
+        "research_missing": missing if isinstance(missing, list) else [],
     }
 
 
@@ -109,11 +123,17 @@ def build_hunt_list(db: Session, *, limit: int = 100) -> dict[str, Any]:
             continue
     opps = (
         db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
         .filter(
-            Opportunity.status.in_(["saved", "pursuing", "researching"]),
-            (Opportunity.readiness_stage.in_(sorted(QUOTE_WORTHY_STAGES)))
-            | (Opportunity.id.in_(task_opp_ids or [_uuid.UUID(int=0)])),
+            or_(
+                Opportunity.readiness_stage.in_(sorted(QUOTE_WORTHY_STAGES)),
+                Opportunity.id.in_(task_opp_ids or [_uuid.UUID(int=0)]),
+                Opportunity.raw_evidence.contains({"worth_reviewing_commercial": True}),
+                Opportunity.raw_evidence.contains({"owner_pursuit_review": True}),
+            )
         )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(limit * 2, 100))
         .all()
     )
     rows: list[dict[str, Any]] = []
