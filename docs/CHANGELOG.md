@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Funnel throughput toward 30–40 Worth/day
+
+- Free drain was skipping dual-pass rows that still had local docs (or empty packages that should reopen to PDF capture), so incomplete buying profiles went idle instead of converting to Worth. Free rounds now prioritize doc reopen + deterministic profile recovery, keep blank profiles outstanding, and enlarge the free focus batch; OpenAI rounds stay bounded under the $1/day cap.
+
 ## 2026-12-04 — Worth Reviewing bid-fit audit (can bid + would bid)
 
 - Sticky Worth rows that were services, software licenses, construction/mobilization, rentals, aviation fuel, milk, or service contracts had entered via complete buying profiles while only the short display title was classified. Pursuit gate now classifies display title + dual-pass line text (not stale listing titles or FAR summary boilerplate), expands service/software/rental/construction kills, and commits scrubbed sticky flags on list load.

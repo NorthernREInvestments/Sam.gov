@@ -977,8 +977,14 @@ def decide_next_action(opp: Opportunity) -> str:
         return ACTION_DUAL_PASS
     # Dual-pass ran but buying-profile extraction failed (blank line items /
     # shipping / award basis). Answers are likely in the docs — retry, don't stop.
+    # Free deterministic recovery can still fill blanks even after OpenAI retries
+    # are exhausted; never idle a blank profile while local docs exist.
     dual_now = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    if int(dual_now.get("profile_retry_count") or 0) < 2:
+    lines_ok, award_ok, ship_ok = _profile_fields_ok(dual_now) if dual_now else (False, False, False)
+    if dual_now and not (lines_ok and award_ok and ship_ok):
+        retry = int(dual_now.get("profile_retry_count") or 0)
+        if retry < 2 or not dual_now.get("deterministic_applied_at"):
+            return ACTION_DUAL_PASS
         from m3.research.research_complete import evaluate_research_completion
 
         if evaluate_research_completion(opp).get("needs_profile_retry"):
@@ -1760,6 +1766,26 @@ def _profile_fields_ok(dual: dict[str, Any]) -> tuple[bool, bool, bool]:
     return bool(usable), award_ok, ship_ok
 
 
+def _dual_pass_free_movable(raw: dict[str, Any]) -> bool:
+    """True when free drain can still advance this dual_pass row toward Worth.
+
+    Empty packages reopen into doc_capture (PDF budget). Incomplete buying
+    profiles with downloaded docs can be filled by deterministic extractors
+    without OpenAI — skipping those on free rounds stranded ~6k rows and
+    capped Worth yield far below the 30–40/day target.
+    """
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    downloaded = int(pr.get("downloaded_count") or 0)
+    empty_pkg = dual.get("reason") == "no_extracted_text_yet" or downloaded <= 0
+    if empty_pkg:
+        return True
+    lines_ok, award_ok, ship_ok = _profile_fields_ok(dual)
+    if lines_ok and award_ok and ship_ok and _dual_review_complete(dual):
+        return False
+    return downloaded > 0
+
+
 def _apply_free_deterministic_profile(
     opp: Opportunity, pages: dict[int, str], existing: dict[str, Any]
 ) -> dict[str, Any]:
@@ -2062,12 +2088,10 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             }
 
     if not pages:
-        if review_done:
-            # Stored review stands; without text we cannot add the profile.
+        if review_done and profile_done:
             return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
-        # Empty package / no extractable text: do NOT sticky-queue dual_pass.
-        # That filled the focus window with no-ops (free focused=0; OpenAI
-        # advanced without spending) while SAM PDF budget still had room.
+        # Review without extractable text / incomplete profile: reopen docs
+        # instead of marking dual_pass complete and idling the row.
         return _reopen_doc_pipeline_for_empty_package(opp)
 
     try:
@@ -2404,16 +2428,17 @@ def advance_one(
             "error": str(exc)[:200],
         }
 
-    if action == ACTION_DUAL_PASS and not _dual_review_complete(
-        _raw(opp).get("dual_pass") or {}
+    dual_after = _raw(opp).get("dual_pass") if action == ACTION_DUAL_PASS else None
+    dual_after = dual_after if isinstance(dual_after, dict) else {}
+    dual_profile_ok = False
+    if action == ACTION_DUAL_PASS and dual_after:
+        lo, ao, so = _profile_fields_ok(dual_after)
+        dual_profile_ok = bool(lo and ao and so)
+    if action == ACTION_DUAL_PASS and (
+        not _dual_review_complete(dual_after) or not dual_profile_ok
     ):
         state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
-        if result.get("skipped") or result.get("queued"):
-            # Do not permanently complete an incomplete dual-pass.
-            pass
-        else:
-            # Attempted but incomplete — keep outstanding for resume
-            pass
+        # Do not permanently complete an incomplete dual-pass / blank profile.
     elif result.get("ok", True) or result.get("skipped"):
         _mark_done(state, action)
         if action == ACTION_DUAL_PASS:
@@ -2544,16 +2569,24 @@ def run_auto_pipeline_pass(
         # overnight while focus slots spun on OpenAI-gated no-ops.
         dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
         dual_waiting_budget = bool(dual.get("queued_for_budget"))
-        dual_needs_openai = ACTION_DUAL_PASS in outstanding and not dual_waiting_budget
-        # Free rounds cannot advance dual_pass — if those rows win resume
-        # priority they fill the 5000-candidate window and free focused=0.
-        if not allow_openai and dual_needs_openai:
+        dual_outstanding = ACTION_DUAL_PASS in outstanding and not dual_waiting_budget
+        doc_outstanding = bool(
+            {ACTION_DOC_CAPTURE, ACTION_PACKAGE} & outstanding
+        )
+        # Free rounds: prefer empty-package→doc reopen and local deterministic
+        # profile recovery (path to Worth). Only deprioritize dual_pass that
+        # truly needs OpenAI and cannot move free.
+        free_dual_movable = (not allow_openai) and dual_outstanding and _dual_pass_free_movable(raw)
+        openai_only_dual = (not allow_openai) and dual_outstanding and not _dual_pass_free_movable(raw)
+        if openai_only_dual:
             resume = 1
         else:
             resume = 0 if (
-                ((o.status or "") == "researching" and not dual_waiting_budget)
+                free_dual_movable
+                or doc_outstanding
+                or ((o.status or "") == "researching" and not dual_waiting_budget)
                 or raw.get("queued_for_openai_resume")
-                or dual_needs_openai
+                or (allow_openai and dual_outstanding)
             ) else 1
         worth = 0 if (
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")
@@ -2662,8 +2695,11 @@ def run_auto_pipeline_pass(
                 else:
                     continue
             elif not allow_openai:
-                # Real dual_pass needs OpenAI — do not consume a free focus slot.
-                continue
+                # Free rounds still run deterministic buying-profile recovery
+                # when docs are already on disk — that is the main free path
+                # into Worth Reviewing under the $1/day OpenAI cap.
+                if not _dual_pass_free_movable(raw):
+                    continue
         if first_action == ACTION_DOC_CAPTURE:
             try:
                 from m3.research import sam_budget as _sb
@@ -2679,7 +2715,8 @@ def run_auto_pipeline_pass(
             if before in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
                 break
             if before == ACTION_DUAL_PASS and not allow_openai:
-                break
+                if not _dual_pass_free_movable(_raw(opp)):
+                    break
             out = advance_one(db, opp, allow_openai=allow_openai)
             steps += 1
             advanced += 1 if out.get("advanced") else 0

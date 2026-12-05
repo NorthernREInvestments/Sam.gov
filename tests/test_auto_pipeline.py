@@ -730,6 +730,90 @@ def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
     assert evaluate_commercial_promise(opp).get("promising") is True
 
 
+def test_dual_pass_free_movable_for_docs_and_incomplete_profile():
+    from m3.research.auto_pipeline import _dual_pass_free_movable
+
+    assert _dual_pass_free_movable(
+        {
+            "dual_pass": {"reason": "no_extracted_text_yet"},
+            "package_retrieval": {"downloaded_count": 0},
+        }
+    )
+    assert _dual_pass_free_movable(
+        {
+            "dual_pass": {
+                "review_complete": True,
+                "line_items": [{"description": "widget", "quantity": "1"}],
+                "award_basis": {"type": "unknown"},
+                "shipping_delivery": {"fob": "unknown", "freight_paid_by": "unknown"},
+            },
+            "package_retrieval": {"downloaded_count": 2},
+        }
+    )
+    assert not _dual_pass_free_movable(
+        {
+            "dual_pass": {
+                "review_complete": True,
+                "line_items": [{"description": "widget", "quantity": "10"}],
+                "award_basis": {"type": "all_or_none"},
+                "shipping_delivery": {
+                    "fob": "destination",
+                    "freight_paid_by": "seller",
+                },
+            },
+            "package_retrieval": {"downloaded_count": 2},
+        }
+    )
+
+
+def test_incomplete_buying_profile_does_not_idle_after_dual_pass_done():
+    """Blank award/shipping after dual-pass must re-enter dual_pass, not idle."""
+    from m3.research.auto_pipeline import (
+        ACTION_COMPETITIVE,
+        ACTION_DOC_CAPTURE,
+        ACTION_DONE,
+        ACTION_DUAL_PASS,
+        ACTION_HISTORICAL,
+        ACTION_PACKAGE,
+        ACTION_PRELIM_FINANCIAL,
+        ACTION_SUPPLIER,
+        ACTION_VALUE,
+        ACTION_WORTH_GATE,
+        decide_next_action,
+    )
+
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    ACTION_COMPETITIVE,
+                    ACTION_SUPPLIER,
+                    ACTION_PRELIM_FINANCIAL,
+                    ACTION_WORTH_GATE,
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
+                    ACTION_DUAL_PASS,
+                ],
+                "outstanding": [],
+                "next_action": ACTION_DONE,
+            },
+            "commercial_promise": {"promising": True},
+            "doc_research": {"eligible": True},
+            "dual_pass": {
+                "review_complete": True,
+                "line_items": [{"description": "hose assembly", "quantity": "12"}],
+                "award_basis": {"type": "unknown"},
+                "shipping_delivery": {"fob": "unknown", "freight_paid_by": "unknown"},
+                "profile_retry_count": 0,
+            },
+            "package_retrieval": {"downloaded_count": 1},
+        }
+    )
+    assert decide_next_action(opp) == ACTION_DUAL_PASS
+
+
 def test_empty_package_dual_pass_reopens_doc_capture():
     from m3.research.auto_pipeline import (
         ACTION_DOC_CAPTURE,
