@@ -37,9 +37,11 @@ MODEL_RATES: dict[str, tuple[Decimal, Decimal]] = {
 
 _lock = threading.Lock()
 
-# Owner-authorized same-day ceiling bump lives on the durable data volume so
-# Railway restarts still know when to revert. Never raises ceilings by itself.
+# Owner-authorized same-day ceiling bump is dual-written: durable volume file
+# when writable, plus a DB spend-event marker so Railway workers can auto-revert
+# even if the local agent cannot SSH-write /data. Never raises ceilings alone.
 _TEMP_DAILY_BUDGET_NAME = "openai_temporary_daily_budget.json"
+_TEMP_DAILY_BUDGET_OBJECTIVE = "system_temporary_daily_budget"
 
 
 def _d(v: Any) -> Decimal:
@@ -51,7 +53,10 @@ def _d(v: Any) -> Decimal:
 
 def temporary_daily_budget_path() -> Path:
     p = get_settings().data_root() / "nextbid_checkpoints"
-    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     return p / _TEMP_DAILY_BUDGET_NAME
 
 
@@ -65,15 +70,75 @@ def _local_tz():
         return ZoneInfo("America/Denver")
 
 
-def load_temporary_daily_budget() -> dict[str, Any] | None:
+def _write_temporary_daily_budget_file(payload: dict[str, Any]) -> str | None:
     path = temporary_daily_budget_path()
-    if not path.exists():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return str(path)
+    except OSError:
         return None
-    return data if isinstance(data, dict) else None
+
+
+def _persist_temporary_daily_budget_db(db: Session, payload: dict[str, Any]) -> None:
+    """Durable marker in Postgres so every Railway replica shares the window."""
+    row = (
+        db.query(ResearchSpendEvent)
+        .filter(ResearchSpendEvent.objective == _TEMP_DAILY_BUDGET_OBJECTIVE)
+        .order_by(ResearchSpendEvent.created_at.desc())
+        .first()
+    )
+    meta = dict(payload)
+    if row is None:
+        row = ResearchSpendEvent(
+            spend_date=date.today(),
+            objective=_TEMP_DAILY_BUDGET_OBJECTIVE,
+            model="system",
+            status="reserved" if payload.get("active") else "committed",
+            estimated_cost_usd=0.0,
+            meta=meta,
+        )
+    else:
+        row.status = "reserved" if payload.get("active") else "committed"
+        row.meta = meta
+        row.spend_date = date.today()
+    db.add(row)
+
+
+def _load_temporary_daily_budget_db(db: Session | None = None) -> dict[str, Any] | None:
+    owns = False
+    if db is None:
+        from m3.db import SessionLocal
+
+        db = SessionLocal()
+        owns = True
+    try:
+        row = (
+            db.query(ResearchSpendEvent)
+            .filter(ResearchSpendEvent.objective == _TEMP_DAILY_BUDGET_OBJECTIVE)
+            .order_by(ResearchSpendEvent.created_at.desc())
+            .first()
+        )
+        if row is None or not isinstance(row.meta, dict):
+            return None
+        return dict(row.meta)
+    except Exception:
+        return None
+    finally:
+        if owns:
+            db.close()
+
+
+def load_temporary_daily_budget(db: Session | None = None) -> dict[str, Any] | None:
+    path = temporary_daily_budget_path()
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return _load_temporary_daily_budget_db(db)
 
 
 def authorize_temporary_daily_budget(
@@ -119,14 +184,14 @@ def authorize_temporary_daily_budget(
         "active": True,
         "reverted": False,
     }
-    path = temporary_daily_budget_path()
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    path = _write_temporary_daily_budget_file(payload)
 
     policy = ensure_budget_policy(db, apply_temporary=False)
     policy.daily_budget_usd = float(daily_usd)
     policy.per_user_daily_budget_usd = float(daily_usd)
     policy.updated_at = datetime.now(timezone.utc)
     db.add(policy)
+    _persist_temporary_daily_budget_db(db, payload)
     db.commit()
     db.refresh(policy)
     try:
@@ -143,17 +208,18 @@ def authorize_temporary_daily_budget(
         pass
     return {
         "ok": True,
-        "path": str(path),
+        "path": path,
         "daily_budget_usd": float(policy.daily_budget_usd),
         "until_local": payload["until_local"],
         "baseline_daily_usd": float(baseline_daily_usd),
         "today_spent_usd": float(_period_sums(db)["day"]),
+        "db_marker": True,
     }
 
 
 def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
     """If a same-day bump has expired, restore the baseline $1 ceiling."""
-    data = load_temporary_daily_budget()
+    data = load_temporary_daily_budget(db)
     if not data or not data.get("active") or data.get("reverted"):
         return {"ok": True, "action": "none"}
     until_raw = str(data.get("until_utc") or data.get("until_local") or "")
@@ -194,12 +260,14 @@ def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
         )
         policy.updated_at = datetime.now(timezone.utc)
         db.add(policy)
-        db.commit()
-        db.refresh(policy)
     data["active"] = False
     data["reverted"] = True
     data["reverted_at"] = now_utc.isoformat()
-    temporary_daily_budget_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _write_temporary_daily_budget_file(data)
+    _persist_temporary_daily_budget_db(db, data)
+    db.commit()
+    if policy:
+        db.refresh(policy)
     try:
         from m3.policy.owner_settings import save_owner_settings
 
@@ -341,7 +409,7 @@ def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[
     sums = _period_sums(db, user_id=user_id)
     daily = _d(policy.daily_budget_usd)
     monthly = _d(policy.monthly_budget_usd)
-    temp = load_temporary_daily_budget() or {}
+    temp = load_temporary_daily_budget(db) or {}
     temp_active = bool(temp.get("active") and not temp.get("reverted"))
     return {
         "paid_research_enabled": bool(policy.paid_research_enabled),
