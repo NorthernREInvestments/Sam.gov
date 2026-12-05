@@ -546,6 +546,37 @@ def test_neither_promising_nor_doc_eligible_stops():
     assert decide_next_action(opp) == ACTION_DONE
 
 
+def test_janitorial_title_blocked_from_commercial_promise():
+    from m3.research.auto_pipeline import evaluate_commercial_promise, evaluate_worth_reviewing
+
+    opp = _opp(
+        title="JANITORIAL SERVICES, NEGAUNEE, MI",
+        raw_evidence={
+            "dual_pass": {
+                "review_complete": True,
+                "coverage": {
+                    "pages_total": 1,
+                    "pages_analyzed": 1,
+                    "pages_independent_review": 1,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "inventory_complete": True,
+                },
+                "line_items": [{"description": "janitorial", "quantity": "1", "uom": "lot"}],
+                "line_items_complete": True,
+                "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+                "shipping_delivery": {"fob": "destination", "evidence": "FOB destination"},
+            },
+            "requirement_class": "product_supply",
+        },
+    )
+    opp.requirement_class = "product_supply"
+    c = evaluate_commercial_promise(opp)
+    assert c.get("promising") is False
+    assert any(str(b).startswith("title_requirement_") for b in (c.get("blockers") or []))
+    assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False
+
+
 def test_empty_package_dual_pass_reopens_doc_capture():
     from m3.research.auto_pipeline import (
         ACTION_DOC_CAPTURE,

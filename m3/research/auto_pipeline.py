@@ -549,6 +549,37 @@ def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
     return worth_reviewing_prerequisites_from_completion(evaluate_research_completion(opp))
 
 
+def _title_non_product_blocker(opp: Opportunity) -> str | None:
+    """Catch service/construction titles mis-stored as product_supply."""
+    title = (getattr(opp, "display_title", None) or opp.title or "").strip()
+    if not title:
+        return None
+    try:
+        from m3.research.classify import classify_requirement
+
+        clf = classify_requirement(title)
+    except Exception:
+        return None
+    cls = str(clf.get("requirement_class") or "")
+    if cls in {
+        "services",
+        "professional_services",
+        "maintenance_repair_services",
+        "construction",
+        "vendor_qualification",
+        "software_only",
+        "rental_lease",
+    }:
+        return f"title_requirement_{cls}"
+    if clf.get("include_in_product_resale") is False and cls not in {
+        "unknown_mixed",
+        "not_applicable_non_solicitation",
+        "",
+    }:
+        return f"title_requirement_{cls}"
+    return None
+
+
 def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     """Cheap commercial-promise pre-check (free evidence only, no flag set).
 
@@ -568,6 +599,9 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     usable = int(hist.get("usable_unit_prices") or 0)
     has_qty = _parse_qty(opp.quantity) is not None
 
+    title_block = _title_non_product_blocker(opp)
+    if title_block:
+        blockers.append(title_block)
     if raw.get("known_disqualifying_obligation"):
         blockers.append("known_disqualifying_obligation")
     if vclass == "confirmed_below_threshold":
@@ -702,16 +736,22 @@ def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
     scope = excluded_scope_reason(title) or perishable_food_reason(title)
     if scope:
         blockers.append(scope)
+    title_block = _title_non_product_blocker(opp)
+    if title_block:
+        blockers.append(title_block)
     req = (opp.requirement_class or "").lower()
     if req in {"services", "service", "construction"}:
         blockers.append(f"requirement_class_{req}")
     stage = (opp.readiness_stage or "").strip()
     product_ok = (
-        req in {"product", "products", "goods"}
+        req in {"product", "products", "goods", "product_supply"}
         or stage in {"product_verified", "quote_worthy", "commercially_verified"}
         or bool(raw.get("openai_product_fit") or raw.get("openai_kept"))
         or bool(raw.get("free_source_keep"))
     )
+    # Title classifier overrides a stale product_supply / openai_product_fit label.
+    if title_block:
+        product_ok = False
     if not product_ok:
         blockers.append("product_not_verified")
     if opp.deadline_at is not None:
@@ -2382,13 +2422,17 @@ def run_auto_pipeline_pass(
     focus_limit: int | None = None,
 ) -> dict[str, Any]:
     """Advance queued Active opportunities. Free steps first; OpenAI gated per step."""
+    # Free rounds need a wider deadline window: earliest-deadline rows are often
+    # stuck on dual_pass without docs, which used to make free focused=0 while
+    # thousands of value_research rows sat just outside a 5000 cut.
+    candidate_limit = 12000 if not allow_openai else 5000
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
         # Deadline-ordered window: the most urgent contracts are always in
         # the candidate set, never starved behind recently-touched rows.
         .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
-        .limit(5000)
+        .limit(candidate_limit)
         .all()
     )
 
@@ -2492,13 +2536,10 @@ def run_auto_pipeline_pass(
                 save_pipeline_state(opp, state_fix)
                 db.add(opp)
             continue
-        # Free rounds: never spend a focus slot on OpenAI-only dual-pass.
-        # (Previously focused+=1 then immediately broke — overnight no-op.)
-        if first_action == ACTION_DUAL_PASS and not allow_openai:
-            continue
-        # OpenAI rounds: empty-package dual_pass cannot call the API — reopen
-        # docs (PDF budget permitting) or skip so real dual_pass gets focus.
-        if first_action == ACTION_DUAL_PASS and allow_openai:
+        # Empty-package dual_pass: reopen into doc_capture (free or OpenAI round)
+        # while SAM PDF budget remains. Otherwise skip so the focus batch is not
+        # burned on no-ops (free focused=0 / OpenAI advanced without spend).
+        if first_action == ACTION_DUAL_PASS:
             dual0 = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
             pr0 = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
             empty_pkg = (
@@ -2517,11 +2558,15 @@ def run_auto_pipeline_pass(
                 if pdf_left > 0:
                     _reopen_doc_pipeline_for_empty_package(opp)
                     db.add(opp)
+                    raw = _raw(opp)
                     first_action = decide_next_action(opp)
                     if first_action == ACTION_DUAL_PASS:
                         continue
                 else:
                     continue
+            elif not allow_openai:
+                # Real dual_pass needs OpenAI — do not consume a free focus slot.
+                continue
         if first_action == ACTION_DOC_CAPTURE:
             try:
                 from m3.research import sam_budget as _sb

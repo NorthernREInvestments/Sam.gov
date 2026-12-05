@@ -127,6 +127,7 @@ SERVICE_ONLY = re.compile(
     r"(?i)\b("
     r"tree trimming|tree removal|landscap(?:e|ing) services?|lawn (?:care|maintenance)|"
     r"janitorial services?|custodial services?|collection services?|"
+    r"lodging\s+support|hotel\s+lodging|billeting|"
     r"professional services?|consulting|staffing|"
     r"legal services?|audit services?|training services?|"
     r"repair services?|maintenance services?|investigation services?|"

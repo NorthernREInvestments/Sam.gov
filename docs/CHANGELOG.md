@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-04 — Free drain reopens empty packages + title service gate (no-slip)
+
+- Free rounds still logged `focused=0` because earliest-deadline dual_pass filled the 5k window; free candidate window widened to 12k and empty-package dual_pass now reopens into doc_capture on free rounds too (PDF budget permitting). Title classifier blocks janitorial/lodging/etc. mislabeled `product_supply` from Worth Reviewing.
+
 ## 2026-12-04 — Empty-package dual_pass no longer starves the drain (no-slip)
 
 - Free drain had fallen to `focused=0` / ~40 steps/cycle: sticky `no_extracted_text_yet` dual_pass rows filled the candidate window and OpenAI rounds advanced without spend. Empty packages now reopen doc capture while SAM PDF budget remains; free rounds deprioritize OpenAI-only dual_pass so value/historical work moves again.
