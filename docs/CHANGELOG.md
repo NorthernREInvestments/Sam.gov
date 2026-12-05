@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — SAM no-repeat + drain generation kill-switch
+
+- SAM attachment pool: reuse today's paid `resources_YYYY-MM-DD.json` listing; permanent fail markers for 400/401/403/404 (and empty bodies); skip re-buy when durable meta already keeps the resource.
+- Drain generation: each drain cycle bumps a generation; stall recovery invalidates it before lock release; worker threads bind generation; SAM list/download and OpenAI dual-pass refuse spend when superseded.
+- Build: `20261205-sam-gen-guard`.
+
 ## 2026-12-05 — Mandatory drain watchdog (15s silence)
 
 - Heartbeat watchdog: drain phases/steps must `beat()`; **15s silence** ⇒ release run-lock and recover so the next tick restarts (lock stale steal ~20s).

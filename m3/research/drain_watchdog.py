@@ -41,10 +41,13 @@ _state: dict[str, Any] = {
     "stalls": 0,
     "last_stall": None,
     "last_recovery": None,
+    "generation": 0,
 }
 _watchdog_started = False
 _watchdog_stop = threading.Event()
 _on_stall_callbacks: list[Callable[[dict[str, Any]], None]] = []
+_tls = threading.local()
+_active_generation = 0
 
 
 def _utc() -> str:
@@ -72,14 +75,75 @@ def _persist() -> None:
         pass
 
 
+def start_drain_cycle() -> int:
+    """Begin a new drain generation and bind it to this thread.
+
+    Any prior generation is invalidated so abandoned workers cannot keep
+    spending SAM/OpenAI after a stall recovery or overlapping restart.
+    """
+    global _active_generation
+    with _lock:
+        _active_generation += 1
+        gen = _active_generation
+        _state["generation"] = gen
+        _state["running"] = True
+        _state["heartbeat_epoch"] = time.time()
+        _state["heartbeat_at"] = _utc()
+        _state["phase"] = "drain_start"
+        _state["detail"] = f"generation={gen}"
+    _tls.generation = gen
+    _persist()
+    return gen
+
+
+def bind_drain_generation(generation: int | None) -> None:
+    """Bind a worker thread to a drain generation (or clear with None)."""
+    if generation is None:
+        if hasattr(_tls, "generation"):
+            delattr(_tls, "generation")
+        return
+    _tls.generation = int(generation)
+
+
+def current_generation() -> int:
+    with _lock:
+        return int(_active_generation)
+
+
+def invalidate_drain_generation(reason: str = "invalidate") -> int:
+    """Bump generation so in-flight abandoned workers fail metered_work_allowed()."""
+    global _active_generation
+    with _lock:
+        _active_generation += 1
+        gen = _active_generation
+        _state["generation"] = gen
+        _state["phase"] = "generation_invalidated"
+        _state["detail"] = str(reason)[:120]
+    _persist()
+    print(f"drain_watchdog generation_invalidated reason={reason} gen={gen}", flush=True)
+    return gen
+
+
+def metered_work_allowed() -> bool:
+    """False when this thread is bound to a superseded drain generation."""
+    bound = getattr(_tls, "generation", None)
+    if bound is None:
+        return True
+    with _lock:
+        return int(bound) == int(_active_generation)
+
+
 def beat(phase: str, detail: str = "") -> None:
     """Record forward progress. Must be called during any long-running work."""
+    if not metered_work_allowed():
+        return
     with _lock:
         _state["heartbeat_epoch"] = time.time()
         _state["heartbeat_at"] = _utc()
         _state["phase"] = str(phase or "")[:80]
         _state["detail"] = str(detail or "")[:160]
         _state["running"] = True
+        _state["generation"] = int(_active_generation)
     _persist()
     # Keep the exclusive drain lock fresh so productive long cycles are not stolen.
     try:
@@ -97,6 +161,7 @@ def mark_idle() -> None:
         _state["detail"] = ""
         _state["heartbeat_epoch"] = time.time()
         _state["heartbeat_at"] = _utc()
+    bind_drain_generation(None)
     _persist()
     try:
         from m3.research.scheduler_locks import touch_run_lock
@@ -138,11 +203,16 @@ def _recover_stall(reason: str) -> dict[str, Any]:
             "heartbeat_age_sec": round(
                 time.time() - float(_state.get("heartbeat_epoch") or time.time()), 2
             ),
+            "generation": int(_active_generation),
         }
         _state["last_recovery"] = _utc()
         _state["running"] = False
         _state["phase"] = "recovered_stall"
         stall_info = dict(_state["last_stall"])
+    # Invalidate BEFORE releasing the lock so abandoned workers cannot spend
+    # in the gap between unlock and the next drain start.
+    new_gen = invalidate_drain_generation(f"stall:{reason}")
+    stall_info["new_generation"] = new_gen
     _persist()
     try:
         from m3.research.scheduler_locks import release_run_lock
@@ -152,7 +222,8 @@ def _recover_stall(reason: str) -> dict[str, Any]:
         stall_info["release_error"] = f"{type(exc).__name__}:{exc}"[:120]
     print(
         f"drain_watchdog STALL recovered reason={reason} "
-        f"phase={stall_info.get('phase')} age={stall_info.get('heartbeat_age_sec')}",
+        f"phase={stall_info.get('phase')} age={stall_info.get('heartbeat_age_sec')} "
+        f"new_gen={new_gen}",
         flush=True,
     )
     for cb in list(_on_stall_callbacks):
@@ -183,10 +254,23 @@ def run_with_timeout(
     timeout_sec: float,
     label: str,
 ) -> tuple[bool, _T | dict[str, Any]]:
-    """Run ``fn`` with a soft timeout. On timeout return a skip dict (thread may linger)."""
+    """Run ``fn`` with a soft timeout. On timeout return a skip dict (thread may linger).
+
+    The worker thread is bound to the caller's drain generation. On timeout we
+    bump generation so a lingering thread cannot continue metered SAM/OpenAI work.
+    """
+    parent_gen = getattr(_tls, "generation", None)
     beat("step", label)
+
+    def _bound() -> _T:
+        bind_drain_generation(parent_gen)
+        try:
+            return fn()
+        finally:
+            bind_drain_generation(None)
+
     pool = ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(fn)
+    fut = pool.submit(_bound)
     try:
         out = fut.result(timeout=max(1.0, float(timeout_sec)))
         beat("step_done", label)
@@ -196,6 +280,9 @@ def run_with_timeout(
             f"drain_watchdog step_timeout label={label} timeout_sec={timeout_sec}",
             flush=True,
         )
+        # Do NOT invalidate the drain generation here — sibling workers in the
+        # same cycle must keep spending. The timed-out thread may linger through
+        # one in-flight HTTP call; SAM permanent-fail markers stop repeat burns.
         with _lock:
             _state["stalls"] = int(_state.get("stalls") or 0) + 1
             _state["last_stall"] = {

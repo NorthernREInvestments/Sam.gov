@@ -379,6 +379,19 @@ def _call_openai_json(
     from m3.config import get_settings as gs
     from m3.research.budget import BudgetDenied, commit_spend, release_reservation, reserve_budget
 
+    try:
+        from m3.research.drain_watchdog import metered_work_allowed
+
+        if not metered_work_allowed():
+            return {
+                "ok": False,
+                "error": "watchdog_generation_superseded",
+                "usage": {},
+                "cost_usd": 0.0,
+            }
+    except Exception:
+        pass
+
     s = gs()
     if not s.openai_enabled or not (s.openai_api_key or "").strip():
         return {"ok": False, "error": "openai_disabled", "usage": {}, "cost_usd": 0.0}

@@ -1,4 +1,4 @@
-"""Drain watchdog — stall detection and step soft-timeout."""
+"""Drain watchdog — stall detection, generation kill-switch, step soft-timeout."""
 
 from __future__ import annotations
 
@@ -24,10 +24,11 @@ def test_heartbeat_silence_recovers(tmp_path, monkeypatch):
         raising=False,
     )
 
-    dw.beat("test_phase", "detail")
+    gen = dw.start_drain_cycle()
     snap = dw.snapshot()
     assert snap["running"] is True
     assert snap["stalled"] is False
+    assert dw.metered_work_allowed() is True
 
     # Force silence past threshold
     with dw._lock:
@@ -38,6 +39,10 @@ def test_heartbeat_silence_recovers(tmp_path, monkeypatch):
     assert out["recovered"] is True
     assert released["n"] == 1
     assert dw.snapshot()["running"] is False
+    # Abandoned worker still bound to old gen must not spend.
+    dw.bind_drain_generation(gen)
+    assert dw.metered_work_allowed() is False
+    dw.bind_drain_generation(None)
 
 
 def test_run_with_timeout_returns_skip_on_hang():
@@ -51,3 +56,24 @@ def test_run_with_timeout_returns_skip_on_hang():
     assert ok is False
     assert isinstance(out, dict)
     assert out.get("skipped") == "watchdog_step_timeout"
+
+
+def test_generation_blocks_superseded_workers(tmp_path, monkeypatch):
+    from m3.research import drain_watchdog as dw
+
+    monkeypatch.setattr(dw, "_status_path", lambda: tmp_path / "drain_watchdog.json")
+    monkeypatch.setattr(
+        "m3.research.scheduler_locks.touch_run_lock",
+        lambda *a, **k: {"ok": True},
+        raising=False,
+    )
+
+    gen1 = dw.start_drain_cycle()
+    assert dw.metered_work_allowed() is True
+    dw.invalidate_drain_generation("test")
+    dw.bind_drain_generation(gen1)
+    assert dw.metered_work_allowed() is False
+    gen2 = dw.start_drain_cycle()
+    assert dw.metered_work_allowed() is True
+    assert gen2 != gen1
+    dw.bind_drain_generation(None)

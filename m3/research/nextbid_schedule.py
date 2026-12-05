@@ -1103,6 +1103,7 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         beat as _watchdog_beat,
         check_and_recover,
         mark_idle as _watchdog_idle,
+        start_drain_cycle,
         start_watchdog_thread,
     )
 
@@ -1147,11 +1148,16 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
             encoding="utf-8",
         )
         return skipped
-    _watchdog_beat("drain_start", f"forced={force}")
+    # New drain generation — abandoned workers from a prior stall cannot keep
+    # spending SAM/OpenAI once they are bound to a superseded generation.
+    drain_gen = start_drain_cycle()
+    _watchdog_beat("drain_start", f"forced={force} generation={drain_gen}")
     try:
         result = _run_post_acquisition_auto_pipeline(
             rounds=3, limit=120, max_steps_per_opp=6, allow_openai=True, focus_limit=25
         )
+        if isinstance(result, dict):
+            result["drain_generation"] = drain_gen
     finally:
         _watchdog_idle()
         release_run_lock("auto_pipeline")

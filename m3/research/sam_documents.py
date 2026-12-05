@@ -34,6 +34,86 @@ def _doc_dir(notice_id: str) -> Path:
     return p
 
 
+def _resource_fail_path(notice_id: str, resource_id: str) -> Path:
+    safe_r = "".join(c for c in resource_id if c.isalnum() or c in {"-", "_"})[:80]
+    return _doc_dir(notice_id) / f"fail_{safe_r}.json"
+
+
+def _resource_permanently_failed(notice_id: str, resource_id: str) -> dict[str, Any] | None:
+    path = _resource_fail_path(notice_id, resource_id)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"ok": False, "status_code": 0, "permanent": True}
+
+
+def _mark_resource_permanent_failure(
+    notice_id: str, resource_id: str, *, status_code: int, bytes_len: int = 0
+) -> None:
+    path = _resource_fail_path(notice_id, resource_id)
+    path.write_text(
+        json.dumps(
+            {
+                "notice_id": notice_id,
+                "resource_id": resource_id,
+                "status_code": status_code,
+                "bytes": bytes_len,
+                "permanent": True,
+                "at": datetime.now(timezone.utc).isoformat(),
+                "reason": "http_client_or_auth_error_do_not_retry",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _load_cached_resources(notice_id: str) -> dict[str, Any] | None:
+    """Reuse today's paid listing — never re-buy the same resources list."""
+    path = _doc_dir(notice_id) / f"resources_{budget.budget_day_key()}.json"
+    if not path.exists():
+        return None
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    body = stored.get("body")
+    status_code = int(stored.get("status_code") or 0)
+    resources: list[Any] = []
+    if isinstance(body, dict):
+        for key in ("_embedded", "resources", "data", "attachments"):
+            val = body.get(key)
+            if isinstance(val, list):
+                resources = val
+                break
+            if isinstance(val, dict):
+                for nested in val.values():
+                    if isinstance(nested, list):
+                        resources = nested
+                        break
+    flat: list[dict[str, Any]] = []
+    for res in resources if isinstance(resources, list) else []:
+        if not isinstance(res, dict):
+            continue
+        atts = res.get("attachments")
+        if isinstance(atts, list) and atts:
+            for att in atts:
+                if isinstance(att, dict):
+                    flat.append(att)
+        else:
+            flat.append(res)
+    return {
+        "ok": status_code < 400,
+        "status_code": status_code,
+        "resources": flat if status_code < 400 else [],
+        "store": str(path),
+        "reused_paid_listing": True,
+        "budget_pdf": budget.pdf_snapshot(),
+    }
+
+
 def list_resources(notice_id: str) -> dict[str, Any]:
     """List attachment resources for a notice. Costs 1 attachment credit.
 
@@ -43,6 +123,21 @@ def list_resources(notice_id: str) -> dict[str, Any]:
     is part of retrieving them, so it draws from the attachment pool —
     not the search reserve.
     """
+    try:
+        from m3.research.drain_watchdog import metered_work_allowed
+
+        if not metered_work_allowed():
+            return {
+                "ok": False,
+                "status_code": 0,
+                "resources": [],
+                "skipped": "watchdog_generation_superseded",
+            }
+    except Exception:
+        pass
+    cached = _load_cached_resources(notice_id)
+    if cached is not None:
+        return cached
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for document listing.")
     ceiling = budget.pdf_daily_budget()
@@ -118,6 +213,49 @@ def download_resource_file(
     filename: str | None = None,
 ) -> dict[str, Any]:
     """Download one attachment. Costs 1 PDF credit. Bytes saved before return."""
+    try:
+        from m3.research.drain_watchdog import metered_work_allowed
+
+        if not metered_work_allowed():
+            return {
+                "ok": False,
+                "status_code": 0,
+                "path": None,
+                "skipped": "watchdog_generation_superseded",
+            }
+    except Exception:
+        pass
+    prior_fail = _resource_permanently_failed(notice_id, resource_id)
+    if prior_fail:
+        return {
+            "ok": False,
+            "status_code": int(prior_fail.get("status_code") or 0),
+            "path": None,
+            "skipped": "permanent_download_failure",
+            "budget_pdf": budget.pdf_snapshot(),
+        }
+    # Never re-buy a resource we already kept (paid=kept).
+    for meta_path in _doc_dir(notice_id).glob("*.meta.json"):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if str(meta.get("resource_id") or "") == str(resource_id):
+            # meta path is ``{file}.meta.json`` → sibling durable original.
+            candidate = Path(str(meta_path)[: -len(".meta.json")])
+            if candidate.exists() and candidate.stat().st_size > 0:
+                content = candidate.read_bytes()
+                return {
+                    "ok": True,
+                    "path": str(candidate),
+                    "bytes": len(content),
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "filename": meta.get("filename") or candidate.name,
+                    "content_type": meta.get("content_type"),
+                    "budget_pdf": budget.pdf_snapshot(),
+                    "reused_paid_download": True,
+                    "data": content,
+                }
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for document download.")
     ceiling = budget.pdf_daily_budget()
@@ -142,6 +280,14 @@ def download_resource_file(
             },
         )
         if resp.status_code >= 400 or not content:
+            # 401/400 (and empty bodies) must not be retried — they burned today.
+            if int(resp.status_code or 0) in {400, 401, 403, 404} or not content:
+                _mark_resource_permanent_failure(
+                    notice_id,
+                    resource_id,
+                    status_code=int(resp.status_code or 0),
+                    bytes_len=len(content or b""),
+                )
             return {
                 "ok": False,
                 "status_code": resp.status_code,

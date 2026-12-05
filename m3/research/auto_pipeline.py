@@ -2855,7 +2855,23 @@ def run_parallel_doc_capture_batch(
         )
 
     # Failures on one opp must not cancel the whole doc batch — wrap per item.
+    # Bind each worker to the current drain generation so stall recovery can
+    # invalidate abandoned threads without killing sibling workers until then.
+    _drain_gen = None
+    try:
+        from m3.research.drain_watchdog import current_generation
+
+        _drain_gen = current_generation()
+    except Exception:
+        _drain_gen = None
+
     def _one_safe(oid: str) -> dict[str, Any]:
+        try:
+            from m3.research.drain_watchdog import bind_drain_generation
+
+            bind_drain_generation(_drain_gen)
+        except Exception:
+            pass
         try:
             return _one(oid)
         except Exception as exc:  # noqa: BLE001
@@ -2865,6 +2881,13 @@ def run_parallel_doc_capture_batch(
                 "error": f"{type(exc).__name__}:{exc}"[:200],
                 "advanced_steps": 0,
             }
+        finally:
+            try:
+                from m3.research.drain_watchdog import bind_drain_generation as _unbind
+
+                _unbind(None)
+            except Exception:
+                pass
 
     started = _time_mod.monotonic()
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
@@ -3050,7 +3073,19 @@ def run_parallel_free_research_batch(
     def _one_safe(oid: str) -> dict[str, Any]:
         from sqlalchemy.orm.attributes import flag_modified
 
+        try:
+            from m3.research.drain_watchdog import bind_drain_generation, current_generation
+
+            bind_drain_generation(current_generation())
+        except Exception:
+            pass
         if not _claim_doc_opp(oid):
+            try:
+                from m3.research.drain_watchdog import bind_drain_generation as _unbind
+
+                _unbind(None)
+            except Exception:
+                pass
             return {"ok": True, "opportunity_id": oid, "advanced_steps": 0, "skipped": "opp_inflight"}
         sdb = SessionLocal()
         advanced = 0
@@ -3155,6 +3190,12 @@ def run_parallel_free_research_batch(
             except Exception:
                 pass
             _release_doc_opp(oid)
+            try:
+                from m3.research.drain_watchdog import bind_drain_generation as _unbind
+
+                _unbind(None)
+            except Exception:
+                pass
 
     started = _time_mod.monotonic()
     ids = ids[: max(1, min(len(ids), workers * 6))]
