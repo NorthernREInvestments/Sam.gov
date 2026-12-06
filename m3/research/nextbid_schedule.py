@@ -798,6 +798,7 @@ def _run_post_acquisition_auto_pipeline(
             phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
             from m3.research.auto_pipeline import (
                 bulk_repair_stale_next_action_docs_first,
+                bulk_reopen_false_research_completions,
                 run_parallel_doc_capture_batch,
                 run_parallel_free_research_batch,
             )
@@ -807,6 +808,11 @@ def _run_post_acquisition_auto_pipeline(
             stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=200)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
+            false_reopen = bulk_reopen_false_research_completions(adb, limit=120)
+            phase_timings["false_research_reopened"] = int(false_reopen.get("reopened") or 0)
+            phase_timings["competitive_reclassified"] = int(
+                false_reopen.get("competitive_reclassified") or 0
+            )
             base_focus = int(focus_limit) if focus_limit is not None else 25
 
             # Parallel doc retrieve/extract (four-phase + legacy share advance_one).

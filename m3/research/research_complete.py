@@ -244,15 +244,30 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
     else:
         awards = hist.get("awards") if isinstance(hist.get("awards"), list) else []
         usable = int(hist.get("usable_unit_prices") or 0)
-        status = "pass" if usable > 0 or awards else "exhausted"
+        outcome = str(hist.get("research_outcome") or "")
+        if usable > 0 or outcome == "usable_evidence":
+            status = "pass"
+        elif outcome == "temporary_technical_failure":
+            status = "incomplete"
+            missing.append("historical_award_research")
+            blockers.append("historical_pricing_technical_failure")
+        elif outcome == "partial":
+            # Exact product hits without verified quantity — searched, not priced.
+            status = "exhausted"
+            exhausted_incomplete.append("exact_historical_match_without_verified_unit_price")
+        elif awards or outcome == "search_complete_no_relevant_results":
+            status = "exhausted"
+            exhausted_incomplete.append("no_comparable_historical_unit_prices_found")
+        else:
+            status = "exhausted"
+            exhausted_incomplete.append("no_comparable_historical_awards_found")
         checks["historical"] = {
             "status": status,
             "usable_unit_prices": usable,
             "award_count": len(awards),
+            "research_outcome": outcome or None,
             "errors": hist.get("errors") or [],
         }
-        if status == "exhausted":
-            exhausted_incomplete.append("no_comparable_historical_awards_found")
 
     # --- Competitive intel ---
     if not competitive and _CHANNEL_TOKENS["competitive"] not in completed:
@@ -261,14 +276,19 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         blockers.append("competitive_intel_missing")
     else:
         winners = competitive.get("prior_winners") if isinstance(competitive.get("prior_winners"), list) else []
+        independent = bool(competitive.get("independent_reseller_signal"))
         checks["competitive"] = {
-            "status": "pass" if winners else "exhausted",
+            "status": "pass" if independent or winners else "exhausted",
             "prior_winners": winners,
-            "independent_reseller_signal": bool(competitive.get("independent_reseller_signal")),
+            "independent_reseller_signal": independent,
+            "exact_or_verified_award_count": competitive.get("exact_or_verified_award_count"),
+            "research_outcome": competitive.get("research_outcome"),
             "note": competitive.get("note"),
         }
         if not winners:
             exhausted_incomplete.append("no_prior_winners_identified")
+        elif not independent:
+            exhausted_incomplete.append("prior_winners_without_independent_reseller_evidence")
 
     # --- Supplier / catalog ---
     if not supplier and _CHANNEL_TOKENS["supplier"] not in completed:
@@ -278,14 +298,32 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
     else:
         match_count = int(supplier.get("match_count") or 0)
         catalog = supplier.get("catalog_matches") or []
+        api_ok = int(supplier.get("api_price_ok_count") or 0)
+        public_prices = int(supplier.get("public_prices_obtained") or 0)
+        priced = api_ok > 0 or public_prices > 0 or bool(supplier.get("research_usable"))
+        outcome = str(supplier.get("research_outcome") or "")
+        if priced or outcome == "usable_evidence":
+            status = "pass"
+        elif outcome == "temporary_technical_failure":
+            status = "incomplete"
+            missing.append("supplier_pricing_research")
+            blockers.append("supplier_pricing_technical_failure")
+        elif match_count or catalog or outcome == "partial":
+            # Identified suppliers / URLs without retrieved prices.
+            status = "exhausted"
+            exhausted_incomplete.append("supplier_identified_without_retrieved_price")
+        else:
+            status = "exhausted"
+            exhausted_incomplete.append("no_supplier_or_catalog_match_yet")
         checks["supplier"] = {
-            "status": "pass" if match_count or catalog else "exhausted",
+            "status": status,
             "match_count": match_count,
             "catalog_match_count": len(catalog) if isinstance(catalog, list) else 0,
+            "api_price_ok_count": api_ok,
+            "public_prices_obtained": public_prices,
+            "research_outcome": outcome or None,
             "note": supplier.get("note"),
         }
-        if match_count == 0 and not catalog:
-            exhausted_incomplete.append("no_supplier_or_catalog_match_yet")
 
     # --- Preliminary financial ---
     if not prelim and _CHANNEL_TOKENS["prelim_financial"] not in completed:

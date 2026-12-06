@@ -3731,6 +3731,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_pqa.add_argument("--max-packages", type=int, default=50)
     p_pqa.add_argument("--max-opps", type=int, default=100)
+    p_reopen = sub.add_parser(
+        "reopen-false-research",
+        help=(
+            "Reopen falsely completed historical/supplier/competitive research; "
+            "reclassify EXACT award match_class competitive signals (free)"
+        ),
+    )
+    p_reopen.add_argument("--limit", type=int, default=500)
     p_aqr = sub.add_parser("acquisition-quality-repair")
     p_aqr.add_argument(
         "--skip-recovery",
@@ -4085,6 +4093,11 @@ def main(argv: list[str] | None = None) -> int:
             cmd_qualification_repair(db)
         elif args.cmd == "document-reconcile":
             cmd_document_reconcile(db)
+        elif args.cmd == "reopen-false-research":
+            from m3.research.auto_pipeline import bulk_reopen_false_research_completions
+
+            out = bulk_reopen_false_research_completions(db, limit=int(args.limit or 500))
+            print(json.dumps(out, indent=2, default=str))
         elif args.cmd == "production-quality-audit":
             from m3.research.production_quality_audit import run_production_quality_audit
 

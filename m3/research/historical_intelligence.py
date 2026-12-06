@@ -11,7 +11,9 @@ from typing import Any
 
 from m3.research.historical_match import (
     MATCH_BRAND_OR_EQUAL,
+    MATCH_EXACT_ID,
     MATCH_EXACT_MPN,
+    MATCH_EXACT_NSN,
     MATCH_MARKET,
     normalize_award_record,
 )
@@ -119,30 +121,62 @@ def _short_product_keywords(title: str | None) -> list[str]:
 def build_keywords_from_opportunity(item: dict[str, Any]) -> list[str]:
     """Short product identifiers only — never full titles or solicitation numbers.
 
-    USAspending keyword arrays that include a long title phrase return zero hits
-    even when a short product token (e.g. FieldFox) would match many awards.
+    Prefer dual-pass / extracted identity (MPN, NSN, manufacturer, product
+    description) before title heuristics. USAspending keyword arrays that
+    include a long title phrase return zero hits even when a short product
+    token (e.g. FieldFox) would match many awards.
     """
     keys: list[str] = []
-    for field in ("nsn", "mpn"):
+    for field in ("nsn", "mpn", "part_number", "manufacturer_part_number"):
         val = item.get(field)
         if val and str(val).strip():
             keys.append(str(val).strip()[:64])
+    # Dual-pass / line-item identity
+    for line in item.get("line_items") or []:
+        if not isinstance(line, dict):
+            continue
+        for field in ("mpn", "part_number", "nsn", "manufacturer_part_number"):
+            val = line.get(field)
+            if val and str(val).strip():
+                keys.append(str(val).strip()[:64])
+        desc = str(line.get("description") or line.get("product_name") or "").strip()
+        if desc:
+            keys.extend(_short_product_keywords(desc)[:2])
+        mfr_line = str(line.get("manufacturer") or line.get("brand") or "").strip()
+        if mfr_line and len(mfr_line) >= 3:
+            keys.append(mfr_line.split()[0][:64])
     mfr = str(item.get("manufacturer") or item.get("brand") or "").strip()
     title_blob = str(item.get("title") or item.get("display_title") or "")
+    product_desc = str(
+        item.get("product_description")
+        or item.get("what_they_want")
+        or item.get("buying_profile_summary")
+        or ""
+    )
     keys.extend(_short_product_keywords(title_blob))
-    # Manufacturer + strongest family token (e.g. "Keysight FieldFox") finds
-    # awards that omit the bare family token or bury it under agency codes.
-    family = _short_product_keywords(title_blob)
+    if product_desc:
+        keys.extend(_short_product_keywords(product_desc)[:2])
+    family = _short_product_keywords(title_blob) or _short_product_keywords(product_desc)
     if mfr and family:
-        combo = f"{mfr.split()[0]} {family[0]}"[:64]
-        keys.append(combo)
+        mfr0 = mfr.split()[0]
+        fam0 = family[0]
+        if fam0.lower().startswith(mfr0.lower()):
+            keys.append(fam0[:64])
+        else:
+            keys.append(f"{mfr0} {fam0}"[:64])
     elif mfr and len(mfr) >= 4:
         keys.append(mfr.split()[0][:64])
+    agency = str(item.get("buyer") or item.get("buyer_name") or item.get("agency") or "").strip()
+    if agency and family:
+        # Agency + product often surfaces same-buyer awards without burying hits.
+        agency_tok = agency.split()[0][:24]
+        if len(agency_tok) >= 3:
+            keys.append(f"{agency_tok} {family[0]}"[:64])
     cat = item.get("product_category")
     if cat and str(cat).strip():
         keys.append(str(cat).strip()[:64])
     body = str(item.get("body_text") or "")
-    if body and len(keys) < 3:
+    if body and len(keys) < 4:
         keys.extend(_short_product_keywords(body.splitlines()[0] if body.splitlines() else body))
     seen: set[str] = set()
     out: list[str] = []
@@ -150,7 +184,6 @@ def build_keywords_from_opportunity(item: dict[str, Any]) -> list[str]:
         lk = k.lower()
         if lk in seen or len(k) < 3:
             continue
-        # Drop solicitation-shaped leftovers that slipped into mpn/title tokens.
         try:
             from m3.research.extract_fields import _SOLICITATION_SHAPED_RE
 
@@ -158,9 +191,24 @@ def build_keywords_from_opportunity(item: dict[str, Any]) -> list[str]:
                 continue
         except Exception:
             pass
+        # Prefer stronger identifiers first; skip keywords fully contained in a
+        # stronger token already queued (reduces redundant USAspending calls).
+        if any(lk != s and (lk in s or s in lk) and len(s) >= len(lk) for s in seen):
+            if not any(c.isdigit() for c in k):
+                continue
         seen.add(lk)
         out.append(k)
-    return out[:5]
+    # Strong identifiers first
+    def _rank(tok: str) -> tuple[int, int]:
+        t = tok.lower()
+        if any(c.isdigit() for c in tok) and any(c.isalpha() for c in tok):
+            return (0, -len(tok))
+        if " " in tok:
+            return (1, -len(tok))
+        return (2, -len(tok))
+
+    out.sort(key=_rank)
+    return out[:6]
 
 
 def _norm_alnum(value: str | None) -> str:
@@ -317,8 +365,17 @@ def research_historical_for_item(
         seen_ids: set[str] = set()
         per_kw_limit = max(5, min(int(limit), 15))
         any_ok = False
-        for kw in keywords[:4]:
+        cache_hits = 0
+        searched_kws: list[str] = []
+        for kw in keywords[:5]:
+            # Skip near-duplicate keywords already searched this pass.
+            kl = kw.lower()
+            if any(kl == s.lower() or (kl in s.lower() and len(kl) >= 5) for s in searched_kws):
+                continue
+            searched_kws.append(kw)
             result = search_awards_by_keyword([kw], limit=per_kw_limit)
+            if result.get("cache_hit"):
+                cache_hits += 1
             if result.get("ok"):
                 any_ok = True
             else:
@@ -434,14 +491,40 @@ def research_historical_for_item(
             )
         )
 
-    usable = sum(
-        1
-        for a in awards
-        if a.get("unit_price") is not None
-        and str(a.get("relevance") or "").upper() not in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}
-    )
+    # Usable unit price requires an actual unit (derived via verified qty or
+    # explicit awarded unit) — never a raw award total masquerading as unit $.
+    usable = 0
+    for a in awards:
+        if str(a.get("relevance") or "").upper() in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}:
+            continue
+        if a.get("unit_price") in (None, "", "null"):
+            continue
+        # Reject totals incorrectly stored as unit_price without derivation proof.
+        if a.get("unit_price_derived") or str(a.get("pricing_type") or "").lower() in {
+            "awarded_unit_price",
+            "unit",
+            "awarded_unit",
+        }:
+            usable += 1
+            continue
+        # Explicit unit with quantity evidence on the row
+        if a.get("quantity_verified") or a.get("quantity_source"):
+            usable += 1
     context_only = sum(
         1 for a in awards if str(a.get("relevance") or "").upper() == "MARKET_CONTEXT_ONLY"
+    )
+    exact_matches = sum(
+        1
+        for a in awards
+        if str(a.get("match_class") or "").upper()
+        in {
+            MATCH_EXACT_NSN,
+            MATCH_EXACT_MPN,
+            MATCH_EXACT_ID,
+            "EXACT_NSN_MATCH",
+            "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "EXACT_VERIFIED_PRODUCT_IDENTIFIER_MATCH",
+        }
     )
 
     qty = None
@@ -470,12 +553,27 @@ def research_historical_for_item(
         sourcing = max_supplier_merchandise_cost(proposed_bid_value=float(bid))
 
     derived = sum(1 for a in awards if a.get("unit_price_derived"))
+    live_ok = bool(locals().get("any_ok", True))
+    if errors and not live_ok and not awards:
+        outcome = "temporary_technical_failure"
+    elif usable > 0:
+        outcome = "usable_evidence"
+    elif exact_matches > 0:
+        outcome = "partial"  # exact product hit but no verified quantity → no unit $
+    elif awards:
+        outcome = "search_complete_no_relevant_results"
+    else:
+        outcome = "search_complete_no_relevant_results"
+
     return {
         "ok": True,
         "mode": source,
         "keywords": keywords,
+        "keywords_searched": list(locals().get("searched_kws") or keywords),
+        "cache_hits": int(locals().get("cache_hits") or 0),
         "awards": awards,
         "usable_unit_prices": usable,
+        "exact_product_matches": exact_matches,
         "derived_unit_prices": derived,
         "quantity_resolution": quantity_resolution,
         "market_context_only": context_only,
@@ -484,6 +582,8 @@ def research_historical_for_item(
         "research_plan": plan,
         "pricing_profile": profile,
         "sourcing_targets": sourcing,
+        "research_outcome": outcome,
+        "research_usable": usable > 0,
         "supports_quote_worthy_outreach": bool(
             usable > 0 or context_only > 0 or (profile or {}).get("value_research_priority")
         ),

@@ -10,6 +10,7 @@ leads only — never divided, never invented.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -19,9 +20,47 @@ USASPENDING_SPENDING_BY_AWARD = "https://api.usaspending.gov/api/v2/search/spend
 USASPENDING_DOCS = "https://api.usaspending.gov/docs/endpoints"
 USASPENDING_UI = "https://www.usaspending.gov/"
 
+_CACHE_KIND_SEARCH = "usaspending_search"
+_CACHE_KIND_DETAIL = "usaspending_award_detail"
+_CACHE_HOURS = 72
+
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _cache_key(*parts: str) -> str:
+    raw = "|".join(str(p or "").strip().lower() for p in parts)
+    return "usaspending:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
+
+
+def _try_cache_get(key: str) -> dict[str, Any] | None:
+    try:
+        from m3.db import SessionLocal
+        from m3.research.engine import _cache_get
+
+        db = SessionLocal()
+        try:
+            hit = _cache_get(db, key)
+            return dict(hit) if isinstance(hit, dict) else None
+        finally:
+            db.close()
+    except Exception:
+        return None
+
+
+def _try_cache_put(key: str, kind: str, payload: dict[str, Any]) -> None:
+    try:
+        from m3.db import SessionLocal
+        from m3.research.engine import _cache_put
+
+        db = SessionLocal()
+        try:
+            _cache_put(db, key, kind, payload, hours=_CACHE_HOURS)
+        finally:
+            db.close()
+    except Exception:
+        return
 
 
 def search_awards_by_keyword(
@@ -42,6 +81,12 @@ def search_awards_by_keyword(
             "errors": ["no_keywords"],
             "pricing_note": "USAspending returns award totals, not unit prices.",
         }
+    cache_key = _cache_key("search", start_date, end, str(limit), *sorted({k.lower() for k in kws}))
+    cached = _try_cache_get(cache_key)
+    if cached and cached.get("ok") is not None:
+        out = dict(cached)
+        out["cache_hit"] = True
+        return out
     body = {
         "filters": {
             "keywords": kws[:5],
@@ -129,7 +174,7 @@ def search_awards_by_keyword(
             except Exception:
                 pass
         item["source_url"] = f"{USASPENDING_UI}award/{gid}"
-    return {
+    result = {
         "ok": True,
         "items": items,
         "errors": [],
@@ -143,7 +188,10 @@ def search_awards_by_keyword(
         ),
         "status": status,
         "rows_returned": len(items),
+        "cache_hit": False,
     }
+    _try_cache_put(cache_key, _CACHE_KIND_SEARCH, result)
+    return result
 
 
 def fetch_award_detail(generated_internal_id: str, *, timeout: float = 40.0) -> dict[str, Any]:
@@ -151,12 +199,20 @@ def fetch_award_detail(generated_internal_id: str, *, timeout: float = 40.0) -> 
     gid = (generated_internal_id or "").strip()
     if not gid:
         return {"ok": False, "error": "missing_generated_internal_id"}
+    cache_key = _cache_key("detail", gid)
+    cached = _try_cache_get(cache_key)
+    if cached and cached.get("ok") is not None:
+        out = dict(cached)
+        out["cache_hit"] = True
+        return out
     url = f"https://api.usaspending.gov/api/v2/awards/{gid}/"
     req = request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
         with request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return {"ok": True, "data": data, "url": url}
+        result = {"ok": True, "data": data, "url": url, "cache_hit": False}
+        _try_cache_put(cache_key, _CACHE_KIND_DETAIL, result)
+        return result
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "url": url}
 

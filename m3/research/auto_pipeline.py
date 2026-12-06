@@ -506,10 +506,13 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
         isinstance(h, dict) and h.get("ok") and h.get("unit_price") not in (None, "")
         for h in api_lookups
     )
-    commercial_attempted = bool(api_lookups) or bool(profile.get("commercial_prices")) or (
-        bool(suppliers.get("online_catalog_sources")) and mpn_known
-    )
-    commercial_found = bool(profile.get("commercial_prices")) or api_price_found or any(
+    # Catalog URL lists alone are NOT completed pricing research.
+    site_prices = int(suppliers.get("public_prices_obtained") or 0)
+    site_blob = suppliers.get("site_search") if isinstance(suppliers.get("site_search"), dict) else {}
+    site_attempted = int(site_blob.get("attempted_count") or 0) > 0 or site_prices > 0
+    api_attempted = bool(api_lookups)
+    commercial_attempted = bool(api_attempted or site_attempted or profile.get("commercial_prices"))
+    commercial_found = bool(profile.get("commercial_prices")) or api_price_found or site_prices > 0 or any(
         s.get("unit_price_source") == "commercial_or_manufacturer_price" for s in signals
     )
     sources_checked = [
@@ -536,7 +539,19 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             "source": "commercial_or_manufacturer_price",
             "found": commercial_found,
             "status": "searched" if commercial_attempted else "not_searched_yet",
-            "reason": None if commercial_attempted else "no_api_or_commercial_price_attempt",
+            "reason": (
+                None
+                if commercial_found
+                else (
+                    "searched_no_price"
+                    if commercial_attempted
+                    else (
+                        "catalog_url_listed_but_not_fetched"
+                        if (bool(suppliers.get("online_catalog_sources")) and mpn_known)
+                        else "no_api_or_commercial_price_attempt"
+                    )
+                )
+            ),
         },
         {"source": "line_item_quantities", "found": bool(line_estimates), "status": "searched"},
         {
@@ -1325,24 +1340,41 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
 
 def _step_historical(opp: Opportunity) -> dict[str, Any]:
     from m3.research.historical_intelligence import research_historical_for_item
+    from m3.research.research_outcome import (
+        PARTIAL,
+        SEARCH_NO_RESULTS,
+        TECH_FAILURE,
+        USABLE_EVIDENCE,
+        mark_complete_for_outcome,
+        stamp,
+    )
 
     raw0 = _raw(opp)
     dual0 = raw0.get("dual_pass") if isinstance(raw0.get("dual_pass"), dict) else {}
     mfr = raw0.get("manufacturer") or raw0.get("brand")
+    line_items = [ln for ln in (dual0.get("line_items") or []) if isinstance(ln, dict)]
     if not mfr:
-        for line in dual0.get("line_items") or []:
-            if isinstance(line, dict) and line.get("manufacturer"):
+        for line in line_items:
+            if line.get("manufacturer"):
                 mfr = line.get("manufacturer")
                 break
+    profile = dual0.get("buying_profile") if isinstance(dual0.get("buying_profile"), dict) else {}
     item = {
         "title": opp.display_title or opp.title,
         "buyer": opp.buyer_name,
         "buyer_name": opp.buyer_name,
-        "quantity": opp.quantity,
-        "nsn": (raw0.get("nsn") or raw0.get("NSN")),
+        "agency": opp.buyer_name,
+        "quantity": opp.quantity or dual0.get("quantity") or profile.get("quantity"),
+        "nsn": (raw0.get("nsn") or raw0.get("NSN") or dual0.get("nsn")),
         "mpn": _opportunity_mpn(opp),
         "manufacturer": mfr,
         "solicitation_number": opp.solicitation_number,
+        "line_items": line_items,
+        "product_description": profile.get("product")
+        or profile.get("what_they_want")
+        or dual0.get("product_summary"),
+        "what_they_want": raw0.get("what_they_want") or profile.get("what_they_want"),
+        "body_text": (raw0.get("description") or "")[:2000],
     }
     hist = research_historical_for_item(
         item,
@@ -1350,83 +1382,241 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         limit=15,
         quantity_lookups=_original_contract_quantity_lookups(opp),
     )
+    outcome = str(hist.get("research_outcome") or SEARCH_NO_RESULTS)
     raw = _raw(opp)
     raw.pop("historical_refresh", None)  # one-time refresh consumed by this run
-    raw["historical_research"] = {
-        "ok": hist.get("ok"),
-        "usable_unit_prices": hist.get("usable_unit_prices"),
-        "derived_unit_prices": hist.get("derived_unit_prices"),
-        "quantity_resolution": hist.get("quantity_resolution"),
-        "market_context_only": hist.get("market_context_only"),
-        "awards": (hist.get("awards") or [])[:12],
-        "pricing_profile": hist.get("pricing_profile"),
-        "research_plan": hist.get("research_plan"),
-        "errors": hist.get("errors") or [],
-        "at": _utc(),
-        "source": hist.get("mode") or hist.get("source") or "usaspending",
-    }
-    # Competitive crumbs from historical awards
+    hist_blob = stamp(
+        {
+            "ok": hist.get("ok"),
+            "usable_unit_prices": hist.get("usable_unit_prices"),
+            "exact_product_matches": hist.get("exact_product_matches"),
+            "derived_unit_prices": hist.get("derived_unit_prices"),
+            "quantity_resolution": hist.get("quantity_resolution"),
+            "market_context_only": hist.get("market_context_only"),
+            "awards": (hist.get("awards") or [])[:12],
+            "pricing_profile": hist.get("pricing_profile"),
+            "research_plan": hist.get("research_plan"),
+            "keywords": hist.get("keywords"),
+            "keywords_searched": hist.get("keywords_searched"),
+            "cache_hits": hist.get("cache_hits"),
+            "errors": hist.get("errors") or [],
+            "at": _utc(),
+            "source": hist.get("mode") or hist.get("source") or "usaspending",
+        },
+        outcome=outcome,
+        usable=bool(hist.get("research_usable")),
+        detail=str(hist.get("pricing_note") or "")[:200],
+    )
+    raw["historical_research"] = hist_blob
+    # Seed competitive crumbs; full classification runs in _step_competitive.
     winners = []
     for a in hist.get("awards") or []:
         w = a.get("awardee") or a.get("recipient") or a.get("vendor")
         if w and w not in winners:
             winners.append(w)
     if winners:
-        raw.setdefault("competitive_intel", {})
         ci = dict(raw.get("competitive_intel") or {})
         ci["prior_winners"] = winners[:20]
         ci["at"] = _utc()
         ci["source"] = "historical_awards"
         raw["competitive_intel"] = ci
     opp.raw_evidence = raw
-    # Refresh value math now that units may exist
     _step_value_research(opp)
-    return {"ok": True, "action": ACTION_HISTORICAL, "usable_unit_prices": hist.get("usable_unit_prices")}
+    return {
+        "ok": outcome != TECH_FAILURE,
+        "action": ACTION_HISTORICAL,
+        "usable_unit_prices": hist.get("usable_unit_prices"),
+        "research_outcome": outcome,
+        "mark_complete": mark_complete_for_outcome(outcome)
+        or outcome in {SEARCH_NO_RESULTS, PARTIAL, USABLE_EVIDENCE},
+        # PARTIAL stays reopenable via refresh but retires the step so drain moves;
+        # quantity re-resolve happens after docs/dual-pass via historical_refresh.
+        "cache_hits": hist.get("cache_hits"),
+    }
+
+
+def _classify_winner_role(
+    awardee: str,
+    *,
+    manufacturer: str | None,
+    match_class: str | None,
+) -> dict[str, Any]:
+    """Heuristic winner role — never assume exact product ⇒ independent reseller."""
+    from m3.research.research_outcome import is_exact_or_verified_match
+
+    name = str(awardee or "").strip()
+    mfr = str(manufacturer or "").strip()
+    low = name.lower()
+    mfr_low = mfr.lower()
+    evidence: list[str] = []
+    role = "unknown"
+    if not name:
+        return {"role": "unknown", "evidence": ["missing_awardee"], "independent_reseller": False}
+    if mfr_low and (mfr_low in low or low in mfr_low or mfr_low.split()[0] in low):
+        role = "manufacturer_or_oem"
+        evidence.append("awardee_name_matches_manufacturer")
+    elif any(tok in low for tok in ("distrib", "supply", "reseller", "solutions", "technologies")):
+        role = "likely_reseller_or_distributor"
+        evidence.append("awardee_name_suggests_distributor_or_reseller")
+    elif any(tok in low for tok in ("inc", "llc", "ltd", "corp", "company", "co.")):
+        role = "possible_reseller"
+        evidence.append("corporate_awardee_distinct_from_manufacturer")
+    else:
+        role = "unclassified_awardee"
+        evidence.append("insufficient_role_evidence")
+    # Exact product match alone does NOT prove independent reseller competition.
+    independent = role in {"likely_reseller_or_distributor", "possible_reseller"} and is_exact_or_verified_match(
+        match_class
+    )
+    if independent:
+        evidence.append("exact_or_verified_product_match_plus_non_oem_awardee")
+    else:
+        evidence.append("exact_match_alone_does_not_prove_independent_reseller")
+    return {
+        "role": role,
+        "evidence": evidence,
+        "independent_reseller": independent,
+        "awardee": name,
+        "match_class": match_class,
+    }
 
 
 def _step_competitive(opp: Opportunity) -> dict[str, Any]:
-    """Lightweight competitive packaging from stored historical evidence (no paid web)."""
+    """Competitive packaging from stored historical evidence (no paid web)."""
+    from m3.research.research_outcome import (
+        SEARCH_NO_RESULTS,
+        USABLE_EVIDENCE,
+        is_exact_or_verified_match,
+        mark_complete_for_outcome,
+        stamp,
+    )
+
     raw = _raw(opp)
     ci = dict(raw.get("competitive_intel") or {})
     hist = dict(raw.get("historical_research") or {})
     awards = list(hist.get("awards") or [])
-    ci["award_count_observed"] = len(awards)
-    ci["independent_reseller_signal"] = bool(
-        any(
-            str(a.get("match_class") or "").lower() in {"exact", "equivalent", "exact_product"}
-            for a in awards
+    mfr = str(raw.get("manufacturer") or raw.get("brand") or "")
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if not mfr:
+        for line in dual.get("line_items") or []:
+            if isinstance(line, dict) and line.get("manufacturer"):
+                mfr = str(line.get("manufacturer"))
+                break
+
+    winner_rows: list[dict[str, Any]] = []
+    winners: list[str] = []
+    bidder_counts: list[int] = []
+    exact_awards = 0
+    independent_hits = 0
+    for a in awards:
+        if not isinstance(a, dict):
+            continue
+        mc = a.get("match_class")
+        if is_exact_or_verified_match(mc):
+            exact_awards += 1
+        w = str(a.get("awardee") or a.get("recipient") or a.get("vendor") or "").strip()
+        if not w:
+            continue
+        if w not in winners:
+            winners.append(w)
+        role = _classify_winner_role(w, manufacturer=mfr or None, match_class=str(mc or ""))
+        winner_rows.append(
+            {
+                "awardee": w,
+                "match_class": mc,
+                "role": role["role"],
+                "independent_reseller": role["independent_reseller"],
+                "evidence": role["evidence"],
+                "bidder_count": a.get("bidder_count")
+                or (a.get("award_detail") or {}).get("number_of_offers_received"),
+            }
         )
+        if role["independent_reseller"]:
+            independent_hits += 1
+        bc = a.get("bidder_count") or (a.get("award_detail") or {}).get("number_of_offers_received")
+        try:
+            if bc is not None:
+                bidder_counts.append(int(bc))
+        except Exception:
+            pass
+
+    # Repeat vs different winners
+    from collections import Counter
+
+    counts = Counter(winners)
+    repeat_winners = [w for w, n in counts.items() if n > 1]
+    distinct_reseller_winners = [
+        r["awardee"] for r in winner_rows if r.get("independent_reseller")
+    ]
+
+    # Independent reseller signal requires supporting evidence — not exact match alone.
+    independent_signal = independent_hits >= 1 and len(set(distinct_reseller_winners)) >= 1
+    ci.update(
+        {
+            "award_count_observed": len(awards),
+            "exact_or_verified_award_count": exact_awards,
+            "prior_winners": winners[:20],
+            "winner_classifications": winner_rows[:20],
+            "repeat_winners": repeat_winners[:10],
+            "distinct_independent_reseller_winners": list(dict.fromkeys(distinct_reseller_winners))[:15],
+            "bidder_counts_observed": bidder_counts[:15],
+            "max_bidders_observed": max(bidder_counts) if bidder_counts else None,
+            "independent_reseller_signal": bool(independent_signal),
+            "independent_reseller_evidence_count": independent_hits,
+            "note": (
+                "Derived from free historical awards. Exact product match alone does not "
+                "prove independent reseller competition — awardee role evidence required. "
+                "Paid web competitive search remains disabled."
+            ),
+            "at": _utc(),
+            "source": "historical_awards_reclassified",
+        }
     )
-    ci.setdefault("prior_winners", [])
-    ci["note"] = (
-        "Derived from free historical evidence. Not a statistical win probability. "
-        "Paid web competitive search remains disabled."
-    )
-    ci["at"] = _utc()
+    outcome = USABLE_EVIDENCE if independent_signal or winners else SEARCH_NO_RESULTS
+    ci = stamp(ci, outcome=outcome, usable=bool(independent_signal or exact_awards))
     raw["competitive_intel"] = ci
     opp.raw_evidence = raw
-    return {"ok": True, "action": ACTION_COMPETITIVE, "result": ci}
+    return {
+        "ok": True,
+        "action": ACTION_COMPETITIVE,
+        "result": ci,
+        "research_outcome": outcome,
+        "mark_complete": mark_complete_for_outcome(outcome),
+    }
 
 
 def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
     from m3.models import CatalogProduct, Supplier
     from m3.ops.matching import match_suppliers_for_opportunity
     from m3.research.dual_discovery import attach_catalog_matches_to_item
+    from m3.research.research_outcome import (
+        PARTIAL,
+        SEARCH_NO_RESULTS,
+        TECH_FAILURE,
+        USABLE_EVIDENCE,
+        mark_complete_for_outcome,
+        stamp,
+    )
+    from m3.research.supplier_site_search import search_suppliers_for_lines
 
     matches = match_suppliers_for_opportunity(db, opp, limit=20)
     raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    line_items = [ln for ln in (dual.get("line_items") or []) if isinstance(ln, dict)]
+    mpn = _opportunity_mpn(opp)
     item = {
         "title": opp.title,
-        "mpn": _opportunity_mpn(opp),
+        "mpn": mpn,
         "nsn": raw.get("nsn") or (raw.get("doc_capture") or {}).get("nsn"),
         "what_they_want": raw.get("what_they_want"),
     }
+    if not line_items and mpn:
+        line_items = [{"mpn": mpn, "description": opp.display_title or opp.title or ""}]
     try:
         enriched = attach_catalog_matches_to_item(db, item)
         catalog = (enriched.get("evidence") or {}).get("catalog_matches") or {}
     except Exception:
         catalog = {"matches": []}
-    # Online catalog URLs Sam saved (even before a CSV import) are pricing sources.
     online_sources: list[dict[str, Any]] = []
     for m in matches[:15]:
         url = (m.get("catalog_url") or "").strip()
@@ -1441,7 +1631,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
             }
         )
     api_sources: list[dict[str, Any]] = []
-    for s in (
+    api_suppliers: list[Any] = (
         db.query(Supplier)
         .filter(Supplier.api_enabled.is_(True))
         .filter(Supplier.api_key.isnot(None))
@@ -1449,7 +1639,8 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         .order_by(Supplier.updated_at.desc())
         .limit(25)
         .all()
-    ):
+    )
+    for s in api_suppliers:
         chk = dict(s.api_last_check or {})
         api_sources.append(
             {
@@ -1463,44 +1654,44 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "hardware_pa_ok": chk.get("hardware_pa_ok"),
             }
         )
-    # When an MPN is known and TD SYNNEX hardware PA is ready, attempt one live price.
+    # Live API price — attempt TD even when prior probe lacked hardware_pa_ok
+    # so we discover entitlement failures instead of silently skipping.
     api_price_hits: list[dict[str, Any]] = []
-    mpn = str(item.get("mpn") or "").strip()
-    if mpn:
+    mpn_s = str(mpn or "").strip()
+    if mpn_s:
         from m3.research.supplier_api import (
             credentials_from_supplier,
             is_td_synnex_supplier,
             lookup_td_synnex_price,
         )
 
-        for s in (
-            db.query(Supplier)
-            .filter(Supplier.api_enabled.is_(True))
-            .filter(Supplier.api_key.isnot(None))
-            .filter(Supplier.api_key != "")
-            .order_by(Supplier.updated_at.desc())
-            .limit(5)
-            .all()
-        ):
-            chk = dict(s.api_last_check or {})
+        for s in api_suppliers[:5]:
             if not is_td_synnex_supplier(s.name, s.api_base_url):
-                continue
-            if not chk.get("hardware_pa_ok"):
                 continue
             creds = credentials_from_supplier(s)
             if not creds:
+                api_price_hits.append(
+                    {
+                        "supplier_id": str(s.id),
+                        "name": s.name,
+                        "mpn": mpn_s,
+                        "ok": False,
+                        "error": "missing_credentials",
+                    }
+                )
                 continue
-            hit = lookup_td_synnex_price(creds, mpn)
+            hit = lookup_td_synnex_price(creds, mpn_s)
             api_price_hits.append(
                 {
                     "supplier_id": str(s.id),
                     "name": s.name,
-                    "mpn": mpn,
+                    "mpn": mpn_s,
                     **{k: hit.get(k) for k in ("ok", "unit_price", "error", "path", "source")},
                 }
             )
             if hit.get("ok"):
                 break
+
     if not online_sources:
         for s in (
             db.query(Supplier)
@@ -1518,44 +1709,161 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
                     "catalog_login_required": bool(s.catalog_login_required),
                 }
             )
+
+    # Activate public supplier website research on the auto production path.
+    site_suppliers = (
+        db.query(Supplier)
+        .filter(Supplier.catalog_url.isnot(None))
+        .filter(Supplier.catalog_url != "")
+        .order_by(Supplier.updated_at.desc())
+        .limit(12)
+        .all()
+    )
+
+    def _catalog_lookup(part: str) -> list[Any]:
+        from m3.models import CatalogProduct as CP
+
+        return (
+            db.query(CP)
+            .filter(CP.mpn.ilike(str(part)))
+            .limit(8)
+            .all()
+        )
+
+    def _api_lookup(supplier: Any, part: str) -> dict[str, Any]:
+        from m3.research.supplier_api import (
+            credentials_from_supplier,
+            is_td_synnex_supplier,
+            lookup_td_synnex_price,
+        )
+
+        if not is_td_synnex_supplier(getattr(supplier, "name", None), getattr(supplier, "api_base_url", None)):
+            return {"ok": False, "error": "not_td_synnex"}
+        creds = credentials_from_supplier(supplier)
+        if not creds:
+            return {"ok": False, "error": "missing_credentials"}
+        return lookup_td_synnex_price(creds, part)
+
+    site_result: dict[str, Any] = {}
+    try:
+        site_result = search_suppliers_for_lines(
+            lines=line_items,
+            suppliers=site_suppliers,
+            catalog_lookup=_catalog_lookup,
+            api_lookup=_api_lookup if api_suppliers else None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        site_result = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:160], "prices_found": 0, "hits": []}
+
     imported_product_count = db.query(CatalogProduct).count()
     catalog_matches = (
         (catalog.get("matches") or [])[:15] if isinstance(catalog, dict) else []
     )
-    raw["supplier_research"] = {
-        "match_count": len(matches),
-        "matches": [
-            {
-                "supplier_id": m.get("org_id") or m.get("supplier_id"),
-                "name": m.get("name"),
-                "score": m.get("score"),
-                "catalog_url": m.get("catalog_url"),
-            }
-            for m in matches[:15]
-        ],
-        "catalog_matches": catalog_matches,
-        "online_catalog_sources": online_sources[:15],
-        "api_pricing_sources": api_sources[:15],
-        "api_price_lookups": api_price_hits[:5],
-        "imported_catalog_product_count": imported_product_count,
-        "at": _utc(),
-        "contacted": False,
-        "note": (
-            "Leads only — no automatic supplier outreach. "
-            "Imported CSV/Excel rows provide MPN unit prices; "
-            "saved catalog URLs are manual pricing sources until imported; "
-            "supplier API keys (e.g. TD SYNNEX) are on file for live price lookups."
-        ),
-    }
+    prices_found = int(site_result.get("prices_found") or 0)
+    api_ok = sum(1 for h in api_price_hits if h.get("ok"))
+    site_hits = [h for h in (site_result.get("hits") or []) if isinstance(h, dict)]
+    priced = prices_found > 0 or api_ok > 0 or any(
+        isinstance(c, dict) and c.get("published_price") not in (None, "")
+        for c in catalog_matches
+    )
+    identified_only = len(matches) > 0 and not priced
+
+    if priced:
+        outcome = USABLE_EVIDENCE
+    elif site_result.get("error") and not matches:
+        outcome = TECH_FAILURE
+    elif identified_only or matches or catalog_matches or online_sources:
+        outcome = PARTIAL  # supplier ID without price ≠ completed pricing research
+    else:
+        outcome = SEARCH_NO_RESULTS
+
+    raw["supplier_research"] = stamp(
+        {
+            "match_count": len(matches),
+            "matches": [
+                {
+                    "supplier_id": m.get("org_id") or m.get("supplier_id"),
+                    "name": m.get("name"),
+                    "score": m.get("score"),
+                    "catalog_url": m.get("catalog_url"),
+                }
+                for m in matches[:15]
+            ],
+            "catalog_matches": catalog_matches,
+            "online_catalog_sources": online_sources[:15],
+            "online_catalog_urls_are_leads_only": True,
+            "api_pricing_sources": api_sources[:15],
+            "api_price_lookups": api_price_hits[:8],
+            "api_price_ok_count": api_ok,
+            "site_search": {
+                "attempted_count": site_result.get("attempted_count"),
+                "prices_found": prices_found,
+                "hits": site_hits[:15],
+                "blockers": (site_result.get("blockers") or [])[:10],
+                "note": site_result.get("note"),
+                "error": site_result.get("error"),
+            },
+            "public_prices_obtained": prices_found,
+            "supplier_identified_without_price": identified_only,
+            "imported_catalog_product_count": imported_product_count,
+            "at": _utc(),
+            "contacted": False,
+            "note": (
+                "Supplier identification ≠ product availability or pricing. "
+                "Catalog URLs alone are not completed pricing research. "
+                "Public site search + API lookups run on the auto drain path."
+            ),
+        },
+        outcome=outcome,
+        usable=priced,
+        detail="priced" if priced else ("identified_only" if identified_only else outcome),
+    )
+    # Promote live prices into dual_pass commercial_prices for value research.
+    if priced:
+        commercial = list(dual.get("commercial_prices") or []) if isinstance(dual, dict) else []
+        for h in site_hits:
+            if h.get("unit_price") in (None, ""):
+                continue
+            commercial.append(
+                {
+                    "unit_price": h.get("unit_price"),
+                    "source": h.get("source") or "public_supplier_site",
+                    "supplier": h.get("supplier"),
+                    "mpn": h.get("query"),
+                    "firm_quote": bool(h.get("firm_quote")),
+                    "at": _utc(),
+                }
+            )
+        for h in api_price_hits:
+            if h.get("ok") and h.get("unit_price") not in (None, ""):
+                commercial.append(
+                    {
+                        "unit_price": h.get("unit_price"),
+                        "source": h.get("source") or "td_synnex_api",
+                        "supplier": h.get("name"),
+                        "mpn": h.get("mpn"),
+                        "firm_quote": False,
+                        "at": _utc(),
+                    }
+                )
+        if commercial:
+            dual = dict(dual or {})
+            dual["commercial_prices"] = commercial[:30]
+            raw["dual_pass"] = dual
     opp.raw_evidence = raw
     return {
-        "ok": True,
+        "ok": outcome != TECH_FAILURE,
         "action": ACTION_SUPPLIER,
         "match_count": len(matches),
         "catalog_match_count": len(catalog_matches),
         "online_catalog_sources": len(online_sources),
         "api_pricing_sources": len(api_sources),
         "api_price_lookups": len(api_price_hits),
+        "api_price_ok_count": api_ok,
+        "public_prices_obtained": prices_found,
+        "research_outcome": outcome,
+        "mark_complete": mark_complete_for_outcome(outcome)
+        or outcome in {PARTIAL, SEARCH_NO_RESULTS, USABLE_EVIDENCE},
     }
 
 
@@ -2425,6 +2733,127 @@ def bulk_repair_stale_next_action_docs_first(
     if repaired:
         db.commit()
     return {"ok": True, "scanned": scanned, "repaired": repaired}
+
+
+def bulk_reopen_false_research_completions(
+    db: Session,
+    *,
+    limit: int = 500,
+    prefer_dual_pass_complete: bool = True,
+) -> dict[str, Any]:
+    """Reopen falsely completed hist/supplier/competitive/value research.
+
+    Prefer opportunities that already have dual-pass / local package analysis so
+    free commercial research can produce Worth without waiting on SAM PDF.
+    Reuses stored awards/docs; does not re-buy OpenAI.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(2000, int(limit) * 8))
+        .all()
+    )
+
+    def _priority(o: Opportunity) -> tuple:
+        raw = _raw(o)
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        dual_ok = bool(dual.get("complete") or dual.get("line_items"))
+        worth = bool(raw.get("worth_reviewing_commercial"))
+        return (0 if dual_ok and prefer_dual_pass_complete else 1, 0 if worth else 1)
+
+    reopened = 0
+    reclassified = 0
+    scanned = 0
+    for opp in sorted(rows, key=_priority):
+        if reopened >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        state = pipeline_state(opp)
+        completed = list(state.get("completed") or [])
+        hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+        supplier = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
+        value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+
+        hist_false = ACTION_HISTORICAL in completed and int(hist.get("usable_unit_prices") or 0) <= 0
+        supplier_false = ACTION_SUPPLIER in completed and int(
+            supplier.get("api_price_ok_count") or supplier.get("public_prices_obtained") or 0
+        ) <= 0 and not supplier.get("research_usable")
+        # Always reclassify competitive when awards exist (match_class bug).
+        awards = hist.get("awards") if isinstance(hist.get("awards"), list) else []
+        needs_competitive = bool(awards)
+
+        if not (hist_false or supplier_false or needs_competitive):
+            continue
+
+        touched = False
+        if needs_competitive:
+            try:
+                _step_competitive(opp)
+                raw = _raw(opp)  # refresh after in-place competitive write
+                reclassified += 1
+                touched = True
+            except Exception:
+                pass
+
+        drop: set[str] = set()
+        if hist_false:
+            drop.add(ACTION_HISTORICAL)
+            drop.add(ACTION_COMPETITIVE)
+            # Force a fresh historical pass with improved keywords / cache.
+            raw["historical_refresh"] = {"reason": "false_complete_no_usable_unit_price", "at": _utc()}
+        if supplier_false:
+            drop.add(ACTION_SUPPLIER)
+            drop.add(ACTION_VALUE)
+        if drop:
+            state = pipeline_state(opp)
+            completed = list(state.get("completed") or [])
+            state["completed"] = [c for c in completed if c not in drop]
+            outstanding = set(state.get("outstanding") or []) | drop
+            # Prefer supplier when dual-pass identity exists; else historical.
+            dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+            if ACTION_SUPPLIER in drop and (dual.get("complete") or _opportunity_mpn(opp)):
+                state["next_action"] = ACTION_SUPPLIER
+            elif ACTION_HISTORICAL in drop:
+                state["next_action"] = ACTION_HISTORICAL
+            else:
+                state["next_action"] = decide_next_action(opp)
+            state["outstanding"] = list(outstanding)
+            raw["research_reopen"] = {
+                "at": _utc(),
+                "dropped": sorted(drop),
+                "reason": "efficiency_audit_false_completion",
+            }
+            opp.raw_evidence = raw
+            save_pipeline_state(opp, state)
+            reopened += 1
+            touched = True
+        elif touched:
+            # Competitive-only refresh — persist without dropping completed steps.
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+
+        if drop:
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+
+    if reopened or reclassified:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "reopened": reopened,
+        "competitive_reclassified": reclassified,
+    }
 
 
 def doc_capture_worker_count() -> int:
@@ -4362,8 +4791,16 @@ def advance_one(
         state["outstanding"] = list(set(state.get("outstanding") or []) | {ACTION_DUAL_PASS})
         # Do not permanently complete an incomplete dual-pass / blank profile.
     elif result.get("ok", True) or result.get("skipped"):
-        _mark_done(state, action)
-        if action == ACTION_DUAL_PASS:
+        # Honest completion: do not retire a step that asks to stay outstanding
+        # (tech failure / not attempted). mark_complete defaults True for legacy.
+        if result.get("mark_complete", True):
+            _mark_done(state, action)
+        elif action:
+            # Keep outstanding; clear from completed if a prior false-complete ran.
+            completed = [c for c in (state.get("completed") or []) if c != action]
+            state["completed"] = completed
+            state["outstanding"] = list(set(state.get("outstanding") or []) | {action})
+        if action == ACTION_DUAL_PASS and result.get("mark_complete", True):
             # Final gate: docs downloaded + OpenAI-read + historical searched
             # + commercial promise → only now may Worth Reviewing be set.
             # Refresh value math with any doc-extracted quantity first.

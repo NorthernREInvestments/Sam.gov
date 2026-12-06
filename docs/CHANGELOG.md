@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Research efficiency surgical fixes
+
+- USAspending search/detail **ResearchCache** (72h); stronger keywords from dual-pass identity; skip redundant keyword calls; honest unit-price counting (no raw award totals as unit $).
+- Competitive: fix EXACT match_class detection; classify winners (OEM vs reseller) with evidence; exact match alone ≠ independent reseller.
+- Supplier: activate public site search on auto drain; attempt TD API without silent `hardware_pa_ok` skip; catalog URLs are leads only until fetched.
+- Honest `research_outcome` stamps; reopen false completions (`reopen-false-research` job + drain). Build: `20261205-research-efficiency`.
+
 ## 2026-12-05 — SAM root-cause fix (400 links / 401 restricted)
 
 - Forensics: 400 = `Download not available for links`; 401 = `User is not authorized` on real files. Public v3 listing/download are unkeyed; api_key does not fix 401.
