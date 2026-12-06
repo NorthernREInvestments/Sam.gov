@@ -7128,9 +7128,12 @@ def run_auto_pipeline_pass(
         if openai_only_dual:
             resume = 1
         else:
+            # Doc/package backlog has its own parallel lanes. When allow_openai,
+            # do not let those rows monopolize the OpenAI focus batch (that was
+            # burning the wall on _step_package timeouts with $0 spend).
             resume = 0 if (
                 free_dual_movable
-                or doc_outstanding
+                or ((not allow_openai) and doc_outstanding)
                 or ((o.status or "") == "researching" and (allow_openai or not dual_waiting_budget))
                 or raw.get("queued_for_openai_resume")
                 or (allow_openai and dual_outstanding)
@@ -7295,6 +7298,14 @@ def run_auto_pipeline_pass(
             except Exception:
                 pass
         first_action = decide_next_action(opp)
+        # OpenAI lane shares the drain wall with SAM/portal doc workers. Skip
+        # doc/package/value churn here so focus spends on dual-pass → Worth.
+        if allow_openai and first_action not in {
+            ACTION_DUAL_PASS,
+            ACTION_WORTH_GATE,
+            ACTION_QUOTE_WORTHY,
+        }:
+            continue
         if worth_path_only:
             from m3.config import get_settings as _gs
 
