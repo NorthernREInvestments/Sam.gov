@@ -1503,6 +1503,15 @@ def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
 def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     decision = evaluate_worth_reviewing(opp)
     raw = _raw(opp)
+    # Sticky owner hold (e.g. CDC mobile labs) — never auto-repromote.
+    hold = raw.get("owner_worth_hold")
+    if isinstance(hold, dict) and hold.get("reason"):
+        decision = dict(decision)
+        decision["worth_reviewing"] = False
+        blockers = list(decision.get("blockers") or [])
+        if "owner_worth_hold" not in blockers:
+            blockers.append("owner_worth_hold")
+        decision["blockers"] = blockers
     raw["worth_reviewing_commercial"] = bool(decision["worth_reviewing"])
     raw["worth_reviewing_reasons"] = decision.get("reasons") or []
     raw["worth_reviewing_blockers"] = decision.get("blockers") or []
@@ -1513,9 +1522,13 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     # promising=false + Worth=true confused audits after install-hygiene restore.
     promise = evaluate_commercial_promise(opp)
     raw["commercial_promise"] = {
-        "promising": bool(promise.get("promising")),
+        "promising": bool(promise.get("promising")) and not (
+            isinstance(hold, dict) and hold.get("reason")
+        ),
         "reasons": promise.get("reasons") or [],
-        "blockers": promise.get("blockers") or [],
+        "blockers": (
+            list(promise.get("blockers") or []) + (["owner_worth_hold"] if isinstance(hold, dict) and hold.get("reason") else [])
+        ),
         "at": _utc(),
     }
     completion = decision.get("research_completion")
