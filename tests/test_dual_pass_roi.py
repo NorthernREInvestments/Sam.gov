@@ -8,6 +8,9 @@ from m3.research.dual_pass_analysis import (
     _SEGMENT_MAX_CHARS,
     _dual_pass_cache_key,
     _estimate_job_usd,
+    pass2_forced_for_package,
+    pass2_mode,
+    pass2_needed_after_pass1,
     preflight_budget,
 )
 
@@ -69,3 +72,60 @@ def test_cache_key_versions_and_separates_passes():
     b = _dual_pass_cache_key(pass_name="pass2", model="gpt-4o-mini", content_hash="abc")
     assert a != b
     assert ANALYSIS_VERSION in a
+
+
+def test_pass2_mode_default_conditional(monkeypatch):
+    monkeypatch.delenv("M3_OPENAI_PASS2_MODE", raising=False)
+    assert pass2_mode() == "conditional"
+    monkeypatch.setenv("M3_OPENAI_PASS2_MODE", "never")
+    assert pass2_mode() == "never"
+    monkeypatch.setenv("M3_OPENAI_PASS2_MODE", "always")
+    assert pass2_mode() == "always"
+
+
+def test_conditional_pass2_waives_when_pass1_sufficient(monkeypatch):
+    monkeypatch.setenv("M3_OPENAI_PASS2_MODE", "conditional")
+    forced, reason = pass2_forced_for_package(pages_total=8)
+    assert forced is False
+    assert reason == "conditional_default"
+    need, why = pass2_needed_after_pass1(
+        forced=False,
+        p1_data={"line_items_complete_here": True},
+        line_items=[{"description": "widget", "quantity": "10"}],
+        award_basis={"type": "all_or_none", "evidence": "All or None"},
+        shipping_delivery={"fob": "destination", "freight_paid_by": "contractor_prices_include_delivery"},
+        p1_unknowns=[],
+    )
+    assert need is False
+    assert why == "pass1_sufficient"
+
+
+def test_conditional_pass2_runs_on_thin_profile_or_large_package(monkeypatch):
+    monkeypatch.setenv("M3_OPENAI_PASS2_MODE", "conditional")
+    forced, reason = pass2_forced_for_package(pages_total=30)
+    assert forced is True
+    assert "pages_ge_" in reason
+    need, why = pass2_needed_after_pass1(
+        forced=False,
+        p1_data={},
+        line_items=[],
+        award_basis={"type": "unknown"},
+        shipping_delivery={"fob": "unknown"},
+        p1_unknowns=[],
+    )
+    assert need is True
+    assert why in {"no_usable_line_items", "award_unknown", "shipping_unknown"}
+
+
+def test_conditional_pass2_runs_on_risk_unknowns(monkeypatch):
+    monkeypatch.setenv("M3_OPENAI_PASS2_MODE", "conditional")
+    need, why = pass2_needed_after_pass1(
+        forced=False,
+        p1_data={},
+        line_items=[{"description": "server", "quantity": "2"}],
+        award_basis={"type": "per_line_item"},
+        shipping_delivery={"fob": "destination"},
+        p1_unknowns=[{"what": "Is a performance bond required?"}],
+    )
+    assert need is True
+    assert why == "risk_unknown"

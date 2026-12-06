@@ -1254,6 +1254,69 @@ def test_auto_pipeline_drain_skips_weekend(monkeypatch):
     assert out.get("skipped") == "weekend"
 
 
+def test_virgin_dual_does_not_jump_ahead_of_free_value():
+    """Queued dual without pages_analyzed must run free commercial first."""
+    from m3.research.auto_pipeline import (
+        ACTION_DOC_CAPTURE,
+        ACTION_PACKAGE,
+        ACTION_VALUE,
+        decide_next_action,
+    )
+
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [ACTION_DOC_CAPTURE, ACTION_PACKAGE],
+                "outstanding": [ACTION_VALUE],
+                "next_action": ACTION_VALUE,
+            },
+            "commercial_promise": {"promising": True},
+            "doc_research": {"eligible": True},
+            "package_retrieval": {"downloaded_count": 1},
+            "queued_for_openai_resume": True,
+            "dual_pass": {
+                "queued_for_budget": True,
+                "coverage": {"pages_analyzed": 0, "pages_total": 12},
+            },
+        }
+    )
+    assert decide_next_action(opp) == ACTION_VALUE
+
+
+def test_mid_openai_resume_jumps_ahead_of_free_value():
+    """In-progress dual (pages already analyzed) finishes before free replay."""
+    from m3.research.auto_pipeline import (
+        ACTION_DOC_CAPTURE,
+        ACTION_DUAL_PASS,
+        ACTION_PACKAGE,
+        ACTION_VALUE,
+        decide_next_action,
+    )
+
+    opp = _opp(
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [ACTION_DOC_CAPTURE, ACTION_PACKAGE],
+                "outstanding": [ACTION_VALUE, ACTION_DUAL_PASS],
+                "next_action": ACTION_VALUE,
+            },
+            "commercial_promise": {"promising": True},
+            "doc_research": {"eligible": True},
+            "package_retrieval": {"downloaded_count": 1},
+            "dual_pass": {
+                "budget_resume_at": "2026-12-06T12:00:00+00:00",
+                "coverage": {
+                    "pages_analyzed": 4,
+                    "pages_total": 12,
+                    "pass1_complete": False,
+                    "pass2_complete": False,
+                },
+            },
+        }
+    )
+    assert decide_next_action(opp) == ACTION_DUAL_PASS
+
+
 def test_dual_review_complete_requires_openai_coverage():
     from m3.research.auto_pipeline import _dual_review_complete, _parse_qty
 

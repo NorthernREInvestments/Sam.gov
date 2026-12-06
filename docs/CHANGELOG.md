@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — OpenAI thrift: free kills first, conditional pass2
+
+- Ladder: virgin duals no longer jump ahead of free value/hist/supplier/worth-gate; only mid-OpenAI resumes (`pages_analyzed>0` / `budget_resume_at`) skip ahead.
+- Dual analysis default: one strong pass1; pass2 runs when pages≥25, high-value flag, thin/missing buying profile, parse error, or risk unknowns. Env `M3_OPENAI_PASS2_MODE=always|never|conditional`.
+- Waived pass2 still stamps `independent_checked` / `pass2_complete` so Worth gates stay honest without a second buy.
+- Owner +$1 OpenAI until local midnight ($2 day ceiling, auto-revert). Build: `20261206-openai-thrift`.
+
 ## 2026-12-06 — Single-cohort funnel (finish or kill, no soft idle)
 
 - Capacity ≈144 (`workers×6`). Admit that many; maximize steps until **Worth** or **hard eliminate**.

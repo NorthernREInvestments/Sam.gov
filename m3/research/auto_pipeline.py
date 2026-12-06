@@ -1533,20 +1533,24 @@ def decide_next_action(opp: Opportunity) -> str:
         }:
             return ACTION_PACKAGE
 
-    # OpenAI dual-pass resume: docs already on disk and the row is explicitly
-    # queued for coverage. Do not force-replay free value/historical first —
-    # that starved the OpenAI lane (decide→value_research while dual outstanding).
+    # Mid-OpenAI resume only: if coverage already started, finish the package
+    # before replaying free commercial. Virgin duals must NOT jump ahead of
+    # free value/hist/supplier kills (owner thrift 2026-12-06).
     dual_early = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    state_early = pipeline_state(opp)
-    dual_queued = bool(
-        raw.get("queued_for_openai_resume")
-        or dual_early.get("queued_for_budget")
+    cov_early = (
+        dual_early.get("coverage") if isinstance(dual_early.get("coverage"), dict) else {}
+    )
+    mid_openai = bool(
+        int(cov_early.get("pages_analyzed") or 0) > 0
         or dual_early.get("budget_resume_at")
-        or ACTION_DUAL_PASS in set(state_early.get("outstanding") or [])
-        or str(state_early.get("next_action") or "") == ACTION_DUAL_PASS
+        or (
+            isinstance(dual_early.get("coverage"), dict)
+            and dual_early.get("queued_for_budget")
+            and int(cov_early.get("pages_analyzed") or 0) > 0
+        )
     )
     if (
-        dual_queued
+        mid_openai
         and ACTION_DUAL_PASS not in done
         and not _dual_review_complete(dual_early)
         and not _no_analyzable_local_package(raw)

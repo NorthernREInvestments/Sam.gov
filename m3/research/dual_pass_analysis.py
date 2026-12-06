@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,14 +34,100 @@ from m3.research.openai_client import _extract_usage, _output_text, require_json
 from m3.research.valuation import extract_published_estimates
 
 # Bump when prompts / segment policy change so caches do not serve stale analysis.
-ANALYSIS_VERSION = "dual_pass_v3_20261205_roi"
+ANALYSIS_VERSION = "dual_pass_v4_20261206_thrift"
 # Production avg ~$0.00073/call; pad for variance. ~3–6 pages per 20k-char segment.
 _USD_PER_CALL_PAD = 0.0015
 _SEGMENT_MAX_CHARS = 20000
+# Conditional pass2: large packages always get the miss-hunt.
+_PASS2_FORCE_PAGES = 25
+_PASS2_RISK_TOKENS = (
+    "bond",
+    "insurance",
+    "install",
+    "on-site",
+    "onsite",
+    "on site",
+    "clearance",
+    "brand name",
+    "or equal",
+    "calibration",
+    "training",
+    "warranty service",
+)
 
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def pass2_mode() -> str:
+    """always | never | conditional (default). Owner thrift 2026-12-06."""
+    raw = (os.getenv("M3_OPENAI_PASS2_MODE") or "conditional").strip().lower()
+    if raw in {"always", "dual", "on", "2"}:
+        return "always"
+    if raw in {"never", "off", "single", "1", "one"}:
+        return "never"
+    return "conditional"
+
+
+def pass2_forced_for_package(
+    *, pages_total: int,
+    package_prep: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Whether pass2 is required for the whole package before looking at pass1."""
+    mode = pass2_mode()
+    if mode == "always":
+        return True, "mode_always"
+    if mode == "never":
+        return False, "mode_never"
+    if int(pages_total or 0) >= _PASS2_FORCE_PAGES:
+        return True, f"pages_ge_{_PASS2_FORCE_PAGES}"
+    prep = package_prep if isinstance(package_prep, dict) else {}
+    if prep.get("force_pass2") or prep.get("high_value_priority"):
+        return True, "package_force_flag"
+    return False, "conditional_default"
+
+
+def pass2_needed_after_pass1(
+    *,
+    forced: bool,
+    p1_data: dict[str, Any],
+    line_items: list[Any],
+    award_basis: dict[str, Any],
+    shipping_delivery: dict[str, Any],
+    p1_unknowns: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Decide whether this segment needs the independent miss-hunt."""
+    mode = pass2_mode()
+    if mode == "never":
+        return False, "mode_never"
+    if mode == "always" or forced:
+        return True, "forced" if forced and mode != "always" else "mode_always"
+    if p1_data.get("parse_error"):
+        return True, "pass1_parse_error"
+    usable = [
+        li
+        for li in (line_items or [])
+        if isinstance(li, dict)
+        and str(li.get("description") or "").strip()
+        and str(li.get("quantity") or "").strip()
+    ]
+    award_type = str((award_basis or {}).get("type") or "unknown").strip().lower()
+    fob = str((shipping_delivery or {}).get("fob") or "unknown").strip().lower()
+    if not usable:
+        return True, "no_usable_line_items"
+    if award_type in {"", "unknown"}:
+        return True, "award_unknown"
+    if fob in {"", "unknown"}:
+        return True, "shipping_unknown"
+    for u in p1_unknowns or []:
+        blob = " ".join(
+            str(u.get(k) or "")
+            for k in ("category", "what", "source_wording", "why")
+        ).lower()
+        if any(tok in blob for tok in _PASS2_RISK_TOKENS):
+            return True, "risk_unknown"
+    return False, "pass1_sufficient"
 
 
 def _estimate_segments(pages: int, *, max_chars: int = _SEGMENT_MAX_CHARS) -> int:
@@ -571,7 +658,13 @@ def _run_dual_pass_on_text_pages_inner(
     package_prep: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     total_pages = max(pages_text.keys()) if pages_text else 0
-    pre = preflight_budget(pages=max(total_pages, 1), dual=True, db=db, user_id=user_id)
+    force_pass2, force_pass2_reason = pass2_forced_for_package(
+        pages_total=total_pages, package_prep=package_prep
+    )
+    estimate_dual = force_pass2 or pass2_mode() == "always"
+    pre = preflight_budget(
+        pages=max(total_pages, 1), dual=estimate_dual, db=db, user_id=user_id
+    )
     ledger = load_ledger(identity_key)
     ledger["solicitation_number"] = solicitation_number
     package_hash = str((package_prep or {}).get("package_content_hash") or "")
@@ -670,6 +763,9 @@ def _run_dual_pass_on_text_pages_inner(
     total_out = 0
     pass1_reqs = 0
     pass2_extra = 0
+    pass2_run_count = 0
+    pass2_waived_count = 0
+    pass2_waive_reasons: list[str] = []
     cache_hits = 0
     paid_calls = 0
     discrepancies: list[dict[str, Any]] = []
@@ -680,6 +776,11 @@ def _run_dual_pass_on_text_pages_inner(
     shipping_delivery: dict[str, Any] = {}
     seg_line_flags: list[bool] = []
     model_used: str | None = None
+    ledger["pass2_policy"] = {
+        "mode": pass2_mode(),
+        "force": force_pass2,
+        "force_reason": force_pass2_reason,
+    }
 
     for i, seg in enumerate(segments):
         key = (int(seg["page_start"]), int(seg["page_end"]))
@@ -689,6 +790,12 @@ def _run_dual_pass_on_text_pages_inner(
             seg["analyzed"] = True
             seg["independent_checked"] = True
             seg["reused_prior_analysis"] = True
+            if prior_seg.get("pass2_waived"):
+                seg["pass2_waived"] = True
+                seg["pass2_waive_reason"] = prior_seg.get("pass2_waive_reason")
+                pass2_waived_count += 1
+            else:
+                pass2_run_count += 1
             doc["pages_ai_analyzed"] = max(
                 int(doc.get("pages_ai_analyzed") or 0), int(seg["page_end"])
             )
@@ -699,8 +806,10 @@ def _run_dual_pass_on_text_pages_inner(
             seg_line_flags.append(True)
             continue
 
-        # Re-check remaining budget before each segment pair
-        pre_seg = preflight_budget(pages=2, dual=True, db=db, user_id=user_id)
+        # Re-check remaining budget before each segment (pass1; pass2 may waive).
+        pre_seg = preflight_budget(
+            pages=2, dual=estimate_dual, db=db, user_id=user_id
+        )
         if db is not None and not pre_seg.get("ok"):
             mark_budget_paused(
                 ledger,
@@ -783,6 +892,7 @@ def _run_dual_pass_on_text_pages_inner(
         if p1.get("model"):
             model_used = str(p1.get("model"))
         p1_data = p1.get("data") if isinstance(p1.get("data"), dict) else {}
+        p1_unknowns_here: list[dict[str, Any]] = []
         if p1.get("ok") and p1_data:
             for req in p1_data.get("requirements") or []:
                 if not isinstance(req, dict):
@@ -803,6 +913,7 @@ def _run_dual_pass_on_text_pages_inner(
             for u in p1_data.get("unknowns") or []:
                 if isinstance(u, dict):
                     unknowns.append({"pass": 1, **u})
+                    p1_unknowns_here.append(u)
             # Line-item / award / shipping profile (owner decision knowledge).
             conflict = structured_conflict(award_basis, p1_data.get("award_basis"))
             if conflict:
@@ -814,7 +925,46 @@ def _run_dual_pass_on_text_pages_inner(
             )
         seg_line_flags.append(bool(p1.get("ok") and p1_data.get("line_items_complete_here")))
 
+        run_pass2, pass2_reason = pass2_needed_after_pass1(
+            forced=force_pass2,
+            p1_data=p1_data or {},
+            line_items=line_items,
+            award_basis=award_basis,
+            shipping_delivery=shipping_delivery,
+            p1_unknowns=p1_unknowns_here,
+        )
+        if not run_pass2:
+            # Conditional thrift: stamp independent coverage so Worth gates
+            # treat pass1-sufficient segments as complete without a second buy.
+            pass2_waived_count += 1
+            pass2_waive_reasons.append(pass2_reason)
+            seg["pass2_waived"] = True
+            seg["pass2_waive_reason"] = pass2_reason
+            doc["pages_ai_analyzed"] = max(
+                int(doc.get("pages_ai_analyzed") or 0), int(seg["page_end"])
+            )
+            doc["pages_independently_checked"] = max(
+                int(doc.get("pages_independently_checked") or 0), int(seg["page_end"])
+            )
+            doc["pages_submitted_to_ai"] = doc["pages_ai_analyzed"]
+            seg["analyzed"] = True
+            seg["independent_checked"] = True
+            doc["segments"] = segments
+            save_ledger(ledger)
+            continue
+
         # Independent second pass — original text only, different system prompt
+        pass2_run_count += 1
+        pre_p2 = preflight_budget(pages=2, dual=False, db=db, user_id=user_id)
+        if db is not None and not pre_p2.get("ok"):
+            mark_budget_paused(
+                ledger,
+                reason="mid_job_budget_exhausted_before_pass2",
+                estimated_remaining_usd=pre_p2.get("daily_remaining_usd"),
+            )
+            doc["budget_paused"] = True
+            save_ledger(ledger)
+            break
         p2 = _call_openai_json(
             system=PASS2_PROMPT,
             user=user_blob,
@@ -830,7 +980,7 @@ def _run_dual_pass_on_text_pages_inner(
             mark_budget_paused(
                 ledger,
                 reason="mid_job_budget_denied_pass2",
-                estimated_remaining_usd=pre_seg.get("daily_remaining_usd"),
+                estimated_remaining_usd=pre_p2.get("daily_remaining_usd"),
             )
             doc["budget_paused"] = True
             save_ledger(ledger)
@@ -882,6 +1032,7 @@ def _run_dual_pass_on_text_pages_inner(
         doc["pages_submitted_to_ai"] = doc["pages_ai_analyzed"]
         seg["analyzed"] = True
         seg["independent_checked"] = True
+        seg["pass2_reason"] = pass2_reason
         # Persist progress each segment
         doc["segments"] = segments
         save_ledger(ledger)
@@ -900,6 +1051,16 @@ def _run_dual_pass_on_text_pages_inner(
     if not ledger.get("budget_paused") and all_segments_done and not ledger.get("prep_truncated"):
         ledger["pass1"]["status"] = "complete"
         ledger["pass2"]["status"] = "complete"
+        ledger["pass2"]["mode"] = pass2_mode()
+        ledger["pass2"]["segments_run"] = pass2_run_count
+        ledger["pass2"]["segments_waived"] = pass2_waived_count
+        if pass2_waived_count and pass2_run_count == 0:
+            ledger["pass2"]["waived"] = True
+            ledger["pass2"]["waive_reason"] = (
+                pass2_waive_reasons[0] if pass2_waive_reasons else "pass1_sufficient"
+            )
+        elif pass2_waived_count:
+            ledger["pass2"]["partially_waived"] = True
         doc["pass1_complete"] = True
         doc["pass2_complete"] = True
         doc["review_status"] = "reviewed"
@@ -952,6 +1113,10 @@ def _run_dual_pass_on_text_pages_inner(
         "pages_total": total_pages,
         "pass1_requirements": pass1_reqs,
         "pass2_additional_requirements": pass2_extra,
+        "pass2_mode": pass2_mode(),
+        "pass2_segments_run": pass2_run_count,
+        "pass2_segments_waived": pass2_waived_count,
+        "pass2_force_reason": force_pass2_reason if force_pass2 else None,
         "discrepancies": discrepancies,
         "unknowns": unknowns,
         "clarifications": clarifications,
