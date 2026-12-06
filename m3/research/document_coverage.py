@@ -334,8 +334,29 @@ def segment_pages(
 
 
 def assert_no_false_complete(ledger: dict[str, Any]) -> dict[str, Any]:
-    """Hard rule: paused/incomplete coverage cannot report complete review."""
+    """Hard rule: paused/incomplete coverage cannot report complete review.
+
+    Exception: when pages_analyzed and independent review already cover the
+    full package, a leftover budget_paused stamp must not erase that work.
+    """
     summary = coverage_summary(ledger)
+    pages_total = int(summary.get("pages_total") or 0)
+    pages_done = int(summary.get("pages_analyzed") or 0)
+    pages_indep = int(summary.get("pages_independent_review") or 0)
+    fully_covered = (
+        pages_total > 0
+        and pages_done >= pages_total
+        and pages_indep >= pages_total
+    )
+    if fully_covered:
+        ledger.pop("budget_paused", None)
+        ledger.pop("pause_reason", None)
+        for d in ledger.get("documents") or []:
+            if isinstance(d, dict):
+                d.pop("budget_paused", None)
+                d.pop("pause_reason", None)
+        summary = coverage_summary(ledger)
+        return summary
     if ledger.get("budget_paused") or any(
         d.get("budget_paused") for d in (ledger.get("documents") or [])
     ):

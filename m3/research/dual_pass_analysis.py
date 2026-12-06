@@ -877,6 +877,13 @@ def _run_dual_pass_on_text_pages_inner(
     all_segments_done = bool(segments) and all(
         s.get("analyzed") and s.get("independent_checked") for s in segments
     )
+    # If every segment finished both passes, clear a sticky mid-job pause.
+    # Leaving budget_paused=True after full coverage blocked Worth (Torque 37/37).
+    if all_segments_done and not ledger.get("prep_truncated"):
+        ledger.pop("budget_paused", None)
+        ledger.pop("pause_reason", None)
+        doc.pop("budget_paused", None)
+        doc.pop("pause_reason", None)
     if not ledger.get("budget_paused") and all_segments_done and not ledger.get("prep_truncated"):
         ledger["pass1"]["status"] = "complete"
         ledger["pass2"]["status"] = "complete"
