@@ -7,7 +7,7 @@
 **OpenAI paid web_search:** Disabled  
 **OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
 **Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
-**Build:** `20261205-sam-rootcause` (deploy immediately; includes gen-guard + root-cause SAM fixes)
+**Build:** `20261205-research-efficiency` (live — SAM rootcause + research efficiency surgical fixes)
 
 This is the **single current** owner acceptance / deployment report.
 
@@ -21,6 +21,10 @@ This is the **single current** owner acceptance / deployment report.
 | OpenAI ledger | Denver committed **$0.716**; snapshot today_spent **$0.946** (incl. reservations). |
 
 Worth is flat because PDF credits were burned on link downloads + restricted-file 401s. Fresh SAM day with root-cause fix + validation hold is the capacity test.
+
+### Research efficiency surgical fixes (2026-12-05 evening)
+
+Deployed `20261205-research-efficiency`. Production reopen: **400** false completions reopened; **122** competitive rows reclassified → **85** independent_reseller_signal true / **91** with exact_or_verified_award_count (was 0/0 from match_class bug). USAspending cached; supplier site search on auto drain; catalog URLs no longer count as priced. Usable historical unit $ remains scarce until verified solicitation quantities exist (honest — totals are not unit prices).
 
 ### Post-deploy capacity (openai-roi → throughput fix) — measured vs corrected
 
