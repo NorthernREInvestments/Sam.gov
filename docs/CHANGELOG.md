@@ -2,6 +2,26 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Historical unit prices from SAM public archives
+
+- Working source beyond Opportunities API: GSA falextracts daily + FY archived CSVs (keyless, privacy=Public).
+- `m3.research.sam_archive_extract`: download+persist extracts, match `Sol#`, parse CLIN/qty from Description, derive unit $ = award total ÷ verified discrete qty.
+- Job `hist-archive-qty` (heartbeats + wall-clock caps; DB closed during scan; archive-only apply — no SAM API stalls).
+- Reject non-discrete UOMs (ft/lbs) so “25 FT chain” cannot become qty=25.
+- Validated on live inventory: new unit prices e.g. SPRPA125QES64 → $10,705.86 (qty 3); N0010425QQD32 → $5,910.67 (qty 3); SPRHA4-26-R-0191 → $24,577.32 (qty 19).
+- Build: `20261205-hist-archive-qty`.
+
+## 2026-12-05 — Historical quantity pipeline (award → unit price)
+
+- Exact MPN hits without verified qty are the valuation bottleneck (~1.5k totals, almost no unit $).
+- Chain: award → solicitation_id → original notice / schedule → verified qty → unit $.
+- Enrich **all EXACT** USAspending hits with award detail (not only top 5) to capture `solicitation_id`.
+- Quantity hunt uses **SAM search** budget (not PDF); inactive-first; prefer newest awards; free notice HTML after synopsis miss.
+- Local **triage** stamps `not_attempted_sam_eligible` vs `sam_notice_outside_api_window` vs `needs_usaspending_detail` without burning credits.
+- Gap summary buckets: **not researched** / **needs alternate document channel** (archive/schedule) / **exhausted free API** — outside SAM API window is NOT final unavailability.
+- Raise SAM qty attempts (8) / external lookups (20); preserve prior awards on empty refresh.
+- Build: `20261205-hist-qty-pipeline`.
+
 ## 2026-12-05 — Commercial research validation fixes
 
 - Wire `fetch_text` into auto `_step_supplier` (site search was activated without HTTP fetch on some paths).

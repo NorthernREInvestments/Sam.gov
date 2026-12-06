@@ -477,7 +477,7 @@ def research_historical_for_item(
         from m3.research.historical_quantity import attach_verified_quantities
 
         quantity_resolution = attach_verified_quantities(
-            promoted_items, lookups=quantity_lookups
+            promoted_items, lookups=quantity_lookups, max_external_lookups=20
         )
     except Exception:
         pass

@@ -3739,6 +3739,49 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_reopen.add_argument("--limit", type=int, default=500)
+    sub.add_parser(
+        "hist-qty-gap-audit",
+        help=(
+            "Free local triage of EXACT award quantity gaps: stamp "
+            "sam_eligible vs outside_api_window vs needs_detail; report "
+            "not-researched vs alternate-doc vs exhausted (no SAM spend)"
+        ),
+    )
+    p_arch = sub.add_parser(
+        "hist-archive-qty",
+        help=(
+            "Scan SAM.gov public falextracts (daily + FY archives) for EXACT "
+            "award solicitation_ids; persist hits; attach verified qty and "
+            "derive unit prices (free, no Opportunities API credits)"
+        ),
+    )
+    p_arch.add_argument(
+        "--years",
+        default="2023,2024,2025,2026",
+        help="Comma fiscal years to scan (default 2023-2026)",
+    )
+    p_arch.add_argument(
+        "--apply-limit",
+        type=int,
+        default=0,
+        help="If >0, only apply qty to this many opportunities (smoke test)",
+    )
+    p_arch.add_argument(
+        "--skip-scan",
+        action="store_true",
+        help="Skip extract download; only apply already-cached archive hits",
+    )
+    p_arch.add_argument(
+        "--max-wall-sec",
+        type=float,
+        default=240.0,
+        help="Hard wall-clock seconds per extract file (default 240; prevents freeze)",
+    )
+    p_arch.add_argument(
+        "--priority-small",
+        action="store_true",
+        help="Only scan/apply EXACT awards with total < $75k (faster validation)",
+    )
     p_aqr = sub.add_parser("acquisition-quality-repair")
     p_aqr.add_argument(
         "--skip-recovery",
@@ -4098,6 +4141,302 @@ def main(argv: list[str] | None = None) -> int:
 
             out = bulk_reopen_false_research_completions(db, limit=int(args.limit or 500))
             print(json.dumps(out, indent=2, default=str))
+        elif args.cmd == "hist-qty-gap-audit":
+            from collections import Counter
+
+            from sqlalchemy.orm.attributes import flag_modified
+
+            from m3.provenance import ACTIVE_OPP_STATUSES
+            from m3.research.auto_pipeline import _historical_quantity_gap_summary
+            from m3.research.historical_quantity import triage_exact_award_quantity_gaps
+
+            opps = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+                .all()
+            )
+            triage_totals: Counter[str] = Counter()
+            gap_totals: Counter[str] = Counter()
+            status_totals: Counter[str] = Counter()
+            touched = 0
+            for opp in opps:
+                raw = dict(opp.raw_evidence or {})
+                hist = raw.get("historical_research")
+                if not isinstance(hist, dict):
+                    continue
+                awards = [dict(a) for a in (hist.get("awards") or []) if isinstance(a, dict)]
+                if not any(
+                    str(a.get("match_class") or "").upper().startswith("EXACT")
+                    for a in awards
+                ):
+                    continue
+                stats = triage_exact_award_quantity_gaps(awards)
+                gap = _historical_quantity_gap_summary(awards)
+                hist = dict(hist)
+                hist["awards"] = awards
+                hist["quantity_gap_triage"] = stats
+                hist["quantity_gap_summary"] = gap
+                from datetime import datetime, timezone
+
+                hist["quantity_triage_at"] = datetime.now(timezone.utc).isoformat()
+                raw["historical_research"] = hist
+                opp.raw_evidence = raw
+                flag_modified(opp, "raw_evidence")
+                db.add(opp)
+                touched += 1
+                for k, v in stats.items():
+                    triage_totals[k] += int(v or 0)
+                for k in (
+                    "usable_unit_prices",
+                    "not_sufficiently_researched",
+                    "needs_alternate_document_channel",
+                    "exhausted_public_channels",
+                    "exact_or_verified_awards",
+                ):
+                    gap_totals[k] += int(gap.get(k) or 0)
+                for sk, sv in (gap.get("by_status") or {}).items():
+                    status_totals[str(sk)] += int(sv or 0)
+            db.commit()
+            out = {
+                "ok": True,
+                "opps_touched": touched,
+                "triage": dict(triage_totals),
+                "gap_rollups": dict(gap_totals),
+                "by_status": dict(status_totals.most_common()),
+                "note": (
+                    "outside_api_window counts as needs_alternate_document_channel, "
+                    "not final unavailability"
+                ),
+            }
+            print(json.dumps(out, indent=2, default=str), flush=True)
+        elif args.cmd == "hist-archive-qty":
+            from collections import Counter
+            from datetime import datetime, timezone
+
+            from sqlalchemy.orm.attributes import flag_modified
+
+            from m3.provenance import ACTIVE_OPP_STATUSES
+            from m3.research.auto_pipeline import (
+                _historical_quantity_gap_summary,
+                _original_contract_quantity_lookups,
+            )
+            from m3.research.historical_match import normalize_award_record
+            from m3.research.historical_quantity import attach_verified_quantities
+            from m3.research.sam_archive_extract import bulk_index_solicitations
+
+            years_raw = str(getattr(args, "years", "2023,2024,2025,2026") or "")
+            years = [int(x.strip()) for x in years_raw.split(",") if x.strip().isdigit()]
+            priority_small = bool(getattr(args, "priority_small", False))
+            max_wall = float(getattr(args, "max_wall_sec", 240.0) or 240.0)
+            opps = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+                .all()
+            )
+            sols: list[str] = []
+            target_opps: list[Opportunity] = []
+            for opp in opps:
+                raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+                hist = raw.get("historical_research") if isinstance(raw, dict) else {}
+                awards = (hist or {}).get("awards") if isinstance(hist, dict) else []
+                has_exact_gap = False
+                for a in awards or []:
+                    if not isinstance(a, dict):
+                        continue
+                    mc = str(a.get("match_class") or "").upper()
+                    if not mc.startswith("EXACT"):
+                        continue
+                    if a.get("unit_price") not in (None, "", "null") and (
+                        a.get("unit_price_derived")
+                        or a.get("quantity_verified")
+                        or a.get("quantity_source")
+                    ):
+                        continue
+                    if priority_small:
+                        try:
+                            tot = float(a.get("total_award_value") or 0)
+                        except Exception:
+                            tot = 0.0
+                        if tot <= 50 or tot >= 75000:
+                            continue
+                    sol = a.get("solicitation_id") or a.get("solicitation_number")
+                    if sol:
+                        sols.append(str(sol))
+                        has_exact_gap = True
+                if has_exact_gap:
+                    target_opps.append(opp)
+
+            # Capture ids before closing DB — long S3 scans drop idle SSL.
+            target_ids = [str(o.id) for o in target_opps]
+            sol_set = sorted(set(sols))
+            scan = {"skipped": True}
+            if not bool(getattr(args, "skip_scan", False)):
+                print(
+                    f"hist_archive_qty_scan sols={len(sol_set)} years={years} "
+                    f"wall={max_wall}s priority_small={priority_small}",
+                    flush=True,
+                )
+                try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                db.close()
+                scan = bulk_index_solicitations(
+                    sol_set,
+                    fiscal_years=years,
+                    include_daily=True,
+                    max_wall_sec_per_file=max_wall,
+                )
+                print(json.dumps({k: scan.get(k) for k in (
+                    "ok", "requested_sols", "matched_sols", "hit_rows",
+                    "rows_with_qty", "errors", "index_path",
+                )}, indent=2, default=str), flush=True)
+                from m3.db import SessionLocal as _SL
+
+                db = _SL()
+
+            apply_limit = int(getattr(args, "apply_limit", 0) or 0)
+            gained_qty = 0
+            gained_unit = 0
+            before_unit_opps = 0
+            after_unit_opps = 0
+            status_c: Counter[str] = Counter()
+            applied = 0
+            evidence_samples: list[dict[str, Any]] = []
+            from m3.db import SessionLocal as _SessionLocal
+
+            for oid in target_ids:
+                if apply_limit and applied >= apply_limit:
+                    break
+                # Fresh session per opp — archive apply must survive long scans.
+                apply_db = _SessionLocal()
+                try:
+                    opp = apply_db.get(Opportunity, oid)
+                    if opp is None:
+                        continue
+                    raw = dict(opp.raw_evidence or {})
+                    hist = dict(raw.get("historical_research") or {})
+                    awards = [
+                        dict(a) for a in (hist.get("awards") or []) if isinstance(a, dict)
+                    ]
+                    before_u = int(hist.get("usable_unit_prices") or 0)
+                    if before_u > 0:
+                        before_unit_opps += 1
+                    # Archive apply must NOT call SAM Opportunities API — that
+                    # reintroduces multi-minute stalls and drops the DB SSL.
+                    from m3.research.auto_pipeline import _archive_only_quantity_lookups
+
+                    qstats = attach_verified_quantities(
+                        awards,
+                        lookups=_archive_only_quantity_lookups(opp),
+                        max_external_lookups=40,
+                    )
+                    usable = 0
+                    for a in awards:
+                        a.update(
+                            normalize_award_record(a, current_nsn=None, current_mpn=None)
+                        )
+                        mc = str(a.get("match_class") or "").upper()
+                        if not mc.startswith("EXACT"):
+                            continue
+                        status_c[str(a.get("quantity_lookup_status") or "none")] += 1
+                        if a.get("quantity_verified") or a.get("quantity_source"):
+                            if str(a.get("quantity_source") or "").startswith("sam_archive"):
+                                gained_qty += 1
+                        if a.get("unit_price") not in (None, "", "null") and (
+                            a.get("unit_price_derived")
+                            or a.get("quantity_verified")
+                            or a.get("quantity_source")
+                        ):
+                            usable += 1
+                            if before_u == 0 and len(evidence_samples) < 15:
+                                attempts = a.get("quantity_lookup_attempts")
+                                last = (
+                                    attempts[-1]
+                                    if isinstance(attempts, list) and attempts
+                                    else {}
+                                )
+                                evidence_samples.append(
+                                    {
+                                        "opp": opp.solicitation_number,
+                                        "hist_sol": a.get("solicitation_id"),
+                                        "unit_price": a.get("unit_price"),
+                                        "quantity": a.get("quantity"),
+                                        "quantity_source": a.get("quantity_source"),
+                                        "total": a.get("total_award_value"),
+                                        "evidence": str(a.get("quantity_evidence") or "")[
+                                            :180
+                                        ],
+                                        "source_url": a.get("source_url"),
+                                        "archive_link": last.get("link")
+                                        if isinstance(last, dict)
+                                        else None,
+                                        "notice_id": last.get("notice_id")
+                                        if isinstance(last, dict)
+                                        else None,
+                                    }
+                                )
+                    if usable > before_u:
+                        gained_unit += usable - before_u
+                    if usable > 0:
+                        after_unit_opps += 1
+                    hist.update(
+                        {
+                            "awards": awards,
+                            "usable_unit_prices": usable,
+                            "quantity_resolution": qstats,
+                            "quantity_gap_summary": _historical_quantity_gap_summary(
+                                awards
+                            ),
+                            "archive_qty_at": datetime.now(timezone.utc).isoformat(),
+                            "research_outcome": (
+                                "usable_evidence"
+                                if usable
+                                else hist.get("research_outcome") or "partial"
+                            ),
+                            "research_usable": usable > 0,
+                        }
+                    )
+                    raw["historical_research"] = hist
+                    opp.raw_evidence = raw
+                    flag_modified(opp, "raw_evidence")
+                    apply_db.add(opp)
+                    apply_db.commit()
+                    applied += 1
+                    if applied % 10 == 0:
+                        print(
+                            f"hist_archive_qty_apply {applied}/{len(target_ids)}",
+                            flush=True,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        f"hist_archive_qty_apply_fail {oid}: "
+                        f"{type(exc).__name__}:{exc}",
+                        flush=True,
+                    )
+                    try:
+                        apply_db.rollback()
+                    except Exception:
+                        pass
+                finally:
+                    apply_db.close()
+            out = {
+                "ok": True,
+                "scan": {k: scan.get(k) for k in (
+                    "ok", "requested_sols", "matched_sols", "hit_rows",
+                    "rows_with_qty", "errors", "index_path", "skipped",
+                ) if k in scan or scan.get("skipped")},
+                "apply": {
+                    "opps": applied,
+                    "gained_archive_qty_rows": gained_qty,
+                    "gained_unit_prices": gained_unit,
+                    "opps_with_unit_before": before_unit_opps,
+                    "opps_with_unit_after": after_unit_opps,
+                    "by_status": dict(status_c.most_common(20)),
+                    "evidence_samples": evidence_samples,
+                },
+            }
+            print(json.dumps(out, indent=2, default=str), flush=True)
         elif args.cmd == "production-quality-audit":
             from m3.research.production_quality_audit import run_production_quality_audit
 

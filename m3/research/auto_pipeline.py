@@ -1382,16 +1382,112 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
     return {"ok": True, "action": ACTION_VALUE, "result": classification}
 
 
+def _stamp_qty_lookup(award: dict[str, Any], status: str, **extra: Any) -> None:
+    """Honest quantity-research status — never confuse 'not tried' with 'unavailable'."""
+    row = {
+        "status": status,
+        "at": _utc(),
+        **{k: v for k, v in extra.items() if v is not None},
+    }
+    award["quantity_lookup_status"] = status
+    prior = award.get("quantity_lookup_attempts")
+    attempts = list(prior) if isinstance(prior, list) else []
+    attempts.append(row)
+    award["quantity_lookup_attempts"] = attempts[-8:]
+
+
+# Public free/API channels truly finished with no qty found.
+_EXHAUSTED_QTY_STATUSES = frozenset(
+    {
+        "description_no_single_qty",
+        "description_empty",
+        "solicitation_id_missing",
+        "solicitation_id_missing_after_detail",
+        "sam_notice_not_found",
+        "sam_notice_lookup_error",
+    }
+)
+# SAM Opportunities API cannot finish the job; schedule/PDF/archive still open.
+_ALTERNATE_DOC_QTY_STATUSES = frozenset(
+    {
+        "sam_notice_outside_api_window",
+        "sam_notice_found_no_qty_in_text",
+        "needs_award_schedule_or_attachment",
+    }
+)
+_BLOCKED_QTY_STATUSES = frozenset(
+    {
+        "sam_search_budget_blocked",
+        "sam_lookup_cap_reached",
+        "not_attempted_lookup_cap",
+        "not_attempted_no_lookups",
+        "not_attempted_sam_eligible",
+        "needs_usaspending_detail",
+        "has_solicitation_qty_not_resolved",
+        "detail_fetch_failed",
+    }
+)
+
+
+def _historical_quantity_gap_summary(awards: list[dict[str, Any]]) -> dict[str, Any]:
+    """Classify exact/verified awards: usable / not researched / alt docs / exhausted."""
+    from collections import Counter
+
+    by_status: Counter[str] = Counter()
+    exact = 0
+    usable = 0
+    exhausted = 0
+    not_researched = 0
+    needs_alt_docs = 0
+    for a in awards or []:
+        if not isinstance(a, dict):
+            continue
+        mc = str(a.get("match_class") or "").upper()
+        if not (mc.startswith("EXACT") or mc.startswith("VERIFIED_")):
+            continue
+        exact += 1
+        status = str(a.get("quantity_lookup_status") or "")
+        if a.get("unit_price") not in (None, "", "null") and (
+            a.get("unit_price_derived")
+            or a.get("quantity_verified")
+            or a.get("quantity_source")
+        ):
+            usable += 1
+            by_status["usable_unit_price"] += 1
+            continue
+        if not status:
+            status = "not_attempted"
+        by_status[status] += 1
+        if status in _ALTERNATE_DOC_QTY_STATUSES:
+            needs_alt_docs += 1
+        elif status in _EXHAUSTED_QTY_STATUSES:
+            exhausted += 1
+        else:
+            # Blocked, capped, unstamped, or any status we have not finished.
+            not_researched += 1
+    return {
+        "exact_or_verified_awards": exact,
+        "usable_unit_prices": usable,
+        "exhausted_public_channels": exhausted,
+        "needs_alternate_document_channel": needs_alt_docs,
+        "not_sufficiently_researched": not_researched,
+        "by_status": dict(by_status),
+        "note": (
+            "Do not treat historical pricing as unavailable until "
+            "not_sufficiently_researched is zero and alternate document channels "
+            "(archived notice / award schedule / attachments) are exhausted. "
+            "SAM Opportunities API outside_api_window is NOT final unavailability."
+        ),
+    }
+
+
 def _original_contract_quantity_lookups(opp: Opportunity) -> list:
     """Quantity lookups for historical awards: go back to the SOURCE.
 
-    M3 is not a solicitation warehouse — expired solicitations are not kept
-    to answer tomorrow's questions. When a historical award needs its
-    quantity, USAspending's solicitation number tells us where the original
-    contract lives and we ask the source (SAM.gov) at research time.
-    Budgeted + persisted by the SAM client; capped per opportunity.
-    SAM lookups are skipped when today's PDF budget is exhausted so free
-    research never burns a locked ledger for quantity-only retries.
+    Chain: award total → solicitation_id → original notice text → single qty
+    → unit price. SAM notice search uses the SEARCH budget (not PDF). PDF
+    downloads of historical attachments are a separate, budgeted step only
+    when a live notice is found and synopsis text has no qty.
     """
     _ = opp
     from m3.research.historical_quantity import extract_single_quantity_from_text, solicitation_id_of
@@ -1407,10 +1503,13 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
         ]
         text = " | ".join(str(b).strip() for b in blobs if b and str(b).strip())
         if not text:
+            _stamp_qty_lookup(award, "description_empty")
             return None
         found = extract_single_quantity_from_text(text)
         if not found:
+            _stamp_qty_lookup(award, "description_no_single_qty")
             return None
+        _stamp_qty_lookup(award, "resolved_from_description")
         return {
             **found,
             "quantity_source": "usaspending_award_description_lookup",
@@ -1420,22 +1519,53 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
 
     sam_attempts = {"n": 0}
 
-    def _sam_budget_remaining() -> int:
+    def _sam_search_remaining() -> int:
         try:
-            from m3.research.sam_budget import pdf_snapshot
+            from m3.research import sam_budget as sb
 
-            snap = pdf_snapshot() or {}
+            snap = sb.search_snapshot() or {}
             return int(snap.get("remaining") or 0)
         except Exception:
             return 0
 
     def sam_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
-        if sam_attempts["n"] >= 2:
-            return None
-        if _sam_budget_remaining() <= 0:
+        # Cap raised so several exact matches on one opp can be researched.
+        if sam_attempts["n"] >= 8:
+            _stamp_qty_lookup(award, "sam_lookup_cap_reached", cap=8)
             return None
         sol = solicitation_id_of(award)
         if not sol:
+            _stamp_qty_lookup(award, "solicitation_id_missing")
+            return None
+        # Pre-check API window without spending a search credit.
+        award_dt = award.get("award_date") or award.get("award_date_signed")
+        if award_dt:
+            try:
+                from datetime import date, datetime, timedelta, timezone
+
+                if isinstance(award_dt, datetime):
+                    ad = award_dt.date()
+                elif isinstance(award_dt, date):
+                    ad = award_dt
+                else:
+                    ad = datetime.fromisoformat(str(award_dt)[:10]).date()
+                if ad < (datetime.now(timezone.utc).date() - timedelta(days=370)):
+                    _stamp_qty_lookup(
+                        award,
+                        "sam_notice_outside_api_window",
+                        solicitation_id=sol,
+                        award_date=str(ad),
+                    )
+                    return None
+            except Exception:
+                pass
+        remaining = _sam_search_remaining()
+        if remaining <= 0:
+            _stamp_qty_lookup(
+                award,
+                "sam_search_budget_blocked",
+                note="Quantity hunt uses SAM search credits, not PDF credits.",
+            )
             return None
         sam_attempts["n"] += 1
         from m3.research.sam_client import (
@@ -1443,26 +1573,143 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
             find_notice_by_solicitation_number,
         )
 
-        res = find_notice_by_solicitation_number(
-            sol, award_date=award.get("award_date") or award.get("award_date_signed")
-        )
+        res = find_notice_by_solicitation_number(sol, award_date=award_dt)
+        if res.get("error") == "outside_api_window":
+            _stamp_qty_lookup(
+                award,
+                "sam_notice_outside_api_window",
+                solicitation_id=sol,
+                note=res.get("note"),
+            )
+            return None
+        if not res.get("ok") and res.get("error"):
+            err = str(res.get("error") or "")
+            status = (
+                "sam_search_budget_blocked"
+                if "BudgetExhausted" in err
+                else "sam_notice_lookup_error"
+            )
+            _stamp_qty_lookup(award, status, solicitation_id=sol, error=err[:160])
+            return None
         if not res.get("found"):
+            _stamp_qty_lookup(
+                award,
+                "sam_notice_not_found",
+                solicitation_id=sol,
+                active_tried=res.get("active_tried"),
+            )
             return None
         text = res.get("description_text")
         if not text and res.get("notice_id"):
             desc = fetch_notice_description(str(res["notice_id"]), res.get("description_url"))
             text = desc.get("text") if desc.get("ok") else None
         found = extract_single_quantity_from_text(text)
-        if not found:
-            return None
-        return {
-            **found,
-            "quantity_source": "sam_original_notice",
-            "single_product": True,
-            "solicitation_id": sol,
-        }
+        if found:
+            _stamp_qty_lookup(
+                award,
+                "resolved_from_sam_notice",
+                solicitation_id=sol,
+                notice_id=res.get("notice_id"),
+            )
+            return {
+                **found,
+                "quantity_source": "sam_original_notice",
+                "single_product": True,
+                "solicitation_id": sol,
+            }
+        # Notice exists but synopsis has no single qty — try public notice HTML
+        # (free) before declaring schedule/attachment work still required.
+        official = res.get("official_url") or (
+            f"https://sam.gov/opp/{res.get('notice_id')}/view" if res.get("notice_id") else None
+        )
+        if official:
+            try:
+                from m3.research.http_util import fetch_text
 
-    return [description_lookup, sam_lookup]
+                status, _final, html = fetch_text(str(official), timeout=20.0)
+                if status < 400 and html:
+                    found_html = extract_single_quantity_from_text(html)
+                    if found_html:
+                        _stamp_qty_lookup(
+                            award,
+                            "resolved_from_sam_notice_html",
+                            solicitation_id=sol,
+                            notice_id=res.get("notice_id"),
+                            official_url=official,
+                        )
+                        return {
+                            **found_html,
+                            "quantity_source": "sam_original_notice_html",
+                            "single_product": True,
+                            "solicitation_id": sol,
+                        }
+            except Exception as exc:  # noqa: BLE001
+                _stamp_qty_lookup(
+                    award,
+                    "sam_notice_html_fetch_failed",
+                    solicitation_id=sol,
+                    error=str(exc)[:120],
+                )
+        _stamp_qty_lookup(
+            award,
+            "sam_notice_found_no_qty_in_text",
+            solicitation_id=sol,
+            notice_id=res.get("notice_id"),
+            official_url=official,
+            note=(
+                "Original notice located; synopsis/HTML lack a single unambiguous "
+                "quantity. Awarded purchasing schedule / attachments still required."
+            ),
+        )
+        return None
+
+    def sam_archive_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
+        """Free public falextracts (archived + daily CSV) — no Opportunities API."""
+        sol = solicitation_id_of(award)
+        if not sol:
+            return None
+        try:
+            from m3.research.sam_archive_extract import lookup_quantity_for_award
+
+            found = lookup_quantity_for_award(award)
+        except Exception as exc:  # noqa: BLE001
+            _stamp_qty_lookup(
+                award,
+                "sam_archive_lookup_error",
+                solicitation_id=sol,
+                error=str(exc)[:160],
+            )
+            return None
+        if not found:
+            # Only stamp miss when we already tried API / description — keep
+            # status if a stronger stamp exists.
+            if not award.get("quantity_lookup_status") or str(
+                award.get("quantity_lookup_status")
+            ).startswith("not_attempted"):
+                _stamp_qty_lookup(
+                    award,
+                    "sam_archive_not_cached",
+                    solicitation_id=sol,
+                    note="Run hist-archive-qty job to scan public FY extracts.",
+                )
+            return None
+        _stamp_qty_lookup(
+            award,
+            "resolved_from_sam_archive_extract",
+            solicitation_id=sol,
+            notice_id=found.get("archive_notice_id") or found.get("notice_id"),
+            link=found.get("archive_link") or found.get("notice_link"),
+        )
+        return found
+
+    return [description_lookup, sam_archive_lookup, sam_lookup]
+
+
+def _archive_only_quantity_lookups(opp: Opportunity) -> list:
+    """Archive + description only — no SAM Opportunities API (fast apply path)."""
+    full = _original_contract_quantity_lookups(opp)
+    # description_lookup, sam_archive_lookup, sam_lookup — drop the API call.
+    return list(full[:2])
 
 
 def _step_historical(opp: Opportunity) -> dict[str, Any]:
@@ -1503,6 +1750,38 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         "what_they_want": raw0.get("what_they_want") or profile.get("what_they_want"),
         "body_text": (raw0.get("description") or "")[:2000],
     }
+    # Backfill solicitation_id on prior EXACT awards that never got detail enrichment.
+    prior0 = raw0.get("historical_research") if isinstance(raw0.get("historical_research"), dict) else {}
+    prior_awards0 = [a for a in (prior0.get("awards") or []) if isinstance(a, dict)]
+    try:
+        from m3.research.historical_usaspending import enrich_award_with_usaspending_detail
+
+        enriched_n = 0
+        for a in prior_awards0:
+            mc = str(a.get("match_class") or "").upper()
+            if not mc.startswith("EXACT"):
+                continue
+            if a.get("solicitation_id") and a.get("quantity") not in (None, "", "null"):
+                continue
+            if a.get("generated_internal_id") or a.get("award_id"):
+                if not a.get("generated_internal_id") and a.get("award_id"):
+                    # USAspending detail needs generated_internal_id; skip bare PIID.
+                    continue
+                enrich_award_with_usaspending_detail(a)
+                enriched_n += 1
+            if enriched_n >= 15:
+                break
+        if enriched_n and prior_awards0:
+            raw0 = _raw(opp)
+            hist_prior = dict(raw0.get("historical_research") or {})
+            hist_prior["awards"] = prior_awards0
+            hist_prior["detail_enrichment_at"] = _utc()
+            hist_prior["detail_enrichment_count"] = enriched_n
+            raw0["historical_research"] = hist_prior
+            opp.raw_evidence = raw0
+    except Exception:
+        pass
+
     hist = research_historical_for_item(
         item,
         live_usaspending=True,
@@ -1560,6 +1839,14 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         )
         hist["merged_with_prior_awards"] = True
     raw.pop("historical_refresh", None)  # one-time refresh consumed by this run
+    awards_for_gap = list(hist.get("awards") or [])
+    try:
+        from m3.research.historical_quantity import triage_exact_award_quantity_gaps
+
+        triage_stats = triage_exact_award_quantity_gaps(awards_for_gap)
+    except Exception:
+        triage_stats = {}
+    qty_gap = _historical_quantity_gap_summary(awards_for_gap)
     hist_blob = stamp(
         {
             "ok": hist.get("ok"),
@@ -1567,8 +1854,10 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
             "exact_product_matches": hist.get("exact_product_matches"),
             "derived_unit_prices": hist.get("derived_unit_prices"),
             "quantity_resolution": hist.get("quantity_resolution"),
+            "quantity_gap_triage": triage_stats,
+            "quantity_gap_summary": qty_gap,
             "market_context_only": hist.get("market_context_only"),
-            "awards": (hist.get("awards") or [])[:12],
+            "awards": awards_for_gap[:12],
             "pricing_profile": hist.get("pricing_profile"),
             "research_plan": hist.get("research_plan"),
             "keywords": hist.get("keywords"),
@@ -1579,6 +1868,11 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
             "errors": hist.get("errors") or [],
             "at": _utc(),
             "source": hist.get("mode") or hist.get("source") or "usaspending",
+            "note": (
+                "Chain: award → solicitation → schedule/qty → unit $. "
+                "quantity_gap_summary separates not-researched, alternate-doc "
+                "(archive/schedule), and exhausted free API channels."
+            ),
         },
         outcome=outcome,
         usable=bool(hist.get("research_usable")) or int(hist.get("usable_unit_prices") or 0) > 0,

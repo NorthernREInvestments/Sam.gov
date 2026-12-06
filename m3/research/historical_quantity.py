@@ -47,6 +47,11 @@ _QTY_PATTERNS = [
         rf"({_NUM})\s*({_UOM_WORDS})?\b",
         re.IGNORECASE,
     ),
+    # SAM archive CLIN pipes: "|0001|3 ea|90|" / "|0001|12 each|"
+    re.compile(
+        rf"\|\s*\d{{4}}[A-Z]?\s*\|\s*({_NUM})\s*({_UOM_WORDS})\s*\|",
+        re.IGNORECASE,
+    ),
     # CLIN style: "0001  LAPTOP COMPUTER  30 EA  $500.00"
     re.compile(
         rf"^\s*\d{{4}}[A-Z]?\s+.*?\s({_NUM})\s+({_UOM_WORDS})\b",
@@ -63,12 +68,33 @@ _QTY_PATTERNS = [
 ]
 
 
-def extract_single_quantity_from_text(text: str | None) -> dict[str, Any] | None:
+# UOMs safe to divide an award *total* by (discrete buy count).
+# Reject length/weight/volume tokens — "CHAIN, 25 FT" is not qty=25.
+_DISCRETE_UOM = re.compile(
+    r"^(?:each|ea|units?|pcs|pieces?|sets?|kits?|boxes|box|cases?|cartons?|"
+    r"packs?|pairs?|dozen|ea\.)$",
+    re.IGNORECASE,
+)
+_NON_DISCRETE_UOM = re.compile(
+    r"^(?:ft|feet|foot|yards?|yds?|lbs?|pounds?|gal|gallons?|oz|ounces?|"
+    r"kg|kilograms?|meters?|m|cm|mm|in|inch|inches)$",
+    re.IGNORECASE,
+)
+
+
+def extract_single_quantity_from_text(
+    text: str | None,
+    *,
+    discrete_uom_only: bool = True,
+) -> dict[str, Any] | None:
     """One unambiguous quantity from solicitation/notice text, else None.
 
     Multiple *distinct* quantities means a multi-line buy — dividing the
     award total by any one of them would invent a price, so we refuse.
     Repeated mentions of the same quantity are fine.
+
+    When ``discrete_uom_only`` (default), reject ft/lbs/gal etc. so award
+    totals are never divided by a length/weight embedded in the nomenclature.
     """
     body = str(text or "")
     if not body.strip():
@@ -80,6 +106,13 @@ def extract_single_quantity_from_text(text: str | None) -> dict[str, Any] | None
             if qty is None:
                 continue
             uom = (m.group(2) or "").strip() or None
+            if discrete_uom_only:
+                if uom and _NON_DISCRETE_UOM.match(uom):
+                    continue
+                # Bare number with no UOM only counts next to explicit qty words
+                # (first pattern) — standing "500 EA" has UOM; "25 FT" rejected above.
+                if uom and not _DISCRETE_UOM.match(uom):
+                    continue
             start = max(0, m.start() - 60)
             evidence = re.sub(r"\s+", " ", body[start : m.end() + 40]).strip()
             found.setdefault(
@@ -117,6 +150,25 @@ def _record_carried_quantity(award: dict[str, Any]) -> dict[str, Any] | None:
     qty = parse_quantity_value(award.get("quantity"))
     if qty is None:
         return None
+    uom = str(award.get("unit_of_measure") or "").strip()
+    evidence = str(award.get("quantity_evidence") or "")
+    # Drop carried false positives: "25 FT" / "275 FT" nomenclature mistaken as qty.
+    if uom and _NON_DISCRETE_UOM.match(uom):
+        award["quantity"] = None
+        award["unit_price"] = None
+        award["unit_price_derived"] = False
+        award["quantity_verified"] = False
+        award["quantity_lookup_status"] = "rejected_non_discrete_uom"
+        return None
+    if re.search(r"(?i)\b\d[\d,]*\s*(?:ft|feet|foot|yards?|yds?|lbs?)\b", evidence):
+        # Evidence itself is a length/weight token — not a buy count.
+        if not re.search(r"(?i)\b(?:qty|quantity)\b", evidence):
+            award["quantity"] = None
+            award["unit_price"] = None
+            award["unit_price_derived"] = False
+            award["quantity_verified"] = False
+            award["quantity_lookup_status"] = "rejected_length_weight_as_qty"
+            return None
     source = str(award.get("quantity_source") or "").strip()
     if not source and not award.get("quantity_verified"):
         # A quantity with no named source is a claim, not evidence.
@@ -171,6 +223,91 @@ def resolve_award_quantity(
 _DERIVATION_CANDIDATE_PREFIXES = ("EXACT", "VERIFIED_")
 
 
+def _award_date_key(award: dict[str, Any]) -> str:
+    raw = award.get("award_date") or award.get("award_date_signed") or ""
+    return str(raw)[:10]
+
+
+def triage_exact_award_quantity_gaps(awards: list[dict[str, Any]]) -> dict[str, Any]:
+    """Cheap local stamps: classify exact awards without burning SAM credits.
+
+    Separates SAM-eligible (in Opportunities API window) from awards that need
+    archived notice / award-schedule documents, and from rows still missing
+    USAspending detail / solicitation_id.
+    """
+    from datetime import date, datetime, timedelta, timezone
+
+    today = datetime.now(timezone.utc).date()
+    cutoff = today - timedelta(days=370)
+    counts: dict[str, int] = {
+        "examined": 0,
+        "already_stamped": 0,
+        "usable": 0,
+        "outside_window": 0,
+        "sam_eligible": 0,
+        "needs_detail": 0,
+        "missing_sol": 0,
+    }
+    for award in awards or []:
+        if not isinstance(award, dict):
+            continue
+        mc = str(award.get("match_class") or "").upper()
+        if not any(mc.startswith(p) for p in _DERIVATION_CANDIDATE_PREFIXES):
+            continue
+        counts["examined"] += 1
+        if award.get("unit_price") not in (None, "", "null") and (
+            award.get("unit_price_derived")
+            or award.get("quantity_verified")
+            or award.get("quantity_source")
+        ):
+            counts["usable"] += 1
+            continue
+        if award.get("quantity_lookup_status"):
+            counts["already_stamped"] += 1
+            continue
+        sol = solicitation_id_of(award)
+        ad_raw = _award_date_key(award)
+        ad: date | None = None
+        if ad_raw:
+            try:
+                ad = datetime.fromisoformat(ad_raw[:10]).date()
+            except Exception:
+                ad = None
+        # No award date yet → pull USAspending detail before claiming SAM-eligible
+        # (missing dates were falsely queued for SAM, then flipped to outside_window).
+        if ad is None and award.get("generated_internal_id"):
+            award["quantity_lookup_status"] = "needs_usaspending_detail"
+            counts["needs_detail"] += 1
+            continue
+        outside = bool(ad and ad < cutoff)
+        if outside:
+            award["quantity_lookup_status"] = "sam_notice_outside_api_window"
+            award.setdefault("quantity_lookup_attempts", [])
+            if isinstance(award["quantity_lookup_attempts"], list):
+                award["quantity_lookup_attempts"].append(
+                    {
+                        "status": "sam_notice_outside_api_window",
+                        "at": datetime.now(timezone.utc).isoformat(),
+                        "via": "local_triage",
+                        "award_date": ad_raw,
+                        "solicitation_id": sol,
+                    }
+                )
+            counts["outside_window"] += 1
+            continue
+        if not sol:
+            if award.get("generated_internal_id"):
+                award["quantity_lookup_status"] = "needs_usaspending_detail"
+                counts["needs_detail"] += 1
+            else:
+                award["quantity_lookup_status"] = "solicitation_id_missing"
+                counts["missing_sol"] += 1
+            continue
+        award["quantity_lookup_status"] = "not_attempted_sam_eligible"
+        counts["sam_eligible"] += 1
+    return counts
+
+
 def attach_verified_quantities(
     awards: list[dict[str, Any]],
     *,
@@ -183,17 +320,29 @@ def attach_verified_quantities(
     are spent only on exact/verified-match rows with an award total and no
     unit price yet — the only rows where a quantity can legally become a
     derived per-unit price.
+
+    Prefer newest awards first so SAM Opportunities window hits come before
+    older rows that can only be stamped outside_api_window.
     """
-    stats: dict[str, Any] = {"resolved": 0, "external_lookups": 0, "by_source": {}}
-    for award in awards or []:
-        if not isinstance(award, dict):
-            continue
+    stats: dict[str, Any] = {
+        "resolved": 0,
+        "external_lookups": 0,
+        "by_source": {},
+        "by_lookup_status": {},
+        "candidates": 0,
+        "not_attempted": 0,
+    }
+    # Newest first — SAM API window is ~1 year; older awards waste the cap.
+    indexed = [(i, a) for i, a in enumerate(awards or []) if isinstance(a, dict)]
+    indexed.sort(key=lambda pair: _award_date_key(pair[1]), reverse=True)
+    for _i, award in indexed:
         carried = _record_carried_quantity(award)
         if carried:
             _apply_evidence(award, carried)
             stats["resolved"] += 1
             src = str(carried.get("quantity_source") or "record")
             stats["by_source"][src] = stats["by_source"].get(src, 0) + 1
+            award["quantity_lookup_status"] = "resolved_carried"
             continue
         mc = str(award.get("match_class") or "").upper()
         candidate = (
@@ -201,7 +350,22 @@ def attach_verified_quantities(
             and award.get("total_award_value") not in (None, "", "null")
             and any(mc.startswith(p) for p in _DERIVATION_CANDIDATE_PREFIXES)
         )
-        if not candidate or not lookups or stats["external_lookups"] >= max_external_lookups:
+        if not candidate:
+            continue
+        stats["candidates"] += 1
+        if not lookups or stats["external_lookups"] >= max_external_lookups:
+            # Distinguish "we never tried" from "public sources exhausted".
+            if not award.get("quantity_lookup_status"):
+                award["quantity_lookup_status"] = (
+                    "not_attempted_lookup_cap"
+                    if lookups
+                    else "not_attempted_no_lookups"
+                )
+            stats["not_attempted"] += 1
+            status = str(award.get("quantity_lookup_status") or "not_attempted")
+            stats["by_lookup_status"][status] = (
+                stats["by_lookup_status"].get(status, 0) + 1
+            )
             continue
         stats["external_lookups"] += 1
         ev = resolve_award_quantity(award, lookups=lookups)
@@ -209,4 +373,6 @@ def attach_verified_quantities(
             stats["resolved"] += 1
             src = str(ev.get("quantity_source") or "unknown")
             stats["by_source"][src] = stats["by_source"].get(src, 0) + 1
+        status = str(award.get("quantity_lookup_status") or "lookup_ran_no_status")
+        stats["by_lookup_status"][status] = stats["by_lookup_status"].get(status, 0) + 1
     return stats

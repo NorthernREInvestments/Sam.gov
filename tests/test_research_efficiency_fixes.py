@@ -117,6 +117,120 @@ def test_td_not_found_classified(monkeypatch):
     assert hit["error"] == "product_not_in_catalog"
 
 
+def test_quantity_gap_summary_separates_not_researched():
+    from m3.research.auto_pipeline import _historical_quantity_gap_summary
+
+    awards = [
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 1000,
+            "unit_price": 10,
+            "unit_price_derived": True,
+            "quantity_verified": True,
+            "quantity_lookup_status": "resolved_from_sam_notice",
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 2000,
+            "quantity_lookup_status": "sam_search_budget_blocked",
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 3000,
+            "quantity_lookup_status": "sam_notice_outside_api_window",
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 4000,
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 5000,
+            "quantity_lookup_status": "solicitation_id_missing_after_detail",
+        },
+    ]
+    gap = _historical_quantity_gap_summary(awards)
+    assert gap["exact_or_verified_awards"] == 5
+    assert gap["usable_unit_prices"] == 1
+    # outside_api_window needs archive/schedule — not final unavailability
+    assert gap["needs_alternate_document_channel"] == 1
+    assert gap["exhausted_public_channels"] == 1
+    assert gap["not_sufficiently_researched"] == 2
+
+
+def test_triage_stamps_sam_eligible_vs_outside_window():
+    from datetime import date, timedelta
+
+    from m3.research.historical_quantity import triage_exact_award_quantity_gaps
+
+    recent = (date.today() - timedelta(days=30)).isoformat()
+    old = (date.today() - timedelta(days=800)).isoformat()
+    awards = [
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 100,
+            "solicitation_id": "N0010426QAA01",
+            "award_date": recent,
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 200,
+            "solicitation_id": "N0010422QAA01",
+            "award_date": old,
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 300,
+            "generated_internal_id": "CONT_ID_1",
+            "award_date": recent,
+        },
+        {
+            "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+            "total_award_value": 400,
+            "solicitation_id": "N0010426QBB01",
+            "generated_internal_id": "CONT_ID_2",
+            # no award_date → must enrich before SAM claim
+        },
+    ]
+    stats = triage_exact_award_quantity_gaps(awards)
+    assert stats["sam_eligible"] == 1
+    assert stats["outside_window"] == 1
+    assert stats["needs_detail"] == 2
+    assert awards[0]["quantity_lookup_status"] == "not_attempted_sam_eligible"
+    assert awards[1]["quantity_lookup_status"] == "sam_notice_outside_api_window"
+    assert awards[2]["quantity_lookup_status"] == "needs_usaspending_detail"
+    assert awards[3]["quantity_lookup_status"] == "needs_usaspending_detail"
+
+
+def test_sam_archive_description_yields_quantity():
+    from m3.research.sam_archive_extract import quantity_from_archive_row
+
+    row = {
+        "NoticeId": "abc",
+        "Sol#": "SPRPA125QES64",
+        "Type": "Solicitation",
+        "Description": (
+            "DESIRED AND REQUIRED TIME OF DELIVERY (JUNE 1997)|29|0001|3 ea|90|"
+            "WIDE AREA Pricing and delivery due for quantity of 3 each."
+        ),
+        "Link": "https://sam.gov/opp/abc/view",
+    }
+    qty = quantity_from_archive_row(row)
+    assert qty is not None
+    assert qty["quantity"] == 3.0
+    assert qty["quantity_source"] == "sam_archive_extract_description"
+
+
+def test_find_notice_marks_outside_api_window():
+    from datetime import date, timedelta
+    from m3.research.sam_client import find_notice_by_solicitation_number
+
+    old = (date.today() - timedelta(days=800)).isoformat()
+    res = find_notice_by_solicitation_number("N0010423QFB17", award_date=old)
+    assert res.get("found") is False
+    assert res.get("error") == "outside_api_window"
+
+
 def test_empty_historical_stub_not_research_complete():
     from types import SimpleNamespace
     from datetime import datetime, timezone, timedelta

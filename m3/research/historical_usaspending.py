@@ -140,71 +140,28 @@ def search_awards_by_keyword(
         if not isinstance(row, dict):
             continue
         items.append(_normalize_spending_row(row, keywords=kws))
-    # Enrich top exact-ish hits with award detail (offers, solicitation id) — free API
-    for item in items[:5]:
-        gid = item.get("generated_internal_id")
-        if not gid:
+    # Enrich EXACT matches first (need solicitation_id for qty hunt), then other
+    # top hits. Free USAspending detail API — previously only items[:5], which
+    # left most exact MPN hits without solicitation_id.
+    enrich_order: list[dict[str, Any]] = []
+    seen_gid: set[str] = set()
+    for item in items:
+        mc = str(item.get("match_class") or "").upper()
+        if mc.startswith("EXACT"):
+            gid = str(item.get("generated_internal_id") or "")
+            if gid and gid not in seen_gid:
+                seen_gid.add(gid)
+                enrich_order.append(item)
+    for item in items:
+        gid = str(item.get("generated_internal_id") or "")
+        if not gid or gid in seen_gid:
             continue
-        detail = fetch_award_detail(str(gid))
-        if not detail.get("ok"):
-            item["detail_error"] = detail.get("error")
-            continue
-        d = detail.get("data") or {}
-        latest = d.get("latest_transaction_contract_data") or {}
-        # The solicitation number is the key to the ORIGINAL contract — its
-        # documents carry the quantity USAspending never returns.
-        if latest.get("solicitation_identifier"):
-            item["solicitation_id"] = latest.get("solicitation_identifier")
-        if d.get("date_signed"):
-            item["award_date_signed"] = d.get("date_signed")
-        # Prefer the richest free description for quantity extraction.
-        detail_desc_parts = [
-            d.get("description"),
-            latest.get("product_or_service_description"),
-            latest.get("transaction_description"),
-            item.get("description"),
-        ]
-        detail_desc = " | ".join(
-            str(p).strip() for p in detail_desc_parts if p and str(p).strip()
-        )
-        if detail_desc and (
-            not item.get("description")
-            or len(detail_desc) > len(str(item.get("description") or ""))
-        ):
-            item["description"] = detail_desc[:2000]
-        item["award_detail"] = {
-            "total_obligation": d.get("total_obligation"),
-            "base_and_all_options": d.get("base_and_all_options"),
-            "solicitation_identifier": latest.get("solicitation_identifier"),
-            "number_of_offers_received": latest.get("number_of_offers_received"),
-            "extent_competed_description": latest.get("extent_competed_description"),
-            "type_of_contract_pricing_description": latest.get("type_of_contract_pricing_description"),
-            "naics": latest.get("naics"),
-            "psc": latest.get("product_or_service_code"),
-            "description": detail_desc[:2000] if detail_desc else None,
-            "source_url": f"{USASPENDING_UI}award/{gid}",
-        }
-        # Free quantity channel: unambiguous qty printed on the award itself.
-        if item.get("quantity") in (None, "", "null") and detail_desc:
-            try:
-                from m3.research.historical_quantity import extract_single_quantity_from_text
-
-                found_qty = extract_single_quantity_from_text(detail_desc)
-            except Exception:
-                found_qty = None
-            if found_qty and found_qty.get("quantity"):
-                item["quantity"] = found_qty["quantity"]
-                item["unit_of_measure"] = found_qty.get("unit_of_measure") or "EA"
-                item["quantity_source"] = "usaspending_award_detail_description"
-                item["quantity_evidence"] = found_qty.get("quantity_evidence") or detail_desc[:160]
-                item["quantity_verified"] = True
-                item.setdefault("single_product", True)
-        if latest.get("number_of_offers_received") not in (None, ""):
-            try:
-                item["bidder_count"] = int(str(latest.get("number_of_offers_received")).strip())
-            except Exception:
-                pass
-        item["source_url"] = f"{USASPENDING_UI}award/{gid}"
+        seen_gid.add(gid)
+        enrich_order.append(item)
+        if len(enrich_order) >= 25:
+            break
+    for item in enrich_order[:25]:
+        enrich_award_with_usaspending_detail(item)
     result = {
         "ok": True,
         "items": items,
@@ -223,6 +180,119 @@ def search_awards_by_keyword(
     }
     _try_cache_put(cache_key, _CACHE_KIND_SEARCH, result)
     return result
+
+
+def enrich_award_with_usaspending_detail(item: dict[str, Any]) -> dict[str, Any]:
+    """Attach solicitation_id, richer description, bidder count, and free qty.
+
+    Mutates ``item`` and returns it. Safe to call repeatedly — skips when detail
+    already present with a solicitation id.
+    """
+    if not isinstance(item, dict):
+        return item
+    # Already enriched: still try free qty from carried description if missing.
+    if item.get("solicitation_id") and isinstance(item.get("award_detail"), dict):
+        if item.get("quantity") in (None, "", "null"):
+            desc = str(item.get("description") or "") or str(
+                (item.get("award_detail") or {}).get("description") or ""
+            )
+            if desc:
+                try:
+                    from m3.research.historical_quantity import (
+                        extract_single_quantity_from_text,
+                    )
+
+                    found_qty = extract_single_quantity_from_text(desc)
+                except Exception:
+                    found_qty = None
+                if found_qty and found_qty.get("quantity"):
+                    item["quantity"] = found_qty["quantity"]
+                    item["unit_of_measure"] = found_qty.get("unit_of_measure") or "EA"
+                    item["quantity_source"] = "usaspending_award_detail_description"
+                    item["quantity_evidence"] = (
+                        found_qty.get("quantity_evidence") or desc[:160]
+                    )
+                    item["quantity_verified"] = True
+                    item.setdefault("single_product", True)
+                    item["quantity_lookup_status"] = "resolved_from_award_detail"
+            if item.get("quantity") in (None, "", "null"):
+                item.setdefault(
+                    "quantity_lookup_status", "has_solicitation_qty_not_resolved"
+                )
+        return item
+    gid = item.get("generated_internal_id")
+    if not gid:
+        item["detail_error"] = "missing_generated_internal_id"
+        item["quantity_lookup_status"] = "solicitation_id_missing"
+        return item
+    detail = fetch_award_detail(str(gid))
+    if not detail.get("ok"):
+        item["detail_error"] = detail.get("error")
+        item.setdefault("quantity_lookup_status", "detail_fetch_failed")
+        return item
+    d = detail.get("data") or {}
+    latest = d.get("latest_transaction_contract_data") or {}
+    # The solicitation number is the key to the ORIGINAL contract — its
+    # documents carry the quantity USAspending never returns.
+    if latest.get("solicitation_identifier"):
+        item["solicitation_id"] = latest.get("solicitation_identifier")
+    if d.get("date_signed"):
+        item["award_date_signed"] = d.get("date_signed")
+    detail_desc_parts = [
+        d.get("description"),
+        latest.get("product_or_service_description"),
+        latest.get("transaction_description"),
+        item.get("description"),
+    ]
+    detail_desc = " | ".join(
+        str(p).strip() for p in detail_desc_parts if p and str(p).strip()
+    )
+    if detail_desc and (
+        not item.get("description")
+        or len(detail_desc) > len(str(item.get("description") or ""))
+    ):
+        item["description"] = detail_desc[:2000]
+    item["award_detail"] = {
+        "total_obligation": d.get("total_obligation"),
+        "base_and_all_options": d.get("base_and_all_options"),
+        "solicitation_identifier": latest.get("solicitation_identifier"),
+        "number_of_offers_received": latest.get("number_of_offers_received"),
+        "extent_competed_description": latest.get("extent_competed_description"),
+        "type_of_contract_pricing_description": latest.get(
+            "type_of_contract_pricing_description"
+        ),
+        "naics": latest.get("naics"),
+        "psc": latest.get("product_or_service_code"),
+        "description": detail_desc[:2000] if detail_desc else None,
+        "source_url": f"{USASPENDING_UI}award/{gid}",
+        "cache_hit": bool(detail.get("cache_hit")),
+    }
+    if item.get("quantity") in (None, "", "null") and detail_desc:
+        try:
+            from m3.research.historical_quantity import extract_single_quantity_from_text
+
+            found_qty = extract_single_quantity_from_text(detail_desc)
+        except Exception:
+            found_qty = None
+        if found_qty and found_qty.get("quantity"):
+            item["quantity"] = found_qty["quantity"]
+            item["unit_of_measure"] = found_qty.get("unit_of_measure") or "EA"
+            item["quantity_source"] = "usaspending_award_detail_description"
+            item["quantity_evidence"] = found_qty.get("quantity_evidence") or detail_desc[:160]
+            item["quantity_verified"] = True
+            item.setdefault("single_product", True)
+            item["quantity_lookup_status"] = "resolved_from_award_detail"
+    if latest.get("number_of_offers_received") not in (None, ""):
+        try:
+            item["bidder_count"] = int(str(latest.get("number_of_offers_received")).strip())
+        except Exception:
+            pass
+    item["source_url"] = f"{USASPENDING_UI}award/{gid}"
+    if not item.get("solicitation_id"):
+        item.setdefault("quantity_lookup_status", "solicitation_id_missing_after_detail")
+    elif item.get("quantity") in (None, "", "null"):
+        item.setdefault("quantity_lookup_status", "has_solicitation_qty_not_resolved")
+    return item
 
 
 def fetch_award_detail(generated_internal_id: str, *, timeout: float = 40.0) -> dict[str, Any]:

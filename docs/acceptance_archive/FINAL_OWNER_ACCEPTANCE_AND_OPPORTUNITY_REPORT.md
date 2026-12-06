@@ -1,15 +1,30 @@
 # M3 Supply — Owner Acceptance & Operational Readiness
 
-**Updated:** 2026-12-05 (commercial research validation on production inventory)  
+**Updated:** 2026-12-05 (historical unit prices from SAM public archives — working retrieval)  
 **Production URL:** https://app.m3supplyllc.com  
 **Four-phase flag:** `FOUR_PHASE_RESEARCH_ENABLED=true` (production)  
 **NextBid:** Locked (`NEXTBID_ENABLED=false`, `NEXTBID_EMERGENCY_STOP=true`)  
 **OpenAI paid web_search:** Disabled  
 **OpenAI day ceiling:** **$1** (temporary $2 window expired 17:00 Denver)  
 **Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
-**Build:** `20261205-commercial-validation`
+**Build:** `20261205-hist-archive-qty` (prior live: `20261205-commercial-validation`)
 
 This is the **single current** owner acceptance / deployment report.
+
+### Historical unit prices — working method (2026-12-05)
+
+**Source that works:** GSA public falextracts (daily + FY archived Contract Opportunities CSVs) — keyless, outside the Opportunities API 1-year window. CLIN/qty in Description → discrete qty → unit $ = award total ÷ qty.
+
+**Validated new unit prices:**
+
+| Current opp | Hist solicitation | Qty | Unit price | Evidence |
+|---|---|---:|---:|---|
+| SPRPA127QYA56 | SPRPA125QES64 | 3 EA | **$10,705.86** | [SAM notice](https://sam.gov/workspace/contract/opp/ed214dec68354e8c979778b3aa09f13e/view) |
+| SPRMM126QGG82 | N0010425QQD32 | 3 EA | **$5,910.67** | [SAM notice](https://sam.gov/workspace/contract/opp/44699d2a8f6344b0b6c4fe8f64228aca/view) |
+| SPRHA4-27-R-0034 | SPRHA4-26-R-0191 | 19 EA | **$24,577.32** | archive “19 EA of NSN…” |
+| SPRHA4-27-R-0070 / R-0953 | SPRHA4-26-R-0482 | 26 EA | **$26,000.00** | archive “26 each of NSN…” |
+
+Safeguards: heartbeats ≤10s, wall-clock per file, DB closed during scan, archive-only apply (no SAM API stalls). Reject ft/lbs as qty. Job: `hist-archive-qty`. Full FY download/scan continues for the ~1.2k outside-window exact awards.
 
 ### Commercial research validation (2026-12-05 night)
 

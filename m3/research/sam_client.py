@@ -334,8 +334,14 @@ def search_opportunities(
     state: str | None = None,
     ptype: str | None = None,
     solnum: str | None = None,
+    active: str | None = "yes",
 ) -> dict[str, Any]:
-    """One budgeted Opportunities v2 search. Persists raw body before return."""
+    """One budgeted Opportunities v2 search. Persists raw body before return.
+
+    ``active`` defaults to ``\"yes\"`` for discovery. Historical quantity hunts
+    may pass ``\"no\"`` (closed notices still inside the posted window) or
+    ``None`` to omit the filter when the API accepts it.
+    """
     if not budget.sam_live_authorized():
         raise SamUnauthorized(
             "SAM.gov not authorized. Set SAM_FEDERAL_DISCOVERY_ENABLED=1 and SAM_GOV_API_KEY."
@@ -357,10 +363,11 @@ def search_opportunities(
         "postedTo": posted_to.strftime("%m/%d/%Y"),
         "limit": max(1, min(int(limit), 1000)),
         "offset": max(0, int(offset)),
-        "active": "yes",
         # Prefer solicitations/RFQs over forecasts/award notices when API accepts ptype
         "ptype": ptype or "o,k,p,r",
     }
+    if active is not None and str(active).strip() != "":
+        params["active"] = str(active).strip().lower()
     if naics_code:
         params["ncode"] = str(naics_code).strip()
     if solnum:
@@ -436,12 +443,11 @@ def find_notice_by_solicitation_number(
 ) -> dict[str, Any]:
     """Locate the ORIGINAL notice for a solicitation number (historical qty hunt).
 
-    SAM's search API only returns active notices and caps the posted window
-    at 1 year, so this mainly finds recent originals — archived ones live in
-    SAM Data Services files, not this API. Asked at research time, on
-    purpose: M3 does not stockpile expired solicitations to answer this
-    later. The underlying search call stays budgeted + persisted by
-    `search_opportunities`; no second solicitation store is kept here.
+    SAM Opportunities v2 caps the posted window at ~1 year. Closed notices in
+    that window are queried with ``active=no`` after ``active=yes``. Older
+    awards outside the window are stamped ``outside_api_window`` — that is a
+    real public-API limit, not “not researched.” Archived files live in SAM
+    Data Services, not this API. Search calls stay budgeted + persisted.
     """
     sol = re.sub(r"[^A-Za-z0-9_-]+", "_", str(solicitation_number or "").strip())[:120]
     if not sol:
@@ -467,37 +473,67 @@ def find_notice_by_solicitation_number(
                     end = None
     end = end or datetime.now(timezone.utc).date()
     start = end - timedelta(days=364)
+    today = datetime.now(timezone.utc).date()
+    # Opportunities v2 cannot retrieve notices whose posted window is entirely
+    # older than ~1 year from today.
+    if end < (today - timedelta(days=370)):
+        return {
+            "ok": True,
+            "found": False,
+            "error": "outside_api_window",
+            "solicitation_number": solicitation_number,
+            "window": {"posted_from": start.isoformat(), "posted_to": end.isoformat()},
+            "note": (
+                "SAM Opportunities v2 search cannot retrieve notices outside its "
+                "~1 year posted window. Quantity must come from award text, "
+                "attachments already kept, or Data Services — not this API."
+            ),
+        }
 
     result: dict[str, Any] = {
         "ok": True,
         "found": False,
         "solicitation_number": solicitation_number,
         "window": {"posted_from": start.isoformat(), "posted_to": end.isoformat()},
+        "active_tried": [],
     }
-    try:
-        res = search_opportunities(
-            posted_from=start,
-            posted_to=end,
-            limit=10,
-            solnum=str(solicitation_number).strip(),
-            ptype="o,k,a",
-        )
-        items = res.get("items") or []
-        if items:
-            item = items[0]
-            result.update(
-                {
-                    "found": True,
-                    "notice": item,
-                    "notice_id": item.get("notice_id"),
-                    "description_text": item.get("description_text"),
-                    "description_url": item.get("description_url"),
-                    "official_url": item.get("official_url"),
-                }
+    # Historical awards are almost always closed. One inactive search first;
+    # fall back to active only when the award window reaches "today" (still open).
+    active_flags = ("no",) if end < today else ("no", "yes")
+    for active_flag in active_flags:
+        try:
+            res = search_opportunities(
+                posted_from=start,
+                posted_to=min(end, today),
+                limit=10,
+                solnum=str(solicitation_number).strip(),
+                ptype="o,k,a",
+                active=active_flag,
             )
-    except (SamBudgetExhausted, SamUnauthorized, SamConfigError) as exc:
-        result = {"ok": False, "found": False, "error": f"{type(exc).__name__}:{exc}"}
-        return result
+            result["active_tried"].append(active_flag)
+            items = res.get("items") or []
+            if items:
+                item = items[0]
+                result.update(
+                    {
+                        "found": True,
+                        "notice": item,
+                        "notice_id": item.get("notice_id"),
+                        "description_text": item.get("description_text"),
+                        "description_url": item.get("description_url"),
+                        "official_url": item.get("official_url"),
+                        "active": active_flag,
+                    }
+                )
+                return result
+        except (SamBudgetExhausted, SamUnauthorized, SamConfigError) as exc:
+            return {
+                "ok": False,
+                "found": False,
+                "error": f"{type(exc).__name__}:{exc}",
+                "solicitation_number": solicitation_number,
+                "active_tried": result.get("active_tried") or [],
+            }
     return result
 
 
