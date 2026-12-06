@@ -515,6 +515,15 @@ def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool
             req = (opp.requirement_class or "").lower()
             if req in {"services", "service", "construction"}:
                 continue
+            # Title shape beats stale product_supply tags (custodial/roof/MAPS).
+            try:
+                from m3.research.auto_pipeline import _NOT_BIDDABLE_PRODUCT_RE
+
+                blob = f"{opp.title or ''} {getattr(opp, 'display_title', None) or ''}"
+                if _NOT_BIDDABLE_PRODUCT_RE.search(blob):
+                    continue
+            except Exception:
+                pass
             pool.append(opp)
 
         for opp in sorted(pool, key=_seed_priority):

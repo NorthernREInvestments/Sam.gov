@@ -1008,6 +1008,13 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"lie-?down\s+zone|contractor\s+lie-?down|"
     r"bread\s+requirement|\bcafe\b|life\s+and\s+ad\s*(?:and|&)\s*d|"
     r"commercial\s+corridor|printing:\s*title\s+forms|"
+    r"\bhvac\b|rooftop\s+unit|case\s+planning|land\s+lease|"
+    r"veg(?:etation)?\s+management|apron\s+replacement|underpass|"
+    r"gateway\s+lighting|sustainment\s+program|\bBOA\b|"
+    r"e-?cigarettes?|tobacco\s+cessation|related\s+audits|"
+    r"site\s+electrical\s+reconfiguration|repair\s+fan|"
+    r"codes?\s+enforcement\s+system|early\s+intervention\s+system|"
+    r"file\s+number\s*:|"
     # Not a firm product buy — park after docs, do not keep hunting qty.
     r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
     r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
