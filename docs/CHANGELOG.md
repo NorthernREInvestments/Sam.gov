@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Worth accuracy UI: partial value, category, delivery place
+
+- Detail page shows purchasing-line valuation completeness (priced vs unpriced, subtotal, whether full contract value is established) so a buyer ballpark is not mistaken for the whole buy.
+- `microwave analyzer` / FieldFox / Keysight classify as `test_measurement`, not kitchen Appliances.
+- Shipping/FOB evidence surfaces Delivery destination and Place of performance separately from listing city/state; Nellis AFB parsed for FA486127Q0003.
+- Build: `20261206-worth-accuracy-ui`.
+
 ## 2026-12-06 — Cap doc workers; keep UI/healthz from DB starvation
 
 - 96 workers + 5m idle-in-txn held ~70 connections; `/healthz` timed out and the site froze.

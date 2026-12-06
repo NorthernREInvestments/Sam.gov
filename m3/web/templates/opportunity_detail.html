@@ -112,8 +112,12 @@
     <dl class="kv">
       <dt>Solicitation #</dt><dd>{{ display.solicitation_number }} <span class="muted">({{ display.field_status.solicitation_number or '—' }})</span></dd>
       <dt>Purchasing entity</dt><dd>{{ display.buyer }} <span class="muted">({{ display.field_status.buyer_name or '—' }})</span></dd>
-      <dt>City</dt><dd>{{ display.city }} <span class="muted">({{ display.field_status.geo_city or '—' }})</span></dd>
-      <dt>State</dt><dd>{{ display.state }} <span class="muted">({{ display.field_status.geo_state or '—' }})</span></dd>
+      <dt>City (listing)</dt><dd>{{ display.city }} <span class="muted">({{ display.field_status.geo_city or '—' }})</span></dd>
+      <dt>State (listing)</dt><dd>{{ display.state }} <span class="muted">({{ display.field_status.geo_state or '—' }})</span></dd>
+      {% if doc_profile is defined and doc_profile.place %}
+      <dt>Delivery / FOB destination</dt><dd>{% if doc_profile.place.delivery_city %}{{ doc_profile.place.delivery_city }}{% if doc_profile.place.delivery_state %}, {{ doc_profile.place.delivery_state }}{% endif %}{% if doc_profile.place.delivery_zip %} {{ doc_profile.place.delivery_zip }}{% endif %}{% elif doc_profile.place.destination_raw %}{{ doc_profile.place.destination_raw }}{% else %}<span class="badge warn">Not yet extracted</span>{% endif %}{% if doc_profile.place.fob %} <span class="muted">(FOB {{ doc_profile.place.fob }}{% if doc_profile.place.freight_paid_by %} · freight {{ doc_profile.place.freight_paid_by|replace('_',' ') }}{% endif %})</span>{% endif %}</dd>
+      <dt>Place of performance</dt><dd>{% if doc_profile.place.delivery_city %}{{ doc_profile.place.delivery_city }}{% if doc_profile.place.delivery_state %}, {{ doc_profile.place.delivery_state }}{% endif %} <span class="muted">(from shipping / FOB evidence — confirm vs award docs)</span>{% else %}<span class="badge warn">Unknown — not published on listing fields retrieved</span>{% endif %}</dd>
+      {% endif %}
       <dt>Closing</dt><dd>{{ display.closing_human }}</dd>
       <dt>Days remaining</dt><dd>{{ display.days_remaining }}</dd>
       <dt>Procurement type</dt><dd>{{ display.procurement_type }}</dd>
@@ -255,13 +259,22 @@
 
   <section>
     <h2>Estimated value and evidence</h2>
+    {% if value_profile is defined and value_profile.completeness %}
     <dl class="kv">
-      <dt>Estimated contract value</dt><dd>{{ display.value }} <span class="muted">({{ display.field_status.estimated_value or '—' }})</span></dd>
+      <dt>Purchasing lines (inventory)</dt><dd>{{ value_profile.completeness.purchasing_lines_total }}</dd>
+      <dt>Lines with verified unit price</dt><dd>{{ value_profile.completeness.lines_with_verified_price }}</dd>
+      <dt>Lines still unpriced</dt><dd>{{ value_profile.completeness.lines_unpriced }}</dd>
+      <dt>Priced-line subtotal</dt><dd>{% if value_profile.completeness.priced_subtotal is not none %}${{ '{:,.0f}'.format(value_profile.completeness.priced_subtotal) }}{% else %}—{% endif %}</dd>
+      <dt>Complete contract value established?</dt><dd>{% if value_profile.completeness.complete_contract_value_established %}<strong>Yes</strong>{% else %}<span class="badge warn">No</span> — {{ value_profile.completeness.note }}{% endif %}</dd>
+    </dl>
+    {% endif %}
+    <dl class="kv">
+      <dt>Displayed estimate / ballpark</dt><dd>{{ display.value }} <span class="muted">({{ display.field_status.estimated_value or '—' }})</span>{% if value_profile is defined and value_profile.estimate_partial %} <span class="badge warn">partial — not full contract value</span>{% endif %}</dd>
       <dt>Evidence class</dt><dd>{{ display.value_class }}</dd>
       <dt>Evidence detail</dt><dd>{{ display.value_evidence }}</dd>
       <dt>Method</dt><dd>{{ display.value_method }}</dd>
     </dl>
-    <p class="muted">Estimated contract value is not profitability. Unknown values remain eligible for discovery.</p>
+    <p class="muted">A ballpark or partial subtotal prioritizes pursuit only — it is not the full contract value unless every purchasing line is priced. It is not a bid price and not profitability.</p>
     {% if value_profile is defined and value_profile.ballpark %}
     <p style="margin:.6rem 0 0"><strong>Ballpark value: ${{ '{:,.0f}'.format(value_profile.ballpark.amount) }}</strong>
       <span class="muted">— source: {{ value_profile.ballpark.source or value_profile.ballpark.kind }}{% if value_profile.ballpark.quantity_basis and value_profile.ballpark.quantity_basis != 'unknown' %} · quantity basis: {{ value_profile.ballpark.quantity_basis }}{% endif %}</span></p>

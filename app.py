@@ -1372,12 +1372,19 @@ def opportunity_detail(
     ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
     _dual_ev = ev.get("dual_pass") if isinstance(ev.get("dual_pass"), dict) else {}
     _vr_ev = ev.get("value_research") if isinstance(ev.get("value_research"), dict) else {}
+    from m3.research.valuation import parse_shipping_place, valuation_line_completeness
+
+    value_completeness = valuation_line_completeness(
+        dual_pass=_dual_ev, value_research=_vr_ev
+    )
     value_profile = {
         "amount": _vr_ev.get("amount"),
         "cls": _vr_ev.get("class"),
         "source": _vr_ev.get("source"),
         "line_item_estimates": _vr_ev.get("line_item_estimates") or [],
-        "estimate_partial": bool(_vr_ev.get("estimate_partial")),
+        "estimate_partial": bool(
+            _vr_ev.get("estimate_partial") or value_completeness.get("estimate_partial")
+        ),
         "margin_floor": _vr_ev.get("margin_floor"),
         "ballpark": _vr_ev.get("ballpark") or {},
         "signals": _vr_ev.get("signals") or [],
@@ -1385,7 +1392,12 @@ def opportunity_detail(
         "sources_exhausted": bool(_vr_ev.get("sources_exhausted")),
         "quantity_basis": _vr_ev.get("quantity_basis"),
         "published_estimates": _vr_ev.get("published_estimates") or [],
+        "completeness": value_completeness,
+        "unpriced_line_count": _vr_ev.get("unpriced_line_count"),
     }
+    place = parse_shipping_place(
+        _dual_ev.get("shipping_delivery") if isinstance(_dual_ev.get("shipping_delivery"), dict) else {}
+    )
     doc_profile = {
         "review_complete": bool(_dual_ev.get("review_complete")),
         "line_items": _dual_ev.get("line_items") or [],
@@ -1393,6 +1405,7 @@ def opportunity_detail(
         "award_basis": _dual_ev.get("award_basis") or {},
         "shipping_delivery": _dual_ev.get("shipping_delivery") or {},
         "clarifications": _dual_ev.get("clarifications") or [],
+        "place": place,
     }
     from m3.research.auto_pipeline import (
         _scope_and_license_blockers,

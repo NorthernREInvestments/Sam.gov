@@ -11,6 +11,7 @@ Wired into the existing research schedule daemon; also runnable via
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,8 @@ from m3.db import SessionLocal
 from m3.models import Opportunity, SolicitationPackage
 from m3.research.enrich import enrich_opportunity_fields
 from m3.research.package import reattempt_package_extractions
+from m3.research.product_category import guess_product_category
+from m3.research.valuation import parse_shipping_place
 
 
 def _utc() -> str:
@@ -57,7 +60,10 @@ def _opp_needs_field_scrub(o: Opportunity) -> bool:
     fs = ev.get("field_status") if isinstance(ev.get("field_status"), dict) else {}
     dual = ev.get("dual_pass") if isinstance(ev.get("dual_pass"), dict) else {}
     ship = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
-    dest = str(ship.get("destination") or "").strip()
+    dest = str(ship.get("destination") or ship.get("evidence") or "").strip()
+    title_blob = " ".join(
+        str(x or "") for x in (o.title, o.display_title, ev.get("what_they_want"), ev.get("official_title"))
+    )
 
     if o.deadline_at and ("deadline_at" in reasons or fs.get("deadline_at") == "not_published"):
         return True
@@ -71,6 +77,13 @@ def _opp_needs_field_scrub(o: Opportunity) -> bool:
     if o.geo_state and "geo_state" in reasons:
         return True
     if o.solicitation_number and "solicitation_number" in reasons:
+        return True
+    # Kitchen "microwave" mistag on test gear (FieldFox / VNA / spectrum analyzer).
+    cat = (o.product_category or "").strip().lower()
+    if cat == "appliances" and re.search(
+        r"(?i)fieldfox|keysight|spectrum\s+analyzer|vector\s+network|microwave\s+analyzer|\bvna\b",
+        title_blob,
+    ):
         return True
     return False
 
@@ -108,9 +121,54 @@ def _scrub_opportunity_fields(db: Session, o: Opportunity) -> dict[str, Any] | N
     if out.get("geo_state") and not o.geo_state:
         o.geo_state = out["geo_state"]
 
+    dual = new_ev.get("dual_pass") if isinstance(new_ev.get("dual_pass"), dict) else {}
+    ship = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
+    place = parse_shipping_place(ship)
+    if place.get("delivery_city") and not (new_ev.get("geo_city") or "").strip():
+        new_ev["geo_city"] = place["delivery_city"]
+        fs = dict(new_ev.get("field_status") or {})
+        fs["geo_city"] = "verified"
+        new_ev["field_status"] = fs
+        reasons = dict(new_ev.get("unavailable_reasons") or {})
+        reasons.pop("geo_city", None)
+        new_ev["unavailable_reasons"] = reasons
+    if place.get("delivery_state") and not o.geo_state:
+        o.geo_state = place["delivery_state"]
+    if place.get("delivery_city") and not ship.get("destination"):
+        ship = dict(ship)
+        ship["destination"] = ", ".join(
+            p
+            for p in (
+                place.get("delivery_city"),
+                place.get("delivery_state"),
+                place.get("delivery_zip"),
+            )
+            if p
+        )
+        dual = dict(dual)
+        dual["shipping_delivery"] = ship
+        new_ev["dual_pass"] = dual
+
+    before_cat = (o.product_category or "").strip().lower()
+    guessed = guess_product_category(
+        o.title, o.display_title, new_ev.get("what_they_want"), new_ev.get("official_title")
+    )
+    cat_changed = False
+    if guessed and guessed != before_cat and (
+        not before_cat or (before_cat == "appliances" and guessed == "test_measurement")
+    ):
+        o.product_category = guessed
+        new_ev["product_category"] = guessed
+        cat_changed = True
+
     after_reasons = dict(new_ev.get("unavailable_reasons") or {})
     after_city = new_ev.get("geo_city")
-    if after_reasons == before_reasons and after_city == before_city and o.geo_state == item.get("geo_state"):
+    if (
+        after_reasons == before_reasons
+        and after_city == before_city
+        and o.geo_state == item.get("geo_state")
+        and not cat_changed
+    ):
         return None
 
     o.raw_evidence = new_ev
@@ -124,6 +182,7 @@ def _scrub_opportunity_fields(db: Session, o: Opportunity) -> dict[str, Any] | N
         "removed_reasons": sorted(set(before_reasons) - set(after_reasons)),
         "geo_city": after_city,
         "geo_city_was": before_city,
+        "product_category": o.product_category if cat_changed else None,
     }
 
 

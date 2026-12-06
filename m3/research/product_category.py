@@ -12,6 +12,7 @@ CATEGORY_CHOICES = (
     "furniture",
     "janitorial",
     "it_hardware",
+    "test_measurement",
     "electrical",
     "automotive",
     "medical",
@@ -31,6 +32,12 @@ CATEGORY_CHOICES = (
 _CATEGORY_SET = set(CATEGORY_CHOICES)
 
 _EXTRA_GUESS = [
+    (
+        "test_measurement",
+        r"fieldfox|keysight|tektronix|spectrum\s+analyzer|vector\s+network|"
+        r"network\s+analyzer|oscilloscope|signal\s+generator|microwave\s+analyzer|"
+        r"\bvna\b|test\s+(?:and\s+)?measurement|electronic\s+test",
+    ),
     ("plumbing", r"plumb|pipe|valve|fitting|faucet"),
     ("fleet_equipment", r"\b(?:truck|trailer|excavator|dozer|forklift|bus|van|boat|tractor)\b"),
     ("industrial_equipment", r"pump|generator|compressor|motor|chiller|boiler|filtration"),
@@ -58,6 +65,9 @@ def normalize_product_category(raw: Any) -> str | None:
         "equipment": "industrial_equipment",
         "heavy_equipment": "fleet_equipment",
         "tools": "industrial_equipment",
+        "test_equipment": "test_measurement",
+        "test_and_measurement": "test_measurement",
+        "electronic_test": "test_measurement",
     }
     return aliases.get(s)
 

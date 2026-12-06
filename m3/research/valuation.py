@@ -341,3 +341,108 @@ def build_value_result(
         "sources_exhausted": exhausted,
         "quantity_basis": quantity_basis,
     }
+
+
+def valuation_line_completeness(
+    *,
+    dual_pass: dict[str, Any] | None,
+    value_research: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Summarize priced vs unpriced purchasing lines — never equate partial subtotal to full value."""
+    dual = dual_pass if isinstance(dual_pass, dict) else {}
+    vr = value_research if isinstance(value_research, dict) else {}
+    lines = dual.get("line_items") if isinstance(dual.get("line_items"), list) else []
+    estimates = (
+        vr.get("line_item_estimates") if isinstance(vr.get("line_item_estimates"), list) else []
+    )
+    purchasing_lines = len(lines) if lines else len(estimates)
+    priced = 0
+    unpriced = 0
+    subtotal = 0.0
+    for e in estimates:
+        if not isinstance(e, dict):
+            continue
+        tot = e.get("line_total")
+        if tot is None and e.get("unit_price") is not None and e.get("quantity") is not None:
+            try:
+                tot = float(e["unit_price"]) * float(e["quantity"])
+            except Exception:
+                tot = None
+        if tot is not None:
+            try:
+                subtotal += float(tot)
+                priced += 1
+            except Exception:
+                unpriced += 1
+        else:
+            unpriced += 1
+    if purchasing_lines and priced + unpriced < purchasing_lines:
+        unpriced = max(unpriced, purchasing_lines - priced)
+    elif not purchasing_lines and (priced or unpriced):
+        purchasing_lines = priced + unpriced
+    partial = bool(vr.get("estimate_partial")) or (
+        purchasing_lines > 0 and unpriced > 0
+    )
+    ballpark_amt = vr.get("amount")
+    try:
+        ballpark_amt = float(ballpark_amt) if ballpark_amt is not None else None
+    except Exception:
+        ballpark_amt = None
+    complete = (
+        purchasing_lines > 0
+        and unpriced == 0
+        and priced == purchasing_lines
+        and not partial
+        and ballpark_amt is not None
+    )
+    return {
+        "purchasing_lines_total": purchasing_lines,
+        "lines_with_verified_price": priced,
+        "lines_unpriced": unpriced,
+        "priced_subtotal": round(subtotal, 2) if priced else None,
+        "ballpark_amount": ballpark_amt,
+        "ballpark_source": (vr.get("ballpark") or {}).get("source") or vr.get("source"),
+        "estimate_partial": partial,
+        "complete_contract_value_established": complete,
+        "note": (
+            "Complete contract value established from priced purchasing lines."
+            if complete
+            else (
+                "Partial — ballpark/subtotal is not the full contract value while lines remain unpriced."
+                if purchasing_lines
+                else "Purchasing-line inventory not yet available for completeness scoring."
+            )
+        ),
+    }
+
+
+_DEST_RE = re.compile(
+    r"(?i)\b([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z0-9]*)*\s+AFB|[A-Z][A-Za-z .'\-]{2,40}),\s*"
+    r"([A-Z]{2})\s+(\d{5})(?:-\d{4})?\b"
+)
+
+
+def parse_shipping_place(shipping: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract delivery / place-of-performance cues from dual-pass shipping_delivery."""
+    ship = shipping if isinstance(shipping, dict) else {}
+    dest = str(ship.get("destination") or "").strip()
+    evidence = str(ship.get("evidence") or "").strip()
+    blob = f"{dest} {evidence}".strip()
+    city = state = zip_code = None
+    m = _DEST_RE.search(blob.replace("  ", " "))
+    if m:
+        city = re.sub(r"\s+", " ", m.group(1)).strip(" ,")
+        state = m.group(2).upper()
+        zip_code = m.group(3)
+    elif dest:
+        city = dest[:80]
+    return {
+        "fob": ship.get("fob"),
+        "freight_paid_by": ship.get("freight_paid_by"),
+        "destination_raw": dest or None,
+        "delivery_city": city,
+        "delivery_state": state,
+        "delivery_zip": zip_code,
+        "evidence": evidence[:240] if evidence else None,
+        "status": ship.get("status"),
+    }

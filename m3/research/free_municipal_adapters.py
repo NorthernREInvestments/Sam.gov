@@ -30,13 +30,20 @@ def _guess_category(title: str) -> str | None:
     mapping = [
         ("furniture", r"furniture|desk|chair"),
         ("janitorial", r"janitorial|custodial|cleaning"),
+        # Test gear before appliances — "Microwave Analyzer" / FieldFox is not a kitchen microwave.
+        (
+            "test_measurement",
+            r"fieldfox|keysight|tektronix|spectrum\s+analyzer|vector\s+network|"
+            r"network\s+analyzer|oscilloscope|signal\s+generator|microwave\s+analyzer|"
+            r"\bvna\b|test\s+(?:and\s+)?measurement|electronic\s+test",
+        ),
         ("it_hardware", r"laptop|computer|server|printer"),
         ("electrical", r"electrical|transformer|conduit|lighting"),
         ("automotive", r"batter(?:y|ies)|automotive|vehicle|tire"),
         ("medical", r"medical|glove|pharmaceutical|ultrasonic"),
         ("safety", r"cone|safety|ppe|guardrail"),
         ("apparel", r"shirt|pant|uniform|polo"),
-        ("appliances", r"microwave|washer|dryer|appliance"),
+        ("appliances", r"microwave\s+oven|washer|dryer|\bappliances?\b"),
         ("fuel", r"fuel|gasoline|diesel"),
         ("building_materials", r"lumber|roofing|insulation|siding|aggregate"),
     ]
