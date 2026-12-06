@@ -845,8 +845,13 @@ def test_not_biddable_regex_catches_road_leo_meat_mistags():
     assert _NOT_BIDDABLE_PRODUCT_RE.search("Commercial Low Earth Orbit (LEO) Destination")
     assert _NOT_BIDDABLE_PRODUCT_RE.search("FY27 2nd Qtr Meat and Subsistence")
     assert _NOT_BIDDABLE_PRODUCT_RE.search("Alice Lake Timber Sale Preparation, Chippewa NF")
+    # Trailing \b used to miss titles ending in ':' / grants / vehicles.
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("659 File Number: 659 Closing Date")
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("AmeriCorps Competitive Grant Applications 2027")
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("Kenworth T880 Work Truck")
     assert not _NOT_BIDDABLE_PRODUCT_RE.search("PV90-4 Ground Power Unit (GPU)")
     assert not _NOT_BIDDABLE_PRODUCT_RE.search("Diagnostic Scan Tools")
+    assert not _NOT_BIDDABLE_PRODUCT_RE.search("B-52 Hydraulic Brake Valve Assembly")
 
 
 def test_package_blob_kind_uses_filename_and_magic():
