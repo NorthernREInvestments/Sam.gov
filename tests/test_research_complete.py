@@ -215,6 +215,60 @@ def test_blank_shipping_after_dual_pass_is_extraction_failure():
     assert not any("figure out shipping" in a.lower() for a in pkg["remaining_manual_actions"])
 
 
+def test_fob_destination_implies_contractor_freight():
+    """FOB destination without freight_paid_by is not an incomplete profile."""
+    from m3.research.research_complete import shipping_terms_ok
+
+    ok, fob, freight = shipping_terms_ok(
+        {"fob": "destination", "freight_paid_by": "unknown"}
+    )
+    assert ok is True
+    assert fob == "destination"
+    assert freight == "contractor_prices_include_delivery"
+    ok2, fob2, fr2 = shipping_terms_ok(
+        {
+            "fob": "unknown",
+            "freight_paid_by": "unknown",
+            "destination": "Whiteman AFB",
+            "delivery_days": "120 days After Receipt of Contract Order",
+        }
+    )
+    assert ok2 is True
+    assert fob2 == "destination"
+    assert fr2 == "contractor_prices_include_delivery"
+    dual = {
+        **_PROFILE,
+        "shipping_delivery": {"fob": "destination", "freight_paid_by": "unknown"},
+        "line_item_profile_attempted_at": "2026-12-04T00:00:00+00:00",
+    }
+    c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
+    assert "shipping_extraction_failed" not in c["blockers"]
+    assert c["checks"]["shipping"]["status"] == "pass"
+
+
+def test_award_type_aliases_are_not_extraction_failures():
+    from m3.research.research_complete import normalize_award_type
+
+    assert normalize_award_type("low_price_technically_acceptable") == (
+        "lowest_price_technically_acceptable"
+    )
+    assert normalize_award_type("multiple_award") == "multiple_award"
+    assert normalize_award_type("Indefinite Delivery/Indefinite Quantity") == (
+        "indefinite_delivery"
+    )
+    dual = {
+        **_PROFILE,
+        "award_basis": {
+            "type": "low_price_technically_acceptable",
+            "evidence": "LPTA",
+        },
+        "line_item_profile_attempted_at": "2026-12-04T00:00:00+00:00",
+    }
+    c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
+    assert "award_basis_extraction_failed" not in c["blockers"]
+    assert c["checks"]["award_basis"]["status"] == "pass"
+
+
 def test_research_package_lists_manual_actions():
     pkg = build_research_package(_opp(raw_evidence=_full_raw()))
     assert pkg["opportunity_summary"]["solicitation_number"] == "SOL-1"

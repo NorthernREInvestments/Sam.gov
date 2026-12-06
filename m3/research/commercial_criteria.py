@@ -722,6 +722,17 @@ _INSTALL_BLOCK_RE = re.compile(
     r"turnkey\s*install|install\s*(?:and|&)\s*commission"
     r")\b"
 )
+# Beyond incidental warranty/"training" boilerplate — FieldFox-class obligations.
+_FULFILLMENT_SERVICE_BLOCK_RE = re.compile(
+    r"(?i)\b("
+    r"\d+\s*days?\s+of\s+(?:on[- ]?site\s+)?(?:\([^)]*\)\s*)?training|"
+    r"on[- ]?site\s+(?:\([^)]*\)\s*)?training|"
+    r"onsite\s+(?:\([^)]*\)\s*)?training|"
+    r"calibration\s+plan|"
+    r"return\s+to\s+\w[\w\s\-]{0,40}calibrat|"
+    r"(?:multi[- ]?year|\d+\s*years?)\s+(?:of\s+)?(?:return[- ]?to[- ]?\w+\s+)?calibrat"
+    r")\b"
+)
 _LICENSE_BLOCK_RE = re.compile(
     r"(?i)\b("
     r"contractor'?s?\s*license\s*required|"
@@ -852,10 +863,12 @@ def evaluate_bid_eligibility(
     else:
         _gate("reseller_eligibility", "unknown", "insufficient_text_to_verify_reseller_terms")
 
-    # 5) No blocking install / insurance / bond / license
+    # 5) No blocking install / insurance / bond / license / fulfillment services
     blocking: list[str] = []
     if _INSTALL_BLOCK_RE.search(blob) or (work.get("requirement_class") or "") == "product_with_significant_installation":
         blocking.append("installation_required")
+    if _FULFILLMENT_SERVICE_BLOCK_RE.search(blob):
+        blocking.append("onsite_training_or_calibration_plan")
     if _LICENSE_BLOCK_RE.search(blob):
         blocking.append("contractor_license_required")
     if BOND_MARKERS.search(blob) and not _BOND_WAIVED_RE.search(blob):

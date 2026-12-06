@@ -37,6 +37,98 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def normalize_award_type(raw: str | None) -> str:
+    """Map model/free-text award labels onto the research-complete vocabulary.
+
+    Dual-pass often returns valid award language that the gate rejected as
+    ``award_basis_extraction_failed`` (e.g. ``low_price_technically_acceptable``
+    vs ``lowest_…``, ``multiple_award``, IDIQ prose). That produced fake
+    "incomplete buying profile" blockers when the profile was already filled.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "unknown"
+    key = (
+        text.lower()
+        .replace("-", "_")
+        .replace("/", " ")
+        .replace(".", " ")
+    )
+    key = "_".join(key.split())
+    aliases = {
+        "unknown": "unknown",
+        "all_or_none": "all_or_none",
+        "per_line_item": "per_line_item",
+        "single_total_price": "single_total_price",
+        "lot_or_group": "lot_or_group",
+        "brand_name_only": "brand_name_only",
+        "lowest_price_technically_acceptable": "lowest_price_technically_acceptable",
+        "low_price_technically_acceptable": "lowest_price_technically_acceptable",
+        "lpta": "lowest_price_technically_acceptable",
+        "single_award": "single_award",
+        "multiple_award": "multiple_award",
+        "multi_award": "multiple_award",
+        "basis_for_award_stated": "basis_for_award_stated",
+        "indefinite_delivery": "indefinite_delivery",
+        "indefinite_delivery_indefinite_quantity": "indefinite_delivery",
+        "idiq": "indefinite_delivery",
+    }
+    if key in aliases:
+        return aliases[key]
+    if "all_or_none" in key or "allornone" in key:
+        return "all_or_none"
+    if "per_line" in key or "line_item" in key or "item_by_item" in key:
+        return "per_line_item"
+    if "lpta" in key or "lowest_price" in key or "low_price_technically" in key:
+        return "lowest_price_technically_acceptable"
+    if "idiq" in key or "indefinite_delivery" in key:
+        return "indefinite_delivery"
+    if "multiple_award" in key or "multi_award" in key:
+        return "multiple_award"
+    if "lot" in key and "group" in key:
+        return "lot_or_group"
+    if "lump" in key or "single_total" in key:
+        return "single_total_price"
+    # Free-text but clearly stated — do not treat as extraction failure.
+    if len(text) >= 12 and text.lower() not in {"unknown", "n/a", "na", "none"}:
+        return "basis_for_award_stated"
+    return "unknown"
+
+
+def shipping_terms_ok(ship: dict[str, Any]) -> tuple[bool, str, str]:
+    """Return (ok, fob, freight). FOB destination implies contractor freight."""
+    fob = str(ship.get("fob") or "unknown").strip().lower() or "unknown"
+    freight = str(ship.get("freight_paid_by") or "unknown").strip().lower() or "unknown"
+    status = str(ship.get("status") or "").strip().lower()
+    destination = str(ship.get("destination") or "").strip()
+    delivery_days = str(ship.get("delivery_days") or "").strip()
+    evidence = str(ship.get("evidence") or "").strip().lower()
+    if status in {"not_applicable", "na"} or freight == "not_applicable":
+        return True, fob, freight
+    # Dual often leaves fob=unknown while capturing a delivery place (e.g. AFB).
+    if fob in {"", "unknown", "none", "n/a", "na"}:
+        if destination and destination.lower() not in {"unknown", "n/a", "na", "none"}:
+            fob = "destination"
+        elif "fob destination" in evidence or "f.o.b. destination" in evidence:
+            fob = "destination"
+        elif "fob origin" in evidence or "f.o.b. origin" in evidence:
+            fob = "origin"
+        elif delivery_days and destination:
+            fob = "destination"
+    if fob in {"destination", "fob_destination", "dest"}:
+        fob = "destination"
+        if freight in {"", "unknown", "none", "n/a", "na"}:
+            freight = "contractor_prices_include_delivery"
+    if fob in {"origin", "fob_origin"}:
+        fob = "origin"
+    if freight in {"contractor", "seller", "vendor", "buyer_includes_freight"}:
+        freight = "contractor_prices_include_delivery"
+    if freight in {"buyer", "government_pays", "gov"}:
+        freight = "government"
+    ok = fob not in {"", "unknown"} and freight not in {"", "unknown"}
+    return ok, fob, freight
+
+
 def _step_ran(completed: list[Any], token: str, payload: dict[str, Any]) -> bool:
     if token in completed:
         return True
@@ -474,7 +566,7 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         if line_status.get("needs_retry"):
             extraction_failures.append("line_items")
 
-    award_type = str(award.get("type") or "unknown") if award else "unknown"
+    award_type = normalize_award_type(award.get("type") if award else None)
     _KNOWN_AWARD = {
         "all_or_none",
         "per_line_item",
@@ -483,6 +575,8 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         "brand_name_only",
         "lowest_price_technically_acceptable",
         "single_award",
+        "multiple_award",
+        "indefinite_delivery",
         "basis_for_award_stated",
     }
     if award_type in _KNOWN_AWARD:
@@ -503,18 +597,16 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         blockers.append("award_basis_extraction_failed")
         extraction_failures.append("award_basis")
 
-    fob = str(ship.get("fob") or "unknown") if ship else "unknown"
-    freight = str(ship.get("freight_paid_by") or "unknown") if ship else "unknown"
-    ship_status = str(ship.get("status") or "")
-    ship_ok = fob != "unknown" and freight != "unknown"
+    ship_ok, fob, freight = shipping_terms_ok(ship if ship else {})
+    ship_status = str(ship.get("status") or "") if ship else ""
     ship_na = ship_status in {"not_applicable", "na"} or freight == "not_applicable"
     if ship_ok:
         checks["shipping"] = {
             "status": "pass",
             "fob": fob,
             "freight_paid_by": freight,
-            "destination": ship.get("destination"),
-            "delivery_days": ship.get("delivery_days"),
+            "destination": ship.get("destination") if ship else None,
+            "delivery_days": ship.get("delivery_days") if ship else None,
         }
     elif ship_na:
         checks["shipping"] = {

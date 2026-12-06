@@ -1477,13 +1477,20 @@ def _acquire_solicitation_package_inner(
         doc.is_amendment = bool(spec.get("is_amendment"))
         doc.meta = {**(doc.meta or {}), **(spec.get("meta") or {})}
         if doc.download_status == "downloaded" and doc.content_hash and not refresh:
-            downloaded += 1
-            storage_bytes += int(doc.file_size or 0)
-            if doc.extraction_status == "extracted":
-                extracted += 1
-            elif _reattempt_doc_extraction(doc):
-                extracted += 1
-            continue
+            stored = Path(str(doc.storage_path or "").replace("\\", "/"))
+            if stored.is_file():
+                if doc.storage_path != stored.as_posix():
+                    doc.storage_path = stored.as_posix()
+                downloaded += 1
+                storage_bytes += int(doc.file_size or 0)
+                if doc.extraction_status == "extracted":
+                    extracted += 1
+                elif _reattempt_doc_extraction(doc):
+                    extracted += 1
+                continue
+            # Phantom downloaded row (Windows path / missing volume bytes) → re-fetch.
+            doc.download_status = "pending"
+            doc.failure_reason = "missing_blob_requeue"
         # Download
         try:
             validate_public_https_url(url)
@@ -1528,7 +1535,9 @@ def _acquire_solicitation_package_inner(
             if not path.exists():
                 path.write_bytes(data)
             doc.content_hash = ch
-            doc.storage_path = str(path)
+            # Always POSIX — Windows str(Path) wrote `\data\...` into prod and
+            # duals fell back to excerpts because Railway could not open the blobs.
+            doc.storage_path = path.as_posix()
             doc.file_size = len(data)
             doc.file_format = fmt
             doc.download_status = "downloaded"
@@ -1593,7 +1602,7 @@ def _acquire_solicitation_package_inner(
         if not path.exists():
             path.write_bytes(data)
         doc.content_hash = ch
-        doc.storage_path = str(path)
+        doc.storage_path = path.as_posix()
         doc.file_size = len(data)
         doc.file_format = fmt
         doc.download_status = "downloaded"

@@ -108,6 +108,17 @@ _PROFILE = {
         "freight_paid_by": "contractor_prices_include_delivery",
         "destination": "Fort Worth, TX",
     },
+    "document_understanding_method": "openai_dual_pass",
+    "analyzed_at": "2026-12-06T00:00:00+00:00",
+    "coverage": {
+        "pages_total": 12,
+        "pages_analyzed": 12,
+        "pages_independent_review": 12,
+        "pass1_complete": True,
+        "pass2_complete": True,
+        "inventory_complete": True,
+    },
+    "review_complete": True,
 }
 
 
@@ -826,6 +837,110 @@ def test_product_pump_not_killed_by_far_nonpersonal_boilerplate():
     assert evaluate_commercial_promise(opp).get("promising") is True
 
 
+def test_not_biddable_regex_catches_road_leo_meat_mistags():
+    """OpenAI focus was starved by mis-tagged civil/food/space 'product_supply'."""
+    from m3.research.auto_pipeline import _NOT_BIDDABLE_PRODUCT_RE
+
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("Jake Rocks Road Reconstruction")
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("Commercial Low Earth Orbit (LEO) Destination")
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("FY27 2nd Qtr Meat and Subsistence")
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("Alice Lake Timber Sale Preparation, Chippewa NF")
+    assert not _NOT_BIDDABLE_PRODUCT_RE.search("PV90-4 Ground Power Unit (GPU)")
+    assert not _NOT_BIDDABLE_PRODUCT_RE.search("Diagnostic Scan Tools")
+
+
+def test_package_blob_kind_uses_filename_and_magic():
+    """Extensionless content-hash storage paths must still route to extractors."""
+    from m3.research.auto_pipeline import _package_blob_kind
+
+    assert _package_blob_kind("Questions.xlsx", b"PK\x03\x04" + b"spreadsheetml" * 20) == "xlsx"
+    assert _package_blob_kind("Schedule.docx", b"PK\x03\x04" + b"wordprocessingml" * 20) == "docx"
+    assert _package_blob_kind("hash_only", b"%PDF-1.4\n%") == "pdf"
+    # Filename wins when OOXML zip lacks a clear marker in the first bytes.
+    assert _package_blob_kind("Award_Schedule.xlsx", b"PK\x03\x04" + b"\x00" * 100) == "xlsx"
+    assert _package_blob_kind("unknown.bin", b"\x00\x01\x02") == "unknown"
+
+
+def test_fieldfox_training_calibration_blocks_worth():
+    """FA486127Q0003: onsite training + calibration plan are not pure resale."""
+    from m3.research.auto_pipeline import (
+        _fulfillment_obligation_blockers,
+        evaluate_commercial_promise,
+        evaluate_worth_reviewing,
+    )
+
+    dual = {
+        "review_complete": True,
+        "coverage": {
+            "pages_total": 2,
+            "pages_analyzed": 2,
+            "pages_independent_review": 2,
+            "pass1_complete": True,
+            "pass2_complete": True,
+            "inventory_complete": True,
+        },
+        "line_items": [
+            {
+                "description": "N9950D FieldFox Microwave Analyzer",
+                "quantity": "2",
+                "uom": "EA",
+                "mpn": "N9950D",
+            },
+            {
+                "description": "R-50C-011-3 Calibration Plan - Return to Keysight - 3 years",
+                "quantity": "2",
+                "uom": "EA",
+                "mpn": "R-50C-011-3",
+            },
+        ],
+        "line_items_complete": True,
+        "clarifications": [
+            "Keysight 5 days of onsite (JCER) training included with this purchase"
+        ],
+        "award_basis": {"type": "all_or_none", "evidence": "all or none"},
+        "shipping_delivery": {
+            "fob": "destination",
+            "freight_paid_by": "seller",
+            "evidence": "FOB destination",
+        },
+    }
+    opp = _opp(
+        title="Keysight FieldFox Analyzers",
+        quantity="2",
+        raw_evidence={
+            **_promising_raw(),
+            "dual_pass": dual,
+            "requirement_class": "product_supply",
+        },
+    )
+    opp.requirement_class = "product_supply"
+    blockers = _fulfillment_obligation_blockers(opp)
+    assert "fulfillment_obligation:onsite_training" in blockers
+    assert "fulfillment_obligation:calibration_plan" in blockers
+    promise = evaluate_commercial_promise(opp)
+    assert promise.get("promising") is False
+    assert any(str(b).startswith("fulfillment_obligation:") for b in (promise.get("blockers") or []))
+    assert evaluate_worth_reviewing(opp).get("worth_reviewing") is False
+
+
+def test_incidental_warranty_training_word_does_not_block():
+    """Generic warranty / WAWF training boilerplate must not kill product buys."""
+    from m3.research.auto_pipeline import _fulfillment_obligation_blockers
+
+    opp = _opp(
+        title="Industrial torque wrenches",
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [
+                    {"description": "Torque wrench set with 1 year warranty", "quantity": "10"}
+                ],
+                "notes": "Follow WAWF Web-Based Training Course before submitting invoices.",
+            }
+        },
+    )
+    assert _fulfillment_obligation_blockers(opp) == []
+
+
 def test_bulk_reopen_empty_dual_pass_for_docs(monkeypatch):
     from m3.research import auto_pipeline as ap
 
@@ -888,6 +1003,16 @@ def test_dual_pass_free_movable_for_docs_and_incomplete_profile():
         {
             "dual_pass": {
                 "review_complete": True,
+                "document_understanding_method": "openai_dual_pass",
+                "analyzed_at": "2026-12-06T00:00:00+00:00",
+                "coverage": {
+                    "pages_total": 4,
+                    "pages_analyzed": 4,
+                    "pages_independent_review": 4,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "inventory_complete": True,
+                },
                 "line_items": [{"description": "widget", "quantity": "10"}],
                 "award_basis": {"type": "all_or_none"},
                 "shipping_delivery": {

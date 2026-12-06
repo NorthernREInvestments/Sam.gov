@@ -2,6 +2,37 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Single-cohort funnel (finish or kill, no soft idle)
+
+- Capacity ≈144 (`workers×6`). Admit that many; maximize steps until **Worth** or **hard eliminate**.
+- Soft `idle` does **not** free a seat and does **not** finish a contract — incomplete idle members are reopened onto the ladder.
+- Slot frees only on `worth_reviewing` / owner pursuit, or hard kill (parked, expired, non-product, out of scope).
+- **Catch-up fill:** free seats go to furthest-along first (dual → worth gate → commercial → docs).
+- **Ordered multi-funnel:** finish / commercial / docs may run in parallel, but in order — deeper waves first; virgin doc outsiders wait while seats are full of unfinished deeper work.
+- Soft idle ≠ done. Env: `M3_FUNNEL_COHORT_SIZE`. Build: `20261206-funnel-cohort`.
+
+## 2026-12-06 — Finish-line priority (real yield)
+
+- OpenAI drain no longer strips $100k+ / finish_line_priority when packages exceed 40 pages (was starving Miller/GPU duals).
+- Finish-line flag jumps dual queue ahead of doc-churn junk.
+- Build: `20261206-finish-priority`.
+
+## 2026-12-06 — Fake “incomplete buying profile” gate heal
+
+- Award aliases (LPTA spelling variants, multiple_award, IDIQ prose) normalize instead of `award_basis_extraction_failed`.
+- FOB destination with blank freight implies contractor-paid delivery (FAR norm) — stops false `shipping_extraction_failed`.
+- Dual write path heals those fields and clears `line_items_complete` when zero usable lines.
+- Build: `20261206-profile-gate-heal`.
+
+## 2026-12-06 — Package extract + fulfillment obligations (FieldFox)
+
+- Dual package prep no longer treats extensionless content-hash blobs as excerpt-only: route PDF/XLSX/DOCX via original filename + magic bytes (`_package_blob_kind`).
+- Normalize Windows ``\data\...`` storage paths to POSIX on read/write; missing blobs no longer silently freeze dual on short excerpts.
+- Worth/commercial gates block multi-day on-site training and multi-year return-to-OEM calibration plans (`fulfillment_obligation:*`) — not incidental warranty/WAWF “training” boilerplate.
+- Dual prompts require priced training/calibration/OEM-care lines as separate line items.
+- OpenAI drain slices 90s→180s; bind drain generation on OpenAI lane.
+- Build: `20261206-pkg-path-heal`.
+
 ## 2026-12-06 — Worth accuracy UI: partial value, category, delivery place
 
 - Detail page shows purchasing-line valuation completeness (priced vs unpriced, subtotal, whether full contract value is established) so a buyer ballpark is not mistaken for the whole buy.
@@ -708,3 +739,4 @@ Concise running log of material product changes. Prefer updating this file over 
 - Product NAICS discovery defaults; staged SAM discovery; live USAspending exact-product extended price for MARC350A.
 - Dual-pass amendment demo, bid package draft (submission blocked), command-center tools, NextBid offline value audit.
 - Permanent suite advanced to 329 passed / 0 failed (accepted baseline before cleanup).
+

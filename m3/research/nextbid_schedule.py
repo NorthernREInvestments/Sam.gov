@@ -805,6 +805,30 @@ def _run_post_acquisition_auto_pipeline(
                 run_parallel_free_research_batch,
                 scrub_boolean_quantities,
             )
+            # Single-cohort gravity: release idle/parked members, admit into free
+            # slots only — do not open a fresh 144 while the active set is full.
+            try:
+                from m3.research.funnel_cohort import sync_funnel_cohort
+
+                cohort = sync_funnel_cohort(adb, commit=True)
+                phase_timings["funnel_capacity"] = int(cohort.get("capacity") or 0)
+                phase_timings["funnel_active"] = int(cohort.get("active") or 0)
+                phase_timings["funnel_free"] = int(cohort.get("free_slots") or 0)
+                phase_timings["funnel_admitted"] = int(cohort.get("admitted") or 0)
+                phase_timings["funnel_released"] = int(cohort.get("released") or 0)
+                phase_timings["funnel_reopened"] = int(cohort.get("reopened") or 0)
+                print(
+                    "funnel_cohort "
+                    f"cap={phase_timings['funnel_capacity']} "
+                    f"active={phase_timings['funnel_active']} "
+                    f"free={phase_timings['funnel_free']} "
+                    f"admitted={phase_timings['funnel_admitted']} "
+                    f"released={phase_timings['funnel_released']} "
+                    f"reopened={phase_timings['funnel_reopened']}",
+                    flush=True,
+                )
+            except Exception as _fc_exc:  # noqa: BLE001
+                phase_timings["funnel_cohort_error"] = f"{type(_fc_exc).__name__}"[:60]
             # Efficiency: clear fake dual completes + bool qty before OpenAI lane.
             try:
                 fake_dual = reopen_fake_dual_pass_completions(adb, limit=400, commit=True)
@@ -844,8 +868,14 @@ def _run_post_acquisition_auto_pipeline(
 
             def _openai_lane_worker() -> dict[str, Any]:
                 """Own DB session — OpenAI dual-pass while docs/portal also run."""
+                from m3.research.drain_watchdog import (
+                    bind_drain_generation,
+                    current_generation,
+                )
+
                 odb = _SL()
                 t0 = _time.monotonic()
+                bind_drain_generation(current_generation())
                 try:
                     print(
                         f"auto_pipeline_drain openai_lane start focus={openai_focus} "
@@ -855,6 +885,8 @@ def _run_post_acquisition_auto_pipeline(
                     _watchdog_beat("openai_lane", f"focus={openai_focus}")
                     # Multiple short passes so newly-doc'd rows can enter dual_pass
                     # mid-cycle while downloads continue on the other lanes.
+                    # Prefer ~3 min slices so a 34-page dual (~60s) can finish;
+                    # 90s was timing out mid-package with $0 spend.
                     passes: list[dict[str, Any]] = []
                     while _time.monotonic() < stop_at - 3:
                         rem = stop_at - _time.monotonic()
@@ -868,7 +900,9 @@ def _run_post_acquisition_auto_pipeline(
                                 allow_openai=True,
                                 focus_limit=openai_focus,
                                 worth_path_only=False,
-                                stop_at_monotonic=min(stop_at, _time.monotonic() + min(90.0, rem)),
+                                stop_at_monotonic=min(
+                                    stop_at, _time.monotonic() + min(180.0, rem)
+                                ),
                             )
                         )
                         try:
@@ -899,12 +933,22 @@ def _run_post_acquisition_auto_pipeline(
                         "elapsed_sec": round(_time.monotonic() - t0, 2),
                     }
                 finally:
+                    try:
+                        bind_drain_generation(None)
+                    except Exception:
+                        pass
                     odb.close()
 
             # Three lanes at once: SAM files + portal links + OpenAI dual-pass.
+            # Doc admit width = funnel capacity (≈144), not workers×8 churn.
             doc_workers_n = int(doc_capture_worker_count())
-            doc_limit = max(120, doc_workers_n * 8)
-            portal_limit = max(80, doc_workers_n * 4)
+            try:
+                from m3.research.funnel_cohort import funnel_capacity as _funnel_cap
+
+                doc_limit = int(_funnel_cap())
+            except Exception:
+                doc_limit = max(120, doc_workers_n * 6)
+            portal_limit = max(40, min(doc_limit, doc_workers_n * 4))
             doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
             portal_workers = max(16, min(48, doc_workers_n // 2 or 16))
             try:

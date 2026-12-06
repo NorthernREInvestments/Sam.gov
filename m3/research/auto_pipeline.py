@@ -73,6 +73,13 @@ def save_pipeline_state(opp: Opportunity, state: dict[str, Any]) -> None:
     state["updated_at"] = _utc()
     raw[PIPELINE_KEY] = state
     opp.raw_evidence = raw
+    # Gravity funnel: Worth finish or hard eliminate frees a seat — never soft idle.
+    try:
+        from m3.research.funnel_cohort import maybe_release_if_terminal
+
+        maybe_release_if_terminal(opp)
+    except Exception:
+        pass
 
 
 def enqueue_auto_pipeline(opp: Opportunity, *, reason: str = "promoted_ui_ready") -> dict[str, Any]:
@@ -963,6 +970,13 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"concurrent\s*\(shareable\)|maintenance and support|"
     r"aviation fuel|jet fuel|diesel fuel|"
     r"\brental\b|"
+    # Civil works / food / space-ops — mis-tagged product_supply was starving
+    # OpenAI dual-pass focus (road/LEO/meat ahead of welders/GPUs).
+    r"road\s+reconstruction|bridge\s+repair|highway\s+repair|erfo\b|"
+    r"wallkill|subsistence|chewing\s+tobacco|meat\s+and|"
+    r"low\s+earth\s+orbit|\bleo\b\s+destin|commercial\s+crew|"
+    r"timber\s+sale|forest(?:ry)?\s+(?:prep|preparation)|chippewa\s+nf|"
+    r"call\s+center|vehicle\s+insurance|repaint\s+exterior|"
     # Not a firm product buy — park after docs, do not keep hunting qty.
     r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
     r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
@@ -1020,6 +1034,29 @@ _LICENSE_DISQUALIFY_RE = re.compile(
     r")\b"
 )
 
+# Significant fulfillment beyond drop-ship product resale (FieldFox FA486127Q0003:
+# 5 days onsite training + 3-year return-to-OEM calibration plan). Incidental
+# "training" / warranty language alone must not fire — require on-site days or
+# multi-year calibration / OEM return plans.
+_ONSITE_TRAINING_OBLIGATION_RE = re.compile(
+    r"(?i)\b("
+    r"\d+\s*days?\s+of\s+(?:on[- ]?site\s+)?(?:\([^)]*\)\s*)?training|"
+    r"on[- ]?site\s+(?:\([^)]*\)\s*)?training|"
+    r"onsite\s+(?:\([^)]*\)\s*)?training|"
+    r"training\s+included\s+with\s+this\s+purchase|"
+    r"(?:provide|perform|include|furnish)\s+(?:on[- ]?site|onsite)\s+training|"
+    r"instructor[- ]?led\s+(?:on[- ]?site|onsite)\s+training"
+    r")\b"
+)
+_CALIBRATION_PLAN_OBLIGATION_RE = re.compile(
+    r"(?i)\b("
+    r"calibration\s+plan|"
+    r"return\s+to\s+\w[\w\s\-]{0,40}calibrat|"
+    r"(?:multi[- ]?year|\d+\s*years?)\s+(?:of\s+)?(?:return[- ]?to[- ]?\w+\s+)?calibrat|"
+    r"calibrat(?:ion|e)\s+(?:plan|service|coverage)\s*[-–—]?\s*(?:return\s+to|\d+\s*years?)"
+    r")\b"
+)
+
 
 def _pursuit_text_blob(opp: Opportunity, *, include_summary: bool = False) -> str:
     """Display title + dual-pass lines for bid-fit. Summary is opt-in (scope/license).
@@ -1036,14 +1073,95 @@ def _pursuit_text_blob(opp: Opportunity, *, include_summary: bool = False) -> st
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     lines = " ".join(
         str((li or {}).get("description") or "")
-        for li in (dual.get("line_items") or [])[:25]
+        for li in (dual.get("line_items") or [])
         if isinstance(li, dict)
     )
     parts = [primary, getattr(opp, "product_category", None) or "", lines]
     if include_summary:
         pkg = raw.get("research_package") if isinstance(raw.get("research_package"), dict) else {}
         parts.append(str(pkg.get("summary") or "")[:2000])
+        # Clarifications / requirements often hold training & calibration wording
+        # that dual line_items may have under-captured (FieldFox accuracy miss).
+        for key in ("clarifications", "requirements", "additional_requirements", "notes"):
+            val = dual.get(key)
+            if isinstance(val, list):
+                for item in val[:40]:
+                    if isinstance(item, dict):
+                        parts.append(
+                            str(
+                                item.get("source_wording")
+                                or item.get("text")
+                                or item.get("issue")
+                                or item
+                            )[:500]
+                        )
+                    else:
+                        parts.append(str(item)[:500])
+            elif isinstance(val, str) and val.strip():
+                parts.append(val[:2000])
     return "\n".join(parts)
+
+
+def _package_excerpt_blob(opp: Opportunity) -> str:
+    """Join stored package excerpts so schedule obligations survive under-extracted duals.
+
+    FieldFox (FA486127Q0003) kept calibration as a dual line item but left
+    ``5 days of onsite training`` only in document text. Worth must still see it.
+    """
+    try:
+        from m3.db import SessionLocal
+        from m3.models import PackageDocument, SolicitationPackage
+
+        db = SessionLocal()
+        try:
+            pkg = (
+                db.query(SolicitationPackage)
+                .filter(SolicitationPackage.opportunity_id == opp.id)
+                .order_by(SolicitationPackage.updated_at.desc())
+                .first()
+            )
+            if not pkg:
+                return ""
+            docs = (
+                db.query(PackageDocument)
+                .filter(PackageDocument.package_id == pkg.id)
+                .order_by(PackageDocument.created_at.asc())
+                .all()
+            )
+            parts: list[str] = []
+            for d in docs:
+                excerpt = (d.extracted_excerpt or "").strip()
+                if excerpt:
+                    parts.append(excerpt[:8000])
+                title = (d.original_filename or d.document_title or "").strip()
+                if title:
+                    parts.append(title)
+            return "\n".join(parts)
+        finally:
+            db.close()
+    except Exception:
+        return ""
+
+
+def _fulfillment_obligation_blockers(opp: Opportunity) -> list[str]:
+    """Block Worth when schedule includes OEM/on-site services beyond product resale.
+
+    Owner rule: straightforward product resale only. Multi-day on-site training
+    and multi-year return-to-OEM calibration must be confirmed fulfillable
+    (typically via OEM) before the buy is executable / Worth Reviewing.
+    """
+    blob = "\n".join(
+        [
+            _pursuit_text_blob(opp, include_summary=True),
+            _package_excerpt_blob(opp),
+        ]
+    )
+    out: list[str] = []
+    if _ONSITE_TRAINING_OBLIGATION_RE.search(blob):
+        out.append("fulfillment_obligation:onsite_training")
+    if _CALIBRATION_PLAN_OBLIGATION_RE.search(blob):
+        out.append("fulfillment_obligation:calibration_plan")
+    return out
 
 
 def _title_non_product_blocker(opp: Opportunity) -> str | None:
@@ -1105,6 +1223,9 @@ def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
         out.append("known_disqualifying_obligation")
     if _LICENSE_DISQUALIFY_RE.search(blob):
         out.append("license_or_clearance_required")
+    for b in _fulfillment_obligation_blockers(opp):
+        if b not in out:
+            out.append(b)
     return out
 
 
@@ -4763,6 +4884,13 @@ def doc_capture_worker_count() -> int:
     return max(1, min(64, n))
 
 
+def funnel_batch_capacity() -> int:
+    """Active funnel width (= doc choke). Alias for cohort capacity."""
+    from m3.research.funnel_cohort import funnel_capacity
+
+    return funnel_capacity()
+
+
 _DOC_CAPTURE_TERMINAL = frozenset(
     {
         "researched",
@@ -5145,6 +5273,20 @@ def run_parallel_doc_capture_batch(
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []
     portal_addl_rows: list[Opportunity] = []
+    member_ids: set[str] = set()
+    cohort_full = False
+    try:
+        from m3.research.funnel_cohort import (
+            funnel_capacity as _funnel_cap,
+            funnel_member_id_set,
+            is_funnel_member,
+        )
+
+        member_ids = funnel_member_id_set(db, limit=max(200, int(_funnel_cap()) * 2))
+        cohort_full = len(member_ids) >= int(_funnel_cap())
+    except Exception:
+        member_ids = set()
+        cohort_full = False
     try:
         # Prefer true retrieval backlog over terminal rows that still show
         # next_action=doc_capture (those used to monopolize deadline-ordered slots).
@@ -5217,6 +5359,13 @@ def run_parallel_doc_capture_batch(
 
         def _doc_rank(o: Opportunity) -> tuple:
             raw = _raw(o)
+            # Active funnel members first — do not churn a fresh 144 each cycle.
+            try:
+                member_rank = 0 if (
+                    str(o.id) in member_ids or is_funnel_member(o)
+                ) else 1
+            except Exception:
+                member_rank = 1
             # Hist unit $ waiting on current qty — pull these docs first.
             hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
             sdp = raw.get("sam_doc_priority") if isinstance(raw.get("sam_doc_priority"), dict) else {}
@@ -5283,7 +5432,7 @@ def run_parallel_doc_capture_batch(
                 dl_rank = (dl - datetime.now(timezone.utc)).total_seconds()
             else:
                 dl_rank = 1e12
-            return (hist_docs, attempt_rank, high, dl_rank)
+            return (member_rank, hist_docs, attempt_rank, high, dl_rank)
 
         def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:
             out: list[str] = []
@@ -5294,6 +5443,13 @@ def run_parallel_doc_capture_batch(
                 req = (opp.requirement_class or "").lower()
                 if req in {"services", "service", "construction"}:
                     continue
+                # Cohort full → only work members (gap-fill happens in sync_funnel_cohort).
+                if cohort_full:
+                    try:
+                        if str(opp.id) not in member_ids and not is_funnel_member(opp):
+                            continue
+                    except Exception:
+                        continue
                 raw_o = _raw(opp)
                 cap = raw_o.get("doc_capture") if isinstance(raw_o.get("doc_capture"), dict) else {}
                 st = str((cap or {}).get("status") or "")
@@ -5439,8 +5595,14 @@ def run_parallel_doc_capture_batch(
     from concurrent.futures import as_completed
 
     results: list[dict[str, Any]] = []
-    # Cap batch to worker depth × 6 (was ×4) — more of the free wall-clock is usable.
-    ids = ids[: max(1, min(len(ids), workers * 6))]
+    # Cap batch to funnel capacity (worker depth × 6) — one cohort, not a refresh wave.
+    try:
+        from m3.research.funnel_cohort import funnel_capacity as _fcap
+
+        _batch_cap = int(_fcap())
+    except Exception:
+        _batch_cap = workers * 6
+    ids = ids[: max(1, min(len(ids), _batch_cap))]
     pool = ThreadPoolExecutor(max_workers=workers)
     futs = {pool.submit(_one_safe, oid): oid for oid in ids}
     try:
@@ -5520,6 +5682,7 @@ def run_parallel_doc_capture_batch(
         f"parallel_doc_capture lane={lane_key} workers={workers} candidates={len(ids)} "
         f"advanced_steps={advanced} files_downloaded={files_downloaded} "
         f"portal_or_empty={portal_or_empty} skips={skip_counts} "
+        f"cohort_full={cohort_full} members={len(member_ids)} "
         f"pdf_remain={_pdf_rem}/{_pdf_ceil} "
         f"elapsed={_time_mod.monotonic() - started:.1f}s",
         flush=True,
@@ -5533,6 +5696,8 @@ def run_parallel_doc_capture_batch(
         "advanced_steps": advanced,
         "files_downloaded": files_downloaded,
         "portal_or_empty_terminals": portal_or_empty,
+        "cohort_full": cohort_full,
+        "funnel_members": len(member_ids),
         "elapsed_sec": round(_time_mod.monotonic() - started, 2),
         "results": [
             {
@@ -5585,6 +5750,15 @@ def run_parallel_free_research_batch(
     db = SessionLocal()
     ids: list[str] = []
     try:
+        from m3.research.funnel_cohort import (
+            cohort_gate_allows,
+            funnel_capacity as _funnel_cap,
+            funnel_member_id_set,
+            is_funnel_member,
+        )
+
+        member_ids = funnel_member_id_set(db, limit=max(200, int(_funnel_cap()) * 2))
+        cohort_full = len(member_ids) >= int(_funnel_cap())
         # Prefer rows already parked on free commercial actions (JSON next_action).
         rows: list[Opportunity] = []
         for action in (
@@ -5612,6 +5786,7 @@ def run_parallel_free_research_batch(
         for opp in sorted(
             rows,
             key=lambda o: (
+                0 if (str(o.id) in member_ids or is_funnel_member(o)) else 1,
                 0 if (_raw(o).get("worth_reviewing_commercial") or _raw(o).get("high_value_priority")) else 1,
                 (o.deadline_at.replace(tzinfo=timezone.utc) if o.deadline_at and o.deadline_at.tzinfo is None else o.deadline_at)
                 or _far,
@@ -5622,6 +5797,8 @@ def run_parallel_free_research_batch(
                 continue
             req = (opp.requirement_class or "").lower()
             if req in {"services", "service", "construction"}:
+                continue
+            if not cohort_gate_allows(opp, cohort_full=cohort_full, member_ids=member_ids):
                 continue
             na = str((pipeline_state(opp).get("next_action") or ""))
             if na not in free_actions:
@@ -5905,6 +6082,49 @@ def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
     }
 
 
+def _normalize_storage_path(raw_path: str | None) -> str | None:
+    """Normalize durable blob paths so Windows-style ``\\data\\...`` opens on Linux."""
+    if not raw_path:
+        return None
+    text = str(raw_path).strip()
+    if not text:
+        return None
+    return text.replace("\\", "/")
+
+
+def _package_blob_kind(filename: str | None, data: bytes) -> str:
+    """Detect pdf/xlsx/docx for durable blobs (often extensionless content-hash paths).
+
+    Prod duals were falling back to short ``stored_excerpt`` text because
+    ``Path(storage_path).suffix`` is empty for ``/data/package_blobs/.../hash``
+    names, so XLSX/DOCX never reached their extractors and Worth stayed blocked
+    on ``package_prep_truncated``.
+    """
+    name = (filename or "").lower().replace("\\", "/")
+    base = name.rsplit("/", 1)[-1]
+    if base.endswith(".pdf") or ".pdf" in base:
+        return "pdf"
+    if base.endswith((".xlsx", ".xlsm", ".xls")) or any(
+        token in base for token in (".xlsx", ".xlsm", ".xls")
+    ):
+        return "xlsx"
+    if base.endswith((".docx", ".doc")) or ".docx" in base or base.endswith(".doc"):
+        return "docx"
+    if data[:4] == b"%PDF":
+        return "pdf"
+    if data[:2] == b"PK":
+        head = data[:20000]
+        if b"spreadsheetml" in head or b"xl/" in head or b"xl\\" in head:
+            return "xlsx"
+        if b"wordprocessingml" in head or b"word/" in head:
+            return "docx"
+        # OOXML without clear marker — prefer xlsx when filename hints spreadsheet.
+        if any(tok in base for tok in ("sheet", "xls", "workbook", "questions", "pricing")):
+            return "xlsx"
+        return "docx"
+    return "unknown"
+
+
 def _load_package_pages(
     db: Session, opp: Opportunity
 ) -> tuple[Any, dict[int, str], dict[str, Any]]:
@@ -5962,9 +6182,10 @@ def _load_package_pages(
     doc_rows: list[dict[str, Any]] = []
 
     for d in docs:
+        display_name = (d.original_filename or d.document_title or d.source_url or "")[:160]
         row: dict[str, Any] = {
             "document_id": str(d.id),
-            "name": (d.original_filename or d.document_title or d.source_url or "")[:160],
+            "name": display_name,
             "download_status": d.download_status,
             "content_hash": d.content_hash,
             "is_amendment": bool(d.is_amendment),
@@ -5979,49 +6200,63 @@ def _load_package_pages(
             meta["documents_downloaded"] += 1
 
         doc_pages: dict[int, str] = {}
-        if d.storage_path:
+        storage = _normalize_storage_path(d.storage_path)
+        if storage:
             try:
-                p = Path(d.storage_path)
+                p = Path(storage)
                 if p.is_file():
+                    # Heal Windows-style paths persisted into prod from a local agent.
+                    if d.storage_path != storage:
+                        d.storage_path = storage
                     data = p.read_bytes()
                     row["content_hash"] = row["content_hash"] or hashlib.sha256(data).hexdigest()
-                    suffix = p.suffix.lower()
-                    if suffix == ".pdf" or data[:4] == b"%PDF":
+                    # Prefer original filename + magic bytes — storage paths are
+                    # often extensionless content hashes on the durable volume.
+                    kind = _package_blob_kind(display_name, data)
+                    if kind == "unknown":
+                        kind = _package_blob_kind(p.name, data)
+                    row["blob_kind"] = kind
+                    if kind == "pdf":
                         extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
-                        raw_pages = extracted.get("pages") if isinstance(extracted.get("pages"), dict) else {}
+                        raw_pages = (
+                            extracted.get("pages")
+                            if isinstance(extracted.get("pages"), dict)
+                            else {}
+                        )
                         doc_pages = {
                             int(k): str(v or "")
                             for k, v in raw_pages.items()
                         }
-                        row["method"] = extracted.get("method")
+                        row["method"] = extracted.get("method") or "pdf"
                         row["truncated_pages"] = bool(extracted.get("truncated_pages"))
                         row["pages_failed"] = len(extracted.get("pages_failed") or [])
                         row["ocr_meta"] = extracted.get("ocr_meta") or {}
                         if row["truncated_pages"]:
                             meta["truncated"] = True
-                    elif suffix in {".xlsx", ".xlsm", ".xls"}:
+                    elif kind == "xlsx":
                         text = str((extract_xlsx_text(data) or {}).get("text") or "")
                         if text.strip():
                             doc_pages = {1: text}
                             row["method"] = "xlsx"
-                    elif suffix in {".docx", ".doc"} or data[:2] == b"PK":
-                        if suffix in {".xlsx", ".xlsm"} or b"xl/" in data[:2000]:
-                            text = str((extract_xlsx_text(data) or {}).get("text") or "")
-                            if text.strip():
-                                doc_pages = {1: text}
-                                row["method"] = "xlsx"
-                        if not doc_pages:
-                            text = str((extract_docx_text(data) or {}).get("text") or "")
-                            if text.strip():
-                                doc_pages = {1: text}
-                                row["method"] = "docx"
-                    else:
-                        # Binary/unknown: try PDF sniff, else excerpt only.
-                        if data[:4] == b"%PDF":
-                            extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
-                            raw_pages = extracted.get("pages") if isinstance(extracted.get("pages"), dict) else {}
-                            doc_pages = {int(k): str(v or "") for k, v in raw_pages.items()}
-                            row["method"] = extracted.get("method")
+                    elif kind == "docx":
+                        text = str((extract_docx_text(data) or {}).get("text") or "")
+                        if text.strip():
+                            doc_pages = {1: text}
+                            row["method"] = "docx"
+                    elif data[:4] == b"%PDF":
+                        extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
+                        raw_pages = (
+                            extracted.get("pages")
+                            if isinstance(extracted.get("pages"), dict)
+                            else {}
+                        )
+                        doc_pages = {int(k): str(v or "") for k, v in raw_pages.items()}
+                        row["method"] = extracted.get("method") or "pdf_magic"
+                else:
+                    row["missing_blob"] = True
+                    # Phantom "downloaded" rows (path recorded, bytes not on volume)
+                    # must not silently freeze dual on classification excerpts.
+                    meta["truncated"] = True
             except Exception as exc:  # noqa: BLE001
                 row["method"] = f"load_error:{type(exc).__name__}"
 
@@ -6063,6 +6298,8 @@ def _load_package_pages(
 
 
 def _profile_fields_ok(dual: dict[str, Any]) -> tuple[bool, bool, bool]:
+    from m3.research.research_complete import normalize_award_type, shipping_terms_ok
+
     lines = dual.get("line_items") if isinstance(dual.get("line_items"), list) else []
     usable = [
         it
@@ -6075,10 +6312,8 @@ def _profile_fields_ok(dual: dict[str, Any]) -> tuple[bool, bool, bool]:
     ship = (
         dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
     )
-    award_ok = str(award.get("type") or "unknown") not in {"", "unknown"}
-    ship_ok = str(ship.get("fob") or "unknown") != "unknown" and str(
-        ship.get("freight_paid_by") or "unknown"
-    ) != "unknown"
+    award_ok = normalize_award_type(award.get("type")) != "unknown"
+    ship_ok, _fob, _freight = shipping_terms_ok(ship)
     return bool(usable), award_ok, ship_ok
 
 
@@ -6554,6 +6789,42 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         }
         if not result.get("paused"):
             dual_record["line_item_profile_attempted_at"] = _utc()
+        # Normalize award/shipping so research-complete does not false-fail on
+        # LPTA aliases / FOB-destination-without-freight. Never keep
+        # line_items_complete=True with zero usable lines.
+        from m3.research.research_complete import normalize_award_type, shipping_terms_ok
+
+        ab_heal = (
+            dual_record.get("award_basis")
+            if isinstance(dual_record.get("award_basis"), dict)
+            else {}
+        )
+        if ab_heal:
+            ab_norm = normalize_award_type(ab_heal.get("type"))
+            if ab_norm != "unknown":
+                healed_ab = dict(ab_heal)
+                healed_ab["type"] = ab_norm
+                dual_record["award_basis"] = healed_ab
+        sh_heal = (
+            dual_record.get("shipping_delivery")
+            if isinstance(dual_record.get("shipping_delivery"), dict)
+            else {}
+        )
+        ship_ok_heal, fob_h, freight_h = shipping_terms_ok(sh_heal)
+        if ship_ok_heal:
+            healed_sh = dict(sh_heal or {})
+            healed_sh["fob"] = fob_h
+            healed_sh["freight_paid_by"] = freight_h
+            dual_record["shipping_delivery"] = healed_sh
+        usable_lines = [
+            it
+            for it in (dual_record.get("line_items") or [])
+            if isinstance(it, dict)
+            and str(it.get("description") or "").strip()
+            and str(it.get("quantity") or "").strip()
+        ]
+        if not usable_lines:
+            dual_record["line_items_complete"] = False
         # Owner prerequisite: documents pushed through OpenAI (both passes, all pages).
         dual_record["review_complete"] = _dual_review_complete(dual_record)
         if result.get("paused") or result.get("budget_exhausted") or prep.get("truncated"):
@@ -7145,10 +7416,39 @@ def run_auto_pipeline_pass(
             .all()
         )
 
+    try:
+        from m3.research.funnel_cohort import (
+            cohort_gate_allows,
+            funnel_capacity as _funnel_cap,
+            funnel_member_id_set,
+            is_funnel_member,
+        )
+
+        _member_ids = funnel_member_id_set(db, limit=max(200, int(_funnel_cap()) * 2))
+        _cohort_full = len(_member_ids) >= int(_funnel_cap())
+    except Exception:
+        _member_ids = set()
+        _cohort_full = False
+
+        def is_funnel_member(o):  # type: ignore[misc]
+            return False
+
+        def cohort_gate_allows(o, *, cohort_full, member_ids=None):  # type: ignore[misc]
+            return True
+
     def _priority(o: Opportunity) -> tuple:
         raw = _raw(o)
         pipe = dict(raw.get(PIPELINE_KEY) or {})
         outstanding = set(pipe.get("outstanding") or [])
+        # Single-cohort gravity: members first; within them, furthest-along first.
+        try:
+            from m3.research.funnel_cohort import progress_depth as _pdepth
+
+            member_rank = 0 if (str(o.id) in _member_ids or is_funnel_member(o)) else 1
+            catchup_depth = int(_pdepth(o)) if member_rank == 0 else 50
+        except Exception:
+            member_rank = 1
+            catchup_depth = 50
         # Owner-queued one-time historical refreshes go first.
         refresh = 0 if _historical_refresh_pending(o) else 1
         # Prefer dual-pass resumes that can still move. Budget-paused dual-pass
@@ -7195,6 +7495,15 @@ def run_auto_pipeline_pass(
         # focus batch (overnight/daytime audits showed custodial/reno noise).
         req = (o.requirement_class or "").lower()
         product_rank = 1 if req in {"services", "service", "construction"} else 0
+        # Mis-tagged product_supply (road/LEO/meat) still beat real duals via
+        # $100k+ boost. Cheap title regex only here — full classify is too
+        # expensive across the OpenAI candidate window.
+        shape_penalty = 0
+        if allow_openai and _NOT_BIDDABLE_PRODUCT_RE.search(
+            f"{o.title or ''} {o.display_title or ''}"
+        ):
+            product_rank = 1
+            shape_penalty = 1
         # Path-to-Worth before value_research churn: empty dual→docs and local
         # profile recovery are what produce bid-ready packages under the OpenAI
         # cap. Without this, free passes spend thousands of steps on value while
@@ -7214,9 +7523,45 @@ def run_auto_pipeline_pass(
             and doc_outstanding
         ):
             hist_docs = 0
+        # OpenAI rounds: prefer dual_pass with local docs + firm qty that still
+        # need real OpenAI coverage — not fake-complete / empty-package junk.
+        # Finish small packages first (GPU/scan tools) before 100+ page monsters
+        # that burn the 90s OAI slice with $0 spend.
+        oai_pref = 0
+        pages_rank = 50
+        real_done = _dual_review_complete(dual) if dual else False
+        if allow_openai:
+            pr0 = (
+                raw.get("package_retrieval")
+                if isinstance(raw.get("package_retrieval"), dict)
+                else {}
+            )
+            dl_n = int(pr0.get("downloaded_count") or 0)
+            firm = _current_solicitation_quantity(o) is not None
+            if dual_outstanding and not real_done and dl_n > 0 and firm:
+                oai_pref = 0
+            elif dual_outstanding and not real_done and dl_n > 0:
+                oai_pref = 1
+            elif dual_outstanding and not real_done:
+                oai_pref = 2
+            else:
+                oai_pref = 3
+            if dual_outstanding and not real_done:
+                cov_p = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+                prep_p = (
+                    dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+                )
+                pages_rank = int(
+                    cov_p.get("pages_total")
+                    or prep_p.get("pages_total")
+                    or dual.get("pages_total")
+                    or 40
+                )
+                pages_rank = max(1, min(pages_rank, 500))
         # Owner rule: prioritize promising $100k+ packages within each tier.
         # Unknown value is NOT a penalty — nearly all inventory is unknown until
         # docs land. Only a positive $100k+ signal boosts; unknowns stay equal.
+        # OpenAI lane: do not let mega mis-tags / huge PDFs monopolize the slice.
         high_value = 1
         if raw.get("high_value_priority"):
             high_value = 0
@@ -7245,6 +7590,17 @@ def run_auto_pipeline_pass(
                         high_value = 0
                 except Exception:
                     pass
+        # Do NOT strip $100k+/finish-line priority just because a package is
+        # >40 pages — that parked Miller/GPU duals behind junk doc churn.
+        finish_boost = bool(
+            raw.get("finish_line_priority") or raw.get("high_value_priority")
+        )
+        if allow_openai and (shape_penalty or pages_rank > 40) and not finish_boost:
+            high_value = 1
+        if finish_boost:
+            high_value = 0
+            if dual_outstanding and not real_done:
+                oai_pref = 0
         # Owner rule (2026-12-03): deadlines drive the queue — soonest
         # deadline first within each tier, so contracts are fully worked
         # before they expire instead of expiring mid-funnel.
@@ -7255,31 +7611,17 @@ def run_auto_pipeline_pass(
             deadline_rank = (dl - datetime.now(timezone.utc)).total_seconds()
         else:
             deadline_rank = 1e12
-        # OpenAI rounds: prefer dual_pass with local docs + firm qty that still
-        # need real OpenAI coverage — not fake-complete / empty-package junk.
-        oai_pref = 0
-        if allow_openai:
-            real_done = _dual_review_complete(dual)
-            pr0 = (
-                raw.get("package_retrieval")
-                if isinstance(raw.get("package_retrieval"), dict)
-                else {}
-            )
-            dl_n = int(pr0.get("downloaded_count") or 0)
-            firm = _current_solicitation_quantity(o) is not None
-            if dual_outstanding and not real_done and dl_n > 0 and firm:
-                oai_pref = 0
-            elif dual_outstanding and not real_done and dl_n > 0:
-                oai_pref = 1
-            elif dual_outstanding and not real_done:
-                oai_pref = 2
-            else:
-                oai_pref = 3
-        # worth_path → hist_docs (unit $ waiting on current qty) → high_value → deadline
+        # cohort member → furthest-along → finish_line → worth_path → deadline
+        finish_rank = 0 if finish_boost else 1
         return (
             refresh,
+            member_rank,
+            catchup_depth,
+            finish_rank if allow_openai else 0,
             oai_pref if allow_openai else 0,
             product_rank,
+            pages_rank if allow_openai else 0,
+            shape_penalty if allow_openai else 0,
             worth_path,
             hist_docs,
             high_value,
@@ -7303,6 +7645,8 @@ def run_auto_pipeline_pass(
         # new ones — 20 finished packages beat 5,000 partial ones.
         if focus_limit is not None and focused >= max(1, int(focus_limit)):
             break
+        if not cohort_gate_allows(opp, cohort_full=_cohort_full, member_ids=_member_ids):
+            continue
         raw = _raw(opp)
         state = raw.get(PIPELINE_KEY)
         eligible = bool(
@@ -7353,6 +7697,15 @@ def run_auto_pipeline_pass(
             ACTION_QUOTE_WORTHY,
         }:
             continue
+        try:
+            from m3.research.drain_watchdog import beat as _pass_beat
+
+            _pass_beat(
+                "focus_opp",
+                f"{first_action}:{str(getattr(opp, 'solicitation_number', None) or opp.id)[:48]}",
+            )
+        except Exception:
+            pass
         if worth_path_only:
             from m3.config import get_settings as _gs
 
@@ -7382,19 +7735,40 @@ def run_auto_pipeline_pass(
             if first_action not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS}:
                 if not four_phase_open:
                     continue
-        # Stale outstanding dual_pass can win priority while decide() already
-        # returns idle — those slots must not consume the focus batch (OpenAI
-        # rounds were logging focused=12 advanced=0).
+        # Incomplete idle is not a finish — reopen funnel members onto the ladder.
+        # Soft-idle outsiders still get skipped so they don't burn the focus batch.
         if first_action in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
-            state_fix = pipeline_state(opp)
-            if ACTION_DUAL_PASS in set(state_fix.get("outstanding") or []):
-                state_fix["outstanding"] = [
-                    a for a in (state_fix.get("outstanding") or []) if a != ACTION_DUAL_PASS
-                ]
-                state_fix["next_action"] = ACTION_DONE
-                save_pipeline_state(opp, state_fix)
-                db.add(opp)
-            continue
+            try:
+                from m3.research.funnel_cohort import (
+                    is_funnel_finished,
+                    is_funnel_member,
+                    reopen_incomplete_member,
+                )
+
+                if (
+                    is_funnel_member(opp)
+                    and not is_funnel_finished(opp)
+                    and reopen_incomplete_member(opp)
+                ):
+                    db.add(opp)
+                    raw = _raw(opp)
+                    first_action = decide_next_action(opp)
+                    if first_action in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+                        continue
+                else:
+                    state_fix = pipeline_state(opp)
+                    if ACTION_DUAL_PASS in set(state_fix.get("outstanding") or []):
+                        state_fix["outstanding"] = [
+                            a
+                            for a in (state_fix.get("outstanding") or [])
+                            if a != ACTION_DUAL_PASS
+                        ]
+                        state_fix["next_action"] = ACTION_DONE
+                        save_pipeline_state(opp, state_fix)
+                        db.add(opp)
+                    continue
+            except Exception:
+                continue
         # Empty-package dual_pass: reopen into doc_capture (free or OpenAI round)
         # while SAM PDF budget remains. Otherwise skip so the focus batch is not
         # burned on no-ops (free focused=0 / OpenAI advanced without spend).

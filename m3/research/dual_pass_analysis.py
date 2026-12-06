@@ -124,6 +124,11 @@ own line_items entry with its own quantity and unit of measure. Example: 30 Chro
 14 servers, 80 wireless keyboards and 80 USB mice are FOUR line items — never group,
 subtotal, or summarize them away. Also capture bullet quantities like
 "Eighty (80) Disposable Screen-Printed Electrodes" or "Quantity: 80 _____ …".
+CRITICAL: also list priced / included service schedule lines as their own line_items —
+on-site training days, calibration plans (e.g. "R-50C-011-3 Calibration Plan - Return
+to Keysight - 3 years"), multi-year OEM care/support SKUs, installation CLIN lines.
+Never drop these because they are not hardware MPNs — the owner must see fulfillment
+obligations before Worth / executable status.
 Set line_items_complete_here=true only if every priced line visible in this excerpt is listed.
 AWARD BASIS: determine how the government awards and whether a bidder may bid individual
 lines: "per_line_item" (award/bid by line), "all_or_none" (must bid every line),
@@ -380,6 +385,7 @@ def _call_openai_json(
     from m3.research.budget import BudgetDenied, commit_spend, release_reservation, reserve_budget
 
     try:
+        from m3.research.drain_watchdog import beat as _wd_beat
         from m3.research.drain_watchdog import metered_work_allowed
 
         if not metered_work_allowed():
@@ -389,6 +395,7 @@ def _call_openai_json(
                 "usage": {},
                 "cost_usd": 0.0,
             }
+        _wd_beat("openai_dual", str(objective or "")[:80])
     except Exception:
         pass
 
@@ -449,6 +456,12 @@ def _call_openai_json(
             }
     client = OpenAI(api_key=s.openai_api_key)
     try:
+        try:
+            from m3.research.drain_watchdog import beat as _wd_beat2
+
+            _wd_beat2("openai_dual_call", str(objective or "")[:80])
+        except Exception:
+            pass
         resp = client.responses.create(
             model=model,
             input=[
