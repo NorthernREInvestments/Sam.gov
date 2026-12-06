@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Sticky owner_worth_hold
+
+- `apply_worth_reviewing_flag` honors `raw_evidence.owner_worth_hold` so audit holds
+  (CDC mobile labs 47QMCA27Q0006) cannot auto-repromote. Build: `20261206-owner-worth-hold`.
+
 ## 2026-12-06 — Reopen duals with missing package blobs
 
 - Dual seats with download stamps but no durable `/data/package_blobs` file were
