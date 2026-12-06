@@ -154,6 +154,18 @@ Maintain separate **verified** and **unverified/restricted** source registries. 
 
 Bounded concurrency, checkpoints, content hashing, document dedupe, cached extraction/classification, timeouts, circuit breakers, failure isolation. Daily runs are incremental updates, not full historical rebuilds.
 
+## Contract-driven research — not a historical procurement database (permanent)
+
+M3 must remain software that **finds** information when an opportunity needs it — not software that tries to **possess** all procurement history in advance.
+
+- Research as individual opportunities require it (targeted queries, APIs, public sources).
+- Stream or temporarily process large files; do not permanently store entire historical datasets.
+- Retain opportunity-linked evidence (awards, verified quantities, unit prices, source references) and reasonable caches.
+- Do not build permanent mirrors of external procurement databases.
+- Do not initiate bulk historical dataset downloads without explicit owner approval.
+- After any owner-authorized one-time bulk process: verify relevant evidence is retained, then remove unnecessary raw archive files.
+- Normal daily **active** solicitation imports are unaffected.
+
 ## Decision test
 
 Every major engineering decision must support at least one of: more legitimate opportunities, faster acquisition, faster qualification, better document access, lower operating cost, less manual work, higher bid throughput, better execution/profitability.

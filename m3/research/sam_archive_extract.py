@@ -1,16 +1,16 @@
-"""SAM.gov public Contract Opportunities extracts — free archive qty hunt.
+"""SAM.gov public Contract Opportunities extracts — on-demand qty hunt.
 
-GSA publishes keyless CSVs under s3://falextracts (Data Services, privacy=Public):
-- Daily active: ContractOpportunitiesFullCSV.csv
-- FY archives: FY{YYYY}_archived_opportunities.csv
+GSA publishes keyless CSVs under s3://falextracts (Data Services, privacy=Public).
+M3 uses them as a **targeted research source**, not as a local warehouse:
 
-The Opportunities *API* only covers ~1 year of posted notices. These extracts
-include archived solicitations and often embed CLIN / delivery schedule text
-in the Description column — enough to verify a single-product quantity and
-derive unit price = award total ÷ qty.
+- Default: stream the extract, keep only matched solicitation rows (hits).
+- Full-file durable download requires explicit owner authorization
+  (`persist_full_extract=True` / one-time exception).
+- After any authorized bulk process: verify opportunity-linked evidence, then
+  delete raw CSVs under ``sam_archive_keep/files/``.
 
-Paid=kept applies: every downloaded extract slice / matched row is persisted
-under data_root/sam_archive_keep before use.
+Contract-driven research rule: find what each opportunity needs; do not mirror
+external procurement databases.
 """
 
 from __future__ import annotations
@@ -282,18 +282,29 @@ def download_extract(
     *,
     label: str,
     max_wall_sec: float = 900.0,
+    owner_authorized_bulk: bool = False,
 ) -> Path:
-    """Download one public extract to durable local storage with heartbeats."""
+    """Download a full extract to disk — **owner-authorized bulk only**.
+
+    Default path is streaming via ``stream_extract_for_sols`` (no permanent CSV).
+    Reuses an already-present local file from a prior authorized pull.
+    """
     dest = local_extract_path(label)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and dest.stat().st_size > 1_000_000:
         _beat(label, f"local_reuse bytes={dest.stat().st_size}")
         return dest
+    if not owner_authorized_bulk:
+        raise RuntimeError(
+            "Full SAM extract download blocked: contract-driven research policy. "
+            "Stream with stream_extract_for_sols, or pass owner_authorized_bulk=True "
+            "only after explicit owner approval for a one-time pull."
+        )
     timeout = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0)
     t0 = time.monotonic()
     last_beat = t0
     tmp = dest.with_suffix(".tmp")
-    _beat(label, "download_start")
+    _beat(label, "download_start_AUTHORIZED")
     with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": UA}) as client:
         with client.stream("GET", url) as resp:
             resp.raise_for_status()
@@ -310,6 +321,40 @@ def download_extract(
     tmp.replace(dest)
     _beat(label, f"download_done bytes={dest.stat().st_size} sec={int(time.monotonic() - t0)}")
     return dest
+
+
+def cleanup_raw_extract_files(*, require_hits: bool = True) -> dict[str, Any]:
+    """Delete raw bulk CSVs after opportunity-linked hits are retained.
+
+    Keeps ``hits/`` and ``index/``; removes ``files/*.csv`` and ``*.tmp``.
+    """
+    root = _keep_root()
+    hits_dir = root / "hits"
+    files_dir = root / "files"
+    hit_count = len(list(hits_dir.glob("*.json"))) if hits_dir.exists() else 0
+    if require_hits and hit_count < 1:
+        return {
+            "ok": False,
+            "error": "no_hits_cached_refusing_cleanup",
+            "hit_count": hit_count,
+        }
+    removed: list[dict[str, Any]] = []
+    if files_dir.exists():
+        for path in files_dir.iterdir():
+            if path.is_file() and (
+                path.suffix.lower() in {".csv", ".tmp"} or path.name.endswith(".csv.tmp")
+            ):
+                size = path.stat().st_size
+                path.unlink(missing_ok=True)
+                removed.append({"path": str(path), "bytes": size})
+    return {
+        "ok": True,
+        "hit_count_retained": hit_count,
+        "removed": removed,
+        "removed_bytes": sum(r["bytes"] for r in removed),
+        "at": _utc(),
+        "note": "Raw bulk extracts deleted; opportunity-linked hits retained.",
+    }
 
 
 def scan_local_extract(
@@ -435,12 +480,14 @@ def bulk_index_solicitations(
     fiscal_years: list[int] | None = None,
     include_daily: bool = True,
     max_wall_sec_per_file: float = 240.0,
+    owner_authorized_bulk_download: bool = False,
 ) -> dict[str, Any]:
-    """One-pass scan of public extracts for many solicitation numbers.
+    """Scan public extracts for solicitation numbers — stream by default.
 
-    Prefer this over per-sol scans — each FY file is ~0.5–1.5 GB.
-    Each file is hard-capped by ``max_wall_sec_per_file`` + heartbeats so the
-    job cannot freeze silently.
+    Reuses an on-disk CSV only if a prior owner-authorized pull left one.
+    New full-file downloads require ``owner_authorized_bulk_download=True``.
+    Matched rows are persisted under ``hits/``; raw CSVs are not retained as
+    the long-term store (see ``cleanup_raw_extract_files``).
     """
     norms = {normalize_sol(s) for s in solicitation_numbers if normalize_sol(s)}
     if not norms:
@@ -456,24 +503,39 @@ def bulk_index_solicitations(
     all_hits: list[dict[str, Any]] = []
     errors: list[str] = []
     remaining = set(norms)
-    # Prefer durable local files: download once, scan without network stalls.
     for label, url in urls:
         if not remaining:
             break
         try:
-            local = download_extract(
-                url, label=label, max_wall_sec=max(float(max_wall_sec_per_file), 600.0)
-            )
-            file_hits = scan_local_extract(
-                local,
-                remaining,
-                label=label,
-                source_url=url,
-                max_wall_sec=max(float(max_wall_sec_per_file), 600.0),
-                stop_when_all_matched=True,
-            )
-            if not file_hits and local.stat().st_size < 5_000_000:
-                # Partial download — fall back to live stream with wall cap.
+            local = local_extract_path(label)
+            file_hits: list[dict[str, Any]] = []
+            if local.exists() and local.stat().st_size > 1_000_000:
+                # Finish/use one-time authorized local file; do not re-download.
+                file_hits = scan_local_extract(
+                    local,
+                    remaining,
+                    label=label,
+                    source_url=url,
+                    max_wall_sec=max(float(max_wall_sec_per_file), 600.0),
+                    stop_when_all_matched=True,
+                )
+            elif owner_authorized_bulk_download:
+                local = download_extract(
+                    url,
+                    label=label,
+                    max_wall_sec=max(float(max_wall_sec_per_file), 600.0),
+                    owner_authorized_bulk=True,
+                )
+                file_hits = scan_local_extract(
+                    local,
+                    remaining,
+                    label=label,
+                    source_url=url,
+                    max_wall_sec=max(float(max_wall_sec_per_file), 600.0),
+                    stop_when_all_matched=True,
+                )
+            else:
+                # Contract-driven default: stream, keep hits only.
                 file_hits = stream_extract_for_sols(
                     url,
                     remaining,

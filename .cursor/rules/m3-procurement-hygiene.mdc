@@ -1,0 +1,81 @@
+---
+description: M3 permanent procurement engine standards — hygiene, canonical modules, spending locks
+alwaysApply: true
+---
+
+# M3 Procurement Engine — Permanent Rules
+
+Full text: `govtracker/docs/M3_PROCUREMENT_ENGINE_MASTER_DIRECTIVE.md`
+
+## Canonical structure (mandatory)
+
+- One production implementation per component under `govtracker/m3/`
+- One acquisition runner: extend `m3/research/engine.py` / `m3/research/jobs.py` — never add `scripts/build00X_run.py`
+- One scheduler: existing NextBid/research schedule modules only
+- One config: `m3/config.py` + DB budget/source policy
+- One test suite: `govtracker/tests/`
+- Update existing modules; do not create versioned duplicates
+
+## Contract-driven research (not a historical warehouse)
+
+- Research as individual opportunities require it; targeted retrieval only.
+- Stream/temp-process large files; do **not** permanently mirror external procurement databases.
+- Retain opportunity-linked awards, verified qty/unit prices, and source refs; reasonable caches OK.
+- No bulk historical dataset downloads without explicit owner approval.
+- After any owner-authorized one-time bulk pull: verify evidence retained, then delete raw bulk files.
+- Daily active solicitation imports are unaffected. See `.cursor/rules/m3-contract-driven-research.mdc`.
+
+## Prohibited
+
+- `_tmp_*` scripts or diagnostic dumps in `scripts/`, `docs/`, or production data paths
+- Build-specific execution scripts (`build002*_run.py`, `acceptance_build002*.py` for new work)
+- Duplicate adapters, classifiers, or queue writers
+- Intermediate output files left in `docs/`
+- Obsolete build reports outside `docs/acceptance_archive/`
+- Unnecessary database copies
+- Permanent local mirrors of external historical procurement datasets (SAM FY archives, FPDS dumps, etc.) without owner approval
+
+## Build completion cleanup (required before “complete”)
+
+1. List temps / superseded files
+2. Confirm nothing active imports them
+3. Consolidate reusable logic into `m3/`
+4. Move acceptance artifacts to `docs/acceptance_archive/`
+5. Delete verified disposables
+6. Verify app import / health after cleanup
+7. Report removals, consolidations, archive moves
+
+## Never delete
+
+Procurement records, documents, suppliers, users, active config, credentials, migrations, unique tests, uncommitted owner changes.
+
+## Paid = kept (hard NO-GO otherwise)
+
+- Paying for a NextBid (or other metered) call and not durably keeping the full response is forbidden.
+- Every metered success must persist the raw/paid body before parse/use (`metered_request` → `persist_paid_response`). Persist failure = hard stop, not “use it anyway.”
+- Document bytes paid via download must be saved to durable original storage before the job moves on.
+- Re-read from local paid store first; never re-buy a response we already kept.
+- Search credits buy the search payload only — not full opportunity/docs. Do not treat search spend as “we already have those solicitations.”
+
+## Operating locks (until owner authorizes otherwise)
+
+- NextBid emergency lock / zero metered calls when locked
+- SAM.gov: owner-unlocked when `SAM_FEDERAL_DISCOVERY_ENABLED` + `SAM_GOV_API_KEY`; PDF budget via `SAM_PDF_DOWNLOAD_BUDGET` (250)
+- DLA/DIBBS still disabled until separately authorized
+- OpenAI ≤ $1/day, ≤ $0.50/job, ≤ $1/user-day; no paid web_search unless authorized
+- Automatic budget increases prohibited; do not reset spend counters to evade ceilings
+- No automatic Railway deploy; no Build 003 unless authorized
+
+## Qualification stages (do not conflate)
+
+- **Quote-worthy** = open product solicitation with firm quantities / structure and enough evidence to justify Sam sourcing. Firm supplier quote is **not** required.
+- **Bid-ready** = firm supplier quote + verified profitability + compliance/docs + preliminary financing qualification.
+- Unknown mandatory requirements still fail the applicable gate.
+
+## Permanent documentation policy
+
+- Update existing canonical documents under `govtracker/docs/` — do not create a new numbered build report for every session.
+- Maintain one concise `docs/CHANGELOG.md`.
+- Maintain one current owner acceptance report: `docs/acceptance_archive/FINAL_OWNER_ACCEPTANCE_AND_OPPORTUNITY_REPORT.md`.
+- Archive obsolete reports outside the active repo (compressed + manifest); never accumulate redundant acceptance dumps in `docs/`.
+- Canonical set: master directive, architecture, historical pricing rules, OpenAI operating instructions, deployment, changelog, current acceptance report.

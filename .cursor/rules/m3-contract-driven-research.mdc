@@ -1,0 +1,32 @@
+---
+description: M3 is a contract-driven research engine — not a historical procurement database
+alwaysApply: true
+---
+
+# Contract-driven research (permanent)
+
+M3 researches information **as individual opportunities require it**. It does not attempt to possess all available procurement information in advance.
+
+## Required
+
+- Retrieve relevant records for the active opportunity (targeted queries, existing APIs, publicly accessible sources).
+- Stream or temporarily process large external files when needed; do not permanently store entire historical datasets.
+- Retain **opportunity-linked** evidence: historical awards, verified quantities, unit prices, and source references on the opportunity / durable hit cache.
+- Use reasonable request caching to avoid redundant paid or expensive calls.
+- Daily **active** solicitation imports remain normal and unaffected.
+
+## Prohibited without explicit owner approval
+
+- Bulk downloads of entire historical procurement datasets (e.g. full SAM FY archive CSVs) for permanent local mirroring.
+- Building permanent mirrors of external procurement databases (SAM Data Services, FPDS, DIBBS, USAspending dumps, etc.).
+- Warehouse-style “download everything then query locally” architecture for historical pricing.
+
+## After any owner-authorized one-time bulk process
+
+1. Confirm relevant hit/evidence rows are persisted (opportunity `raw_evidence` and/or `sam_archive_keep/hits`).
+2. Delete unnecessary raw bulk files (`sam_archive_keep/files/*.csv`).
+3. Leave only opportunity-linked evidence + small caches.
+
+## Design test
+
+If a design would still work if external archives disappeared tomorrow—because M3 can **find** what it needs on demand for each contract—it passes. If it depends on owning a local copy of the world’s solicitations, it fails.

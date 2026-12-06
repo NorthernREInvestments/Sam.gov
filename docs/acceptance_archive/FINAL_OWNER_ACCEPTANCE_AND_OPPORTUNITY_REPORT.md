@@ -24,7 +24,9 @@ This is the **single current** owner acceptance / deployment report.
 | SPRHA4-27-R-0034 | SPRHA4-26-R-0191 | 19 EA | **$24,577.32** | archive “19 EA of NSN…” |
 | SPRHA4-27-R-0070 / R-0953 | SPRHA4-26-R-0482 | 26 EA | **$26,000.00** | archive “26 each of NSN…” |
 
-Safeguards: heartbeats ≤10s, wall-clock per file, DB closed during scan, archive-only apply (no SAM API stalls). Reject ft/lbs as qty. Job: `hist-archive-qty`. Full FY download/scan continues for the ~1.2k outside-window exact awards.
+Safeguards: heartbeats ≤10s, wall-clock per file, DB closed during scan, archive-only apply (no SAM API stalls). Reject ft/lbs as qty. Job: `hist-archive-qty`.
+
+**Permanent architecture (owner 2026-12-05):** M3 is contract-driven research — not a historical warehouse. Stream/targeted retrieval by default; no permanent mirrors of SAM FY extracts. One-time owner-approved bulk download allowed to finish; then `hist-archive-cleanup` keeps hits + opportunity evidence and deletes raw CSVs.
 
 ### Commercial research validation (2026-12-05 night)
 

@@ -3782,6 +3782,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Only scan/apply EXACT awards with total < $75k (faster validation)",
     )
+    p_arch.add_argument(
+        "--owner-authorized-bulk-download",
+        action="store_true",
+        help=(
+            "Explicit owner approval to download full FY CSVs to disk "
+            "(one-time exception). Default is stream-only; never leave "
+            "permanent mirrors — run hist-archive-cleanup after."
+        ),
+    )
+    sub.add_parser(
+        "hist-archive-cleanup",
+        help=(
+            "After archive processing: verify hit evidence retained, then "
+            "delete raw bulk CSVs under sam_archive_keep/files/ "
+            "(contract-driven research — no permanent mirrors)"
+        ),
+    )
     p_aqr = sub.add_parser("acquisition-quality-repair")
     p_aqr.add_argument(
         "--skip-recovery",
@@ -4286,6 +4303,9 @@ def main(argv: list[str] | None = None) -> int:
                     fiscal_years=years,
                     include_daily=True,
                     max_wall_sec_per_file=max_wall,
+                    owner_authorized_bulk_download=bool(
+                        getattr(args, "owner_authorized_bulk_download", False)
+                    ),
                 )
                 print(json.dumps({k: scan.get(k) for k in (
                     "ok", "requested_sols", "matched_sols", "hit_rows",
@@ -4436,6 +4456,51 @@ def main(argv: list[str] | None = None) -> int:
                     "evidence_samples": evidence_samples,
                 },
             }
+            print(json.dumps(out, indent=2, default=str), flush=True)
+        elif args.cmd == "hist-archive-cleanup":
+            from m3.research.sam_archive_extract import (
+                cleanup_raw_extract_files,
+                _keep_root,
+            )
+            from m3.provenance import ACTIVE_OPP_STATUSES
+
+            hits_dir = _keep_root() / "hits"
+            hit_n = len(list(hits_dir.glob("*.json"))) if hits_dir.exists() else 0
+            # Confirm opportunity-linked archive unit prices exist before wipe.
+            opp_with = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+                .all()
+            )
+            archive_priced = 0
+            for opp in opp_with:
+                raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+                hist = raw.get("historical_research") if isinstance(raw, dict) else {}
+                for a in (hist or {}).get("awards") or []:
+                    if not isinstance(a, dict):
+                        continue
+                    src = str(a.get("quantity_source") or "")
+                    if src.startswith("sam_archive") and a.get("unit_price") not in (
+                        None,
+                        "",
+                        "null",
+                    ):
+                        archive_priced += 1
+            if hit_n < 1 and archive_priced < 1:
+                out = {
+                    "ok": False,
+                    "error": "no_retained_evidence_refusing_cleanup",
+                    "hit_files": hit_n,
+                    "archive_priced_award_rows": archive_priced,
+                }
+            else:
+                cleaned = cleanup_raw_extract_files(require_hits=(hit_n >= 1))
+                out = {
+                    "ok": bool(cleaned.get("ok")),
+                    "hit_files": hit_n,
+                    "archive_priced_award_rows": archive_priced,
+                    "cleanup": cleaned,
+                }
             print(json.dumps(out, indent=2, default=str), flush=True)
         elif args.cmd == "production-quality-audit":
             from m3.research.production_quality_audit import run_production_quality_audit

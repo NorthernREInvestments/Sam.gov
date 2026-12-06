@@ -2,10 +2,17 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Contract-driven research (no historical warehouse)
+
+- Permanent rule: M3 finds info per opportunity; does not mirror external procurement databases.
+- SAM archive path defaults to **stream + hit cache only**; full CSV download requires `--owner-authorized-bulk-download`.
+- Job `hist-archive-cleanup`: verify opportunity-linked evidence, then delete raw `sam_archive_keep/files/*.csv`.
+- One-time owner-approved FY download may finish; then cleanup raw files (hits + opp evidence retained).
+
 ## 2026-12-05 — Historical unit prices from SAM public archives
 
 - Working source beyond Opportunities API: GSA falextracts daily + FY archived CSVs (keyless, privacy=Public).
-- `m3.research.sam_archive_extract`: download+persist extracts, match `Sol#`, parse CLIN/qty from Description, derive unit $ = award total ÷ verified discrete qty.
+- `m3.research.sam_archive_extract`: match `Sol#`, parse CLIN/qty from Description, derive unit $ = award total ÷ verified discrete qty.
 - Job `hist-archive-qty` (heartbeats + wall-clock caps; DB closed during scan; archive-only apply — no SAM API stalls).
 - Reject non-discrete UOMs (ft/lbs) so “25 FT chain” cannot become qty=25.
 - Validated on live inventory: new unit prices e.g. SPRPA125QES64 → $10,705.86 (qty 3); N0010425QQD32 → $5,910.67 (qty 3); SPRHA4-26-R-0191 → $24,577.32 (qty 19).
