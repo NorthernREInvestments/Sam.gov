@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     sam_daily_call_budget: int = 0
     # Document/PDF download credits (separate from search calls)
     sam_pdf_download_budget: int = 0
+    # Historical pricing must NOT burn SAM Opportunities API/PDF by default.
+    # Owner must explicitly enable after free sources are exhausted.
+    hist_sam_api_enabled: bool = False
     sam_federal_days_back: int = 30
     bidnet_enabled: bool = False
     euna_enabled: bool = False

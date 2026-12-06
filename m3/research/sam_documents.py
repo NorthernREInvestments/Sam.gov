@@ -197,6 +197,137 @@ def _load_cached_resources(notice_id: str) -> dict[str, Any] | None:
     }
 
 
+def inventory_from_resources(
+    resources: list[dict[str, Any]] | None,
+    *,
+    notice_id: str | None = None,
+) -> dict[str, Any]:
+    """Split a resource list into downloadable files vs external portal links.
+
+    No network — classification only. Used so we never call SAM again just to
+    rediscover a web link we already stored.
+    """
+    files: list[dict[str, Any]] = []
+    links: list[dict[str, Any]] = []
+    other: list[dict[str, Any]] = []
+    for res in resources or []:
+        if not isinstance(res, dict):
+            continue
+        cls = policy.classify_attachment(res)
+        rid = str(cls.get("resource_id") or "").strip()
+        href = str(res.get("uri") or res.get("url") or res.get("href") or "").strip()
+        name = cls.get("name")
+        if cls.get("class") == "external_link":
+            if href.startswith("http"):
+                links.append(
+                    {
+                        "url": href,
+                        "resource_id": rid,
+                        "attachment_id": res.get("attachmentId"),
+                        "description": name,
+                        "type": res.get("type") or "link",
+                        "portal": urlparse(href).hostname,
+                        "source": "resource_listing",
+                    }
+                )
+            continue
+        if cls.get("downloadable") and rid:
+            already = bool(
+                notice_id and _existing_download_for_resource(notice_id, rid)
+            )
+            files.append(
+                {
+                    "resource_id": rid,
+                    "name": name,
+                    "meta": res,
+                    "already_downloaded": already,
+                }
+            )
+            continue
+        other.append(
+            {
+                "resource_id": rid,
+                "reason": cls.get("reason") or cls.get("class"),
+                "class": cls.get("class"),
+            }
+        )
+    pending = [f for f in files if not f.get("already_downloaded")]
+    return {
+        "files": files,
+        "pending_files": pending,
+        "external_links": links,
+        "other": other,
+        "has_pending_files": bool(pending),
+        "link_only": bool(links) and not files,
+    }
+
+
+def cached_resource_inventory(notice_id: str) -> dict[str, Any] | None:
+    """Inventory from on-disk resources_*.json only — zero SAM API calls."""
+    cached = _load_cached_resources(notice_id)
+    if cached is None:
+        return None
+    inv = inventory_from_resources(
+        list(cached.get("resources") or []), notice_id=notice_id
+    )
+    inv["store"] = cached.get("store")
+    inv["from_cache"] = True
+    inv["ok"] = bool(cached.get("ok"))
+    return inv
+
+
+def external_links_from_stored_item(item: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Collect portal URLs already on the stored solicitation / pipeline item."""
+    if not isinstance(item, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(url: str, *, portal: str | None = None, source: str = "stored") -> None:
+        u = str(url or "").strip()
+        if not u.startswith("http") or u in seen:
+            return
+        host = (urlparse(u).hostname or "").lower()
+        if "sam.gov" in host:
+            # SAM file download URLs are not portal web links.
+            return
+        seen.add(u)
+        out.append(
+            {
+                "url": u,
+                "portal": portal or host,
+                "type": "stored_link",
+                "source": source,
+            }
+        )
+
+    for u in item.get("document_urls") or []:
+        if isinstance(u, str):
+            _add(u, source="document_urls")
+        elif isinstance(u, dict):
+            _add(str(u.get("url") or u.get("href") or ""), source="document_urls")
+    for blob in (
+        item.get("external_attachment_links"),
+        (item.get("sam_documents") or {}).get("external_attachment_links")
+        if isinstance(item.get("sam_documents"), dict)
+        else None,
+        (item.get("package_retrieval") or {}).get("external_attachment_links")
+        if isinstance(item.get("package_retrieval"), dict)
+        else None,
+    ):
+        if isinstance(blob, list):
+            for entry in blob:
+                if isinstance(entry, str):
+                    _add(entry, source="external_attachment_links")
+                elif isinstance(entry, dict):
+                    _add(
+                        str(entry.get("url") or entry.get("href") or ""),
+                        portal=str(entry.get("portal") or "") or None,
+                        source="external_attachment_links",
+                    )
+    return out
+
+
 def list_resources(notice_id: str) -> dict[str, Any]:
     """List attachment resources for a notice.
 
@@ -492,15 +623,19 @@ def download_resource_file(
                     reason=str(cls.get("reason") or f"http_{resp.status_code}"),
                     notice_id=notice_id,
                 )
-                if cls.get("reason") == "access_restricted":
+                if cls.get("reason") in {"access_restricted", "authorization"}:
                     policy.note_access_restricted_failure()
                 elif cls.get("reason") == "link_not_downloadable":
                     policy.bump("skipped_link", notice_id=notice_id)
+                elif cls.get("counts_as_api_limit"):
+                    policy.bump("rate_limited", notice_id=notice_id)
                 return {
                     "ok": False,
                     "status_code": resp.status_code,
                     "path": None,
                     "reason": cls.get("reason"),
+                    "http_class": cls.get("http_class"),
+                    "counts_as_api_limit": bool(cls.get("counts_as_api_limit")),
                     "message": err_msg,
                     "correctable_auth": cls.get("correctable_auth"),
                     "budget_pdf": budget.pdf_snapshot(),
@@ -662,31 +797,89 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
     local_docs = _existing_local_docs(notice_id)
     urls = list(item.get("document_urls") or [])
 
-    # Always load listing (cached / free public) so link vs file is known before spend.
+    # Prefer links already on the stored solicitation — never call SAM just to
+    # re-fetch a portal URL we already have.
+    external_links.extend(external_links_from_stored_item(item))
+
     listed_resources: list[dict[str, Any]] = []
     by_rid: dict[str, dict[str, Any]] = {}
-    try:
-        listed = list_resources(notice_id)
-        if listed.get("skipped") == "systemic_auth":
+    listing_from_cache = False
+
+    cached_inv = cached_resource_inventory(notice_id)
+    if cached_inv is not None and cached_inv.get("ok"):
+        # Reuse stored listing — zero live list call.
+        listing_from_cache = True
+        policy.bump("list_reused", notice_id=notice_id)
+        for link in cached_inv.get("external_links") or []:
+            if isinstance(link, dict):
+                external_links.append(link)
+                policy.bump("skipped_link", reason="cached_link_no_api", notice_id=notice_id)
+        if cached_inv.get("link_only") or not cached_inv.get("has_pending_files"):
+            # No pending SAM files: return stored portal links without download API.
+            seen_ext: set[str] = set()
+            unique_external: list[dict[str, Any]] = []
+            for link in external_links:
+                u = str(link.get("url") or "").strip()
+                if not u or u in seen_ext:
+                    continue
+                seen_ext.add(u)
+                unique_external.append(link)
             return {
                 **item,
                 "saved_documents": [],
-                "failed_documents": [{"error": "sam_systemic_auth", "status": listed.get("status_code")}],
+                "failed_documents": [],
+                "external_attachment_links": unique_external,
                 "keep_dir": str(dest_dir),
-                "skipped": "systemic_auth",
+                "listing_from_cache": True,
+                "skipped_live_sam": True,
+                "note": "Used stored listing/links; no live SAM call for web links.",
             }
-        for res in listed.get("resources") or []:
-            if not isinstance(res, dict):
-                continue
-            listed_resources.append(res)
-            cls = policy.classify_attachment(res)
-            rid = str(cls.get("resource_id") or "")
-            if rid:
-                by_rid[rid] = {**res, "_classification": cls}
-    except SamBudgetExhausted as exc:
-        failed.append({"error": f"list_resources_budget:{exc}"})
-    except Exception as exc:  # noqa: BLE001
-        failed.append({"error": f"list_resources:{type(exc).__name__}:{exc}"})
+        # Pending files remain — build downloadable from cache without re-listing.
+        for f in cached_inv.get("pending_files") or []:
+            meta = f.get("meta") if isinstance(f, dict) else None
+            if isinstance(meta, dict):
+                listed_resources.append(meta)
+                rid = str(f.get("resource_id") or "")
+                if rid:
+                    by_rid[rid] = {
+                        **meta,
+                        "_classification": policy.classify_attachment(meta),
+                    }
+        for f in cached_inv.get("files") or []:
+            meta = f.get("meta") if isinstance(f, dict) else None
+            if isinstance(meta, dict):
+                rid = str(f.get("resource_id") or "")
+                if rid and rid not in by_rid:
+                    by_rid[rid] = {
+                        **meta,
+                        "_classification": policy.classify_attachment(meta),
+                    }
+    else:
+        # No stored listing — one live list to discover files vs links.
+        try:
+            listed = list_resources(notice_id)
+            if listed.get("skipped") == "systemic_auth":
+                return {
+                    **item,
+                    "saved_documents": [],
+                    "failed_documents": [
+                        {"error": "sam_systemic_auth", "status": listed.get("status_code")}
+                    ],
+                    "keep_dir": str(dest_dir),
+                    "skipped": "systemic_auth",
+                }
+            for res in listed.get("resources") or []:
+                if not isinstance(res, dict):
+                    continue
+                listed_resources.append(res)
+                cls = policy.classify_attachment(res)
+                rid = str(cls.get("resource_id") or "")
+                if rid:
+                    by_rid[rid] = {**res, "_classification": cls}
+        except SamBudgetExhausted as exc:
+            failed.append({"error": f"list_resources_budget:{exc}"})
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"error": f"list_resources:{type(exc).__name__}:{exc}"})
 
     downloadable: list[tuple[str, str | None, dict[str, Any] | None]] = []
     seen_rid: set[str] = set()
@@ -872,6 +1065,7 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
         "failed_documents": failed,
         "external_attachment_links": external_links,
         "keep_dir": str(dest_dir),
+        "listing_from_cache": listing_from_cache,
         "documents_available": (
             "yes"
             if saved

@@ -105,6 +105,45 @@ def _load_cached_hits(sol_norm: str) -> list[dict[str, Any]]:
     return out
 
 
+def cached_public_notice_links(solicitation_id: str) -> list[str]:
+    """Public sam.gov notice URLs retained on opportunity-linked archive hits.
+
+    Free path — no Opportunities API key / search credit. Used when extract
+    Description text lacked a single qty but a notice link was cached.
+    """
+    sol_n = normalize_sol(solicitation_id)
+    if not sol_n:
+        return []
+    links: list[str] = []
+    seen: set[str] = set()
+    for hit in _load_cached_hits(sol_n):
+        row = hit.get("row") if isinstance(hit.get("row"), dict) else {}
+        qty = hit.get("quantity") if isinstance(hit.get("quantity"), dict) else {}
+        for cand in (
+            qty.get("notice_link"),
+            row.get("Link"),
+            row.get("AdditionalInfoLink"),
+            hit.get("notice_link"),
+        ):
+            url = str(cand or "").strip()
+            if not url or url in seen:
+                continue
+            low = url.lower()
+            if "sam.gov" not in low:
+                continue
+            seen.add(url)
+            links.append(url)
+        notice_id = str(
+            qty.get("notice_id") or row.get("NoticeId") or row.get("noticeId") or ""
+        ).strip()
+        if notice_id:
+            built = f"https://sam.gov/opp/{notice_id}/view"
+            if built not in seen:
+                seen.add(built)
+                links.append(built)
+    return links
+
+
 def _row_sol(row: dict[str, Any]) -> str:
     return normalize_sol(row.get("Sol#") or row.get("SolicitationNumber") or row.get("sol#"))
 

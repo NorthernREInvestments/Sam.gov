@@ -1,0 +1,57 @@
+from m3.research.external_portal import (
+    extract_neco_additional_document_index_urls,
+    extract_neco_attachment_file_urls,
+    neco_url_from_solicitation,
+    parse_neco_html,
+)
+
+
+SAMPLE = """
+<html><body>
+<span id="soln_text">N00104-27-Q-TA23-N0010427QTA23</span>
+<td>Quote to be Received By:</td><td>Mon, Dec 07, 2026 04:30 pm Eastern Time</td>
+<td>FOB Point</td><td>Origin (Shipping Point)</td>
+<td>Shipment Payment</td><td>Paid by Buyer</td>
+<td>National Stock Number</td><td>4820-01-217-9995</td>
+<td>Nomenclature</td><td>VALVE, REGULATING, FL</td>
+<td>Quantity:</td><td>&nbsp;5&nbsp;&nbsp;&nbsp;Each</td>
+<td>Contract Type:</td><td>Firm Fixed Price</td>
+<a href="/biz_ops/necoattach.aspx?soln13=N0010427QTA23">Click here for Additional Documents</a>
+</body></html>
+"""
+
+ATTACH_PAGE = """
+<html><body>
+<table><tr><td class="tbl_hdr">Attached Files</td></tr>
+<tr><td><a href='/necoattach/N0010427QTA23.pdf'>N0010427QTA23.pdf</a></td></tr>
+</table>
+</body></html>
+"""
+
+
+def test_parse_neco_quantity_and_nsn():
+    parsed = parse_neco_html(SAMPLE, source_url="https://www.neco.navy.mil/x")
+    assert parsed["quantity"] == 5.0
+    assert parsed["unit_of_measure"] == "EA"
+    assert parsed["nsn"] == "4820012179995"
+    assert "VALVE" in (parsed.get("nomenclature") or "").upper()
+    assert parsed.get("additional_documents_index_urls")
+
+
+def test_neco_additional_documents_links():
+    idxs = extract_neco_additional_document_index_urls(
+        SAMPLE, page_url="https://www.neco.navy.mil/biz_ops/840-v5soln.aspx?soln=N0010427QTA23"
+    )
+    assert idxs and "necoattach.aspx" in idxs[0]
+    files = extract_neco_attachment_file_urls(
+        ATTACH_PAGE, page_url="https://www.neco.navy.mil/biz_ops/necoattach.aspx?soln13=N0010427QTA23"
+    )
+    assert len(files) == 1
+    assert files[0]["name"] == "N0010427QTA23.pdf"
+    assert files[0]["url"].endswith("/necoattach/N0010427QTA23.pdf")
+
+
+def test_neco_url_from_navy_sol():
+    url = neco_url_from_solicitation("N0010427QTA23")
+    assert url and "N0010427QTA23" in url
+    assert neco_url_from_solicitation("SPRTA1-27-R-0030") is None

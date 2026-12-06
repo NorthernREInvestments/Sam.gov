@@ -17,6 +17,22 @@ ORDERED_QTY_RE = re.compile(
     r"ordered\s+quantity|line\s*item\s*quantity|purchase\s+quantity)"
     r"\s*(?:of|:|=|-)?\s*([\d,]+(?:\.\d+)?)\s*([a-zA-Z]{0,16})?"
 )
+# DLA Aviation synopsis: "10. Total Line-Item Quantity: L/I 0001 - 316 Each (Range: 79-474)"
+# Must beat History "Qty: N" / prior-award "102 each" which appear earlier in the text.
+DLA_TOTAL_LINE_ITEM_QTY_RE = re.compile(
+    r"(?i)Total\s+Line[-\s]?Item\s+Quantity\s*:\s*"
+    r"(?:.*?L/?I\s*0*1\s*[-:]\s*)?"
+    r"([\d,]+(?:\.\d+)?)\s*(Each|EA\.?|units?|Lot|LT)?"
+)
+DLA_LI_LINE_QTY_RE = re.compile(
+    r"(?i)\bL/?I\s*(\d+)\s*[-:]\s*([\d,]+(?:\.\d+)?)\s*(Each|EA\.?|units?|Lot|LT)?"
+)
+HISTORY_QTY_CONTEXT_RE = re.compile(
+    r"(?i)\bHistory\s*:|\bAward\s+date\b|\bprior\s+award\b|\bSource:\s*[A-Za-z]"
+)
+REFER_TO_SOLICITATION_RE = re.compile(
+    r"(?i)Total\s+Line[-\s]?Item\s+Quantity\s*:.*?Refer\s+to\s+Solicitation"
+)
 FURNISH_QTY_RE = re.compile(
     r"(?i)(?:furnish|provide|supply|purchase|buy|procure)\s+"
     r"(?:of\s+|approximately\s+|approx\.?\s+|up\s+to\s+)?"
@@ -364,6 +380,7 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         semantic: str,
         *,
         ordered: bool,
+        priority: int = 0,
     ) -> None:
         unit_l = _unit_norm(unit)
         if val is None or val <= 0 or val > 10_000_000:
@@ -387,6 +404,10 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             return
         if title and SERVICE_TITLE_REJECT_RE.search(title) and ordered:
             return
+        # Prior-award History lines are not the current solicitation quantity.
+        if ordered and HISTORY_QTY_CONTEXT_RE.search(snippet or ""):
+            ordered = False
+            semantic = "HISTORICAL_AWARD_QUANTITY"
         candidates.append(
             {
                 "value": val,
@@ -394,8 +415,45 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
                 "snippet": snippet[:120],
                 "semantic": semantic,
                 "counts_as_ordered": ordered,
+                "priority": int(priority),
             }
         )
+
+    # 0) DLA/CG synopsis "Total Line-Item Quantity" beats History / bare each counts.
+    if REFER_TO_SOLICITATION_RE.search(blob):
+        evidence.append("total_line_item_quantity_refers_to_solicitation")
+    else:
+        for m in DLA_TOTAL_LINE_ITEM_QTY_RE.finditer(blob):
+            val = _num(m.group(1))
+            unit = m.group(2)
+            if val is None:
+                continue
+            # Range mins in parentheses are not the buy qty when Total Line-Item exists.
+            snip = m.group(0)[:160]
+            if re.search(r"(?i)\bRange\s*:", snip) and "Total Line" not in snip[:40]:
+                continue
+            _add(val, unit or "EA", snip, "ORDERED_QUANTITY", ordered=True, priority=100)
+            evidence.append("dla_total_line_item_quantity")
+            break
+        # Additional L/I lines after the Total Line-Item header (multi-line DLA).
+        for m in DLA_LI_LINE_QTY_RE.finditer(blob):
+            line_no = m.group(1)
+            val = _num(m.group(2))
+            unit = m.group(3)
+            if val is None:
+                continue
+            # Skip lot/data lines for scalar primary unless they're the only signal.
+            if (unit or "").upper() in {"LT", "LOT"} and line_no.lstrip("0") != "1":
+                continue
+            pri = 90 if line_no.lstrip("0") in {"", "1"} else 40
+            _add(
+                val,
+                unit or "EA",
+                m.group(0)[:120],
+                "LINE_ITEM_QUANTITY",
+                ordered=True,
+                priority=pri,
+            )
 
     # 1) Packaging / per-unit — record but never treat as ordered total
     for m in PACKAGE_PER_RE.finditer(blob):
@@ -412,8 +470,8 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         unit = m.group(2)
         if val is None:
             continue
-        # Expand snippet so SF-1449 header rejection can see surrounding labels.
-        snip = blob[max(0, m.start() - 40) : min(len(blob), m.end() + 24)]
+        # Expand snippet so SF-1449 / History rejection can see surrounding labels.
+        snip = blob[max(0, m.start() - 80) : min(len(blob), m.end() + 24)]
         if SF1449_FORM_QTY_HEADER_RE.search(snip):
             continue
         after = blob[m.end() : m.end() + 16]
@@ -479,7 +537,8 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             continue
         if 1900 <= val <= 2100:
             continue
-        _add(val, "EA", m.group(0), "ORDERED_QUANTITY", ordered=True)
+        snip = title_and_schedule[max(0, m.start() - 80) : m.end() + 24]
+        _add(val, "EA", snip, "ORDERED_QUANTITY", ordered=True)
     for m in BARE_EA_RE.finditer(title_and_schedule):
         val = _num(m.group(1))
         unit = m.group(2)
@@ -492,7 +551,7 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         after = title_and_schedule[m.end() : m.end() + 2]
         if "(" in before and ")" in after:
             continue
-        ctx = title_and_schedule[max(0, m.start() - 60) : m.end() + 40]
+        ctx = title_and_schedule[max(0, m.start() - 80) : m.end() + 40]
         if not _PRODUCT_CTX.search(ctx) and not (
             title and m.group(0).lower() in (title or "").lower()
         ):
@@ -502,9 +561,9 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             if not re.search(
                 r"(?i)\b(purchase|furnish|supply|qty|quantity|order)\b", title or ""
             ):
-                _add(val, unit, m.group(0), "UNKNOWN_NUMERIC_VALUE", ordered=False)
+                _add(val, unit, ctx[:120], "UNKNOWN_NUMERIC_VALUE", ordered=False)
                 continue
-        _add(val, unit, m.group(0), "ORDERED_QUANTITY", ordered=True)
+        _add(val, unit, ctx[:120], "ORDERED_QUANTITY", ordered=True)
 
     # 3c) Spelled quantities without reliable paren: "fifteen units"
     for m in SPELLED_QTY_RE.finditer(title_and_schedule):
@@ -712,8 +771,9 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
 
     distinct_lines = _dedupe_extracted_lines(multi_line_raw)
 
-    # Prefer ordered candidates
+    # Prefer ordered candidates (DLA Total Line-Item / L/I 0001 before History)
     ordered = [c for c in candidates if c.get("counts_as_ordered")]
+    ordered.sort(key=lambda c: (-int(c.get("priority") or 0),))
     primary = ordered[0] if ordered else None
     semantic = primary["semantic"] if primary else (
         candidates[0]["semantic"] if candidates else None

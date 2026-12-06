@@ -224,8 +224,41 @@ def normalize_sam_opportunity(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _html_description_to_text(raw: str) -> str:
+    """Strip SAM noticedesc HTML to plain text for quantity/identity extractors."""
+    import re
+    from html import unescape
+
+    s = str(raw or "")
+    s = re.sub(r"(?i)<br\s*/?>", "\n", s)
+    s = re.sub(r"(?i)</p\s*>", "\n", s)
+    s = re.sub(r"(?i)</div\s*>", "\n", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = unescape(s)
+    s = re.sub(r"[ \t\f\v]+", " ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def notice_description_url(notice_id: str) -> str:
+    """Canonical free-form SAM synopsis endpoint (1 search credit when fetched)."""
+    return f"https://api.sam.gov/prod/opportunities/v1/noticedesc?noticeid={notice_id}"
+
+
 def fetch_notice_description(notice_id: str, description_url: str | None = None) -> dict[str, Any]:
-    """Fetch notice description text. Costs 1 search credit. Persist before use."""
+    """Fetch notice description/synopsis text. Costs 1 search credit. Persist before use.
+
+    Prefer the v1 ``noticedesc`` endpoint — v2 ``/opportunities/{id}`` often 404s
+    and does not return the synopsis HTML that carries firm qty for DLA/CG notices.
+
+    Uses curl with a hard ``--max-time`` — plain httpx regularly stalls 60–190s on
+    this endpoint and looks like a hung job.
+    """
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for description fetch.")
     ceiling = budget.search_daily_budget()
@@ -233,8 +266,13 @@ def fetch_notice_description(notice_id: str, description_url: str | None = None)
         raise SamBudgetExhausted("SAM search budget exhausted — cannot fetch description.")
     api_key = budget.sam_api_key()
     url = (description_url or "").strip()
-    if not url:
-        url = f"https://api.sam.gov/opportunities/v2/opportunities/{notice_id}"
+    # Reject known-bad default; always fall back to noticedesc.
+    if (
+        not url
+        or "/opportunities/v2/opportunities/" in url
+        or url.rstrip("/").endswith(f"/opportunities/{notice_id}")
+    ):
+        url = notice_description_url(notice_id)
     # Local reuse — never re-buy
     cache = _keep_dir().parent / "descriptions" / f"{notice_id}.json"
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -246,29 +284,79 @@ def fetch_notice_description(notice_id: str, description_url: str | None = None)
                 return {"ok": True, "text": text, "reused": True, "store": str(cache)}
         except Exception:
             pass
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.get(url, params={"api_key": api_key})
-        budget.record_spend(
-            budget.KIND_SEARCH,
-            1,
-            meta={"endpoint": "description", "notice_id": notice_id, "status": resp.status_code},
-        )
-        raw_text = resp.text
+
+    raw_text = ""
+    status_code = 0
+    body: Any = {}
+    curl = "curl.exe" if sys.platform.startswith("win") else "curl"
+    if shutil.which(curl):
+        tmp = Path(tempfile.mkstemp(prefix="m3_noticedesc_")[1])
         try:
-            body = resp.json()
-        except Exception:
-            body = {"raw_text": raw_text[:8000]}
-        try:
-            persist_sam_response(
-                params={"api_key": "***", "notice_id": notice_id, "url": url},
-                status_code=resp.status_code,
-                body=body,
-                raw_text=raw_text,
+            # Keep noticeid in --data-urlencode (not only embedded in URL) so
+            # curl -G builds a clean query string; httpx was returning 400s.
+            base = url.split("?", 1)[0]
+            cmd = [
+                curl,
+                "-sS",
+                "-G",
+                base,
+                "--data-urlencode",
+                f"noticeid={notice_id}",
+                "--data-urlencode",
+                f"api_key={api_key}",
+                "--max-time",
+                "25",
+                "-o",
+                str(tmp),
+                "-w",
+                "%{http_code}",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=32)
+            try:
+                status_code = int((proc.stdout or b"").decode("utf-8", errors="replace").strip() or "0")
+            except ValueError:
+                status_code = 0
+            raw_text = tmp.read_text(encoding="utf-8", errors="replace") if tmp.exists() else ""
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+    else:
+        with httpx.Client(timeout=25.0) as client:
+            resp = client.get(
+                url.split("?", 1)[0],
+                params={"noticeid": notice_id, "api_key": api_key},
             )
-        except Exception as exc:
-            raise RuntimeError(f"SAM description persist failed — hard stop: {exc}") from exc
-        if resp.status_code >= 400:
-            return {"ok": False, "text": "", "status_code": resp.status_code}
+            status_code = int(resp.status_code)
+            raw_text = resp.text
+
+    budget.record_spend(
+        budget.KIND_SEARCH,
+        1,
+        meta={
+            "endpoint": "noticedesc",
+            "notice_id": notice_id,
+            "status": status_code,
+            "via": "curl" if shutil.which(curl) else "httpx",
+        },
+    )
+    try:
+        body = json.loads(raw_text) if raw_text else {}
+    except Exception:
+        body = {"raw_text": raw_text[:8000]}
+    try:
+        persist_sam_response(
+            params={"api_key": "***", "notice_id": notice_id, "url": url},
+            status_code=status_code,
+            body=body,
+            raw_text=raw_text,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"SAM description persist failed — hard stop: {exc}") from exc
+    if status_code >= 400:
+        return {"ok": False, "text": "", "status_code": status_code}
+
     text = ""
     if isinstance(body, dict):
         for key in ("description", "body", "text", "opportunityDescription", "synopsis"):
@@ -285,6 +373,8 @@ def fetch_notice_description(notice_id: str, description_url: str | None = None)
             text = body["raw_text"]
     elif isinstance(body, str):
         text = body
+    if text and ("<" in text and ">" in text):
+        text = _html_description_to_text(text)
     cache.write_text(
         json.dumps(
             {

@@ -221,6 +221,93 @@ def test_sam_archive_description_yields_quantity():
     assert qty["quantity_source"] == "sam_archive_extract_description"
 
 
+def test_hist_sam_api_gated_by_default(monkeypatch):
+    """Historical qty must not spend SAM API without owner unlock."""
+    from types import SimpleNamespace
+
+    from m3.research import auto_pipeline as ap
+
+    monkeypatch.setattr(ap, "_hist_sam_api_allowed", lambda: False)
+    opp = SimpleNamespace(
+        id="x",
+        quantity=None,
+        display_title="Widget",
+        title="Widget",
+        buyer_name="NAVY",
+        solicitation_number="N0010426QTEST",
+        raw_evidence={},
+        estimated_value_min=None,
+        estimated_value_max=None,
+        value_estimate_method=None,
+        estimated_value_unknown=True,
+        committed_award_value=None,
+    )
+    lookups = ap._original_contract_quantity_lookups(opp)
+    award = {
+        "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+        "solicitation_id": "N0010425QTEST",
+        "award_date": "2025-06-01",
+        "total_award_value": 1000,
+        "description": "no qty here",
+    }
+    # Last lookup is the gated SAM API slot.
+    assert lookups[-1](award) is None
+    assert award["quantity_lookup_status"] == "sam_api_blocked_pending_owner_approval"
+
+
+def test_sync_historical_pricing_values_qty_x_unit():
+    from types import SimpleNamespace
+
+    from m3.research.auto_pipeline import sync_historical_pricing_into_opportunity
+
+    opp = SimpleNamespace(
+        id="y",
+        quantity="10",
+        display_title="10 EA — Pump",
+        title="Pump",
+        buyer_name="DLA",
+        solicitation_number="SPRTEST1",
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [
+                    "value_research",
+                    "historical_pricing",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ]
+            },
+            "historical_research": {
+                "usable_unit_prices": 1,
+                "awards": [
+                    {
+                        "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+                        "unit_price": 100.0,
+                        "quantity": 2,
+                        "quantity_verified": True,
+                        "quantity_source": "sam_archive_extract_description",
+                        "unit_price_derived": True,
+                        "total_award_value": 200.0,
+                        "award_date": "2025-01-15",
+                        "relevance": "VERIFIED_COMPARABLE",
+                    }
+                ],
+            },
+        },
+        estimated_value_min=None,
+        estimated_value_max=None,
+        value_estimate_method=None,
+        estimated_value_unknown=True,
+        committed_award_value=None,
+    )
+    result = sync_historical_pricing_into_opportunity(opp, reopen_downstream=True)
+    assert result["usable_unit_prices"] >= 1
+    assert result["representative_unit_price"] is not None
+    assert opp.estimated_value_min is not None
+    assert float(opp.estimated_value_min) > 0
+    completed = (opp.raw_evidence.get("auto_pipeline") or {}).get("completed") or []
+    assert "value_research" not in completed
+
+
 def test_find_notice_marks_outside_api_window():
     from datetime import date, timedelta
     from m3.research.sam_client import find_notice_by_solicitation_number

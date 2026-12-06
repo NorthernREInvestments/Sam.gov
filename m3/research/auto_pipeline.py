@@ -103,6 +103,9 @@ def _parse_qty(value: Any) -> float | None:
         return None
     if isinstance(value, (int, float)):
         return float(value)
+    # Boolean True from JSON quirks must not become quantity 1.0
+    if isinstance(value, bool):
+        return None
     import re
 
     s = str(value).replace(",", "")
@@ -113,6 +116,122 @@ def _parse_qty(value: Any) -> float | None:
         return float(m.group(1))
     except Exception:
         return None
+
+
+def _hist_sam_api_allowed() -> bool:
+    """Owner gate: historical pricing must not spend SAM API by default."""
+    try:
+        from m3.config import get_settings
+
+        return bool(get_settings().hist_sam_api_enabled)
+    except Exception:
+        return False
+
+
+def _current_solicitation_quantity(opp: Opportunity) -> float | None:
+    """Firm qty for valuation — local evidence only (no SAM fetch)."""
+    from m3.research.valuation import parse_title_quantity
+
+    raw = _raw(opp)
+    qty = _parse_qty(opp.quantity or raw.get("quantity") or raw.get("what_they_want"))
+    if qty is not None:
+        return qty
+    dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    qty = _parse_qty(dc.get("quantity"))
+    if qty is not None:
+        return qty
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    qty = _parse_qty(dual.get("quantity"))
+    if qty is not None:
+        return qty
+    profile = dual.get("buying_profile") if isinstance(dual.get("buying_profile"), dict) else {}
+    qty = _parse_qty(profile.get("quantity"))
+    if qty is not None:
+        return qty
+    return parse_title_quantity(opp.display_title or raw.get("display_title"))
+
+
+def _count_usable_hist_unit_prices(awards: list[dict[str, Any]] | None) -> int:
+    n = 0
+    for a in awards or []:
+        if not isinstance(a, dict):
+            continue
+        if a.get("unit_price") in (None, "", "null", "UNKNOWN"):
+            continue
+        if (
+            a.get("unit_price_derived")
+            or a.get("quantity_verified")
+            or str(a.get("quantity_source") or "").strip()
+        ):
+            n += 1
+    return n
+
+
+def sync_historical_pricing_into_opportunity(
+    opp: Opportunity,
+    *,
+    awards: list[dict[str, Any]] | None = None,
+    reopen_downstream: bool = True,
+) -> dict[str, Any]:
+    """Rebuild pricing profile from usable hist unit $ and re-run value research.
+
+    Call after any path that newly derives unit prices (archive apply, free
+    lookups, hist step) so estimated_value_* actually consume what we have.
+    Does not call SAM.gov.
+    """
+    from m3.research.historical_pricing_profile import build_historical_pricing_profile
+
+    raw = _raw(opp)
+    hist = dict(raw.get("historical_research") or {})
+    if awards is not None:
+        hist["awards"] = awards
+    awards_list = [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
+    usable = _count_usable_hist_unit_prices(awards_list)
+    prior_profile = hist.get("pricing_profile") if isinstance(hist.get("pricing_profile"), dict) else {}
+    qty = _current_solicitation_quantity(opp)
+    nsn = raw.get("nsn") or raw.get("NSN")
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if not nsn:
+        nsn = dual.get("nsn")
+    profile = build_historical_pricing_profile(
+        current_quantity=qty,
+        current_buyer=opp.buyer_name,
+        current_nsn=str(nsn) if nsn else None,
+        current_mpn=_opportunity_mpn(opp),
+        awards=awards_list,
+        commercial_prices=list(prior_profile.get("commercial_prices") or []),
+    )
+    hist["awards"] = awards_list
+    hist["pricing_profile"] = profile
+    hist["usable_unit_prices"] = usable
+    hist["research_usable"] = usable > 0
+    if usable > 0:
+        hist["research_outcome"] = "usable_evidence"
+    hist["pricing_synced_at"] = _utc()
+    hist["quantity_gap_summary"] = _historical_quantity_gap_summary(awards_list)
+    raw["historical_research"] = hist
+    opp.raw_evidence = raw
+
+    if reopen_downstream:
+        state = pipeline_state(opp)
+        drop = {ACTION_VALUE, ACTION_PRELIM_FINANCIAL, ACTION_WORTH_GATE}
+        state["completed"] = [c for c in (state.get("completed") or []) if c not in drop]
+        save_pipeline_state(opp, state)
+
+    value_result = _step_value_research(opp)
+    return {
+        "usable_unit_prices": usable,
+        "representative_unit_price": profile.get("representative_unit_price"),
+        "estimated_value_min": (
+            float(opp.estimated_value_min) if opp.estimated_value_min is not None else None
+        ),
+        "value_class": (value_result.get("result") or {}).get("class")
+        if isinstance(value_result, dict)
+        else None,
+        "value_source": (value_result.get("result") or {}).get("source")
+        if isinstance(value_result, dict)
+        else None,
+    }
 
 
 _TOKEN_STOP = {
@@ -275,7 +394,7 @@ def _line_item_value_estimates(
     # Single firm qty + known product: synthesize one priced line so catalog/API
     # unit prices can form a ballpark without waiting on dual-pass AI.
     if not lines:
-        qty = _parse_qty(opp.quantity)
+        qty = _current_solicitation_quantity(opp)
         mpn = _opportunity_mpn(opp)
         title = str(opp.display_title or opp.title or "").strip()
         if qty and (mpn or title):
@@ -471,18 +590,17 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     from m3.research.valuation import (
         build_value_result,
         classify_quantity_basis,
-        parse_title_quantity,
     )
 
-    qty = _parse_qty(opp.quantity or raw.get("quantity") or raw.get("what_they_want"))
-    if qty is None:
-        qty = parse_title_quantity(opp.display_title or raw.get("display_title"))
+    qty = _current_solicitation_quantity(opp)
     unit = None
     unit_source = None
     usable = 0
     profile: dict[str, Any] = {}
     if hist:
-        usable = int(hist.get("usable_unit_prices") or 0)
+        usable = int(hist.get("usable_unit_prices") or 0) or _count_usable_hist_unit_prices(
+            [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
+        )
         profile = hist.get("pricing_profile") or {}
         unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
         if unit is not None:
@@ -1419,6 +1537,7 @@ _BLOCKED_QTY_STATUSES = frozenset(
     {
         "sam_search_budget_blocked",
         "sam_lookup_cap_reached",
+        "sam_api_blocked_pending_owner_approval",
         "not_attempted_lookup_cap",
         "not_attempted_no_lookups",
         "not_attempted_sam_eligible",
@@ -1529,6 +1648,20 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
             return 0
 
     def sam_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
+        # Owner rule: historical pricing must not spend SAM API by default.
+        # Free channels (USAspending, archive extract, public notice HTML) first.
+        if not _hist_sam_api_allowed():
+            _stamp_qty_lookup(
+                award,
+                "sam_api_blocked_pending_owner_approval",
+                note=(
+                    "Historical qty research will not consume SAM Opportunities "
+                    "API credits until hist_sam_api_enabled is owner-approved "
+                    "after free sources are exhausted."
+                ),
+                solicitation_id=solicitation_id_of(award) or None,
+            )
+            return None
         # Cap raised so several exact matches on one opp can be researched.
         if sam_attempts["n"] >= 8:
             _stamp_qty_lookup(award, "sam_lookup_cap_reached", cap=8)
@@ -1702,14 +1835,468 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
         )
         return found
 
-    return [description_lookup, sam_archive_lookup, sam_lookup]
+    def archive_public_html_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
+        """Free public sam.gov HTML via cached archive notice links — no API key."""
+        sol = solicitation_id_of(award)
+        if not sol:
+            return None
+        links: list[str] = []
+        for att in award.get("quantity_lookup_attempts") or []:
+            if isinstance(att, dict) and att.get("link"):
+                links.append(str(att["link"]))
+        try:
+            from m3.research.sam_archive_extract import cached_public_notice_links
+
+            links.extend(cached_public_notice_links(sol))
+        except Exception:
+            pass
+        # De-dupe preserve order
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for u in links:
+            u = str(u or "").strip()
+            if not u or u in seen or "sam.gov" not in u.lower():
+                continue
+            seen.add(u)
+            ordered.append(u)
+        if not ordered:
+            return None
+        from m3.research.http_util import fetch_text
+
+        for url in ordered[:3]:
+            try:
+                status, _final, html = fetch_text(str(url), timeout=20.0)
+            except Exception as exc:  # noqa: BLE001
+                _stamp_qty_lookup(
+                    award,
+                    "archive_public_html_fetch_failed",
+                    solicitation_id=sol,
+                    link=url,
+                    error=str(exc)[:120],
+                )
+                continue
+            if status >= 400 or not html:
+                continue
+            found_html = extract_single_quantity_from_text(html)
+            if not found_html:
+                continue
+            _stamp_qty_lookup(
+                award,
+                "resolved_from_archive_public_html",
+                solicitation_id=sol,
+                link=url,
+            )
+            return {
+                **found_html,
+                "quantity_source": "sam_archive_public_notice_html",
+                "single_product": True,
+                "solicitation_id": sol,
+            }
+        _stamp_qty_lookup(
+            award,
+            "archive_public_html_no_qty",
+            solicitation_id=sol,
+            tried=len(ordered),
+        )
+        return None
+
+    # Free-first: USAspending text → falextract cache → public HTML → (gated) SAM API.
+    return [
+        description_lookup,
+        sam_archive_lookup,
+        archive_public_html_lookup,
+        sam_lookup,
+    ]
 
 
 def _archive_only_quantity_lookups(opp: Opportunity) -> list:
-    """Archive + description only — no SAM Opportunities API (fast apply path)."""
+    """Free archive paths only — never SAM Opportunities API."""
     full = _original_contract_quantity_lookups(opp)
-    # description_lookup, sam_archive_lookup, sam_lookup — drop the API call.
-    return list(full[:2])
+    # description, archive extract, public HTML — drop gated SAM API slot.
+    return list(full[:3])
+
+
+def apply_external_portal_evidence(
+    opp: Opportunity,
+    links: list | None = None,
+) -> dict[str, Any]:
+    """Follow public portal links (NECO etc.) — no SAM API credits.
+
+    Replaces the old terminal ``researched_external_portal`` dead-end: a link is
+    evidence to retrieve, not a reason to stop.
+    """
+    from m3.research.external_portal import (
+        neco_url_from_solicitation,
+        research_external_portal_links,
+    )
+
+    raw = _raw(opp)
+    link_list = list(links or [])
+    if not link_list:
+        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+        sd = raw.get("sam_documents") if isinstance(raw.get("sam_documents"), dict) else {}
+        for blob in (
+            dc.get("external_attachment_links"),
+            pr.get("external_attachment_links"),
+            sd.get("external_attachment_links"),
+            raw.get("external_attachment_links"),
+            raw.get("document_urls"),
+        ):
+            if isinstance(blob, list) and blob:
+                link_list.extend(blob)
+            elif isinstance(blob, str) and blob.startswith("http"):
+                link_list.append(blob)
+    # Navy solicitations: synthesize NECO deep-link when SAM gave no URL.
+    if not link_list:
+        built = neco_url_from_solicitation(opp.solicitation_number)
+        if built:
+            link_list.append({"url": built, "portal": "www.neco.navy.mil", "synthesized": True})
+
+    research = research_external_portal_links(
+        link_list,
+        solicitation_number=str(opp.solicitation_number or "") or None,
+    )
+    result = research.get("result") if isinstance(research.get("result"), dict) else {}
+    evidence = str(result.get("evidence_text") or "")
+    qty = result.get("quantity")
+    addl = result.get("additional_documents") if isinstance(result.get("additional_documents"), dict) else {}
+    saved_docs = list(addl.get("saved") or [])
+    doc_rows: list[dict[str, Any]] = []
+    for s in saved_docs:
+        doc_rows.append(
+            {
+                "name": s.get("name"),
+                "chars": 0,
+                "format": "pdf" if str(s.get("name") or "").lower().endswith(".pdf") else "bin",
+                "extraction": "pending",
+                "download_status": "downloaded",
+                "source_url": s.get("url"),
+                "path": s.get("path"),
+                "bytes": s.get("bytes"),
+                "sha256": s.get("sha256"),
+                "provenance": "neco_additional_documents",
+            }
+        )
+    # Register Additional Documents PDFs into the solicitation package (durable).
+    if saved_docs:
+        try:
+            from pathlib import Path
+
+            from sqlalchemy.orm import object_session
+
+            from m3.research.package import acquire_solicitation_package
+
+            db = object_session(opp)
+            uploads: list[dict[str, Any]] = []
+            for s in saved_docs:
+                path = Path(str(s.get("path") or ""))
+                if not path.is_file():
+                    continue
+                data = path.read_bytes()
+                if not data:
+                    continue
+                digest = str(s.get("sha256") or "")[:12] or "portal"
+                fname = f"{digest}_{s.get('name') or path.name}"
+                uploads.append(
+                    {
+                        "filename": fname,
+                        "data": data,
+                        "content_type": s.get("content_type") or "application/pdf",
+                        "title": str(s.get("name") or fname),
+                    }
+                )
+                # Prefer PDF text for evidence when HTML qty is thin.
+                try:
+                    from m3.research.documents import extract_pdf_text
+
+                    if data[:4] == b"%PDF":
+                        ex = extract_pdf_text(data, allow_ocr=False, max_chars=80_000)
+                        pdf_text = str(ex.get("text") or "").strip()
+                        if pdf_text:
+                            for row in doc_rows:
+                                if row.get("path") == str(path):
+                                    row["chars"] = len(pdf_text)
+                                    row["extraction"] = "ok"
+                            evidence = (evidence + "\n\n--- NECO ADDITIONAL DOCUMENT ---\n" + pdf_text[:40_000]).strip()
+                except Exception:
+                    pass
+            if db is not None and uploads:
+                item = {
+                    "external_key": opp.external_key,
+                    "title": opp.title,
+                    "solicitation_number": opp.solicitation_number,
+                    "official_url": opp.official_url,
+                    "source_key": opp.source_key,
+                    "document_urls": [],
+                }
+                acquire_solicitation_package(
+                    db,
+                    item,
+                    opportunity_id=opp.id,
+                    refresh=False,
+                    mode="full",
+                    uploaded_files=uploads,
+                )
+        except Exception as exc:  # noqa: BLE001
+            capture_note = f"portal_doc_register_error:{type(exc).__name__}"
+        else:
+            capture_note = None
+    else:
+        capture_note = None
+
+    capture = {
+        "at": _utc(),
+        "status": "researched_external_portal_html"
+        if research.get("ok")
+        else "external_portal_fetch_failed",
+        "downloaded_count": len(saved_docs),
+        "identified_count": max(
+            len(link_list),
+            int(addl.get("identified_count") or 0),
+            len(saved_docs),
+        ),
+        "text_chars": len(evidence) if evidence else int(result.get("text_chars") or 0),
+        "documents": doc_rows,
+        "external_attachment_links": link_list[:12],
+        "additional_documents": addl or None,
+        "external_portal_research": {
+            "ok": bool(research.get("ok")),
+            "tried": research.get("tried"),
+            "attempts": research.get("attempts"),
+            "source": result.get("source"),
+            "source_url": result.get("source_url"),
+            "parsed_fields": result.get("parsed_fields") or {},
+            "note": research.get("note"),
+            "register_note": capture_note,
+        },
+        "failure_reason": None
+        if research.get("ok")
+        else "external_portal_html_fetch_failed",
+    }
+    if qty is not None:
+        try:
+            qf = float(qty)
+            capture["quantity"] = qf
+            capture["quantity_unit"] = result.get("unit_of_measure") or "EA"
+            capture["quantity_kind"] = "firm"
+            capture["quantity_source"] = str(result.get("source") or "external_portal_html")
+            opp.quantity = str(int(qf) if qf == int(qf) else qf)
+            raw["quantity"] = opp.quantity
+        except Exception:
+            pass
+    if result.get("nsn") and not raw.get("nsn"):
+        raw["nsn"] = str(result["nsn"])[:32]
+        capture["nsn"] = raw["nsn"]
+    if evidence:
+        capture["extracted_text"] = evidence[:20000]
+        raw["what_they_want"] = (
+            str(result.get("nomenclature") or "")[:160]
+            or str(raw.get("what_they_want") or "")[:160]
+        )
+        # Seed dual_pass-lite line so valuation can use qty x hist unit.
+        if qty is not None:
+            raw.setdefault(
+                "line_items",
+                [
+                    {
+                        "description": str(
+                            result.get("nomenclature")
+                            or opp.display_title
+                            or opp.title
+                            or ""
+                        )[:160],
+                        "quantity": float(qty),
+                        "uom": result.get("unit_of_measure") or "EA",
+                        "nsn": result.get("nsn"),
+                        "source": "neco_portal_html",
+                    }
+                ],
+            )
+    if result.get("fob_point") or result.get("shipment_payment"):
+        raw["shipping_terms"] = {
+            "fob_point": result.get("fob_point"),
+            "shipment_payment": result.get("shipment_payment"),
+            "source": "neco_portal_html",
+        }
+    raw["doc_capture"] = capture
+    opp.raw_evidence = raw
+
+    # Identity from portal text when present.
+    try:
+        from m3.research.extract_fields import extract_identity_fields
+
+        ident = extract_identity_fields(
+            evidence[:8000],
+            title=str(opp.title or opp.display_title or ""),
+        )
+        mpn = ident.get("manufacturer_part_number")
+        if mpn and not (raw.get("mpn") or raw.get("part_number")):
+            raw["mpn"] = str(mpn)[:64]
+            raw["part_number"] = str(mpn)[:64]
+            opp.raw_evidence = raw
+    except Exception:
+        pass
+
+    # Rebuild hist profile + value from existing unit $ now that qty may exist.
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    if int(hist.get("usable_unit_prices") or 0) > 0:
+        sync_historical_pricing_into_opportunity(opp, reopen_downstream=True)
+    else:
+        _step_value_research(opp)
+
+    return {
+        "ok": bool(research.get("ok")),
+        "action": ACTION_DOC_CAPTURE,
+        "status": capture["status"],
+        "quantity": capture.get("quantity"),
+        "text_chars": capture.get("text_chars"),
+        "estimated_value_min": (
+            float(opp.estimated_value_min) if opp.estimated_value_min is not None else None
+        ),
+        "sam_api_credits_used": 0,
+        "portal": research,
+    }
+
+
+def _notice_id_from_opp(opp: Opportunity) -> str | None:
+    import re
+
+    for candidate in (
+        getattr(opp, "official_url", None),
+        (_raw(opp) or {}).get("official_url"),
+        (_raw(opp) or {}).get("ui_link"),
+        getattr(opp, "external_key", None),
+    ):
+        s = str(candidate or "").strip()
+        if not s:
+            continue
+        m = re.search(r"(?i)/opp/([0-9a-f-]{16,})/?", s)
+        if m:
+            return m.group(1)
+        if s.lower().startswith("sam:") and len(s) > 4:
+            return s.split(":", 1)[1].strip() or None
+    return None
+
+
+def apply_notice_description_evidence(opp: Opportunity) -> dict[str, Any]:
+    """Use SAM notice synopsis as evidence when attachments are missing/useless.
+
+    Many DLA/CG listings put firm qty (``Total Line-Item Quantity``, ``QTY: N``)
+    in the synopsis HTML — not in a downloadable file. Costs at most 1 search
+    credit (paid=kept + local reuse); never spends PDF budget.
+    """
+    from m3.research.extract_fields import extract_identity_fields, extract_quantity_fields
+    from m3.research.sam_client import fetch_notice_description
+
+    raw = _raw(opp)
+    notice_id = _notice_id_from_opp(opp)
+    if not notice_id:
+        return {
+            "ok": False,
+            "action": ACTION_DOC_CAPTURE,
+            "status": "researched_no_attachments",
+            "error": "notice_id_missing",
+            "sam_api_credits_used": 0,
+        }
+
+    try:
+        fetched = fetch_notice_description(notice_id)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "action": ACTION_DOC_CAPTURE,
+            "status": "notice_description_fetch_failed",
+            "error": f"{type(exc).__name__}:{exc}"[:200],
+            "sam_api_credits_used": 0,
+        }
+
+    text = str(fetched.get("text") or "").strip()
+    reused = bool(fetched.get("reused"))
+    qty = extract_quantity_fields(text, title=str(opp.title or opp.display_title or "")) if text else {}
+    ident = extract_identity_fields(text[:8000], title=str(opp.title or "")) if text else {}
+
+    capture = {
+        "at": _utc(),
+        "status": "researched_notice_description"
+        if text
+        else "researched_no_attachments",
+        "downloaded_count": 0,
+        "identified_count": 0,
+        "text_chars": len(text),
+        "documents": [],
+        "notice_id": notice_id,
+        "description_source": "sam_noticedesc",
+        "description_reused": reused,
+        "failure_reason": None if text else "notice_description_empty",
+        "extracted_text": text[:20000] if text else None,
+    }
+    qty_scalar = qty.get("quantity")
+    if (
+        qty.get("quantity_extracted")
+        and qty.get("quantity_is_ordered")
+        and qty_scalar is not None
+        and _parse_qty(qty_scalar) is not None
+    ):
+        qf = float(_parse_qty(qty_scalar))
+        capture["quantity"] = qf
+        capture["quantity_unit"] = qty.get("quantity_unit")
+        capture["quantity_kind"] = qty.get("quantity_kind") or "firm"
+        capture["quantity_source"] = "sam_notice_description"
+        if not (opp.quantity or "").strip():
+            opp.quantity = str(int(qf) if qf == int(qf) else qf)
+            raw["quantity"] = opp.quantity
+        raw.setdefault(
+            "line_items",
+            [
+                {
+                    "description": str(opp.display_title or opp.title or "")[:160],
+                    "quantity": qf,
+                    "uom": qty.get("quantity_unit") or "EA",
+                    "source": "sam_notice_description",
+                }
+            ],
+        )
+    nsn = ident.get("nsn") or None
+    if nsn and not raw.get("nsn"):
+        raw["nsn"] = str(nsn)[:32]
+        capture["nsn"] = raw["nsn"]
+    mpn = ident.get("manufacturer_part_number")
+    if mpn and not (raw.get("mpn") or raw.get("part_number")):
+        raw["mpn"] = str(mpn)[:64]
+        raw["part_number"] = str(mpn)[:64]
+    if text and not raw.get("what_they_want"):
+        raw["what_they_want"] = text[:160]
+
+    raw["doc_capture"] = capture
+    raw["notice_description"] = {
+        "at": _utc(),
+        "notice_id": notice_id,
+        "ok": bool(text),
+        "reused": reused,
+        "text_chars": len(text),
+        "store": fetched.get("store"),
+    }
+    opp.raw_evidence = raw
+
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    if int(hist.get("usable_unit_prices") or 0) > 0:
+        sync_historical_pricing_into_opportunity(opp, reopen_downstream=True)
+    else:
+        _step_value_research(opp)
+
+    return {
+        "ok": bool(text),
+        "action": ACTION_DOC_CAPTURE,
+        "status": capture["status"],
+        "quantity": capture.get("quantity"),
+        "text_chars": capture.get("text_chars"),
+        "estimated_value_min": (
+            float(opp.estimated_value_min) if opp.estimated_value_min is not None else None
+        ),
+        "sam_api_credits_used": 0 if reused else 1,
+        "description": fetched,
+    }
 
 
 def _step_historical(opp: Opportunity) -> dict[str, Any]:
@@ -1892,7 +2479,11 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         ci["source"] = "historical_awards"
         raw["competitive_intel"] = ci
     opp.raw_evidence = raw
-    _step_value_research(opp)
+    # Always rebuild profile + value from whatever usable unit $ we now have.
+    sync_historical_pricing_into_opportunity(
+        opp,
+        reopen_downstream=int(hist_blob.get("usable_unit_prices") or 0) > 0,
+    )
     return {
         "ok": outcome != TECH_FAILURE,
         "action": ACTION_HISTORICAL,
@@ -2706,17 +3297,27 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
     raw = _raw(opp)
     pr = raw.get("package_retrieval") or {}
     if not (pr.get("ok") and int(pr.get("downloaded_count") or 0) > 0):
-        # Confirmed empty listings stay terminal — do not re-hit SAM forever.
+        # Empty attachment list is not the end — synopsis often has firm qty.
         if pr.get("ok") and pr.get("no_attachments"):
+            desc_res = apply_notice_description_evidence(opp)
+            if desc_res.get("ok") and desc_res.get("quantity") is not None:
+                return desc_res
+            if desc_res.get("ok") and int(desc_res.get("text_chars") or 0) > 0:
+                return desc_res
             raw = _raw(opp)
             raw["doc_capture"] = {
                 "at": _utc(),
                 "status": "researched_no_attachments",
                 "downloaded_count": 0,
                 "identified_count": int(pr.get("identified_count") or 0),
-                "text_chars": 0,
+                "text_chars": int(desc_res.get("text_chars") or 0),
                 "documents": [],
                 "failure_reason": "sam_or_portal_listed_no_downloadable_attachments",
+                "description_attempt": {
+                    "ok": bool(desc_res.get("ok")),
+                    "error": desc_res.get("error"),
+                    "status": desc_res.get("status"),
+                },
             }
             opp.raw_evidence = raw
             return {
@@ -2725,44 +3326,12 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "status": "researched_no_attachments",
                 "text_chars": 0,
             }
-        # SAM listed only external portal links (FedConnect etc.) — not file bytes.
+        # SAM listed external portal links — follow them (free). A link is evidence.
         if pr.get("ok") and pr.get("external_portal_required"):
-            raw = _raw(opp)
-            links = pr.get("external_attachment_links") or raw.get("external_attachment_links") or []
-            raw["doc_capture"] = {
-                "at": _utc(),
-                "status": "researched_external_portal",
-                "downloaded_count": 0,
-                "identified_count": int(pr.get("identified_count") or 0),
-                "text_chars": 0,
-                "documents": [],
-                "external_attachment_links": links[:12],
-                "failure_reason": "attachments_hosted_on_external_portal",
-            }
-            opp.raw_evidence = raw
-            # Still run identity from title + value with whatever we have.
-            from m3.research.extract_fields import extract_identity_fields
-
-            ident = extract_identity_fields(
-                "", title=str(opp.title or opp.display_title or "")
-            )
-            mpn = ident.get("manufacturer_part_number")
-            if mpn and not (raw.get("mpn") or raw.get("part_number")):
-                raw["mpn"] = str(mpn)[:64]
-                raw["part_number"] = str(mpn)[:64]
-                opp.raw_evidence = raw
-            try:
-                _step_supplier(db, opp)
-            except Exception:
-                pass
-            _step_value_research(opp)
-            return {
-                "ok": True,
-                "action": ACTION_DOC_CAPTURE,
-                "status": "researched_external_portal",
-                "text_chars": 0,
-                "external_links": len(links),
-            }
+            links = pr.get("external_attachment_links") or _raw(opp).get(
+                "external_attachment_links"
+            ) or []
+            return apply_external_portal_evidence(opp, links)
         pkg_res = _step_package(db, opp)
         if not pkg_res.get("ok"):
             # Budget-blocked or retrieval failure: stay queued, reason kept.
@@ -2789,39 +3358,14 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         if int(pr.get("downloaded_count") or 0) <= 0:
             if pr.get("external_portal_required"):
                 links = pr.get("external_attachment_links") or []
-                raw["doc_capture"] = {
-                    "at": _utc(),
-                    "status": "researched_external_portal",
-                    "reason": "attachments_hosted_on_external_portal",
-                    "downloaded_count": 0,
-                    "identified_count": int(pr.get("identified_count") or 0),
-                    "text_chars": 0,
-                    "documents": [],
-                    "external_attachment_links": links[:12],
-                    "failure_reason": "attachments_hosted_on_external_portal",
-                }
-                opp.raw_evidence = raw
-                from m3.research.extract_fields import extract_identity_fields
-
-                ident = extract_identity_fields(
-                    "", title=str(opp.title or opp.display_title or "")
-                )
-                mpn = ident.get("manufacturer_part_number")
-                if mpn and not (raw.get("mpn") or raw.get("part_number")):
-                    raw["mpn"] = str(mpn)[:64]
-                    raw["part_number"] = str(mpn)[:64]
-                    opp.raw_evidence = raw
-                try:
-                    _step_supplier(db, opp)
-                except Exception:
-                    pass
-                _step_value_research(opp)
-                return {
-                    "ok": True,
-                    "action": ACTION_DOC_CAPTURE,
-                    "status": "researched_external_portal",
-                    "text_chars": 0,
-                }
+                return apply_external_portal_evidence(opp, links)
+            if pr.get("no_attachments"):
+                desc_res = apply_notice_description_evidence(opp)
+                if desc_res.get("ok") and (
+                    desc_res.get("quantity") is not None
+                    or int(desc_res.get("text_chars") or 0) > 0
+                ):
+                    return desc_res
             status = (
                 "researched_no_attachments"
                 if pr.get("no_attachments")
@@ -2862,6 +3406,13 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
     from m3.research.valuation import extract_published_estimates
 
     text = extracted.get("text") or ""
+    # Scanned/wrong attachment (e.g. MIL-STD only): synopsis is often the real schedule.
+    if not extracted.get("ok") or not str(text).strip():
+        desc_res = apply_notice_description_evidence(opp)
+        if desc_res.get("ok") and (
+            desc_res.get("quantity") is not None or int(desc_res.get("text_chars") or 0) > 200
+        ):
+            return desc_res
     qty = extract_quantity_fields(text, title=str(opp.title or "")) if text else {}
     ident = (
         extract_identity_fields(text, title=str(opp.title or opp.display_title or ""))
@@ -2966,20 +3517,77 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             # them through the SAM document API (PDF-budgeted, bytes kept on
             # the volume first) and register the bytes into the package so
             # dual-pass can read them.
+            #
+            # If we already have a stored resources listing that is link-only
+            # (or stored portal URLs and no pending SAM files), do not call
+            # SAM again just to re-fetch those web links.
             from pathlib import Path
 
-            from m3.research.sam_documents import download_docs_for_pipeline_item
+            from m3.research.sam_documents import (
+                cached_resource_inventory,
+                download_docs_for_pipeline_item,
+                external_links_from_stored_item,
+            )
 
-            sam_attempted = True
+            notice_id = _sam_notice_id(opp)
+            raw0 = _raw(opp)
             sam_item = {
                 **item,
-                "notice_id": _sam_notice_id(opp),
+                "notice_id": notice_id,
+                "document_urls": list(raw0.get("document_urls") or item.get("document_urls") or []),
+                "external_attachment_links": list(
+                    raw0.get("external_attachment_links") or []
+                ),
+                "sam_documents": raw0.get("sam_documents")
+                if isinstance(raw0.get("sam_documents"), dict)
+                else {},
+                "package_retrieval": raw0.get("package_retrieval")
+                if isinstance(raw0.get("package_retrieval"), dict)
+                else {},
                 "docs_fetch_gate": {
                     "authorized": True,
                     "reason": "auto_pipeline_product_verified",
                 },
             }
-            dl = download_docs_for_pipeline_item(sam_item)
+            cached_inv = cached_resource_inventory(notice_id) if notice_id else None
+            stored_links = external_links_from_stored_item(sam_item)
+            if cached_inv and cached_inv.get("ok"):
+                stored_links = stored_links + list(cached_inv.get("external_links") or [])
+            skip_sam_download = bool(
+                cached_inv
+                and cached_inv.get("ok")
+                and (
+                    cached_inv.get("link_only")
+                    or not cached_inv.get("has_pending_files")
+                )
+            )
+            if skip_sam_download:
+                sam_attempted = True
+                sam_external_links = [
+                    l
+                    for l in stored_links
+                    if isinstance(l, dict) and str(l.get("url") or "").startswith("http")
+                ]
+                # Dedupe
+                seen_u: set[str] = set()
+                deduped: list[dict[str, Any]] = []
+                for l in sam_external_links:
+                    u = str(l.get("url") or "")
+                    if u in seen_u:
+                        continue
+                    seen_u.add(u)
+                    deduped.append(l)
+                sam_external_links = deduped
+                dl = {
+                    "saved_documents": [],
+                    "failed_documents": [],
+                    "external_attachment_links": sam_external_links,
+                    "skipped_live_sam": True,
+                    "listing_from_cache": True,
+                }
+            else:
+                sam_attempted = True
+                dl = download_docs_for_pipeline_item(sam_item)
             sam_failed = [
                 f for f in (dl.get("failed_documents") or []) if isinstance(f, dict)
             ]
@@ -3026,6 +3634,8 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "saved": sam_saved_n,
                 "failed": len(sam_failed),
                 "budget_blocked": sam_budget_blocked,
+                "listing_from_cache": bool(dl.get("listing_from_cache")),
+                "skipped_live_sam": bool(dl.get("skipped_live_sam")),
                 "external_attachment_links": [
                     {
                         "url": str(l.get("url") or "")[:300],
@@ -3409,7 +4019,9 @@ def doc_capture_worker_count() -> int:
 _DOC_CAPTURE_TERMINAL = frozenset(
     {
         "researched",
-        "researched_external_portal",
+        "researched_external_portal",  # legacy dead-end; reopen via portal HTML apply
+        "researched_external_portal_html",
+        "researched_notice_description",
         "researched_no_extractable_text",
         "researched_no_attachments",
         "skipped_not_product_or_out_of_scope",
@@ -3724,6 +4336,16 @@ def run_parallel_doc_capture_batch(
 
         def _doc_rank(o: Opportunity) -> tuple:
             raw = _raw(o)
+            # Hist unit $ waiting on current qty — pull these docs first.
+            hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+            sdp = raw.get("sam_doc_priority") if isinstance(raw.get("sam_doc_priority"), dict) else {}
+            hist_docs = 0 if (
+                sdp.get("reason") == "hist_unit_price_needs_current_qty"
+                or (
+                    int(hist.get("usable_unit_prices") or 0) > 0
+                    and o.estimated_value_min is None
+                )
+            ) else 1
             high = 0 if raw.get("high_value_priority") else 1
             vr = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
             try:
@@ -3736,6 +4358,15 @@ def run_parallel_doc_capture_batch(
                     high = 0
             except Exception:
                 pass
+            if high == 1 and hist_docs == 0:
+                try:
+                    unit = float(
+                        (hist.get("pricing_profile") or {}).get("representative_unit_price") or 0
+                    )
+                    if unit >= 10_000:
+                        high = 0
+                except Exception:
+                    pass
             # Unknown value must NOT sink below known low values for doc work.
             dl = getattr(o, "deadline_at", None)
             if dl is not None:
@@ -3744,7 +4375,7 @@ def run_parallel_doc_capture_batch(
                 dl_rank = (dl - datetime.now(timezone.utc)).total_seconds()
             else:
                 dl_rank = 1e12
-            return (high, dl_rank)
+            return (hist_docs, high, dl_rank)
 
         def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:
             out: list[str] = []
@@ -5560,6 +6191,20 @@ def run_auto_pipeline_pass(
         # cap. Without this, free passes spend thousands of steps on value while
         # ~6k dual_pass_review rows sit without PDFs.
         worth_path = 0 if (free_dual_movable or doc_outstanding) else 1
+        # Owner rule: hist unit $ already in hand + missing current qty → pull
+        # active solicitation docs next (SAM allowance for active retrieval).
+        # Do not burn hist SAM credits; these rows only need current qty to value.
+        hist_docs = 1
+        sdp = raw.get("sam_doc_priority") if isinstance(raw.get("sam_doc_priority"), dict) else {}
+        hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+        if sdp.get("reason") == "hist_unit_price_needs_current_qty":
+            hist_docs = 0
+        elif (
+            int(hist.get("usable_unit_prices") or 0) > 0
+            and o.estimated_value_min is None
+            and doc_outstanding
+        ):
+            hist_docs = 0
         # Owner rule: prioritize promising $100k+ packages within each tier.
         # Unknown value is NOT a penalty — nearly all inventory is unknown until
         # docs land. Only a positive $100k+ signal boosts; unknowns stay equal.
@@ -5579,6 +6224,18 @@ def run_auto_pipeline_pass(
                         high_value = 0
                 except Exception:
                     pass
+            # Proxy: known hist unit × likely multi-unit buy → treat as high-value
+            # doc priority when representative unit alone is already ≥ $10k.
+            if high_value == 1 and hist_docs == 0:
+                try:
+                    unit = float(
+                        (hist.get("pricing_profile") or {}).get("representative_unit_price")
+                        or 0
+                    )
+                    if unit >= 10_000:
+                        high_value = 0
+                except Exception:
+                    pass
         # Owner rule (2026-12-03): deadlines drive the queue — soonest
         # deadline first within each tier, so contracts are fully worked
         # before they expire instead of expiring mid-funnel.
@@ -5589,12 +6246,12 @@ def run_auto_pipeline_pass(
             deadline_rank = (dl - datetime.now(timezone.utc)).total_seconds()
         else:
             deadline_rank = 1e12
-        # worth_path before high_value so document backlog is not starved by the
-        # tiny known-$100k set while 5k+ queued retrievals wait.
+        # worth_path → hist_docs (unit $ waiting on current qty) → high_value → deadline
         return (
             refresh,
             product_rank,
             worth_path,
+            hist_docs,
             high_value,
             resume,
             promising,

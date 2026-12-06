@@ -2,6 +2,36 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — SAM 429-only limit tracking + cache-first links
+
+- Owner protocol: job `sam-limit-probe --owner-authorized`.
+- **Only HTTP 429** counts as allowance/rate-limit for hard-stop. 401/403/404/400/5xx recorded separately — never mistaken for exhausted quota.
+- **Cache-first:** reuse `sam_keep/documents/*/resources_*.json` and stored portal URLs; live SAM list/download only when that data is missing. Link-only cached listings never trigger download (or a second list) just to re-fetch the web link.
+- Soft-cap **900** successful downloads; hold **100** of 1000 as reserve.
+- Build: `20261205-sam-429-cache-links`.
+
+## 2026-12-05 — Links + synopsis are evidence (save SAM PDF calls)
+
+- External portal URLs (NECO) are followed as free HTML evidence — no longer a doc-capture dead-end. 63/63 hist-priority NECO opps valued with **0 PDF credits**.
+- NECO **Additional Documents** (`necoattach.aspx` → PDF) are downloaded into durable `portal_docs/` and registered on the package — free, no SAM PDF credits.
+- Empty/useless attachments fall back to SAM `noticedesc` synopsis (1 search credit, paid=kept, curl + 25s hard timeout — httpx was stalling 60–190s).
+- DLA qty parse prefers `Total Line-Item Quantity` over History/prior-award counts.
+- Build: `20261205-hist-use-and-free`.
+
+## 2026-12-05 — Hist-priced opps prioritized for active doc retrieval
+
+- Of 76 hist-usable/unvalued: **75** have no solicitation docs downloaded; **1** has a PDF but no firm qty extracted; **0** have OpenAI line qtys unused; **0** proven “no firm qty.”
+- Stamp `sam_doc_priority=hist_unit_price_needs_current_qty` + drain boost so after SAM PDF reset these pull current docs first (active retrieval — correct use of allowance).
+- No additional valuations possible from local store alone — qty is not in listing text or cached extracts.
+
+## 2026-12-05 — Use captured hist prices + SAM-free hist research
+
+- Root cause of 84 hist-usable vs ~40 valued: archive apply wrote unit $ but never rebuilt `pricing_profile` or re-ran `value_research` (stale completed step).
+- `sync_historical_pricing_into_opportunity`: rebuild profile from usable awards → re-run valuation; jobs `hist-revalue` / archive apply call it.
+- Historical qty lookups are **free-first** (USAspending text → falextract hits → public notice HTML). SAM Opportunities API for hist is **off by default** (`hist_sam_api_enabled=false`); stamps `sam_api_blocked_pending_owner_approval` until owner unlocks.
+- Job `hist-free-qty`: contract-driven free qty/unit $ only — no SAM API credits.
+- Build: `20261205-hist-use-and-free`.
+
 ## 2026-12-05 — Contract-driven research (no historical warehouse)
 
 - Permanent rule: M3 finds info per opportunity; does not mirror external procurement databases.

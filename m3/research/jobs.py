@@ -3799,6 +3799,58 @@ def main(argv: list[str] | None = None) -> int:
             "(contract-driven research — no permanent mirrors)"
         ),
     )
+    p_reval = sub.add_parser(
+        "hist-revalue",
+        help=(
+            "Rebuild historical pricing profiles from already-captured usable "
+            "unit prices and re-run valuation (no SAM API / no network required "
+            "for the sync itself). Fixes stale value_research after archive apply."
+        ),
+    )
+    p_reval.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="If >0, only process this many opportunities",
+    )
+    p_free_hist = sub.add_parser(
+        "hist-free-qty",
+        help=(
+            "Contract-driven free historical qty/unit $ for EXACT awards still "
+            "missing prices: USAspending description + cached falextract + "
+            "public notice HTML. Never spends SAM Opportunities API credits."
+        ),
+    )
+    p_free_hist.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Max opportunities to process (default 50)",
+    )
+    p_sam_probe = sub.add_parser(
+        "sam-limit-probe",
+        help=(
+            "Owner-authorized SAM daily-limit discovery: rebaseline PDF ledger, "
+            "download files one-by-one, hard-stop after two consecutive live "
+            "download errors (note time). Soft-cap 900 successes / 100 reserve."
+        ),
+    )
+    p_sam_probe.add_argument(
+        "--owner-authorized",
+        action="store_true",
+        help="Required. Confirms intentional ledger rebaseline + live SAM calls.",
+    )
+    p_sam_probe.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Max notices to attempt (default 50). Soft-cap successes still 900.",
+    )
+    p_sam_probe.add_argument(
+        "--no-rebaseline",
+        action="store_true",
+        help="Do not zero today's PDF ledger (continue an in-progress probe).",
+    )
     p_aqr = sub.add_parser("acquisition-quality-repair")
     p_aqr.add_argument(
         "--skip-recovery",
@@ -4419,6 +4471,18 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     raw["historical_research"] = hist
                     opp.raw_evidence = raw
+                    # Critical: archive apply used to leave value_research stale —
+                    # rebuild pricing profile and re-run valuation from local hist $.
+                    if usable > 0:
+                        from m3.research.auto_pipeline import (
+                            sync_historical_pricing_into_opportunity,
+                        )
+
+                        sync_historical_pricing_into_opportunity(
+                            opp,
+                            awards=awards,
+                            reopen_downstream=True,
+                        )
                     flag_modified(opp, "raw_evidence")
                     apply_db.add(opp)
                     apply_db.commit()
@@ -4502,6 +4566,321 @@ def main(argv: list[str] | None = None) -> int:
                     "cleanup": cleaned,
                 }
             print(json.dumps(out, indent=2, default=str), flush=True)
+        elif args.cmd == "hist-revalue":
+            from sqlalchemy.orm.attributes import flag_modified
+
+            from m3.provenance import ACTIVE_OPP_STATUSES
+            from m3.research.auto_pipeline import sync_historical_pricing_into_opportunity
+
+            lim = int(getattr(args, "limit", 0) or 0)
+            opps = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+                .all()
+            )
+            synced = 0
+            newly_valued = 0
+            samples: list[dict[str, Any]] = []
+            for opp in opps:
+                raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+                hist = raw.get("historical_research") if isinstance(raw, dict) else {}
+                if not isinstance(hist, dict):
+                    continue
+                usable = int(hist.get("usable_unit_prices") or 0)
+                if usable <= 0:
+                    continue
+                before = opp.estimated_value_min
+                result = sync_historical_pricing_into_opportunity(
+                    opp, reopen_downstream=True
+                )
+                flag_modified(opp, "raw_evidence")
+                db.add(opp)
+                synced += 1
+                if before is None and opp.estimated_value_min is not None:
+                    newly_valued += 1
+                    if len(samples) < 12:
+                        samples.append(
+                            {
+                                "sol": opp.solicitation_number,
+                                "estimated_value_min": float(opp.estimated_value_min),
+                                "source": result.get("value_source"),
+                                "unit": result.get("representative_unit_price"),
+                            }
+                        )
+                if lim and synced >= lim:
+                    break
+            db.commit()
+            valued_now = (
+                db.query(Opportunity)
+                .filter(
+                    Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)),
+                    Opportunity.estimated_value_min.isnot(None),
+                )
+                .count()
+            )
+            out = {
+                "ok": True,
+                "synced": synced,
+                "newly_valued": newly_valued,
+                "valued_active_now": valued_now,
+                "samples": samples,
+                "hist_sam_api_enabled": False,
+                "note": "Local sync only — no SAM Opportunities API credits used.",
+            }
+            try:
+                from m3.config import get_settings
+
+                out["hist_sam_api_enabled"] = bool(
+                    get_settings().hist_sam_api_enabled
+                )
+            except Exception:
+                pass
+            print(json.dumps(out, indent=2, default=str), flush=True)
+        elif args.cmd == "hist-free-qty":
+            from sqlalchemy.orm.attributes import flag_modified
+
+            from m3.provenance import ACTIVE_OPP_STATUSES
+            from m3.research.auto_pipeline import (
+                _archive_only_quantity_lookups,
+                _historical_quantity_gap_summary,
+                sync_historical_pricing_into_opportunity,
+            )
+            from m3.research.historical_match import normalize_award_record
+            from m3.research.historical_quantity import attach_verified_quantities
+            from m3.research.historical_usaspending import (
+                enrich_award_with_usaspending_detail,
+            )
+
+            lim = int(getattr(args, "limit", 50) or 50)
+            opps = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+                .all()
+            )
+            processed = 0
+            gained_unit = 0
+            newly_valued = 0
+            enriched_n = 0
+            evidence: list[dict[str, Any]] = []
+            for opp in opps:
+                raw = dict(opp.raw_evidence or {})
+                hist = dict(raw.get("historical_research") or {})
+                awards = [
+                    dict(a) for a in (hist.get("awards") or []) if isinstance(a, dict)
+                ]
+                exact_gap = [
+                    a
+                    for a in awards
+                    if str(a.get("match_class") or "").upper().startswith("EXACT")
+                    and not (
+                        a.get("unit_price") not in (None, "", "null")
+                        and (
+                            a.get("unit_price_derived")
+                            or a.get("quantity_verified")
+                            or a.get("quantity_source")
+                        )
+                    )
+                ]
+                if not exact_gap:
+                    continue
+                before_u = int(hist.get("usable_unit_prices") or 0)
+                before_val = opp.estimated_value_min
+                # Free USAspending detail first — recovers sol id + description qty.
+                for a in exact_gap[:12]:
+                    if a.get("solicitation_id") and a.get("quantity") not in (
+                        None,
+                        "",
+                        "null",
+                    ):
+                        continue
+                    if not (a.get("generated_internal_id") or a.get("award_id")):
+                        continue
+                    try:
+                        enrich_award_with_usaspending_detail(a)
+                        enriched_n += 1
+                    except Exception:
+                        continue
+                attach_verified_quantities(
+                    awards,
+                    lookups=_archive_only_quantity_lookups(opp),
+                    max_external_lookups=25,
+                )
+                usable = 0
+                for a in awards:
+                    a.update(
+                        normalize_award_record(a, current_nsn=None, current_mpn=None)
+                    )
+                    if a.get("unit_price") not in (None, "", "null") and (
+                        a.get("unit_price_derived")
+                        or a.get("quantity_verified")
+                        or a.get("quantity_source")
+                    ):
+                        usable += 1
+                if usable > before_u:
+                    gained_unit += usable - before_u
+                hist["awards"] = awards
+                hist["usable_unit_prices"] = usable
+                hist["quantity_gap_summary"] = _historical_quantity_gap_summary(awards)
+                # Local import: other branches in main() also bind `datetime`.
+                from datetime import datetime as _dt
+                from datetime import timezone as _tz
+
+                hist["free_qty_at"] = _dt.now(_tz.utc).isoformat()
+                raw["historical_research"] = hist
+                opp.raw_evidence = raw
+                if usable > 0:
+                    sync_historical_pricing_into_opportunity(
+                        opp, awards=awards, reopen_downstream=True
+                    )
+                if before_val is None and opp.estimated_value_min is not None:
+                    newly_valued += 1
+                if usable > before_u and len(evidence) < 15:
+                    for a in awards:
+                        src = str(a.get("quantity_source") or "")
+                        if not src or a.get("unit_price") in (None, "", "null"):
+                            continue
+                        if src.startswith("sam_archive") or src.startswith(
+                            "usaspending"
+                        ):
+                            evidence.append(
+                                {
+                                    "sol": opp.solicitation_number,
+                                    "hist_sol": a.get("solicitation_id"),
+                                    "unit_price": a.get("unit_price"),
+                                    "quantity": a.get("quantity"),
+                                    "source": src,
+                                }
+                            )
+                            break
+                flag_modified(opp, "raw_evidence")
+                db.add(opp)
+                processed += 1
+                if processed % 10 == 0:
+                    db.commit()
+                    print(
+                        f"hist_free_qty {processed} gained_unit={gained_unit}",
+                        flush=True,
+                    )
+                if lim and processed >= lim:
+                    break
+            db.commit()
+            out = {
+                "ok": True,
+                "processed": processed,
+                "usaspending_detail_enrichments": enriched_n,
+                "gained_unit_prices": gained_unit,
+                "newly_valued": newly_valued,
+                "evidence_samples": evidence,
+                "note": (
+                    "Free sources only (USAspending detail / description / "
+                    "archive cache / public HTML). SAM Opportunities API not used."
+                ),
+            }
+            print(json.dumps(out, indent=2, default=str), flush=True)
+        elif args.cmd == "sam-limit-probe":
+            import re
+
+            from m3.provenance import ACTIVE_OPP_STATUSES
+            from m3.research.sam_limit_probe import run_sam_limit_probe
+
+            if not bool(getattr(args, "owner_authorized", False)):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": "pass --owner-authorized to run SAM limit probe",
+                        }
+                    ),
+                    flush=True,
+                )
+            else:
+                lim = int(getattr(args, "limit", 50) or 50)
+                # Prefer notices already known to have pending SAM *file* resources
+                # (never burn download credits probing link-only SPE/NECO notices).
+                from m3.research.sam_limit_probe import pending_file_targets_from_cache
+
+                seeded = pending_file_targets_from_cache(limit=lim)
+                seen_notice: set[str] = {
+                    str(t.get("notice_id") or "") for t in seeded if t.get("notice_id")
+                }
+                opps = (
+                    db.query(Opportunity)
+                    .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+                    .order_by(Opportunity.deadline_at.asc().nullslast())
+                    .limit(max(lim * 8, 80))
+                    .all()
+                )
+                targets: list[dict[str, Any]] = list(seeded)
+                for opp in opps:
+                    url = str(opp.official_url or "")
+                    m = re.search(r"(?i)/opp/([0-9a-f-]{16,})/?", url)
+                    if not m:
+                        continue
+                    raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+                    pri = raw.get("sam_doc_priority") if isinstance(raw, dict) else {}
+                    # Prefer notices with known SAM file attachments (never links).
+                    score = 0
+                    if isinstance(pri, dict) and pri.get("reason") == (
+                        "hist_unit_price_needs_current_qty"
+                    ):
+                        score = 2
+                    dc = raw.get("doc_capture") if isinstance(raw, dict) else {}
+                    st = str((dc or {}).get("status") or "")
+                    if st in {
+                        "",
+                        "queued_retrieval_pending",
+                        "researched_no_attachments",
+                        "researched_no_extractable_text",
+                    }:
+                        score += 1
+                    # Boost when evidence already shows file-type resources.
+                    file_hint = 0
+                    for key in ("sam_resources", "attachments", "resource_list"):
+                        blob = raw.get(key) if isinstance(raw, dict) else None
+                        items = blob if isinstance(blob, list) else (
+                            (blob or {}).get("resources") if isinstance(blob, dict) else None
+                        )
+                        if not isinstance(items, list):
+                            continue
+                        for res in items:
+                            if not isinstance(res, dict):
+                                continue
+                            rtype = str(res.get("type") or res.get("resourceType") or "").lower()
+                            if rtype in {"link", "url", "external", "external_link"}:
+                                continue
+                            if rtype in {"file", "attachment", "document"} or res.get("resourceId"):
+                                file_hint += 1
+                    if file_hint:
+                        score += 10 + min(file_hint, 5)
+                    # Deprioritize pure portal/link doc_capture (NECO etc.) — no SAM file burn.
+                    if st in {
+                        "researched_portal_html",
+                        "researched_external_portal",
+                        "researched_neco",
+                    }:
+                        score -= 5
+                    nid = m.group(1)
+                    if nid in seen_notice:
+                        continue
+                    seen_notice.add(nid)
+                    targets.append(
+                        {
+                            "notice_id": nid,
+                            "solicitation_number": opp.solicitation_number,
+                            "_score": score,
+                        }
+                    )
+                # Seeded pending-file notices stay first; rest by score.
+                rest = [t for t in targets if t not in seeded]
+                rest.sort(key=lambda t: -int(t.get("_score") or 0))
+                targets = (seeded + rest)[:lim]
+                result = run_sam_limit_probe(
+                    targets=targets,
+                    soft_cap=900,
+                    owner_authorized=True,
+                    rebaseline=not bool(getattr(args, "no_rebaseline", False)),
+                )
+                print(json.dumps(result, indent=2, default=str), flush=True)
         elif args.cmd == "production-quality-audit":
             from m3.research.production_quality_audit import run_production_quality_audit
 

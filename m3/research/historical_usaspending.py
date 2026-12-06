@@ -190,6 +190,10 @@ def enrich_award_with_usaspending_detail(item: dict[str, Any]) -> dict[str, Any]
     """
     if not isinstance(item, dict):
         return item
+    # Promote cached detail solicitation id if the top-level field was never set.
+    detail0 = item.get("award_detail") if isinstance(item.get("award_detail"), dict) else {}
+    if not item.get("solicitation_id") and detail0.get("solicitation_identifier"):
+        item["solicitation_id"] = detail0.get("solicitation_identifier")
     # Already enriched: still try free qty from carried description if missing.
     if item.get("solicitation_id") and isinstance(item.get("award_detail"), dict):
         if item.get("quantity") in (None, "", "null"):

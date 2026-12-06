@@ -43,7 +43,9 @@ _metrics: dict[str, Any] = {
     "skipped_permanent": 0,
     "skipped_circuit": 0,
     "skipped_validation_hold": 0,
+    "rate_limited": 0,
     "fail_by_reason": {},
+    "fail_by_http_class": {},
     "unique_notices_ok": [],
     "unique_notices_attempted": [],
     "complete_packages": 0,
@@ -95,7 +97,9 @@ def _ensure_day() -> None:
                     "skipped_permanent": 0,
                     "skipped_circuit": 0,
                     "skipped_validation_hold": 0,
+                    "rate_limited": 0,
                     "fail_by_reason": {},
+                    "fail_by_http_class": {},
                     "unique_notices_ok": [],
                     "unique_notices_attempted": [],
                     "complete_packages": 0,
@@ -256,18 +260,55 @@ def parse_error_message(body: bytes | str | None) -> str:
 
 
 def classify_http_failure(*, status_code: int, body: bytes | str | None = None) -> dict[str, Any]:
+    """Classify SAM download HTTP failures — do not conflate classes.
+
+    Only ``429`` means rate/allowance limit for the daily-limit probe.
+    401/403 = access restricted; 400 link = wasted-call class we must skip
+    before download; 404 = missing; 5xx = SAM server.
+    """
     msg = parse_error_message(body).lower()
     code = int(status_code or 0)
+    if code == 429:
+        return {
+            "reason": "rate_limited",
+            "http_class": "rate_limit",
+            "counts_as_api_limit": True,
+            "retryable": True,
+            "correctable_auth": False,
+            "permanent_resource": False,
+        }
     if code == 400 and ("link" in msg or "not available for links" in msg):
         return {
             "reason": "link_not_downloadable",
+            "http_class": "bad_request_link",
+            "counts_as_api_limit": False,
             "retryable": False,
             "correctable_auth": False,
             "permanent_resource": True,
         }
-    if code in {401, 403}:
+    if code == 400:
+        return {
+            "reason": "bad_request",
+            "http_class": "bad_request",
+            "counts_as_api_limit": False,
+            "retryable": False,
+            "correctable_auth": False,
+            "permanent_resource": True,
+        }
+    if code == 401:
+        return {
+            "reason": "authorization",
+            "http_class": "unauthorized",
+            "counts_as_api_limit": False,
+            "retryable": False,
+            "correctable_auth": True,
+            "permanent_resource": False,
+        }
+    if code == 403:
         return {
             "reason": "access_restricted",
+            "http_class": "forbidden",
+            "counts_as_api_limit": False,
             "retryable": False,
             "correctable_auth": True,
             "permanent_resource": False,
@@ -275,13 +316,17 @@ def classify_http_failure(*, status_code: int, body: bytes | str | None = None) 
     if code == 404:
         return {
             "reason": "not_found",
+            "http_class": "not_found",
+            "counts_as_api_limit": False,
             "retryable": False,
             "correctable_auth": False,
             "permanent_resource": True,
         }
-    if code >= 500:
+    if code in {500, 502, 503, 504} or code >= 500:
         return {
             "reason": f"server_{code}",
+            "http_class": "server_error",
+            "counts_as_api_limit": False,
             "retryable": True,
             "correctable_auth": False,
             "permanent_resource": False,
@@ -289,12 +334,16 @@ def classify_http_failure(*, status_code: int, body: bytes | str | None = None) 
     if code >= 400:
         return {
             "reason": f"http_{code}",
+            "http_class": "other_client_error",
+            "counts_as_api_limit": False,
             "retryable": False,
             "correctable_auth": False,
             "permanent_resource": True,
         }
     return {
         "reason": "empty_or_unknown",
+        "http_class": "unknown",
+        "counts_as_api_limit": False,
         "retryable": False,
         "correctable_auth": False,
         "permanent_resource": False,
@@ -417,6 +466,16 @@ def bump(metric: str, n: int = 1, *, reason: str | None = None, notice_id: str |
         if reason:
             fr = _metrics.setdefault("fail_by_reason", {})
             fr[reason] = int(fr.get(reason) or 0) + int(n)
+        if metric in {
+            "rate_limited",
+            "skipped_link",
+            "skipped_access_restricted",
+            "download_failed",
+        }:
+            hc = _metrics.setdefault("fail_by_http_class", {})
+            # reason often equals http class label for these bumps
+            key = reason or metric
+            hc[key] = int(hc.get(key) or 0) + int(n)
         if notice_id:
             key = "unique_notices_ok" if metric in {"download_success", "download_reused"} else "unique_notices_attempted"
             lst = list(_metrics.get(key) or [])
