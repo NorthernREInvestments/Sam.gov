@@ -358,18 +358,14 @@ def validation_snapshot() -> dict[str, Any]:
     # Reused don't count toward validation of live path; prefer live successes.
     live_ok = int(_metrics.get("download_success") or 0)
     passed = live_ok >= _VALIDATION_MIN_OK
-    # Hold unrestricted queue until live validation passes — never open the
-    # floodgates merely because validation credits were burned on failures.
-    if (not passed) and used >= _VALIDATION_CREDITS and not circuit_paused():
-        pause_circuit(
-            f"validation_failed_live_ok={live_ok}_need={_VALIDATION_MIN_OK}_used={used}"
-        )
     return {
         "validation_credits": _VALIDATION_CREDITS,
         "validation_min_ok": _VALIDATION_MIN_OK,
         "pdf_used": used,
         "live_download_success": live_ok,
         "passed": passed,
+        # Hold unrestricted queue until live validation passes — never open
+        # the floodgates merely because validation credits were burned.
         "hold_unrestricted": not passed,
         "mode": "unrestricted" if passed else "validation",
     }
@@ -388,8 +384,20 @@ def allow_pdf_spend(units: int = 1) -> dict[str, Any]:
     if not budget.can_spend(budget.KIND_PDF, units, ceiling=ceiling):
         return {"ok": False, "skipped": "pdf_budget"}
     snap = validation_snapshot()
-    # During validation hold, still allow spends up to validation_credits —
-    # unrestricted queue (many workers) is what we throttle via schedule.
+    live_ok = int(snap.get("live_download_success") or 0)
+    used = int(snap.get("pdf_used") or 0)
+    # Spent the validation sample without enough successes → hard stop.
+    if (not snap.get("passed")) and used >= _VALIDATION_CREDITS:
+        pause_circuit(
+            f"validation_failed_live_ok={live_ok}_need={_VALIDATION_MIN_OK}_used={used}"
+        )
+        return {
+            "ok": False,
+            "skipped": "circuit_paused",
+            "reason": _circuit.get("reason"),
+            "validation": snap,
+        }
+    # During validation hold, still allow spends (schedule limits queue size).
     return {"ok": True, "validation": snap}
 
 
