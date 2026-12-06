@@ -927,6 +927,12 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"concurrent\s*\(shareable\)|maintenance and support|"
     r"aviation fuel|jet fuel|diesel fuel|"
     r"\brental\b|"
+    # Not a firm product buy — park after docs, do not keep hunting qty.
+    r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
+    r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
+    r"indefinite\s+delivery\s+contract|\bidc\b|"
+    r"performance\s+work\s+statement|\bpws\b|statement\s+of\s+work|"
+    r"certification\s+course|paramedic\s+training|"
     # Custom production / fulfillment — not straightforward product resale.
     r"custom(?:\s+printing|\s+print|\s+binding)?|printing\s+and\s+binding|"
     r"pre-?production\s+proof|electronic\s+proofs|physical\s+samples|"
@@ -1322,6 +1328,7 @@ def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
         "researched_external_portal",
         "researched_no_attachments",
         "researched_no_extractable_text",
+        "researched_no_firm_product_qty",
         "skipped_not_product_or_out_of_scope",
     }:
         return True
@@ -1353,14 +1360,18 @@ def decide_next_action(opp: Opportunity) -> str:
     # while the PDF queue stalled.
     if ACTION_DOC_CAPTURE not in done:
         return ACTION_DOC_CAPTURE
+    cap_now = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    # Parked non-product / no firm buy qty: stop the research ladder.
+    if str(cap_now.get("status") or "") == "researched_no_firm_product_qty":
+        return ACTION_DONE
     if ACTION_PACKAGE not in done:
         # Package is part of the free document path; do not wait on value first.
         # Terminal doc outcomes with nothing to download should not loop on package.
-        cap_now = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
         if str(cap_now.get("status") or "") not in {
             "researched_external_portal",
             "researched_no_attachments",
             "researched_no_extractable_text",
+            "researched_no_firm_product_qty",
             "skipped_not_product_or_out_of_scope",
         }:
             return ACTION_PACKAGE
@@ -3152,6 +3163,68 @@ def _refresh_supplier_then_value(db: Session, opp: Opportunity) -> None:
     _step_value_research(opp)
 
 
+def _non_product_no_qty_reason(opp: Opportunity, text: str = "") -> str | None:
+    """Title/class blocker, or clear RFI/SOW/service language in retained docs."""
+    block = _title_non_product_blocker(opp)
+    if block:
+        return block
+    blob = " ".join(
+        [
+            str(getattr(opp, "title", None) or ""),
+            str(getattr(opp, "display_title", None) or ""),
+            (text or "")[:3500],
+        ]
+    )
+    if not blob.strip():
+        return None
+    if _NOT_BIDDABLE_PRODUCT_RE.search(blob):
+        return "doc_requirement_non_product_shape"
+    # Explicit market-research / RFI markers even if regex missed a variant.
+    if re.search(
+        r"(?i)\b(this\s+is\s+(?:a\s+)?(?:sources\s+sought|request\s+for\s+information|rfi)\b|"
+        r"market\s+research\s+only|no\s+award\s+will\s+be\s+made)\b",
+        blob,
+    ):
+        return "doc_requirement_market_research"
+    return None
+
+
+def _park_no_firm_product_qty(opp: Opportunity, *, reason: str, text_chars: int = 0) -> None:
+    """Stop retrying qty on researched non-buys (RFI / SOW / services)."""
+    raw = _raw(opp)
+    cap = dict(raw.get("doc_capture") or {})
+    cap.update(
+        {
+            "at": _utc(),
+            "status": "researched_no_firm_product_qty",
+            "failure_reason": reason[:200],
+            "text_chars": text_chars or cap.get("text_chars") or 0,
+            "parked_at": _utc(),
+        }
+    )
+    raw["doc_capture"] = cap
+    state = pipeline_state(opp)
+    for done_a in (ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS):
+        _mark_done(state, done_a)
+    state["outstanding"] = [
+        a
+        for a in (state.get("outstanding") or [])
+        if a
+        not in {
+            ACTION_DOC_CAPTURE,
+            ACTION_PACKAGE,
+            ACTION_DUAL_PASS,
+            ACTION_QUOTE_WORTHY,
+            ACTION_SOURCING,
+        }
+    ]
+    state["next_action"] = ACTION_DONE
+    state["blocked_reason"] = None
+    state["last_error"] = reason[:200]
+    save_pipeline_state(opp, state)
+    opp.raw_evidence = raw
+
+
 def reparse_doc_capture_from_package(db: Session, opp: Opportunity) -> dict[str, Any]:
     """Re-run deterministic qty/identity extract on already-downloaded docs.
 
@@ -3192,7 +3265,7 @@ def reparse_doc_capture_from_package(db: Session, opp: Opportunity) -> dict[str,
         or prior.get("delivery_location"),
         "published_estimates": estimates,
         "reparsed_at": _utc(),
-        "reparse_reason": "clin_schedule_qty_refresh",
+        "reparse_reason": "clin_kt_units_v2",
     }
     raw["doc_capture"] = capture
     if estimates:
@@ -3224,6 +3297,25 @@ def reparse_doc_capture_from_package(db: Session, opp: Opportunity) -> dict[str,
     opp.raw_evidence = raw
     _refresh_display_title(opp)
     _refresh_ui_fields_after_docs(opp)
+
+    # No firm product qty after docs: park RFIs/services so drain stops retrying.
+    non_product = (
+        _non_product_no_qty_reason(opp, text) if qty_scalar in (None, "") else None
+    )
+    if non_product:
+        _park_no_firm_product_qty(
+            opp,
+            reason=str(non_product),
+            text_chars=len(text),
+        )
+        return {
+            "ok": True,
+            "parked": True,
+            "quantity": None,
+            "text_chars": len(text),
+            "reason": "parked_non_product_no_qty",
+        }
+
     try:
         _step_value_research(opp)
     except Exception:
@@ -3617,6 +3709,33 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
     opp.raw_evidence = raw
     _refresh_display_title(opp)
     _refresh_ui_fields_after_docs(opp)
+    # Docs researched but no firm product qty:
+    # 1) non-buy shape → park; 2) product-shaped blank SF-1449 → try synopsis once.
+    if qty_scalar in (None, "") and extracted.get("ok") and len(text) > 200:
+        non_product = _non_product_no_qty_reason(opp, text)
+        if non_product:
+            _park_no_firm_product_qty(
+                opp, reason=str(non_product), text_chars=len(text)
+            )
+            return {
+                "ok": True,
+                "action": ACTION_DOC_CAPTURE,
+                "status": "researched_no_firm_product_qty",
+                "text_chars": len(text),
+                "quantity": None,
+                "parked": True,
+                "reason": non_product,
+            }
+        blank_form = bool(
+            re.search(r"(?i)\bSF[\s\-]?1449\b|SOLICITATION/CONTRACT/ORDER\s+FOR\s+COMMERCIAL", text[:2500])
+        ) and not re.search(r"(?i)\b\d{1,7}\s*(EA|EACH|KT|KITS?)\b", text)
+        already_synopsis = str(capture.get("status") or "").startswith("researched_notice")
+        if blank_form and not already_synopsis and not raw.get("notice_description_tried_for_blank_form"):
+            raw["notice_description_tried_for_blank_form"] = True
+            opp.raw_evidence = raw
+            desc_res = apply_notice_description_evidence(opp)
+            if desc_res.get("quantity") not in (None, ""):
+                return desc_res
     # Docs often reveal MPN/qty after the first supplier/value pass — refresh both.
     try:
         _step_supplier(db, opp)
@@ -4174,6 +4293,7 @@ _DOC_CAPTURE_TERMINAL = frozenset(
         "researched_notice_description",
         "researched_no_extractable_text",
         "researched_no_attachments",
+        "researched_no_firm_product_qty",
         "skipped_not_product_or_out_of_scope",
     }
 )
@@ -6451,12 +6571,13 @@ def run_auto_pipeline_pass(
         # slots re-confirming that; contracts behind it with free steps
         # keep advancing ("API exhausted ≠ everything stops").
         # Docs already on disk but qty/UI stale: reparse without SAM credits.
+        # clin_kt_units_v2 re-runs once for KT/LO CLIN units missed by earlier parse.
         dc0 = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
         if (
             str(dc0.get("status") or "") == "researched"
             and int(dc0.get("text_chars") or 0) > 500
             and dc0.get("quantity") in (None, "")
-            and not dc0.get("reparsed_at")
+            and str(dc0.get("reparse_reason") or "") != "clin_kt_units_v2"
         ):
             try:
                 reparse_doc_capture_from_package(db, opp)

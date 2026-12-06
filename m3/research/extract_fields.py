@@ -506,9 +506,10 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         r"line\s*item|deliver|delivery\s+of|ship\s*to|clin|nsn|nii?n|"
         r"0001[a-z]{0,2}|supplies?/services?|requisition|tailpiece|parts?\s*kit)\b"
     )
-    # CLIN / delivery schedule: "0001AA N00104-25-X-8172 N50286 35 EA SHIP TO"
+    # CLIN / delivery schedule: "0001AA … 35 EA SHIP TO" / "0001AA … 3 KT SHIP TO"
     _CLIN_SCHEDULE_EA = re.compile(
-        r"(?i)\b(000\d[A-Z]{0,2})\b(?:[^\n]{0,80}?)\b(\d{1,7})\s*(EA|EACH)\b"
+        r"(?i)\b(000\d[A-Z]{0,2})\b(?:[^\n]{0,80}?)\b(\d{1,7})\s*"
+        r"(EA|EACH|KT|KITS?|LO|LT|SE|SETS?|BX|BOX(?:ES)?|CN|CO)\b"
     )
     for m in WORD_PAREN_QTY_RE.finditer(title_and_schedule):
         spelled = m.group(1)
@@ -552,9 +553,22 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         if val is None or 1900 <= val <= 2100:
             continue
         snip = title_and_schedule[max(0, m.start() - 20) : m.end() + 24]
+        after_unit = title_and_schedule[m.end() : m.end() + 40]
+        unit = (m.group(3) or "EA").upper()
+        if unit in {"KITS", "KIT"}:
+            unit = "KT"
+        if unit in {"SETS", "SET"}:
+            unit = "SE"
+        if unit in {"BOXES", "BOX"}:
+            unit = "BX"
+        # "1 LO NSP EXHIBIT A" is data/exhibit, not the buy quantity.
+        if unit in {"LO", "LT"} and re.search(
+            r"(?i)\b(NSP|EXHIBIT|SEE\s+DD\s+FORM)\b", after_unit or snip
+        ):
+            continue
         _add(
             val,
-            "EA",
+            unit,
             snip[:160],
             "LINE_ITEM_QUANTITY",
             ordered=True,

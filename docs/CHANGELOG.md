@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Park non-product no-qty; CLIN KT/LO units
+
+- Remaining null-qty after docs: extract `KT`/`KIT` CLIN schedule rows (e.g. `3 KT SHIP TO`); ignore `1 LO NSP EXHIBIT` data lines.
+- Clear RFI / sources-sought / SOW / service shapes with docs but no firm product qty → `researched_no_firm_product_qty` terminal (drain stops retrying).
+- Product-shaped blank SF-1449 (no EA/KT in attachment text) → one synopsis/`noticedesc` attempt before leaving qty null.
+- Drain reparse bump `clin_kt_units_v2` for already-researched null-qty packages (no SAM credits).
+- Build: `20261205-qty-park-clin-kt`.
+
 ## 2026-12-05 — Qty extract + UI refresh after docs (pipeline expansion)
 
 - CLIN/schedule `0001AA … 35 EA SHIP TO` now beats FAR word-paren boilerplate (`two (2) sides` / shelf-life codes) that was wiping scalar qty to null.

@@ -381,6 +381,49 @@ def test_clin_schedule_ea_beats_far_boilerplate_word_paren():
     assert qty.get("quantity_semantic") != "MULTI_LINE_ITEM"
 
 
+def test_clin_schedule_kit_qty():
+    from m3.research.extract_fields import extract_quantity_fields
+
+    text = (
+        "TEARDOWN, EVALUATE, REPAIR AND/OR MODIFY 0001 NSN 7HH 4820-01-544-8626 "
+        "L1 PARTS KIT,BALL VALV\n"
+        "0001AA N00104-24-U-2399 N50286 3 KT SHIP TO M/F: A CONDITION STOCK"
+    )
+    qty = extract_quantity_fields(text, title="PARTS KIT,BALL VALV")
+    assert qty.get("quantity") == "3"
+    assert str(qty.get("quantity_unit") or "").upper() in {"KT", "KIT", "KITS"}
+
+
+def test_clin_lo_nsp_exhibit_does_not_beat_kit_qty():
+    from m3.research.extract_fields import extract_quantity_fields
+
+    text = (
+        "0001AA N00104-24-U-2399 N50286 3 KT SHIP TO M/F: A CONDITION STOCK\n"
+        "0001AB SEE DD FORM 1423 1 LO NSP EXHIBIT A"
+    )
+    qty = extract_quantity_fields(text, title="PARTS KIT,BALL VALV")
+    assert qty.get("quantity") == "3"
+    assert str(qty.get("quantity_unit") or "").upper() == "KT"
+
+
+def test_park_reason_detects_sources_sought_in_docs():
+    from types import SimpleNamespace
+
+    from m3.research.auto_pipeline import _non_product_no_qty_reason
+
+    opp = SimpleNamespace(
+        title="Industry Day — HVAC Support",
+        display_title="Industry Day — HVAC Support",
+        product_category=None,
+        raw_evidence={},
+    )
+    reason = _non_product_no_qty_reason(
+        opp,
+        "This is a Sources Sought notice for market research only. No award will be made.",
+    )
+    assert reason is not None
+
+
 def test_enrich_clears_stale_documents_reason_after_doc_capture():
     from m3.research.enrich import enrich_opportunity_fields
 
