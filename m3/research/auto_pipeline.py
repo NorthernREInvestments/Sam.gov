@@ -4240,18 +4240,17 @@ def bulk_reopen_false_research_completions(
 
 
 def doc_capture_worker_count() -> int:
-    """Bounded concurrent document workers (default 16, hard cap 24).
+    """Concurrent document workers — owner-scaled via ``M3_DOC_CAPTURE_WORKERS``.
 
-    Scale via ``M3_DOC_CAPTURE_WORKERS``. Railway headroom is large (~3% of 32
-    vCPU observed); external SAM PDF budget + ``_DOC_API_SEMAPHORE`` remain the
-    real ceilings. Raise gradually and watch PDF/API errors / 429s.
+    Default 64. Hard cap 256 (not 1600: beyond that we thrash Postgres sessions
+    and mostly manufacture SAM 429s). Real stop for tonight remains HTTP 429.
     """
-    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "16").strip()
+    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "64").strip()
     try:
         n = int(float(raw))
     except ValueError:
-        n = 16
-    return max(1, min(24, n))
+        n = 64
+    return max(1, min(256, n))
 
 
 _DOC_CAPTURE_TERMINAL = frozenset(
@@ -4280,9 +4279,8 @@ def _doc_api_semaphore() -> threading.Semaphore:
     global _DOC_API_SEMAPHORE
     with _DOC_API_SEMAPHORE_LOCK:
         if _DOC_API_SEMAPHORE is None:
-            # Match worker depth so raising M3_DOC_CAPTURE_WORKERS actually
-            # increases concurrent SAM pulls (was hard-capped at 12).
-            n = min(20, max(4, doc_capture_worker_count()))
+            # Match worker depth 1:1 up to hard cap — no hidden 12/20 throttle.
+            n = max(4, min(256, doc_capture_worker_count()))
             _DOC_API_SEMAPHORE = threading.Semaphore(n)
         return _DOC_API_SEMAPHORE
 
@@ -4536,7 +4534,11 @@ def run_parallel_doc_capture_batch(
     """
     from m3.db import SessionLocal
 
-    workers = doc_capture_worker_count() if max_workers is None else max(1, min(24, int(max_workers)))
+    workers = (
+        doc_capture_worker_count()
+        if max_workers is None
+        else max(1, min(256, int(max_workers)))
+    )
     db = SessionLocal()
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []
@@ -4878,7 +4880,11 @@ def run_parallel_free_research_batch(
 
     from m3.db import SessionLocal
 
-    workers = doc_capture_worker_count() if max_workers is None else max(1, min(24, int(max_workers)))
+    workers = (
+        doc_capture_worker_count()
+        if max_workers is None
+        else max(1, min(256, int(max_workers)))
+    )
     free_actions = {
         ACTION_VALUE,
         ACTION_HISTORICAL,

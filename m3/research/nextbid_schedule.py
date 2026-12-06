@@ -799,6 +799,7 @@ def _run_post_acquisition_auto_pipeline(
             from m3.research.auto_pipeline import (
                 bulk_repair_stale_next_action_docs_first,
                 bulk_reopen_false_research_completions,
+                doc_capture_worker_count,
                 run_parallel_doc_capture_batch,
                 run_parallel_free_research_batch,
             )
@@ -822,9 +823,13 @@ def _run_post_acquisition_auto_pipeline(
             if _time.monotonic() < free_stop_at - 5:
                 _watchdog_beat("parallel_docs")
                 t_docs = _time.monotonic()
-                doc_slice = min(free_stop_at, _time.monotonic() + 100.0)
-                doc_limit = 60
-                doc_workers = None  # env/default 10, cap 20
+                # Wide concurrent doc pull — wall clock uses most of free window.
+                doc_workers_n = int(doc_capture_worker_count())
+                doc_slice = min(
+                    free_stop_at, _time.monotonic() + max(100.0, float(doc_workers_n) * 2.5)
+                )
+                doc_limit = max(60, doc_workers_n * 6)
+                doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
                 # After SAM day reset: validate on a small live sample before
                 # unrestricted PDF queue processing.
                 try:
