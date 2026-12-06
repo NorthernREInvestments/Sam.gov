@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — SAM root-cause fix (400 links / 401 restricted)
+
+- Forensics: 400 = `Download not available for links`; 401 = `User is not authorized` on real files. Public v3 listing/download are unkeyed; api_key does not fix 401.
+- Never call download for `type=link`; classify listing before spend; access-restricted markers are clearable after auth fix; circuit pause on systemic auth / access-restricted streak.
+- Concurrent per-resource locks; list cache; reuse kept files; post-reset validation hold (small queue until ≥3 live OK downloads).
+- Metrics on `sam_pdf.metrics` (requests/success/fail/dupes/packages). Build: `20261205-sam-rootcause`.
+
 ## 2026-12-05 — SAM no-repeat + drain generation kill-switch
 
 - SAM attachment pool: reuse today's paid `resources_YYYY-MM-DD.json` listing; permanent fail markers for 400/401/403/404 (and empty bodies); skip re-buy when durable meta already keeps the resource.

@@ -7,7 +7,7 @@
 **OpenAI paid web_search:** Disabled  
 **OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
 **Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
-**Build live:** `20261205-drain-watchdog` · **ready to deploy:** `20261205-sam-gen-guard`
+**Build:** `20261205-sam-rootcause` (deploy immediately; includes gen-guard + root-cause SAM fixes)
 
 This is the **single current** owner acceptance / deployment report.
 
@@ -16,11 +16,11 @@ This is the **single current** owner acceptance / deployment report.
 | Check | Finding |
 |---|---|
 | Worth Reviewing count | **5** still flagged (`W912CH27RA053`, `260237-002`, `FA486127Q0003`, `W912CH27QA005`, `617`). Transient “4” was reporting/filter noise (often `617` archived), not a code wipe of a legitimate fifth. |
-| SAM PDF 900 today | Ledger used **900/900**. Last-500 sample: **188 lists + 312 downloads**, **0 OK downloads**, **312 fail** (400/401), only **~17 notices / 19 resources**, heavy repeats (one resource pair up to **14×**). DB durable today: **30 packages / 30 opps / 90 nonzero files** — not 900 complete packages. |
-| Watchdog | Live: silence recover works (4 stalls observed). Lock release alone does **not** kill threads — generation kill-switch + SAM fail/list cache implemented in `20261205-sam-gen-guard` (not yet on Railway). |
-| OpenAI ledger | Denver `spend_date` **committed $0.716**; `spending_snapshot.today_spent_usd` **$0.946** (committed + open reservations). Earlier ~$0.84 / ~$0.69 were mid-day snapshots of the same committed ledger, not a missing $0.15. |
+| SAM PDF 900 today | Ledger used **900/900**. Last-500: **188 lists + 312 downloads**, **0 OK**. Live probe: **400** = `Download not available for links`; **401** = `User is not authorized` (restricted files — api_key does not help). Public files still 303→S3 unkeyed. |
+| Root-cause fix | Classify before download; never download links; clearable access-restricted markers; circuit pause; unkeyed public list/download; post-reset validation hold; concurrent resource locks; gen kill-switch + no stale commit. |
+| OpenAI ledger | Denver committed **$0.716**; snapshot today_spent **$0.946** (incl. reservations). |
 
-Worth is flat because PDF credits were burned on repeat auth/client failures and OpenAI is mid-ceiling — engineering throughput fixes could not create packages that were never obtained. Fresh SAM day is the real capacity test.
+Worth is flat because PDF credits were burned on link downloads + restricted-file 401s. Fresh SAM day with root-cause fix + validation hold is the capacity test.
 
 ### Post-deploy capacity (openai-roi → throughput fix) — measured vs corrected
 

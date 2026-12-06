@@ -192,7 +192,7 @@ def search_snapshot() -> dict[str, Any]:
 def pdf_snapshot() -> dict[str, Any]:
     ceiling = pdf_daily_budget()
     used = used_today(KIND_PDF)
-    return {
+    out: dict[str, Any] = {
         "kind": KIND_PDF,
         "day": budget_day_key(),
         "ceiling": ceiling,
@@ -200,3 +200,10 @@ def pdf_snapshot() -> dict[str, Any]:
         "remaining": max(0, ceiling - used),
         "authorized": sam_live_authorized(),
     }
+    try:
+        from m3.research.sam_download_policy import metrics_snapshot
+
+        out["metrics"] = metrics_snapshot()
+    except Exception as exc:
+        out["metrics_error"] = f"{type(exc).__name__}:{exc}"[:120]
+    return out

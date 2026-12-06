@@ -2,6 +2,12 @@
 
 Downloads land in both durable sam_keep/ and the free-pipeline keep layout so
 step5 doc-read / step6 promote stay identical to free portals.
+
+Production forensics (2026-12-05):
+- 400 = ``Download not available for links`` — never call download for type=link.
+- 401 = ``User is not authorized`` — access-restricted files; public v3 + api_key
+  cannot fetch them. Stop retries; keep eligible after auth is corrected.
+- Public files: unkeyed GET → 303 → S3. Listing is also available unkeyed.
 """
 
 from __future__ import annotations
@@ -9,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,6 +25,7 @@ import httpx
 
 from m3.config import get_settings
 from m3.research import sam_budget as budget
+from m3.research import sam_download_policy as policy
 from m3.research.package import blob_path_for_hash
 from m3.research.sam_client import SamBudgetExhausted, SamUnauthorized
 
@@ -25,6 +33,9 @@ SAM_RESOURCES_URL = "https://sam.gov/api/prod/opps/v3/opportunities/{notice_id}/
 SAM_FILE_DOWNLOAD_URL = (
     "https://sam.gov/api/prod/opps/v3/opportunities/resources/files/{resource_id}/download"
 )
+
+_list_locks: dict[str, threading.Lock] = {}
+_list_locks_guard = threading.Lock()
 
 
 def _doc_dir(notice_id: str) -> Path:
@@ -34,65 +45,118 @@ def _doc_dir(notice_id: str) -> Path:
     return p
 
 
+def _list_lock(notice_id: str) -> threading.Lock:
+    with _list_locks_guard:
+        lock = _list_locks.get(notice_id)
+        if lock is None:
+            lock = threading.Lock()
+            _list_locks[notice_id] = lock
+        return lock
+
+
 def _resource_fail_path(notice_id: str, resource_id: str) -> Path:
     safe_r = "".join(c for c in resource_id if c.isalnum() or c in {"-", "_"})[:80]
     return _doc_dir(notice_id) / f"fail_{safe_r}.json"
 
 
-def _resource_permanently_failed(notice_id: str, resource_id: str) -> dict[str, Any] | None:
+def _resource_fail_record(notice_id: str, resource_id: str) -> dict[str, Any] | None:
     path = _resource_fail_path(notice_id, resource_id)
     if not path.exists():
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return {"ok": False, "status_code": 0, "permanent": True}
+        return {"ok": False, "status_code": 0, "permanent_resource": True}
 
 
-def _mark_resource_permanent_failure(
-    notice_id: str, resource_id: str, *, status_code: int, bytes_len: int = 0
-) -> None:
-    path = _resource_fail_path(notice_id, resource_id)
-    path.write_text(
-        json.dumps(
-            {
-                "notice_id": notice_id,
-                "resource_id": resource_id,
-                "status_code": status_code,
-                "bytes": bytes_len,
-                "permanent": True,
-                "at": datetime.now(timezone.utc).isoformat(),
-                "reason": "http_client_or_auth_error_do_not_retry",
-            },
-            indent=2,
-        ),
+def _should_skip_failed_resource(rec: dict[str, Any] | None) -> bool:
+    if not rec:
+        return False
+    # Access-restricted stays skipped until explicitly cleared (auth fix).
+    if rec.get("correctable_auth") or rec.get("reason") == "access_restricted":
+        return not bool(rec.get("cleared"))
+    if rec.get("permanent_resource") or rec.get("permanent"):
+        return True
+    return True
+
+
+def _mark_resource_failure(
+    notice_id: str,
+    resource_id: str,
+    *,
+    status_code: int,
+    bytes_len: int = 0,
+    classification: dict[str, Any] | None = None,
+    message: str = "",
+) -> dict[str, Any]:
+    cls = classification or policy.classify_http_failure(
+        status_code=status_code, body=message
+    )
+    payload = {
+        "notice_id": notice_id,
+        "resource_id": resource_id,
+        "status_code": status_code,
+        "bytes": bytes_len,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "message": (message or "")[:400],
+        "reason": cls.get("reason"),
+        "retryable": bool(cls.get("retryable")),
+        "correctable_auth": bool(cls.get("correctable_auth")),
+        "permanent_resource": bool(cls.get("permanent_resource")),
+        "cleared": False,
+    }
+    _resource_fail_path(notice_id, resource_id).write_text(
+        json.dumps(payload, indent=2),
         encoding="utf-8",
     )
+    return payload
 
 
-def _load_cached_resources(notice_id: str) -> dict[str, Any] | None:
-    """Reuse today's paid listing — never re-buy the same resources list."""
-    path = _doc_dir(notice_id) / f"resources_{budget.budget_day_key()}.json"
-    if not path.exists():
-        return None
-    try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    body = stored.get("body")
-    status_code = int(stored.get("status_code") or 0)
+def clear_correctable_fail_markers(*, notice_id: str | None = None) -> int:
+    """After auth/config fix — clear access-restricted markers so opps stay eligible."""
+    root = get_settings().data_root() / "sam_keep" / "documents"
+    if not root.exists():
+        return 0
+    cleared = 0
+    dirs = [root / notice_id] if notice_id else [p for p in root.iterdir() if p.is_dir()]
+    for d in dirs:
+        for path in d.glob("fail_*.json"):
+            try:
+                rec = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not (rec.get("correctable_auth") or rec.get("reason") == "access_restricted"):
+                continue
+            rec["cleared"] = True
+            rec["cleared_at"] = datetime.now(timezone.utc).isoformat()
+            path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+            cleared += 1
+    if cleared:
+        policy.clear_circuit(owner=True)
+    return cleared
+
+
+def _flatten_resources_body(body: Any) -> list[dict[str, Any]]:
     resources: list[Any] = []
     if isinstance(body, dict):
-        for key in ("_embedded", "resources", "data", "attachments"):
-            val = body.get(key)
-            if isinstance(val, list):
-                resources = val
-                break
-            if isinstance(val, dict):
-                for nested in val.values():
-                    if isinstance(nested, list):
-                        resources = nested
-                        break
+        emb = body.get("_embedded")
+        if isinstance(emb, dict):
+            for key in ("opportunityAttachmentList", "resources", "attachments"):
+                val = emb.get(key)
+                if isinstance(val, list):
+                    resources = val
+                    break
+        if not resources:
+            for key in ("_embedded", "resources", "data", "attachments"):
+                val = body.get(key)
+                if isinstance(val, list):
+                    resources = val
+                    break
+                if isinstance(val, dict):
+                    for nested in val.values():
+                        if isinstance(nested, list):
+                            resources = nested
+                            break
     flat: list[dict[str, Any]] = []
     for res in resources if isinstance(resources, list) else []:
         if not isinstance(res, dict):
@@ -104,6 +168,25 @@ def _load_cached_resources(notice_id: str) -> dict[str, Any] | None:
                     flat.append(att)
         else:
             flat.append(res)
+    return flat
+
+
+def _load_cached_resources(notice_id: str) -> dict[str, Any] | None:
+    """Reuse any stored listing — prefer today's, else latest on disk."""
+    folder = _doc_dir(notice_id)
+    today = folder / f"resources_{budget.budget_day_key()}.json"
+    path = today if today.exists() else None
+    if path is None:
+        cands = sorted(folder.glob("resources_*.json"))
+        path = cands[-1] if cands else None
+    if path is None or not path.exists():
+        return None
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    status_code = int(stored.get("status_code") or 0)
+    flat = _flatten_resources_body(stored.get("body"))
     return {
         "ok": status_code < 400,
         "status_code": status_code,
@@ -115,13 +198,10 @@ def _load_cached_resources(notice_id: str) -> dict[str, Any] | None:
 
 
 def list_resources(notice_id: str) -> dict[str, Any]:
-    """List attachment resources for a notice. Costs 1 attachment credit.
+    """List attachment resources for a notice.
 
-    Owner budget model (2026-12-03): of 1,000 daily SAM calls, 900 belong
-    to attachment work (listing + downloads share that pool) and 100 are
-    reserved for searches/descriptions/manual work. Listing attachments
-    is part of retrieving them, so it draws from the attachment pool —
-    not the search reserve.
+    Uses the public unkeyed v3 resources endpoint (no PDF credit). Concurrent
+    workers share one in-flight list per notice via lock + on-disk cache.
     """
     try:
         from m3.research.drain_watchdog import metered_work_allowed
@@ -135,75 +215,107 @@ def list_resources(notice_id: str) -> dict[str, Any]:
             }
     except Exception:
         pass
-    cached = _load_cached_resources(notice_id)
-    if cached is not None:
-        return cached
-    if not budget.sam_live_authorized():
-        raise SamUnauthorized("SAM.gov not authorized for document listing.")
-    ceiling = budget.pdf_daily_budget()
-    if not budget.can_spend(budget.KIND_PDF, 1, ceiling=ceiling):
-        raise SamBudgetExhausted("SAM attachment budget exhausted — cannot list resources.")
-    api_key = budget.sam_api_key()
-    url = SAM_RESOURCES_URL.format(notice_id=notice_id)
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.get(url, params={"api_key": api_key})
-        budget.record_spend(
-            budget.KIND_PDF, 1, meta={"endpoint": "resources", "notice_id": notice_id}
-        )
-        raw = resp.text
-        try:
-            body = resp.json()
-        except Exception:
-            body = {"raw_text": raw[:4000]}
-        # Persist listing
-        path = _doc_dir(notice_id) / f"resources_{budget.budget_day_key()}.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "notice_id": notice_id,
+
+    with _list_lock(notice_id):
+        cached = _load_cached_resources(notice_id)
+        # Prefer today's cache; older cache still usable for classification.
+        today_path = _doc_dir(notice_id) / f"resources_{budget.budget_day_key()}.json"
+        if cached is not None and today_path.exists():
+            policy.bump("list_reused", notice_id=notice_id)
+            return cached
+        if cached is not None and cached.get("ok"):
+            policy.bump("list_reused", notice_id=notice_id)
+            return cached
+
+        if not budget.sam_live_authorized():
+            raise SamUnauthorized("SAM.gov not authorized for document listing.")
+        if policy.circuit_paused():
+            return {
+                "ok": False,
+                "status_code": 0,
+                "resources": [],
+                "skipped": "circuit_paused",
+                "reason": policy.metrics_snapshot().get("circuit", {}).get("reason"),
+            }
+
+        url = SAM_RESOURCES_URL.format(notice_id=notice_id)
+        # Public unkeyed listing — do not burn PDF credits or require api_key.
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.get(url, headers={"Accept": "application/hal+json"})
+            policy.bump("list_requests", notice_id=notice_id)
+            raw = resp.text
+            try:
+                body = resp.json()
+            except Exception:
+                body = {"raw_text": raw[:4000]}
+            path = _doc_dir(notice_id) / f"resources_{budget.budget_day_key()}.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "notice_id": notice_id,
+                        "status_code": resp.status_code,
+                        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                        "body": body,
+                        "auth_mode": "public_unkeyed",
+                    },
+                    indent=2,
+                    default=str,
+                ),
+                encoding="utf-8",
+            )
+            if resp.status_code in {401, 403}:
+                policy.pause_circuit(
+                    f"resources_list_http_{resp.status_code}_systemic_auth"
+                )
+                return {
+                    "ok": False,
                     "status_code": resp.status_code,
-                    "retrieved_at": datetime.now(timezone.utc).isoformat(),
-                    "body": body,
-                },
-                indent=2,
-                default=str,
-            ),
-            encoding="utf-8",
-        )
-        if resp.status_code >= 400:
-            return {"ok": False, "status_code": resp.status_code, "resources": [], "store": str(path)}
-    resources: list[Any] = []
-    if isinstance(body, dict):
-        for key in ("_embedded", "resources", "data", "attachments"):
-            val = body.get(key)
-            if isinstance(val, list):
-                resources = val
-                break
-            if isinstance(val, dict):
-                for nested in val.values():
-                    if isinstance(nested, list):
-                        resources = nested
-                        break
-    # SAM v3 often nests file attachments under each opportunity resource object.
-    flat: list[dict[str, Any]] = []
-    for res in resources if isinstance(resources, list) else []:
-        if not isinstance(res, dict):
+                    "resources": [],
+                    "store": str(path),
+                    "skipped": "systemic_auth",
+                }
+            if resp.status_code >= 400:
+                return {
+                    "ok": False,
+                    "status_code": resp.status_code,
+                    "resources": [],
+                    "store": str(path),
+                }
+        flat = _flatten_resources_body(body)
+        return {
+            "ok": True,
+            "status_code": resp.status_code,
+            "resources": flat,
+            "store": str(path),
+            "budget_search": budget.search_snapshot(),
+            "budget_pdf": budget.pdf_snapshot(),
+            "auth_mode": "public_unkeyed",
+        }
+
+
+def _existing_download_for_resource(notice_id: str, resource_id: str) -> dict[str, Any] | None:
+    for meta_path in _doc_dir(notice_id).glob("*.meta.json"):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
             continue
-        atts = res.get("attachments")
-        if isinstance(atts, list) and atts:
-            for att in atts:
-                if isinstance(att, dict):
-                    flat.append(att)
-        else:
-            flat.append(res)
-    return {
-        "ok": True,
-        "status_code": resp.status_code,
-        "resources": flat,
-        "store": str(path),
-        "budget_search": budget.search_snapshot(),
-        "budget_pdf": budget.pdf_snapshot(),
-    }
+        if str(meta.get("resource_id") or "") != str(resource_id):
+            continue
+        candidate = Path(str(meta_path)[: -len(".meta.json")])
+        if candidate.exists() and candidate.stat().st_size > 0:
+            content = candidate.read_bytes()
+            return {
+                "ok": True,
+                "path": str(candidate),
+                "bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "filename": meta.get("filename") or candidate.name,
+                "content_type": meta.get("content_type"),
+                "budget_pdf": budget.pdf_snapshot(),
+                "reused_paid_download": True,
+                "data": content,
+            }
+    return None
 
 
 def download_resource_file(
@@ -211,8 +323,13 @@ def download_resource_file(
     notice_id: str,
     resource_id: str,
     filename: str | None = None,
+    attachment_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Download one attachment. Costs 1 PDF credit. Bytes saved before return."""
+    """Download one attachment. Costs 1 PDF credit on network attempt.
+
+    Public files: unkeyed v3 download (303→S3). Never call for link-type
+    resources. Access-restricted → fail marker without repeat burns.
+    """
     try:
         from m3.research.drain_watchdog import metered_work_allowed
 
@@ -225,37 +342,71 @@ def download_resource_file(
             }
     except Exception:
         pass
-    prior_fail = _resource_permanently_failed(notice_id, resource_id)
-    if prior_fail:
+
+    if attachment_meta:
+        classified = policy.classify_attachment(attachment_meta)
+        if classified.get("class") == "external_link" or not classified.get("downloadable"):
+            reason = str(classified.get("reason") or classified.get("class") or "not_downloadable")
+            if classified.get("class") == "external_link":
+                policy.bump("skipped_link", reason=reason, notice_id=notice_id)
+            elif classified.get("class") == "access_restricted":
+                policy.bump("skipped_access_restricted", reason=reason, notice_id=notice_id)
+                _mark_resource_failure(
+                    notice_id,
+                    resource_id,
+                    status_code=401,
+                    classification={
+                        "reason": "access_restricted",
+                        "retryable": False,
+                        "correctable_auth": True,
+                        "permanent_resource": False,
+                    },
+                    message=reason,
+                )
+            else:
+                policy.bump("download_failed", reason=reason, notice_id=notice_id)
+            return {
+                "ok": False,
+                "status_code": 0,
+                "path": None,
+                "skipped": reason,
+                "classification": classified,
+            }
+
+    prior_fail = _resource_fail_record(notice_id, resource_id)
+    if _should_skip_failed_resource(prior_fail):
+        policy.bump(
+            "skipped_permanent",
+            reason=str((prior_fail or {}).get("reason") or "prior_fail"),
+            notice_id=notice_id,
+        )
         return {
             "ok": False,
-            "status_code": int(prior_fail.get("status_code") or 0),
+            "status_code": int((prior_fail or {}).get("status_code") or 0),
             "path": None,
-            "skipped": "permanent_download_failure",
+            "skipped": str((prior_fail or {}).get("reason") or "prior_fail"),
             "budget_pdf": budget.pdf_snapshot(),
         }
-    # Never re-buy a resource we already kept (paid=kept).
-    for meta_path in _doc_dir(notice_id).glob("*.meta.json"):
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if str(meta.get("resource_id") or "") == str(resource_id):
-            # meta path is ``{file}.meta.json`` → sibling durable original.
-            candidate = Path(str(meta_path)[: -len(".meta.json")])
-            if candidate.exists() and candidate.stat().st_size > 0:
-                content = candidate.read_bytes()
-                return {
-                    "ok": True,
-                    "path": str(candidate),
-                    "bytes": len(content),
-                    "sha256": hashlib.sha256(content).hexdigest(),
-                    "filename": meta.get("filename") or candidate.name,
-                    "content_type": meta.get("content_type"),
-                    "budget_pdf": budget.pdf_snapshot(),
-                    "reused_paid_download": True,
-                    "data": content,
-                }
+
+    reused = _existing_download_for_resource(notice_id, resource_id)
+    if reused:
+        policy.bump("download_reused", notice_id=notice_id)
+        return reused
+
+    gate = policy.allow_pdf_spend(1)
+    if not gate.get("ok"):
+        skipped = str(gate.get("skipped") or "blocked")
+        if skipped == "circuit_paused":
+            policy.bump("skipped_circuit", notice_id=notice_id)
+        return {
+            "ok": False,
+            "status_code": 0,
+            "path": None,
+            "skipped": skipped,
+            "reason": gate.get("reason"),
+            "budget_pdf": budget.pdf_snapshot(),
+        }
+
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for document download.")
     ceiling = budget.pdf_daily_budget()
@@ -264,68 +415,135 @@ def download_resource_file(
             f"SAM PDF/document budget exhausted for {budget.budget_day_key()} "
             f"({budget.used_today(budget.KIND_PDF)}/{ceiling})."
         )
-    api_key = budget.sam_api_key()
-    url = SAM_FILE_DOWNLOAD_URL.format(resource_id=resource_id)
-    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        resp = client.get(url, params={"api_key": api_key})
-        content = resp.content
-        budget.record_spend(
-            budget.KIND_PDF,
-            1,
-            meta={
-                "notice_id": notice_id,
-                "resource_id": resource_id,
-                "status": resp.status_code,
-                "bytes": len(content or b""),
-            },
-        )
-        if resp.status_code >= 400 or not content:
-            # 401/400 (and empty bodies) must not be retried — they burned today.
-            if int(resp.status_code or 0) in {400, 401, 403, 404} or not content:
-                _mark_resource_permanent_failure(
+
+    lock = policy.resource_lock(resource_id)
+    if not lock.acquire(blocking=False):
+        policy.bump("duplicates_suppressed", notice_id=notice_id)
+        if not lock.acquire(timeout=120.0):
+            return {
+                "ok": False,
+                "status_code": 0,
+                "path": None,
+                "skipped": "resource_lock_timeout",
+            }
+
+    try:
+        # Re-check after lock — another worker may have finished.
+        reused3 = _existing_download_for_resource(notice_id, resource_id)
+        if reused3:
+            policy.bump("download_reused", notice_id=notice_id)
+            return reused3
+        prior3 = _resource_fail_record(notice_id, resource_id)
+        if _should_skip_failed_resource(prior3):
+            policy.bump("skipped_permanent", notice_id=notice_id)
+            return {
+                "ok": False,
+                "status_code": int((prior3 or {}).get("status_code") or 0),
+                "path": None,
+                "skipped": str((prior3 or {}).get("reason") or "prior_fail"),
+            }
+
+        try:
+            from m3.research.drain_watchdog import metered_work_allowed
+
+            if not metered_work_allowed():
+                return {
+                    "ok": False,
+                    "status_code": 0,
+                    "path": None,
+                    "skipped": "watchdog_generation_superseded",
+                }
+        except Exception:
+            pass
+
+        url = SAM_FILE_DOWNLOAD_URL.format(resource_id=resource_id)
+        # Public files do not need api_key; keyed calls still 401 on restricted files.
+        with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+            resp = client.get(url, headers={"Accept": "*/*"})
+            content = resp.content or b""
+            err_msg = policy.parse_error_message(content if resp.status_code >= 400 else b"")
+            budget.record_spend(
+                budget.KIND_PDF,
+                1,
+                meta={
+                    "notice_id": notice_id,
+                    "resource_id": resource_id,
+                    "status": resp.status_code,
+                    "bytes": len(content),
+                    "auth_mode": "public_unkeyed",
+                    "error_message": err_msg[:160] if err_msg else None,
+                },
+            )
+            policy.bump("download_attempts", notice_id=notice_id)
+            if resp.status_code >= 400 or not content:
+                cls = policy.classify_http_failure(
+                    status_code=int(resp.status_code or 0), body=content
+                )
+                _mark_resource_failure(
                     notice_id,
                     resource_id,
                     status_code=int(resp.status_code or 0),
-                    bytes_len=len(content or b""),
+                    bytes_len=len(content),
+                    classification=cls,
+                    message=err_msg,
                 )
-            return {
-                "ok": False,
-                "status_code": resp.status_code,
-                "path": None,
-                "budget_pdf": budget.pdf_snapshot(),
-            }
-        # Durable original before any parse/use
-        digest = hashlib.sha256(content).hexdigest()[:16]
-        safe_name = (filename or f"{resource_id}.bin").replace("/", "_").replace("\\", "_")[:180]
-        out = _doc_dir(notice_id) / f"{digest}_{safe_name}"
-        out.write_bytes(content)
-        meta_path = out.with_suffix(out.suffix + ".meta.json")
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "notice_id": notice_id,
-                    "resource_id": resource_id,
-                    "filename": safe_name,
-                    "sha256_16": digest,
-                    "bytes": len(content),
-                    "content_type": resp.headers.get("content-type"),
-                    "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                policy.bump(
+                    "download_failed",
+                    reason=str(cls.get("reason") or f"http_{resp.status_code}"),
+                    notice_id=notice_id,
+                )
+                if cls.get("reason") == "access_restricted":
+                    policy.note_access_restricted_failure()
+                elif cls.get("reason") == "link_not_downloadable":
+                    policy.bump("skipped_link", notice_id=notice_id)
+                return {
+                    "ok": False,
                     "status_code": resp.status_code,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        return {
-            "ok": True,
-            "path": str(out),
-            "bytes": len(content),
-            "sha256": hashlib.sha256(content).hexdigest(),
-            "filename": safe_name,
-            "content_type": resp.headers.get("content-type"),
-            "budget_pdf": budget.pdf_snapshot(),
-            "data": content,
-        }
+                    "path": None,
+                    "reason": cls.get("reason"),
+                    "message": err_msg,
+                    "correctable_auth": cls.get("correctable_auth"),
+                    "budget_pdf": budget.pdf_snapshot(),
+                }
+            # Durable original before any parse/use
+            digest = hashlib.sha256(content).hexdigest()[:16]
+            safe_name = (filename or f"{resource_id}.bin").replace("/", "_").replace("\\", "_")[
+                :180
+            ]
+            out = _doc_dir(notice_id) / f"{digest}_{safe_name}"
+            out.write_bytes(content)
+            meta_path = Path(str(out) + ".meta.json")
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "notice_id": notice_id,
+                        "resource_id": resource_id,
+                        "filename": safe_name,
+                        "sha256_16": digest,
+                        "bytes": len(content),
+                        "content_type": resp.headers.get("content-type"),
+                        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                        "status_code": resp.status_code,
+                        "auth_mode": "public_unkeyed",
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            policy.bump("download_success", notice_id=notice_id)
+            policy.note_download_success()
+            return {
+                "ok": True,
+                "path": str(out),
+                "bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "filename": safe_name,
+                "content_type": resp.headers.get("content-type"),
+                "budget_pdf": budget.pdf_snapshot(),
+                "data": content,
+            }
+    finally:
+        lock.release()
 
 
 def discover_sam_gov_documents(
@@ -343,7 +561,6 @@ def discover_sam_gov_documents(
 def _resource_id_from_url(url: str) -> str | None:
     path = urlparse(url).path
     parts = [p for p in path.split("/") if p]
-    # .../resources/files/{id}/download or .../download/{id}
     for i, part in enumerate(parts):
         if part in {"files", "download"} and i + 1 < len(parts):
             cand = parts[i + 1]
@@ -363,14 +580,13 @@ def _existing_local_docs(notice_id: str) -> list[dict[str, Any]]:
     for path in sorted(folder.glob("*")):
         if not path.is_file() or path.name.endswith(".meta.json") or path.suffix == ".json":
             continue
-        if path.name.startswith("resources_"):
+        if path.name.startswith("resources_") or path.name.startswith("fail_"):
             continue
         data = path.read_bytes()
         if not data:
             continue
         h = hashlib.sha256(data).hexdigest()
         name = path.name
-        # Strip leading digest_ prefix if present
         if "_" in name and len(name.split("_", 1)[0]) == 16:
             name = name.split("_", 1)[1]
         out.append(
@@ -392,6 +608,7 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
     """Step4 equivalent for SAM — PDF-budgeted downloads into free keep layout.
 
     Hard rule: AI body triage must authorize FETCH_DOCUMENTS before any PDF spend.
+    Always classify via resource listing before calling the download endpoint.
     """
     gate = item.get("docs_fetch_gate") if isinstance(item.get("docs_fetch_gate"), dict) else {}
     if not gate.get("authorized"):
@@ -417,8 +634,6 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             }
 
     notice_id = str(item.get("notice_id") or "").strip()
-    if not notice_id and str(item.get("external_key") or "").startswith("sam:"):
-        notice_id = str(item.get("external_key"))[4:]
     sol = str(item.get("solicitation_number") or item.get("external_key") or notice_id or "unknown")
     keep_root = get_settings().data_root() / "free_source_keep"
     dest_dir = keep_root / "by_source" / "sam_gov" / re.sub(r"[^\w\-]+", "_", sol)
@@ -426,6 +641,7 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
 
     saved: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    external_links: list[dict[str, Any]] = []
     if not notice_id:
         return {
             **item,
@@ -434,87 +650,113 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             "keep_dir": str(dest_dir),
         }
 
-    # Prefer already-paid local bytes
+    if policy.circuit_paused():
+        return {
+            **item,
+            "saved_documents": [],
+            "failed_documents": [{"error": "sam_circuit_paused", "reason": policy.metrics_snapshot().get("circuit")}],
+            "keep_dir": str(dest_dir),
+            "skipped": "circuit_paused",
+        }
+
     local_docs = _existing_local_docs(notice_id)
     urls = list(item.get("document_urls") or [])
-    resource_ids: list[tuple[str, str | None]] = []
-    external_links: list[dict[str, Any]] = []
 
-    def _is_external_link_resource(res: dict[str, Any]) -> bool:
-        """FedConnect / portal pointers are type=link with size 0 — not files."""
-        rtype = str(res.get("type") or "").strip().lower()
-        if rtype in {"link", "url", "external", "external_link"}:
-            return True
-        try:
-            size = int(res.get("size") or 0)
-        except Exception:
-            size = 0
-        uri = str(res.get("uri") or res.get("url") or res.get("href") or "")
-        if size <= 0 and uri.startswith("http") and "sam.gov" not in uri.lower():
-            return True
-        return False
+    # Always load listing (cached / free public) so link vs file is known before spend.
+    listed_resources: list[dict[str, Any]] = []
+    by_rid: dict[str, dict[str, Any]] = {}
+    try:
+        listed = list_resources(notice_id)
+        if listed.get("skipped") == "systemic_auth":
+            return {
+                **item,
+                "saved_documents": [],
+                "failed_documents": [{"error": "sam_systemic_auth", "status": listed.get("status_code")}],
+                "keep_dir": str(dest_dir),
+                "skipped": "systemic_auth",
+            }
+        for res in listed.get("resources") or []:
+            if not isinstance(res, dict):
+                continue
+            listed_resources.append(res)
+            cls = policy.classify_attachment(res)
+            rid = str(cls.get("resource_id") or "")
+            if rid:
+                by_rid[rid] = {**res, "_classification": cls}
+    except SamBudgetExhausted as exc:
+        failed.append({"error": f"list_resources_budget:{exc}"})
+    except Exception as exc:  # noqa: BLE001
+        failed.append({"error": f"list_resources:{type(exc).__name__}:{exc}"})
 
-    if not urls and not local_docs:
-        # Last resort — list resources (1 attachment credit)
-        try:
-            listed = list_resources(notice_id)
-            for res in listed.get("resources") or []:
-                if not isinstance(res, dict):
-                    continue
-                href = (
-                    res.get("uri")
-                    or res.get("url")
-                    or res.get("href")
-                    or res.get("downloadUrl")
+    downloadable: list[tuple[str, str | None, dict[str, Any] | None]] = []
+    seen_rid: set[str] = set()
+
+    for res in listed_resources:
+        cls = policy.classify_attachment(res)
+        rid = str(cls.get("resource_id") or "")
+        href = str(res.get("uri") or res.get("url") or res.get("href") or "")
+        name = cls.get("name")
+        if cls.get("class") == "external_link":
+            policy.bump("skipped_link", notice_id=notice_id)
+            if href.startswith("http"):
+                external_links.append(
+                    {
+                        "url": href,
+                        "resource_id": rid,
+                        "attachment_id": res.get("attachmentId"),
+                        "description": name,
+                        "type": res.get("type") or "link",
+                        "portal": urlparse(href).hostname,
+                    }
                 )
-                if _is_external_link_resource(res):
-                    if isinstance(href, str) and href.startswith("http"):
-                        external_links.append(
-                            {
-                                "url": href,
-                                "resource_id": res.get("resourceId") or res.get("id"),
-                                "attachment_id": res.get("attachmentId"),
-                                "description": res.get("description") or res.get("name"),
-                                "type": res.get("type") or "link",
-                                "portal": urlparse(href).hostname,
-                            }
-                        )
-                    continue
-                rid = str(
-                    res.get("resourceId")
-                    or res.get("attachmentId")
-                    or res.get("id")
-                    or res.get("fileId")
-                    or ""
-                ).strip()
-                name = res.get("name") or res.get("fileName") or res.get("title")
+            continue
+        if not cls.get("downloadable"):
+            reason = str(cls.get("reason") or cls.get("class"))
+            if cls.get("class") == "access_restricted":
+                policy.bump("skipped_access_restricted", reason=reason, notice_id=notice_id)
                 if rid:
-                    resource_ids.append((rid, str(name) if name else None))
-                if isinstance(href, str) and href.startswith("http") and "sam.gov" in href.lower():
-                    urls.append(href)
-        except SamBudgetExhausted as exc:
-            failed.append({"error": f"list_resources_budget:{exc}"})
-        except Exception as exc:  # noqa: BLE001
-            failed.append({"error": f"list_resources:{type(exc).__name__}:{exc}"})
+                    _mark_resource_failure(
+                        notice_id,
+                        rid,
+                        status_code=401,
+                        classification={
+                            "reason": "access_restricted",
+                            "retryable": False,
+                            "correctable_auth": True,
+                            "permanent_resource": False,
+                        },
+                        message=reason,
+                    )
+            failed.append({"resource_id": rid, "error": reason, "skipped": True})
+            continue
+        if rid and rid not in seen_rid:
+            seen_rid.add(rid)
+            downloadable.append((rid, str(name) if name else None, res))
 
+    # document_urls may contain sam.gov download URLs — only use if classified file
+    # or unknown (not present in listing as a link).
     for url in urls:
-        # Never treat FedConnect/portal HTML shells as SAM file downloads.
         host = (urlparse(url).hostname or "").lower()
         if host and "sam.gov" not in host:
             external_links.append({"url": url, "type": "document_url", "portal": host})
             continue
         rid = _resource_id_from_url(url)
-        if rid:
-            resource_ids.append((rid, unquote(urlparse(url).path.split("/")[-1]) or None))
-
-    # Dedupe resource ids
-    seen_rid: set[str] = set()
-    unique_resources: list[tuple[str, str | None]] = []
-    for rid, name in resource_ids:
-        if rid in seen_rid:
+        if not rid or rid in seen_rid:
             continue
-        seen_rid.add(rid)
-        unique_resources.append((rid, name))
+        meta = by_rid.get(rid)
+        if meta is not None:
+            cls = meta.get("_classification") or policy.classify_attachment(meta)
+            if not cls.get("downloadable"):
+                if cls.get("class") == "external_link":
+                    policy.bump("skipped_link", notice_id=notice_id)
+                continue
+            seen_rid.add(rid)
+            downloadable.append(
+                (rid, unquote(urlparse(url).path.split("/")[-1]) or None, meta)
+            )
+        else:
+            # Not in listing — do not guess; listing is authoritative.
+            failed.append({"resource_id": rid, "error": "resource_not_in_listing", "skipped": True})
 
     # Dedupe external links
     seen_ext: set[str] = set()
@@ -527,7 +769,6 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
         unique_external.append(link)
     external_links = unique_external
 
-    # Start with reused locals mirrored into keep layout
     for doc in local_docs:
         data = doc.pop("data", b"")
         h = doc["sha256"]
@@ -543,28 +784,40 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
 
     existing_hashes = {s["sha256"] for s in saved}
 
-    for rid, name in unique_resources:
+    for rid, name, meta in downloadable:
         if not budget.can_spend(budget.KIND_PDF, 1, ceiling=budget.pdf_daily_budget()):
             failed.append({"resource_id": rid, "error": "pdf_budget_exhausted"})
             break
+        if policy.circuit_paused():
+            failed.append({"resource_id": rid, "error": "sam_circuit_paused"})
+            break
         try:
-            result = download_resource_file(notice_id=notice_id, resource_id=rid, filename=name)
+            result = download_resource_file(
+                notice_id=notice_id,
+                resource_id=rid,
+                filename=name,
+                attachment_meta=meta,
+            )
         except SamBudgetExhausted:
             failed.append({"resource_id": rid, "error": "pdf_budget_exhausted"})
             break
         except Exception as exc:  # noqa: BLE001
             failed.append({"resource_id": rid, "error": f"{type(exc).__name__}:{exc}"})
             continue
-        if not result.get("ok"):
+        if result.get("skipped") or not result.get("ok"):
             failed.append(
                 {
                     "resource_id": rid,
                     "status": result.get("status_code"),
-                    "error": "download_failed",
+                    "error": result.get("skipped") or result.get("reason") or "download_failed",
+                    "correctable_auth": result.get("correctable_auth"),
                 }
             )
             continue
-        data = result.get("data") or b""
+        if result.get("reused_paid_download"):
+            data = result.get("data") or b""
+        else:
+            data = result.get("data") or b""
         h = result.get("sha256") or hashlib.sha256(data).hexdigest()
         if h in existing_hashes:
             continue
@@ -590,7 +843,6 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    # Drop raw bytes from return (pipeline only needs paths/hashes)
     for s in saved:
         s.pop("data", None)
 
@@ -600,6 +852,19 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
         saved = real_attachment_docs(saved)
     except Exception:
         pass
+
+    if saved and downloadable and len(saved) >= 1:
+        # Count as complete package when we obtained all downloadable files or
+        # at least one file and no hard failures on downloadable targets.
+        hard_fail = [
+            f
+            for f in failed
+            if f.get("resource_id")
+            and not f.get("skipped")
+            and f.get("error") not in {"access_restricted", "type_link", "link_not_downloadable"}
+        ]
+        if not hard_fail:
+            policy.note_complete_package(notice_id)
 
     return {
         **item,
@@ -612,4 +877,5 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             if saved
             else ("external_portal" if external_links else item.get("documents_available") or "unknown")
         ),
+        "sam_download_metrics": policy.metrics_snapshot(),
     }

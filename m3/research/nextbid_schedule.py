@@ -817,9 +817,30 @@ def _run_post_acquisition_auto_pipeline(
                 _watchdog_beat("parallel_docs")
                 t_docs = _time.monotonic()
                 doc_slice = min(free_stop_at, _time.monotonic() + 100.0)
+                doc_limit = 60
+                doc_workers = None  # env/default 10, cap 20
+                # After SAM day reset: validate on a small live sample before
+                # unrestricted PDF queue processing.
+                try:
+                    from m3.research.sam_download_policy import (
+                        validation_blocks_unrestricted_queue,
+                        validation_snapshot,
+                    )
+
+                    if validation_blocks_unrestricted_queue():
+                        doc_limit = 6
+                        doc_workers = 2
+                        print(
+                            "sam_pdf_validation_hold "
+                            f"{validation_snapshot()} limiting docs "
+                            f"limit={doc_limit} workers={doc_workers}",
+                            flush=True,
+                        )
+                except Exception:
+                    pass
                 parallel_docs = run_parallel_doc_capture_batch(
-                    limit=60,
-                    max_workers=None,  # env/default 10, cap 20
+                    limit=doc_limit,
+                    max_workers=doc_workers,
                     max_steps_per_opp=2,
                     stop_at_monotonic=doc_slice,
                 )

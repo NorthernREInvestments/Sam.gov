@@ -4802,12 +4802,31 @@ def run_auto_pipeline_pass(
                 from m3.db import SessionLocal
                 from sqlalchemy.orm.attributes import flag_modified as _fm
 
+                from m3.research.drain_watchdog import metered_work_allowed as _gen_ok
+
                 sdb = SessionLocal()
                 try:
+                    if not _gen_ok():
+                        return {
+                            "ok": False,
+                            "skipped": "watchdog_generation_superseded",
+                            "advanced": False,
+                        }
                     o2 = sdb.get(Opportunity, opp_id)
                     if o2 is None:
                         return {"ok": False, "error": "missing_opp", "advanced": False}
                     res = advance_one(sdb, o2, allow_openai=allow_openai)
+                    # Superseded workers must not commit stale research overwrites.
+                    if not _gen_ok():
+                        try:
+                            sdb.rollback()
+                        except Exception:
+                            pass
+                        return {
+                            "ok": False,
+                            "skipped": "watchdog_generation_superseded",
+                            "advanced": False,
+                        }
                     try:
                         _fm(o2, "raw_evidence")
                     except Exception:
