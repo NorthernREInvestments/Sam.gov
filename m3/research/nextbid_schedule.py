@@ -974,11 +974,19 @@ def _run_post_acquisition_auto_pipeline(
                         f"adv={phase_timings['parallel_free_advanced']}",
                     )
                     try:
+                        adb.rollback()
                         adb.expire_all()
                     except Exception:
-                        pass
+                        try:
+                            adb.rollback()
+                        except Exception:
+                            pass
                 # Worth path + free general on main session (no OpenAI — lane owns AI).
                 if _time.monotonic() < free_stop_at - 5:
+                    try:
+                        adb.rollback()
+                    except Exception:
+                        pass
                     _watchdog_beat("worth_path")
                     t_worth = _time.monotonic()
                     round_results.append(
@@ -999,6 +1007,10 @@ def _run_post_acquisition_auto_pipeline(
                     )
                 free_left = free_stop_at - _time.monotonic()
                 if free_left >= min_free_general_sec:
+                    try:
+                        adb.rollback()
+                    except Exception:
+                        pass
                     t_free = _time.monotonic()
                     round_results.append(
                         run_auto_pipeline_pass(
@@ -1045,10 +1057,18 @@ def _run_post_acquisition_auto_pipeline(
                 f"openai_adv={phase_timings.get('openai_lane_advanced')}",
             )
             try:
+                adb.rollback()
                 adb.expire_all()
             except Exception:
-                pass
+                try:
+                    adb.rollback()
+                except Exception:
+                    pass
         finally:
+            try:
+                adb.rollback()
+            except Exception:
+                pass
             adb.close()
     except Exception as exc:  # noqa: BLE001
         return {
