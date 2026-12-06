@@ -29,5 +29,5 @@ def test_engine_idle_timeout_exceeds_doc_step_timeout():
     from m3.research.drain_watchdog import STEP_TIMEOUT_DOC_SEC
 
     # Mirror the connect_args string in m3.db without opening a real engine.
-    idle_ms = 300_000
+    idle_ms = 90_000
     assert idle_ms / 1000.0 > float(STEP_TIMEOUT_DOC_SEC)

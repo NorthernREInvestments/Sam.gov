@@ -24,20 +24,18 @@ def get_engine():
         url = get_settings().resolved_database_url()
         if not url:
             raise RuntimeError("DATABASE_URL is required")
-        # Drain + UI share one process. Doc/free workers fan out heavily, so the
-        # pool must cover concurrent sessions (not starve at ~30 and SSL-kill).
-        # idle_in_transaction_session_timeout must exceed STEP_TIMEOUT_DOC_SEC
-        # (~75s): holding a txn open across SAM/portal HTTP used to hit the old
-        # 30s kill → OperationalError/PendingRollbackError storm (365/366 "errors").
-        # Still capped (5m) so a truly stuck UI txn cannot freeze the site again.
+        # Drain + UI share one process. Keep pool modest and kill idle-in-txn
+        # just above STEP_TIMEOUT_DOC_SEC (~75s): 30s was too short (SSL storm);
+        # 5m was too long (dozens of held conns starved /healthz + UI).
         _engine = create_engine(
             url,
             pool_pre_ping=True,
-            pool_size=25,
-            max_overflow=55,
-            pool_recycle=300,
+            pool_size=15,
+            max_overflow=25,
+            pool_recycle=180,
+            pool_timeout=10,
             connect_args={
-                "options": "-c idle_in_transaction_session_timeout=300000 -c statement_timeout=120000"
+                "options": "-c idle_in_transaction_session_timeout=90000 -c statement_timeout=120000"
             },
         )
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, expire_on_commit=False)

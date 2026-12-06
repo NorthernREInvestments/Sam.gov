@@ -4612,15 +4612,16 @@ def bulk_reopen_false_research_completions(
 def doc_capture_worker_count() -> int:
     """Concurrent document workers — owner-scaled via ``M3_DOC_CAPTURE_WORKERS``.
 
-    Default 96. Hard cap 256. Real stop for tonight remains SAM HTTP 429 /
-    OpenAI daily ceilings — not our worker count.
+    Default 24 (was 96). Higher fan-out starved the shared DB pool / UI when
+    workers held transactions across HTTP. Cap 64. SAM 429 + OpenAI ceilings
+    remain the spend stops.
     """
-    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "96").strip()
+    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "24").strip()
     try:
         n = int(float(raw))
     except ValueError:
-        n = 96
-    return max(1, min(256, n))
+        n = 24
+    return max(1, min(64, n))
 
 
 _DOC_CAPTURE_TERMINAL = frozenset(

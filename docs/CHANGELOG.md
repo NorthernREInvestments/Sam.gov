@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Cap doc workers; keep UI/healthz from DB starvation
+
+- 96 workers + 5m idle-in-txn held ~70 connections; `/healthz` timed out and the site froze.
+- Default doc workers 96→24 (cap 64); pool 15+25; idle-in-txn timeout 90s (still above doc step 75s).
+- Build: `20261206-db-pool-cap`.
+
 ## 2026-12-06 — Fix doc-lane DB storm (idle-in-transaction kills)
 
 - Root cause: 96 doc workers held open DB transactions across SAM/portal HTTP; Postgres `idle_in_transaction_session_timeout=30s` killed them mid-download → OperationalError / PendingRollbackError (365/366 “errors”, near-zero downloads).
