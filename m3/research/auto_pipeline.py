@@ -4519,14 +4519,38 @@ def _advance_doc_opp_isolated(
         _release_doc_opp(opp_id)
 
 
+def _is_portal_link_row(raw: dict[str, Any]) -> bool:
+    """True when this opp is known link-only / external-portal (no SAM file pull)."""
+    cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    if pr.get("external_portal_required") or pr.get("external_portal_only"):
+        return True
+    reason = str(cap.get("failure_reason") or cap.get("reason") or "")
+    if reason in {
+        "attachments_hosted_on_external_portal",
+        "no_extractable_text",
+    }:
+        return True
+    st = str(cap.get("status") or "")
+    if "external_portal" in st:
+        return True
+    return False
+
+
 def run_parallel_doc_capture_batch(
     *,
     limit: int = 60,
     max_workers: int | None = None,
     max_steps_per_opp: int = 3,
     stop_at_monotonic: float | None = None,
+    lane: str = "sam_files",
 ) -> dict[str, Any]:
     """Retrieve/extract documents for many opps concurrently (same advance_one path).
+
+    ``lane``:
+      - ``sam_files``: never-tried + downloadable backlog only (burns PDF credits)
+      - ``portal_links``: known link-only / external portal rows (free HTML path)
+      - ``all``: legacy mixed queue (avoid — links starve downloads)
 
     Uses isolated DB sessions per worker. Does not raise budgets, does not call
     OpenAI, and skips opportunities already busy or in-flight. Works for both
@@ -4534,11 +4558,17 @@ def run_parallel_doc_capture_batch(
     """
     from m3.db import SessionLocal
 
+    lane_key = str(lane or "sam_files").strip().lower()
+    if lane_key not in {"sam_files", "portal_links", "all"}:
+        lane_key = "sam_files"
     workers = (
         doc_capture_worker_count()
         if max_workers is None
         else max(1, min(256, int(max_workers)))
     )
+    # Portal lane is free HTTP — keep a solid parallel pool even if PDF workers are huge.
+    if lane_key == "portal_links" and max_workers is None:
+        workers = max(16, min(64, workers))
     db = SessionLocal()
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []
@@ -4615,15 +4645,14 @@ def run_parallel_doc_capture_batch(
                 else {}
             )
             st = str(cap.get("status") or "")
-            # Never-tried rows before portal/empty queued retries (those yield 0 files).
-            if not st:
+            portal = _is_portal_link_row(raw)
+            # Never-tried rows first on SAM lane; portal lane ranks portal queued first.
+            if lane_key == "portal_links":
+                attempt_rank = 0 if portal else 2
+            elif not st:
                 attempt_rank = 0
-            elif st == "queued_retrieval_pending" and (
-                pr.get("external_portal_required")
-                or str(cap.get("failure_reason") or cap.get("reason") or "")
-                in {"attachments_hosted_on_external_portal", "no_extractable_text"}
-            ):
-                attempt_rank = 3
+            elif portal:
+                attempt_rank = 9  # SAM lane: bury known link-only
             elif st == "queued_retrieval_pending":
                 attempt_rank = 1
             else:
@@ -4641,7 +4670,6 @@ def run_parallel_doc_capture_batch(
         def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:
             out: list[str] = []
             terminal_n = 0
-            portal_queued_n = 0
             for opp in sorted(rows, key=_doc_rank):
                 if len(out) >= budget:
                     break
@@ -4651,35 +4679,27 @@ def run_parallel_doc_capture_batch(
                 raw_o = _raw(opp)
                 cap = raw_o.get("doc_capture") if isinstance(raw_o.get("doc_capture"), dict) else {}
                 st = str((cap or {}).get("status") or "")
-                pr = (
-                    raw_o.get("package_retrieval")
-                    if isinstance(raw_o.get("package_retrieval"), dict)
-                    else {}
-                )
+                portal = _is_portal_link_row(raw_o)
+                if lane_key == "sam_files" and portal:
+                    continue
+                if lane_key == "portal_links" and not portal:
+                    # Portal lane only clears known link-only / external-portal rows.
+                    if st not in {"queued_retrieval_pending"} and "external_portal" not in st:
+                        continue
+                    if not portal:
+                        continue
                 if st in _DOC_CAPTURE_TERMINAL:
                     if not allow_terminal:
                         continue
                     terminal_n += 1
                     if terminal_n > max(3, workers // 2):
                         continue
-                # Portal/link-only queued rows must not consume the whole PDF batch —
-                # they produce files_downloaded=0 every cycle and starve real downloads.
-                if st == "queued_retrieval_pending" and (
-                    pr.get("external_portal_required")
-                    or str(cap.get("failure_reason") or cap.get("reason") or "")
-                    in {
-                        "attachments_hosted_on_external_portal",
-                        "no_extractable_text",
-                    }
-                ):
-                    portal_queued_n += 1
-                    if portal_queued_n > max(2, workers // 3):
-                        continue
                 try:
                     from m3.research import sam_budget as _sb
 
                     if (
-                        st == "queued_retrieval_pending"
+                        lane_key != "portal_links"
+                        and st == "queued_retrieval_pending"
                         and (not _sb.pdf_soft_cap_ignored())
                         and _sb.remaining_today(_sb.KIND_PDF, ceiling=_sb.pdf_daily_budget()) <= 0
                     ):
@@ -4688,7 +4708,11 @@ def run_parallel_doc_capture_batch(
                 except Exception:
                     pass
                 # Prefer rows that are not already known portal/empty terminals.
-                if _no_analyzable_local_package(raw_o) and not allow_terminal:
+                if (
+                    lane_key != "portal_links"
+                    and _no_analyzable_local_package(raw_o)
+                    and not allow_terminal
+                ):
                     continue
                 out.append(str(opp.id))
             return out
@@ -4709,13 +4733,14 @@ def run_parallel_doc_capture_batch(
 
     if not ids:
         print(
-            f"parallel_doc_capture workers={workers} candidates=0 advanced_steps=0 "
-            f"pending_query={len(pending_rows)} fallback_query={len(fallback_rows)} "
-            f"(no selectable downloadable backlog)",
+            f"parallel_doc_capture lane={lane_key} workers={workers} candidates=0 "
+            f"advanced_steps=0 pending_query={len(pending_rows)} "
+            f"fallback_query={len(fallback_rows)} (no selectable backlog)",
             flush=True,
         )
         return {
             "ok": True,
+            "lane": lane_key,
             "workers": workers,
             "candidates": 0,
             "advanced_steps": 0,
@@ -4829,7 +4854,7 @@ def run_parallel_doc_capture_batch(
     except Exception:
         _pdf_rem, _pdf_ceil = None, None
     print(
-        f"parallel_doc_capture workers={workers} candidates={len(ids)} "
+        f"parallel_doc_capture lane={lane_key} workers={workers} candidates={len(ids)} "
         f"advanced_steps={advanced} files_downloaded={files_downloaded} "
         f"portal_or_empty={portal_or_empty} skips={skip_counts} "
         f"pdf_remain={_pdf_rem}/{_pdf_ceil} "
@@ -4838,6 +4863,7 @@ def run_parallel_doc_capture_batch(
     )
     return {
         "ok": True,
+        "lane": lane_key,
         "workers": workers,
         "candidates": len(ids),
         "completed": len(results),

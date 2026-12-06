@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Dual doc lanes: SAM files + portal links in parallel
+
+- Why downloads stalled at 442: one worker pool mixed link-only and file pulls; links won.
+- Drain now runs **sam_files** and **portal_links** lanes concurrently — both move, neither starves the other.
+- Build: `20261205-dual-doc-lanes`.
+
 ## 2026-12-05 — Watchdog stays awake (reasonable step leashes)
 
 - Step timeouts pulled back to modest bumps: free 20s / commercial 60s / doc 75s / OpenAI 120s.

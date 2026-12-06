@@ -812,15 +812,17 @@ def _run_post_acquisition_auto_pipeline(
             )
             base_focus = int(focus_limit) if focus_limit is not None else 80
 
-            # Parallel doc retrieve/extract — use the full free window; workers
-            # + SAM 429 are the only pace. No toy 55–100s sub-slices.
+            # Dual lanes in parallel: SAM file downloads AND portal/link clearing.
+            # Same pool used to make them fight; links starved PDF burns.
             if _time.monotonic() < free_stop_at - 5:
                 _watchdog_beat("parallel_docs")
                 t_docs = _time.monotonic()
                 doc_workers_n = int(doc_capture_worker_count())
                 doc_slice = free_stop_at
                 doc_limit = max(120, doc_workers_n * 8)
+                portal_limit = max(80, doc_workers_n * 4)
                 doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
+                portal_workers = max(16, min(48, doc_workers_n // 2 or 16))
                 # After SAM day reset: validate on a small live sample before
                 # unrestricted PDF queue processing.
                 try:
@@ -832,6 +834,8 @@ def _run_post_acquisition_auto_pipeline(
                     if validation_blocks_unrestricted_queue():
                         doc_limit = 6
                         doc_workers = 2
+                        portal_limit = 20
+                        portal_workers = 8
                         print(
                             "sam_pdf_validation_hold "
                             f"{validation_snapshot()} limiting docs "
@@ -840,22 +844,43 @@ def _run_post_acquisition_auto_pipeline(
                         )
                 except Exception:
                     pass
-                parallel_docs = run_parallel_doc_capture_batch(
-                    limit=doc_limit,
-                    max_workers=doc_workers,
-                    max_steps_per_opp=2,
-                    stop_at_monotonic=doc_slice,
-                )
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=2) as _lane_pool:
+                    fut_sam = _lane_pool.submit(
+                        run_parallel_doc_capture_batch,
+                        limit=doc_limit,
+                        max_workers=doc_workers,
+                        max_steps_per_opp=2,
+                        stop_at_monotonic=doc_slice,
+                        lane="sam_files",
+                    )
+                    fut_portal = _lane_pool.submit(
+                        run_parallel_doc_capture_batch,
+                        limit=portal_limit,
+                        max_workers=portal_workers,
+                        max_steps_per_opp=2,
+                        stop_at_monotonic=doc_slice,
+                        lane="portal_links",
+                    )
+                    parallel_docs = fut_sam.result()
+                    parallel_portal = fut_portal.result()
                 phase_timings["parallel_docs_sec"] = round(_time.monotonic() - t_docs, 2)
                 phase_timings["parallel_docs_files"] = int(
                     parallel_docs.get("files_downloaded") or 0
                 )
                 phase_timings["parallel_docs_portal_or_empty"] = int(
-                    parallel_docs.get("portal_or_empty_terminals") or 0
+                    (parallel_docs.get("portal_or_empty_terminals") or 0)
+                    + (parallel_portal.get("portal_or_empty_terminals") or 0)
+                    + (parallel_portal.get("advanced_steps") or 0)
+                )
+                phase_timings["parallel_portal_advanced"] = int(
+                    parallel_portal.get("advanced_steps") or 0
                 )
                 _watchdog_beat(
                     "parallel_docs_done",
-                    f"files={phase_timings['parallel_docs_files']}",
+                    f"files={phase_timings['parallel_docs_files']} "
+                    f"portal_adv={phase_timings['parallel_portal_advanced']}",
                 )
                 try:
                     adb.expire_all()
