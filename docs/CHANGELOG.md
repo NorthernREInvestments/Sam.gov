@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Installation blocker: no bare FAR/PWS hits
+
+- Bare `installation` in package text demoted Pressure Gage + Scan Tools (owner keep).
+- Require provide/complete/remove-existing/commission phrasing; FAR portable defs and
+  “stored prior to installation” no longer block. Build: `20261206-install-hygiene`.
+
 ## 2026-12-06 — Funnel dual regex: no trailing word-boundary
 
 - Trailing `\b` on `_NOT_BIDDABLE_PRODUCT_RE` skipped titles like `File Number:` (colon is non-word).

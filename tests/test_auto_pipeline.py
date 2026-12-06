@@ -973,6 +973,38 @@ def test_blast_booth_installation_blocks_worth():
     assert promise.get("promising") is False
 
 
+def test_far_portable_installation_boilerplate_does_not_block():
+    """Bare 'installation' in FAR portable defs / PWS storage must not kill product Worth."""
+    from m3.research.auto_pipeline import _fulfillment_obligation_blockers
+
+    gage = _opp(
+        title="PRESSURE GAGE",
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [{"description": "PRESSURE GAGE", "quantity": "10"}],
+                "notes": (
+                    "items that require transport only during maintenance, "
+                    "installation, and removal of the items are not considered portable."
+                ),
+            }
+        },
+    )
+    scan = _opp(
+        title="Diagnostic Scan Tools",
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [{"description": "Diagnostic Scan Tool", "quantity": "4"}],
+                "notes": (
+                    "kits will be stored at Government Facility prior to Installation. "
+                    "shipped to and stored at Government facility until installation."
+                ),
+            }
+        },
+    )
+    assert _fulfillment_obligation_blockers(gage) == []
+    assert _fulfillment_obligation_blockers(scan) == []
+
+
 def test_decide_hard_stops_custodial_before_dual():
     """Mis-tagged product_supply services must not enter OpenAI dual-pass."""
     from m3.research.auto_pipeline import (

@@ -1104,11 +1104,15 @@ _CALIBRATION_PLAN_OBLIGATION_RE = re.compile(
 )
 # Install / remove / commission — not drop-ship product resale
 # (FA462527Q1006 blasting booth: installation + remove existing + commissioning).
+# Do NOT match bare "installation" — FAR portable defs + PWS storage-prior-to-
+# installation killed Pressure Gage / Scan Tools (owner keep) as false positives.
 _INSTALLATION_OBLIGATION_RE = re.compile(
     r"(?i)\b("
-    r"(?:complete\s+)?installation\b|"
-    r"\binstall(?:ation)?\s+(?:and\s+)?(?:commission(?:ing)?|startup|start[- ]?up)\b|"
-    r"\bcommissioning\b|"
+    r"(?:provide|perform|include|furnish|offerors?\s+shall\s+provide)\s+"
+    r"(?:a\s+|the\s+|complete\s+)*installation\b|"
+    r"complete\s+installation\b|"
+    r"installation\s+and\s+(?:commission(?:ing)?|startup|start[- ]?up)\b|"
+    r"\binstall(?:ation)?\s+and\s+(?:commission(?:ing)?|startup|start[- ]?up)\b|"
     r"removal\s+of\s+(?:the\s+)?(?:existing|old)\s+(?:equipment|booth|system)|"
     r"remove\s+(?:and\s+dispose\s+of\s+)?(?:the\s+)?(?:existing|old)\s+(?:equipment|booth|system)|"
     r"install(?:ation)?\s+of\s+(?:the\s+)?(?:new\s+)?(?:media\s+)?(?:blast(?:ing)?\s+)?(?:booth|system|equipment)"
@@ -1201,6 +1205,11 @@ def _package_excerpt_blob(opp: Opportunity) -> str:
         return ""
 
 
+_INSTALL_LINE_ITEM_RE = re.compile(
+    r"(?i)^\s*(?:complete\s+)?install(?:ation)?(?:\s+(?:services?|and\s+commissioning))?\s*$"
+)
+
+
 def _fulfillment_obligation_blockers(opp: Opportunity) -> list[str]:
     """Block Worth when schedule includes OEM/on-site services beyond product resale.
 
@@ -1219,7 +1228,16 @@ def _fulfillment_obligation_blockers(opp: Opportunity) -> list[str]:
         out.append("fulfillment_obligation:onsite_training")
     if _CALIBRATION_PLAN_OBLIGATION_RE.search(blob):
         out.append("fulfillment_obligation:calibration_plan")
-    if _INSTALLATION_OBLIGATION_RE.search(blob):
+    install_hit = bool(_INSTALLATION_OBLIGATION_RE.search(blob))
+    if not install_hit:
+        dual = _raw(opp).get("dual_pass") if isinstance(_raw(opp).get("dual_pass"), dict) else {}
+        for li in dual.get("line_items") or []:
+            if not isinstance(li, dict):
+                continue
+            if _INSTALL_LINE_ITEM_RE.match(str(li.get("description") or "")):
+                install_hit = True
+                break
+    if install_hit:
         out.append("fulfillment_obligation:installation")
     return out
 
