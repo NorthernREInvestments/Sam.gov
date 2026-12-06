@@ -941,6 +941,33 @@ def test_incidental_warranty_training_word_does_not_block():
     assert _fulfillment_obligation_blockers(opp) == []
 
 
+def test_blast_booth_installation_blocks_worth():
+    """FA462527Q1006: install / remove existing / commissioning ≠ product resale."""
+    from m3.research.auto_pipeline import (
+        _fulfillment_obligation_blockers,
+        evaluate_commercial_promise,
+    )
+
+    opp = _opp(
+        title="Blasting Booth for Whiteman AFB",
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [
+                    {"description": "Drive Through Media Blaster", "quantity": "1"},
+                    {"description": "Installation", "quantity": "1", "uom": "Job"},
+                ],
+                "clarifications": [
+                    "Remove existing equipment and provide complete installation and commissioning."
+                ],
+            }
+        },
+    )
+    blockers = _fulfillment_obligation_blockers(opp)
+    assert "fulfillment_obligation:installation" in blockers
+    promise = evaluate_commercial_promise(opp)
+    assert promise.get("promising") is False
+
+
 def test_bulk_reopen_empty_dual_pass_for_docs(monkeypatch):
     from m3.research import auto_pipeline as ap
 

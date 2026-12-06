@@ -435,6 +435,23 @@ def _line_item_value_estimates(
             ]
     if not lines:
         return []
+    # Deduplicate amendment/OCR twin lines so Worth ballparks are not 2–3× inflated
+    # (W912CH27QA005 scan tools: same Snap-On CLIN repeated across attachments).
+    deduped: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        key = (
+            re.sub(r"\s+", " ", str(line.get("description") or "").lower()).strip()[:80],
+            str(line.get("quantity") or "").strip(),
+            str(line.get("mpn") or line.get("part_number") or "").strip().lower(),
+        )
+        if key in seen_keys and key[0]:
+            continue
+        seen_keys.add(key)
+        deduped.append(line)
+    lines = deduped or lines
     hist = hist or {}
     awards: list[tuple[dict[str, Any], float]] = []
     for a in hist.get("awards") or []:
@@ -656,13 +673,18 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     signals: list[dict[str, Any]] = []
     published = _gather_published_estimates(opp, raw)
     for est in published:
+        est_kind = str(est.get("kind") or "buyer_published_estimate")
+        # Ceilings / NTE are labeled for display only — never the Worth ballpark
+        # amount (owner rule; FA462527Q1006 size-standard/ceiling false $12.5M).
+        if est_kind == "contract_ceiling":
+            continue
         signals.append(
             {
                 "kind": "buyer_published",
                 # Conservative: the low end of a published range is the floor.
                 "amount": float(est["amount_min"]),
                 "amount_max": float(est.get("amount_max") or est["amount_min"]),
-                "source": f"{est.get('kind') or 'buyer_published_estimate'}:{est.get('source')}",
+                "source": f"{est_kind}:{est.get('source')}",
                 "evidence": est.get("evidence"),
                 "quantity_basis": "unknown",
             }
@@ -1056,6 +1078,18 @@ _CALIBRATION_PLAN_OBLIGATION_RE = re.compile(
     r"calibrat(?:ion|e)\s+(?:plan|service|coverage)\s*[-–—]?\s*(?:return\s+to|\d+\s*years?)"
     r")\b"
 )
+# Install / remove / commission — not drop-ship product resale
+# (FA462527Q1006 blasting booth: installation + remove existing + commissioning).
+_INSTALLATION_OBLIGATION_RE = re.compile(
+    r"(?i)\b("
+    r"(?:complete\s+)?installation\b|"
+    r"\binstall(?:ation)?\s+(?:and\s+)?(?:commission(?:ing)?|startup|start[- ]?up)\b|"
+    r"\bcommissioning\b|"
+    r"removal\s+of\s+(?:the\s+)?(?:existing|old)\s+(?:equipment|booth|system)|"
+    r"remove\s+(?:and\s+dispose\s+of\s+)?(?:the\s+)?(?:existing|old)\s+(?:equipment|booth|system)|"
+    r"install(?:ation)?\s+of\s+(?:the\s+)?(?:new\s+)?(?:media\s+)?(?:blast(?:ing)?\s+)?(?:booth|system|equipment)"
+    r")"
+)
 
 
 def _pursuit_text_blob(opp: Opportunity, *, include_summary: bool = False) -> str:
@@ -1161,6 +1195,8 @@ def _fulfillment_obligation_blockers(opp: Opportunity) -> list[str]:
         out.append("fulfillment_obligation:onsite_training")
     if _CALIBRATION_PLAN_OBLIGATION_RE.search(blob):
         out.append("fulfillment_obligation:calibration_plan")
+    if _INSTALLATION_OBLIGATION_RE.search(blob):
+        out.append("fulfillment_obligation:installation")
     return out
 
 

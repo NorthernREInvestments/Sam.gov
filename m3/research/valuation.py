@@ -46,6 +46,13 @@ _IDENTIFIER_NEAR_MONEY_RE = re.compile(
     r"(?i)(?:product|part|model|catalog|stock|item|sku|mpn|nsn|manufacturer)\s*"
     r"(?:number|no\.?|#|id)?\s*[:#-]?\s*$"
 )
+# NAICS / SBA size standards are regulatory thresholds, never contract value
+# (FA462527Q1006: "$12.5 million" size standard → false $12.5M Worth ballpark).
+_SIZE_STANDARD_NEAR_MONEY_RE = re.compile(
+    r"(?i)(?:\bNAICS\b.{0,80})?(?:small[\s-]business\s+)?size\s+standard|"
+    r"SBA\s+size\s+standard|"
+    r"size\s+standard\s+(?:for|of|is|under|under\s+NAICS)"
+)
 _MONEY = r"\$?\s*([\d][\d,]*(?:\.\d{1,2})?)\s*(k|m|mm|thousand|million)?"
 
 _RANGE_RE = re.compile(
@@ -130,12 +137,23 @@ def extract_published_estimates(
             return True
         return False
 
+    def _looks_like_size_standard(m: re.Match[str]) -> bool:
+        """Reject NAICS/SBA size-standard dollars (never contract value)."""
+        start = max(0, m.start() - 100)
+        end = min(len(body), m.end() + 60)
+        window = body[start:end]
+        if _SIZE_STANDARD_NEAR_MONEY_RE.search(window):
+            return True
+        if _SIZE_STANDARD_NEAR_MONEY_RE.search(m.group(0)):
+            return True
+        return False
+
     for m in _RANGE_RE.finditer(body):
         lo = _money_value(m.group(1), m.group(2))
         hi = _money_value(m.group(3), m.group(4))
         if not _plausible(m, lo, m.group(2)) or not _plausible(m, hi, m.group(4)):
             continue
-        if _looks_like_identifier(m):
+        if _looks_like_identifier(m) or _looks_like_size_standard(m):
             continue
         if hi < lo:
             lo, hi = hi, lo
@@ -156,7 +174,7 @@ def extract_published_estimates(
         v = _money_value(m.group(1), m.group(2))
         if not _plausible(m, v, m.group(2)):
             continue
-        if _looks_like_identifier(m):
+        if _looks_like_identifier(m) or _looks_like_size_standard(m):
             continue
         if (v, None) in seen or any(o["amount_min"] == v for o in out):
             continue

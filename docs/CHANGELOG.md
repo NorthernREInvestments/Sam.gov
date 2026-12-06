@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Worth hygiene: size standards, ceilings, installation
+
+- Never treat NAICS/SBA size-standard dollars as contract value (blast booth $12.5M false ballpark).
+- Contract ceilings stay labeled for display but are excluded from Worth ballpark signals.
+- Installation / remove-existing / commissioning block Worth (product-resale only).
+- Deduplicate twin dual line items before line×unit valuation (amendment duplicates).
+- Owner audit demoted FA462527Q1006 (reject) and 47QMCA27Q0006 (hold). Build: `20261206-worth-hygiene`.
+
 ## 2026-12-06 — Drain session revive after parallel free
 
 - After parallel doc/free lanes, plain `rollback` was not enough — main session stayed in `PendingRollbackError` and aborted worth-path / free-general (OpenAI lane result often never collected).

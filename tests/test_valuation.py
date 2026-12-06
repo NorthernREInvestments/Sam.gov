@@ -102,6 +102,21 @@ def test_extract_rejects_nte_inside_brand_and_product_numbers():
     assert out[0]["kind"] == "contract_ceiling"
 
 
+def test_extract_rejects_naics_size_standard_as_contract_value():
+    # FA462527Q1006: "$12.5 million" was the NAICS size standard, not the buy.
+    text = (
+        "This acquisition is set aside for small business. The NAICS code is 333517 "
+        "and the small business size standard is $12.5 million. "
+        "Offerors shall provide a complete installation."
+    )
+    assert extract_published_estimates(text) == []
+    text2 = "SBA size standard of $40.5 million under NAICS 541511."
+    assert extract_published_estimates(text2) == []
+    # Real estimate still works.
+    ok = extract_published_estimates("The estimated contract value is $185,000.")
+    assert ok and ok[0]["amount_min"] == 185_000.0
+
+
 def test_quantity_basis_distinguishes_estimated_volumes():
     assert classify_quantity_basis("100 EA") == "firm"
     assert classify_quantity_basis("Estimated quantity: 100 EA (IDIQ)") == "estimated"
