@@ -815,7 +815,21 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
                 external_links.append(link)
                 policy.bump("skipped_link", reason="cached_link_no_api", notice_id=notice_id)
         if cached_inv.get("link_only") or not cached_inv.get("has_pending_files"):
-            # No pending SAM files: return stored portal links without download API.
+            # No pending SAM API downloads — still surface bytes already on disk
+            # so packages are not left empty while sam_keep has the files.
+            reused_saved: list[dict[str, Any]] = []
+            for doc in local_docs:
+                data = doc.pop("data", b"")
+                h = doc["sha256"]
+                name = doc["name"]
+                ext = Path(name).suffix.lstrip(".") or "bin"
+                blob = blob_path_for_hash(h, ext=ext)
+                if not blob.exists():
+                    blob.write_bytes(data)
+                local = dest_dir / name
+                if not local.exists():
+                    local.write_bytes(data)
+                reused_saved.append({**doc, "blob": str(blob), "path": str(local)})
             seen_ext: set[str] = set()
             unique_external: list[dict[str, Any]] = []
             for link in external_links:
@@ -826,13 +840,13 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
                 unique_external.append(link)
             return {
                 **item,
-                "saved_documents": [],
+                "saved_documents": reused_saved,
                 "failed_documents": [],
                 "external_attachment_links": unique_external,
                 "keep_dir": str(dest_dir),
                 "listing_from_cache": True,
                 "skipped_live_sam": True,
-                "note": "Used stored listing/links; no live SAM call for web links.",
+                "note": "Used stored listing/links; reused local sam_keep bytes when present.",
             }
         # Pending files remain — build downloadable from cache without re-listing.
         for f in cached_inv.get("pending_files") or []:

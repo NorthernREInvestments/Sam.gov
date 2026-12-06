@@ -131,10 +131,26 @@ def _load(kind: str) -> dict[str, Any]:
 
 
 def _save(kind: str, data: dict[str, Any]) -> None:
+    """Atomic ledger write — unique temp file (shared ``.tmp`` races abort spends)."""
+    import os
+    import tempfile
+
     path = _ledger_path(kind)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"{path.stem}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, default=str)
+        Path(tmp_name).replace(path)
+    except Exception:
+        try:
+            Path(tmp_name).unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def used_today(kind: str) -> int:

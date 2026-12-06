@@ -3792,11 +3792,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             # SAM again just to re-fetch those web links.
             from pathlib import Path
 
-            from m3.research.sam_documents import (
-                cached_resource_inventory,
-                download_docs_for_pipeline_item,
-                external_links_from_stored_item,
-            )
+            from m3.research.sam_documents import download_docs_for_pipeline_item
 
             notice_id = _sam_notice_id(opp)
             raw0 = _raw(opp)
@@ -3818,45 +3814,11 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                     "reason": "auto_pipeline_product_verified",
                 },
             }
-            cached_inv = cached_resource_inventory(notice_id) if notice_id else None
-            stored_links = external_links_from_stored_item(sam_item)
-            if cached_inv and cached_inv.get("ok"):
-                stored_links = stored_links + list(cached_inv.get("external_links") or [])
-            skip_sam_download = bool(
-                cached_inv
-                and cached_inv.get("ok")
-                and (
-                    cached_inv.get("link_only")
-                    or not cached_inv.get("has_pending_files")
-                )
-            )
-            if skip_sam_download:
-                sam_attempted = True
-                sam_external_links = [
-                    l
-                    for l in stored_links
-                    if isinstance(l, dict) and str(l.get("url") or "").startswith("http")
-                ]
-                # Dedupe
-                seen_u: set[str] = set()
-                deduped: list[dict[str, Any]] = []
-                for l in sam_external_links:
-                    u = str(l.get("url") or "")
-                    if u in seen_u:
-                        continue
-                    seen_u.add(u)
-                    deduped.append(l)
-                sam_external_links = deduped
-                dl = {
-                    "saved_documents": [],
-                    "failed_documents": [],
-                    "external_attachment_links": sam_external_links,
-                    "skipped_live_sam": True,
-                    "listing_from_cache": True,
-                }
-            else:
-                sam_attempted = True
-                dl = download_docs_for_pipeline_item(sam_item)
+            # Always go through download_docs_for_pipeline_item: it is
+            # cache-first (no re-list for link-only) and reuses sam_keep bytes
+            # so we do not leave packages empty while files already sit on disk.
+            sam_attempted = True
+            dl = download_docs_for_pipeline_item(sam_item)
             sam_failed = [
                 f for f in (dl.get("failed_documents") or []) if isinstance(f, dict)
             ]
@@ -4017,7 +3979,14 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             "ok": True,
             "action": ACTION_PACKAGE,
             "package_status": pkg.package_status,
+            "downloaded_count": downloaded,
+            "sam_saved": sam_saved_n,
             "no_attachments": no_attachments,
+            "status": (
+                "researched_no_attachments"
+                if no_attachments
+                else ("researched_external_portal" if external_portal_only else "package_ok")
+            ),
         }
     except Exception as exc:  # noqa: BLE001
         try:
@@ -4637,6 +4606,26 @@ def run_parallel_doc_capture_batch(
                         high = 0
                 except Exception:
                     pass
+            cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            pr = (
+                raw.get("package_retrieval")
+                if isinstance(raw.get("package_retrieval"), dict)
+                else {}
+            )
+            st = str(cap.get("status") or "")
+            # Never-tried rows before portal/empty queued retries (those yield 0 files).
+            if not st:
+                attempt_rank = 0
+            elif st == "queued_retrieval_pending" and (
+                pr.get("external_portal_required")
+                or str(cap.get("failure_reason") or cap.get("reason") or "")
+                in {"attachments_hosted_on_external_portal", "no_extractable_text"}
+            ):
+                attempt_rank = 3
+            elif st == "queued_retrieval_pending":
+                attempt_rank = 1
+            else:
+                attempt_rank = 2
             # Unknown value must NOT sink below known low values for doc work.
             dl = getattr(o, "deadline_at", None)
             if dl is not None:
@@ -4645,24 +4634,44 @@ def run_parallel_doc_capture_batch(
                 dl_rank = (dl - datetime.now(timezone.utc)).total_seconds()
             else:
                 dl_rank = 1e12
-            return (hist_docs, high, dl_rank)
+            return (hist_docs, attempt_rank, high, dl_rank)
 
         def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:
             out: list[str] = []
             terminal_n = 0
+            portal_queued_n = 0
             for opp in sorted(rows, key=_doc_rank):
                 if len(out) >= budget:
                     break
                 req = (opp.requirement_class or "").lower()
                 if req in {"services", "service", "construction"}:
                     continue
-                cap = _raw(opp).get("doc_capture") if isinstance(_raw(opp).get("doc_capture"), dict) else {}
+                raw_o = _raw(opp)
+                cap = raw_o.get("doc_capture") if isinstance(raw_o.get("doc_capture"), dict) else {}
                 st = str((cap or {}).get("status") or "")
+                pr = (
+                    raw_o.get("package_retrieval")
+                    if isinstance(raw_o.get("package_retrieval"), dict)
+                    else {}
+                )
                 if st in _DOC_CAPTURE_TERMINAL:
                     if not allow_terminal:
                         continue
                     terminal_n += 1
                     if terminal_n > max(3, workers // 2):
+                        continue
+                # Portal/link-only queued rows must not consume the whole PDF batch —
+                # they produce files_downloaded=0 every cycle and starve real downloads.
+                if st == "queued_retrieval_pending" and (
+                    pr.get("external_portal_required")
+                    or str(cap.get("failure_reason") or cap.get("reason") or "")
+                    in {
+                        "attachments_hosted_on_external_portal",
+                        "no_extractable_text",
+                    }
+                ):
+                    portal_queued_n += 1
+                    if portal_queued_n > max(2, workers // 3):
                         continue
                 try:
                     from m3.research import sam_budget as _sb
@@ -4677,7 +4686,7 @@ def run_parallel_doc_capture_batch(
                 except Exception:
                     pass
                 # Prefer rows that are not already known portal/empty terminals.
-                if _no_analyzable_local_package(_raw(opp)) and not allow_terminal:
+                if _no_analyzable_local_package(raw_o) and not allow_terminal:
                     continue
                 out.append(str(opp.id))
             return out

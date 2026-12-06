@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — SAM downloads stalling: ledger race + empty queue monopoly
+
+- Root cause: concurrent doc workers shared `download_policy.tmp`; one `replace` deleted another's temp → `FileNotFoundError` aborted live `list_resources` / downloads (not 429 / soft-cap).
+- Unique temp files for policy + PDF ledger writes; persist failures never kill SAM calls.
+- Cache-first path now reuses on-disk `sam_keep` bytes into the package (was returning `saved_documents=[]`).
+- Doc batch deprioritizes portal/empty queued rows so never-tried downloads get slots.
+- Build: `20261205-sam-dl-race-fix`.
+
 ## 2026-12-05 — Park non-product no-qty; CLIN KT/LO units
 
 - Remaining null-qty after docs: extract `KT`/`KIT` CLIN schedule rows (e.g. `3 KT SHIP TO`); ignore `1 LO NSP EXHIBIT` data lines.

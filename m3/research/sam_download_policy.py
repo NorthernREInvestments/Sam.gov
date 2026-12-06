@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -132,6 +133,12 @@ def _ensure_day() -> None:
 
 
 def _persist() -> None:
+    """Atomic write with a unique temp name.
+
+    Concurrent workers used to share ``download_policy.tmp``; one thread's
+    ``replace`` deleted the file another was about to rename → FileNotFoundError
+    bubbled out of ``bump()`` and aborted live ``list_resources`` / downloads.
+    """
     payload = {
         "day": _metrics.get("day"),
         "circuit": dict(_circuit),
@@ -145,9 +152,25 @@ def _persist() -> None:
         "at": _utc(),
     }
     path = _policy_path()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f"{path.stem}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, default=str)
+            Path(tmp_name).replace(path)
+        except Exception:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+    except Exception as exc:  # noqa: BLE001
+        # Never let metrics I/O kill a live SAM download/list.
+        print(f"sam_download_policy persist_failed: {type(exc).__name__}:{exc}", flush=True)
 
 
 def resource_lock(resource_id: str) -> threading.Lock:
