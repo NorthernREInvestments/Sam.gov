@@ -137,6 +137,11 @@ def _opportunity_mpn(opp: Opportunity) -> str | None:
     from m3.research.extract_fields import _clean_mpn_candidate, extract_identity_fields
 
     raw = _raw(opp)
+    # Prefer the most specific dual-pass line MPN (e.g. N9950D-210 over truncated N9950D).
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    line_mpns = _line_item_mpns(dual.get("line_items") if isinstance(dual, dict) else None)
+    if line_mpns:
+        return line_mpns[0]
     for key in ("mpn", "part_number", "manufacturer_part_number"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
@@ -158,6 +163,94 @@ def _opportunity_mpn(opp: Opportunity) -> str | None:
     except Exception:
         pass
     return None
+
+
+def _line_item_mpns(line_items: Any) -> list[str]:
+    """Unique product MPNs from dual-pass lines, longest/most specific first."""
+    from m3.research.extract_fields import _clean_mpn_candidate
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in line_items or []:
+        if not isinstance(line, dict):
+            continue
+        for key in ("mpn", "part_number", "manufacturer_part_number", "model"):
+            raw = line.get(key)
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            # Dual-pass sometimes concatenates alternates: "1113043, 1113083".
+            parts = [p.strip() for p in re.split(r"[,/;]+", raw) if p and p.strip()]
+            if not parts:
+                parts = [raw.strip()]
+            for part in parts:
+                cleaned = _clean_mpn_candidate(part) or part.strip()
+                if not cleaned or len(cleaned) < 3:
+                    continue
+                # Reject still-compound tokens that slipped through.
+                if "," in cleaned or ";" in cleaned:
+                    continue
+                key_n = cleaned.upper()
+                if key_n in seen:
+                    continue
+                seen.add(key_n)
+                found.append(cleaned[:64])
+    # Longer identifiers first so N9950D-210 beats a truncated N9950D stem.
+    found.sort(key=lambda s: (-len(s), s))
+    return found
+
+
+# Public manufacturer / specialty-distributor search homes (HTTPS only).
+_MANUFACTURER_PUBLIC_SEARCH: tuple[tuple[str, str, str], ...] = (
+    ("keysight", "Keysight public catalog", "https://www.keysight.com/us/en/search.html/general?keyword="),
+    ("licor", "LI-COR public catalog", "https://www.licor.com/search?q="),
+    ("li-cor", "LI-COR public catalog", "https://www.licor.com/search?q="),
+    ("miller", "Miller Electric public catalog", "https://www.millerwelds.com/search?q="),
+    ("fluke", "Fluke public catalog", "https://www.fluke.com/en-us/search#q="),
+    ("grainger", "Grainger public catalog", "https://www.grainger.com/search?searchQuery="),
+    ("newark", "Newark public catalog", "https://www.newark.com/search?st="),
+    ("digikey", "DigiKey public catalog", "https://www.digikey.com/en/products/result?keywords="),
+    ("testequity", "TestEquity public catalog", "https://www.testequity.com/search?q="),
+)
+
+
+class _PublicSearchTarget:
+    """Lightweight supplier-shaped object for manufacturer site search."""
+
+    def __init__(self, name: str, catalog_url: str):
+        self.id = None
+        self.name = name
+        self.catalog_url = catalog_url
+        self.website = catalog_url
+        self.catalog_login_required = False
+        self.api_enabled = False
+        self.relationship_status = "research_channel"
+
+
+def _manufacturer_public_search_targets(
+    opp: Opportunity, line_items: list[dict[str, Any]] | None
+) -> list[Any]:
+    raw = _raw(opp)
+    blobs = [
+        str(raw.get("manufacturer") or ""),
+        str(raw.get("brand") or ""),
+        str(opp.title or ""),
+    ]
+    for line in line_items or []:
+        if isinstance(line, dict):
+            blobs.append(str(line.get("manufacturer") or ""))
+            blobs.append(str(line.get("description") or ""))
+    hay = " ".join(blobs).lower()
+    out: list[Any] = []
+    seen: set[str] = set()
+    for needle, name, url in _MANUFACTURER_PUBLIC_SEARCH:
+        if needle not in hay:
+            continue
+        host = url.split("/")[2]
+        if host in seen:
+            continue
+        seen.add(host)
+        out.append(_PublicSearchTarget(name, url))
+    return out[:4]
 
 
 def _line_item_value_estimates(
@@ -1297,20 +1390,54 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
     quantity, USAspending's solicitation number tells us where the original
     contract lives and we ask the source (SAM.gov) at research time.
     Budgeted + persisted by the SAM client; capped per opportunity.
+    SAM lookups are skipped when today's PDF budget is exhausted so free
+    research never burns a locked ledger for quantity-only retries.
     """
     _ = opp
-    from m3.research.historical_quantity import solicitation_id_of
+    from m3.research.historical_quantity import extract_single_quantity_from_text, solicitation_id_of
+
+    def description_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
+        """Free channel: qty printed on USAspending award / detail text."""
+        blobs = [
+            award.get("description"),
+            award.get("quantity_evidence"),
+            (award.get("award_detail") or {}).get("description")
+            if isinstance(award.get("award_detail"), dict)
+            else None,
+        ]
+        text = " | ".join(str(b).strip() for b in blobs if b and str(b).strip())
+        if not text:
+            return None
+        found = extract_single_quantity_from_text(text)
+        if not found:
+            return None
+        return {
+            **found,
+            "quantity_source": "usaspending_award_description_lookup",
+            "single_product": True,
+            "solicitation_id": solicitation_id_of(award),
+        }
 
     sam_attempts = {"n": 0}
 
+    def _sam_budget_remaining() -> int:
+        try:
+            from m3.research.sam_budget import pdf_snapshot
+
+            snap = pdf_snapshot() or {}
+            return int(snap.get("remaining") or 0)
+        except Exception:
+            return 0
+
     def sam_lookup(award: dict[str, Any]) -> dict[str, Any] | None:
         if sam_attempts["n"] >= 2:
+            return None
+        if _sam_budget_remaining() <= 0:
             return None
         sol = solicitation_id_of(award)
         if not sol:
             return None
         sam_attempts["n"] += 1
-        from m3.research.historical_quantity import extract_single_quantity_from_text
         from m3.research.sam_client import (
             fetch_notice_description,
             find_notice_by_solicitation_number,
@@ -1335,7 +1462,7 @@ def _original_contract_quantity_lookups(opp: Opportunity) -> list:
             "solicitation_id": sol,
         }
 
-    return [sam_lookup]
+    return [description_lookup, sam_lookup]
 
 
 def _step_historical(opp: Opportunity) -> dict[str, Any]:
@@ -1384,6 +1511,54 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
     )
     outcome = str(hist.get("research_outcome") or SEARCH_NO_RESULTS)
     raw = _raw(opp)
+    prior_hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    prior_awards = [a for a in (prior_hist.get("awards") or []) if isinstance(a, dict)]
+    new_awards = [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
+    # Never wipe previously captured historical awards when a refresh returns empty
+    # (keyword churn / temporary API gaps). Merge by award_id, prefer richer rows.
+    if prior_awards and not new_awards:
+        hist = dict(hist)
+        hist["awards"] = prior_awards
+        hist["usable_unit_prices"] = max(
+            int(hist.get("usable_unit_prices") or 0),
+            int(prior_hist.get("usable_unit_prices") or 0),
+        )
+        hist["preserved_prior_awards"] = True
+        if outcome in {SEARCH_NO_RESULTS, ""} and int(prior_hist.get("usable_unit_prices") or 0) > 0:
+            outcome = USABLE_EVIDENCE if prior_hist.get("research_usable") else PARTIAL
+        elif outcome in {SEARCH_NO_RESULTS, ""} and prior_awards:
+            outcome = str(prior_hist.get("research_outcome") or PARTIAL)
+    elif prior_awards and new_awards:
+        by_id: dict[str, dict[str, Any]] = {}
+        for a in prior_awards + new_awards:
+            key = str(a.get("award_id") or a.get("generated_internal_id") or "")
+            if not key:
+                key = f"anon:{len(by_id)}"
+            prev = by_id.get(key)
+            if prev is None:
+                by_id[key] = a
+                continue
+            # Prefer row with verified unit price / quantity.
+            prev_score = int(bool(prev.get("unit_price"))) + int(bool(prev.get("quantity_verified")))
+            new_score = int(bool(a.get("unit_price"))) + int(bool(a.get("quantity_verified")))
+            if new_score >= prev_score:
+                by_id[key] = {**prev, **a}
+        hist = dict(hist)
+        hist["awards"] = list(by_id.values())[:12]
+        hist["usable_unit_prices"] = max(
+            int(hist.get("usable_unit_prices") or 0),
+            sum(
+                1
+                for a in hist["awards"]
+                if a.get("unit_price") not in (None, "", "null")
+                and (
+                    a.get("unit_price_derived")
+                    or a.get("quantity_verified")
+                    or a.get("quantity_source")
+                )
+            ),
+        )
+        hist["merged_with_prior_awards"] = True
     raw.pop("historical_refresh", None)  # one-time refresh consumed by this run
     hist_blob = stamp(
         {
@@ -1399,12 +1574,14 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
             "keywords": hist.get("keywords"),
             "keywords_searched": hist.get("keywords_searched"),
             "cache_hits": hist.get("cache_hits"),
+            "preserved_prior_awards": hist.get("preserved_prior_awards"),
+            "merged_with_prior_awards": hist.get("merged_with_prior_awards"),
             "errors": hist.get("errors") or [],
             "at": _utc(),
             "source": hist.get("mode") or hist.get("source") or "usaspending",
         },
         outcome=outcome,
-        usable=bool(hist.get("research_usable")),
+        usable=bool(hist.get("research_usable")) or int(hist.get("usable_unit_prices") or 0) > 0,
         detail=str(hist.get("pricing_note") or "")[:200],
     )
     raw["historical_research"] = hist_blob
@@ -1551,12 +1728,31 @@ def _step_competitive(opp: Opportunity) -> dict[str, Any]:
 
     # Independent reseller signal requires supporting evidence — not exact match alone.
     independent_signal = independent_hits >= 1 and len(set(distinct_reseller_winners)) >= 1
+    award_samples = []
+    for a in awards[:12]:
+        if not isinstance(a, dict):
+            continue
+        award_samples.append(
+            {
+                "award_id": a.get("award_id"),
+                "awardee": a.get("awardee") or a.get("recipient"),
+                "match_class": a.get("match_class"),
+                "total_award_value": a.get("total_award_value") or a.get("amount"),
+                "unit_price": a.get("unit_price"),
+                "quantity": a.get("quantity"),
+                "quantity_verified": a.get("quantity_verified"),
+                "quantity_source": a.get("quantity_source"),
+                "bidder_count": a.get("bidder_count")
+                or (a.get("award_detail") or {}).get("number_of_offers_received"),
+            }
+        )
     ci.update(
         {
             "award_count_observed": len(awards),
             "exact_or_verified_award_count": exact_awards,
             "prior_winners": winners[:20],
             "winner_classifications": winner_rows[:20],
+            "awards": award_samples,
             "repeat_winners": repeat_winners[:10],
             "distinct_independent_reseller_winners": list(dict.fromkeys(distinct_reseller_winners))[:15],
             "bidder_counts_observed": bidder_counts[:15],
@@ -1656,9 +1852,15 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         )
     # Live API price — attempt TD even when prior probe lacked hardware_pa_ok
     # so we discover entitlement failures instead of silently skipping.
+    # Try every distinct line-item MPN (bounded), not only a truncated opp-level stem.
     api_price_hits: list[dict[str, Any]] = []
-    mpn_s = str(mpn or "").strip()
-    if mpn_s:
+    mpn_candidates = _line_item_mpns(line_items)
+    if mpn and str(mpn).strip():
+        stem = str(mpn).strip()
+        if stem.upper() not in {m.upper() for m in mpn_candidates}:
+            mpn_candidates.append(stem)
+    mpn_candidates = mpn_candidates[:8]
+    if mpn_candidates:
         from m3.research.supplier_api import (
             credentials_from_supplier,
             is_td_synnex_supplier,
@@ -1674,22 +1876,42 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
                     {
                         "supplier_id": str(s.id),
                         "name": s.name,
-                        "mpn": mpn_s,
+                        "mpn": mpn_candidates[0],
                         "ok": False,
                         "error": "missing_credentials",
                     }
                 )
                 continue
-            hit = lookup_td_synnex_price(creds, mpn_s)
-            api_price_hits.append(
-                {
-                    "supplier_id": str(s.id),
-                    "name": s.name,
-                    "mpn": mpn_s,
-                    **{k: hit.get(k) for k in ("ok", "unit_price", "error", "path", "source")},
-                }
-            )
-            if hit.get("ok"):
+            priced_ok = False
+            for part in mpn_candidates:
+                hit = lookup_td_synnex_price(creds, part)
+                api_price_hits.append(
+                    {
+                        "supplier_id": str(s.id),
+                        "name": s.name,
+                        "mpn": part,
+                        **{
+                            k: hit.get(k)
+                            for k in (
+                                "ok",
+                                "unit_price",
+                                "error",
+                                "path",
+                                "source",
+                                "availability_status",
+                                "mfg_pn",
+                                "synnex_sku",
+                            )
+                        },
+                    }
+                )
+                if hit.get("ok"):
+                    priced_ok = True
+                    break
+                # Product not carried — try next MPN; auth/entitlement failures stop the supplier.
+                if hit.get("error") in {"auth_failed", "unauthorized", "hardware_pa_not_entitled"}:
+                    break
+            if priced_ok:
                 break
 
     if not online_sources:
@@ -1711,14 +1933,19 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
             )
 
     # Activate public supplier website research on the auto production path.
-    site_suppliers = (
+    # Bound tightly so the step finishes inside the commercial watchdog leash.
+    site_suppliers = list(
         db.query(Supplier)
         .filter(Supplier.catalog_url.isnot(None))
         .filter(Supplier.catalog_url != "")
         .order_by(Supplier.updated_at.desc())
-        .limit(12)
+        .limit(6)
         .all()
     )
+    # Also search manufacturer / specialty distributor public catalogs when
+    # dual-pass names a manufacturer (Keysight, Miller, Li-Cor, …).
+    site_suppliers.extend(_manufacturer_public_search_targets(opp, line_items)[:2])
+    site_suppliers = site_suppliers[:8]
 
     def _catalog_lookup(part: str) -> list[Any]:
         from m3.models import CatalogProduct as CP
@@ -1744,11 +1971,25 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
             return {"ok": False, "error": "missing_credentials"}
         return lookup_td_synnex_price(creds, part)
 
+    # Public site GETs are required — without fetch_text every catalog URL is a
+    # false "searched" lead. Wire the same SSRF-safe client used elsewhere.
+    from m3.research.http_util import fetch_text as _live_fetch_text
+
+    def _bounded_fetch(url: str) -> tuple[int, str, str]:
+        try:
+            from m3.research.drain_watchdog import beat as _wd_beat
+
+            _wd_beat("supplier_fetch", str(url)[:80])
+        except Exception:
+            pass
+        return _live_fetch_text(url, timeout=8.0)
+
     site_result: dict[str, Any] = {}
     try:
         site_result = search_suppliers_for_lines(
-            lines=line_items,
+            lines=line_items[:4],
             suppliers=site_suppliers,
+            fetch_text=_bounded_fetch,
             catalog_lookup=_catalog_lookup,
             api_lookup=_api_lookup if api_suppliers else None,
         )
@@ -3531,6 +3772,7 @@ def run_parallel_free_research_batch(
                 if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
                     break
                 from m3.research.drain_watchdog import (
+                    STEP_TIMEOUT_COMMERCIAL_SEC,
                     STEP_TIMEOUT_FREE_SEC,
                     beat as _wd_beat,
                     run_with_timeout,
@@ -3539,6 +3781,24 @@ def run_parallel_free_research_batch(
                 sol_label = str(getattr(opp, "solicitation_number", None) or oid)[:64]
                 _wd_beat("parallel_free_step", sol_label)
                 step_oid = uuid_oid
+                try:
+                    na_now = decide_next_action(
+                        sdb.get(Opportunity, uuid_oid) or opp  # type: ignore[arg-type]
+                    )
+                except Exception:
+                    na_now = ""
+                free_timeout = (
+                    STEP_TIMEOUT_COMMERCIAL_SEC
+                    if na_now
+                    in {
+                        ACTION_HISTORICAL,
+                        ACTION_COMPETITIVE,
+                        ACTION_SUPPLIER,
+                        ACTION_VALUE,
+                        ACTION_PRELIM_FINANCIAL,
+                    }
+                    else STEP_TIMEOUT_FREE_SEC
+                )
 
                 def _free_step() -> dict[str, Any]:
                     from sqlalchemy.orm.attributes import flag_modified as _fm
@@ -3574,7 +3834,7 @@ def run_parallel_free_research_batch(
 
                 _ok_step, out = run_with_timeout(
                     _free_step,
-                    timeout_sec=STEP_TIMEOUT_FREE_SEC,
+                    timeout_sec=free_timeout,
                     label=f"free:{sol_label}",
                 )
                 if not isinstance(out, dict):
@@ -5218,6 +5478,7 @@ def run_auto_pipeline_pass(
             # Watchdog: each step runs in an isolated session with a soft timeout
             # so one hung opp cannot freeze the drain thread indefinitely.
             from m3.research.drain_watchdog import (
+                STEP_TIMEOUT_COMMERCIAL_SEC,
                 STEP_TIMEOUT_DOC_SEC,
                 STEP_TIMEOUT_FREE_SEC,
                 STEP_TIMEOUT_OPENAI_SEC,
@@ -5229,6 +5490,14 @@ def run_auto_pipeline_pass(
                 step_timeout = STEP_TIMEOUT_DOC_SEC
             elif before == ACTION_DUAL_PASS and allow_openai:
                 step_timeout = STEP_TIMEOUT_OPENAI_SEC
+            elif before in {
+                ACTION_HISTORICAL,
+                ACTION_COMPETITIVE,
+                ACTION_SUPPLIER,
+                ACTION_VALUE,
+                ACTION_PRELIM_FINANCIAL,
+            }:
+                step_timeout = STEP_TIMEOUT_COMMERCIAL_SEC
             else:
                 step_timeout = STEP_TIMEOUT_FREE_SEC
             sol_label = str(getattr(opp, "solicitation_number", None) or opp.id)[:64]

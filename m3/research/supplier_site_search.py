@@ -81,6 +81,82 @@ def _catalog_files(page_url: str, html: str) -> list[dict[str, str]]:
     return found[:3]
 
 
+_GENERIC_QUERY_TOKENS = {
+    "installation",
+    "install",
+    "delivery",
+    "shipping",
+    "freight",
+    "labor",
+    "service",
+    "services",
+    "warranty",
+    "support",
+    "training",
+    "maintenance",
+    "repair",
+    "option",
+    "options",
+    "accessory",
+    "accessories",
+    "misc",
+    "miscellaneous",
+    "each",
+    "lot",
+    "item",
+    "items",
+    "product",
+    "products",
+}
+
+
+def _query_is_product_token(token: str, *, require_mpn_shape: bool = False) -> bool:
+    """Reject vague description fragments that produce false public prices."""
+    t = (token or "").strip()
+    if len(t) < 4:
+        return False
+    low = t.lower()
+    if low in _GENERIC_QUERY_TOKENS:
+        return False
+    if re.fullmatch(r"(?i)(the|and|for|with|from|this|that|other)\b.*", t):
+        return False
+    is_mpn = bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-/.]{2,40}", t)) and any(
+        ch.isdigit() for ch in t
+    )
+    if require_mpn_shape:
+        return is_mpn
+    # Description queries need a digit or a multi-word product phrase.
+    if is_mpn:
+        return True
+    words = [w for w in re.findall(r"[A-Za-z0-9\-]+", t) if len(w) > 1]
+    if len(words) < 2:
+        return False
+    if any(w.lower() in _GENERIC_QUERY_TOKENS for w in words) and not any(
+        ch.isdigit() for ch in t
+    ):
+        return False
+    return True
+
+
+def _normalize_price_token(raw: str) -> str | None:
+    cleaned = str(raw or "").replace(",", "").strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except Exception:
+        return None
+    if val <= 0 or val > 5_000_000:
+        return None
+    # Prefer two-decimal form for money; keep integers only when clearly whole dollars.
+    if "." in cleaned:
+        return f"{val:.2f}"
+    if val >= 100 and cleaned.isdigit() and len(cleaned) >= 5:
+        # Likely OCR/JSON noise (e.g. 15351 next to $153.51) — reject bare large ints.
+        return None
+    return f"{val:.2f}"
+
+
 def _prices_for_query(html: str, query: str) -> list[dict[str, str]]:
     """Return dollar amounts only when they sit near the queried part number.
 
@@ -93,6 +169,8 @@ def _prices_for_query(html: str, query: str) -> list[dict[str, str]]:
     token = (query or "").strip()
     if not token or token.lower() not in blob.lower():
         return []
+    if not _query_is_product_token(token):
+        return []
     # Description-only queries need a tighter window than exact MPNs.
     is_mpn = bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-/.]{2,40}", token)) and any(
         ch.isdigit() for ch in token
@@ -100,18 +178,30 @@ def _prices_for_query(html: str, query: str) -> list[dict[str, str]]:
     pad = 80 if is_mpn else 40
     found: list[dict[str, str]] = []
     seen_p: set[str] = set()
+    decimal_prices: list[float] = []
     for match in re.finditer(re.escape(token), blob, flags=re.IGNORECASE):
         start = max(0, match.start() - pad)
         end = min(len(blob), match.end() + pad + 40)
         window = blob[start:end]
         # Require the token and a price with little intervening noise.
         for price in _PRICE.findall(window)[:2] + _JSON_LD_PRICE.findall(window)[:2]:
-            if price in seen_p:
+            norm = _normalize_price_token(price)
+            if not norm or norm in seen_p:
                 continue
-            seen_p.add(price)
+            try:
+                fval = float(norm)
+            except Exception:
+                continue
+            # Drop integer near-duplicates of a decimal price (15351 vs 153.51).
+            if abs(fval - int(fval)) < 1e-9:
+                if any(abs(fval - d * 100) < 1.0 or abs(fval - d * 10) < 1.0 for d in decimal_prices):
+                    continue
+            else:
+                decimal_prices.append(fval)
+            seen_p.add(norm)
             found.append(
                 {
-                    "unit_price": price.replace(",", ""),
+                    "unit_price": norm,
                     "match_class": "exact_mpn_window" if is_mpn else "description_window",
                     "pricing_tier": "public_list_or_retail",
                 }
@@ -126,6 +216,13 @@ _KNOWN_PUBLIC_SEARCH = (
     ("grainger.com", "https://www.grainger.com/search?searchQuery="),
     ("globalindustrial.com", "https://www.globalindustrial.com/search?q="),
     ("wynndepot.com", "https://www.wynndepot.com/search?q="),
+    ("newark.com", "https://www.newark.com/search?st="),
+    ("digikey.com", "https://www.digikey.com/en/products/result?keywords="),
+    ("mouser.com", "https://www.mouser.com/c/?q="),
+    ("testequity.com", "https://www.testequity.com/search?q="),
+    ("millerwelds.com", "https://www.millerwelds.com/search?q="),
+    ("licor.com", "https://www.licor.com/search?q="),
+    ("keysight.com", "https://www.keysight.com/us/en/search.html/general?keyword="),
 )
 
 
@@ -173,8 +270,13 @@ def search_suppliers_for_lines(
     for line in lines or []:
         if not isinstance(line, dict):
             continue
-        mpn = str(line.get("mpn") or "").strip()
+        mpn = str(line.get("mpn") or line.get("part_number") or "").strip()
         desc = str(line.get("description") or "").strip()
+        # Prefer exact MPNs; only keep descriptions that look like product tokens.
+        if mpn and not _query_is_product_token(mpn, require_mpn_shape=False):
+            mpn = ""
+        if desc and not _query_is_product_token(desc):
+            desc = ""
         key = (mpn or desc).lower()
         if not key or key in seen_q:
             continue

@@ -460,6 +460,19 @@ def lookup_td_synnex_price(
                     "description": row.get("description"),
                     "availability_status": row_status,
                     "source": "td_synnex_api",
+                    "pricing_tier": "account_supplier_api",
+                }
+            # Distinguish "TD does not carry this MPN" from parse/entitlement failures.
+            if row_status.lower() in {"not found", "notfound", "inactive", "discontinued"}:
+                return {
+                    "ok": False,
+                    "error": "product_not_in_catalog",
+                    "path": path,
+                    "availability_status": row_status,
+                    "synnex_sku": row.get("synnexSKU"),
+                    "mfg_pn": row.get("mfgPN") or part,
+                    "description": row.get("description"),
+                    "part": part,
                 }
             return {
                 "ok": False,
@@ -469,6 +482,7 @@ def lookup_td_synnex_price(
                 "synnex_sku": row.get("synnexSKU"),
                 "mfg_pn": row.get("mfgPN"),
                 "description": row.get("description"),
+                "part": part,
             }
     if last_detail:
         return {"ok": False, **last_detail, "part": part}

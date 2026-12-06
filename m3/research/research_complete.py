@@ -230,8 +230,16 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             exhausted_incomplete.append("contract_value_unknown_after_source_exhaustion")
 
     # --- Historical awards / pricing ---
-    hist_ran = _step_ran(completed, _CHANNEL_TOKENS["historical"], hist) or (
-        "awards" in hist or isinstance(hist.get("usable_unit_prices"), (int, float))
+    # Empty stub blobs (usable_unit_prices=0, awards=[]) are NOT a completed search.
+    hist_ran = _step_ran(completed, _CHANNEL_TOKENS["historical"], hist) or bool(
+        hist.get("research_outcome")
+        or hist.get("searched")
+        or hist.get("research_plan")
+        or int(hist.get("usable_unit_prices") or 0) > 0
+        or (
+            isinstance(hist.get("awards"), list)
+            and len(hist.get("awards") or []) > 0
+        )
     )
     if not hist:
         checks["historical"] = {"status": "missing", "detail": "historical_research_not_run"}
@@ -270,7 +278,13 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         }
 
     # --- Competitive intel ---
-    if not competitive and _CHANNEL_TOKENS["competitive"] not in completed:
+    competitive_ran = _step_ran(completed, _CHANNEL_TOKENS["competitive"], competitive) or bool(
+        competitive.get("research_outcome")
+        or competitive.get("prior_winners")
+        or competitive.get("winner_classifications")
+        or competitive.get("awards")
+    )
+    if not competitive or not competitive_ran:
         checks["competitive"] = {"status": "missing", "detail": "competitive_intel_not_run"}
         missing.append("competitive_bidding_information")
         blockers.append("competitive_intel_missing")

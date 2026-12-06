@@ -26,6 +26,8 @@ STALL_SILENCE_SEC = 15.0
 LOCK_STALE_SEC = 20.0
 # Per-step soft timeouts (known-long ops get a longer leash but still beat).
 STEP_TIMEOUT_FREE_SEC = 15.0
+# Historical / supplier / competitive / value need live HTTP; keep beating.
+STEP_TIMEOUT_COMMERCIAL_SEC = 45.0
 STEP_TIMEOUT_DOC_SEC = 45.0
 STEP_TIMEOUT_OPENAI_SEC = 90.0
 
@@ -271,10 +273,22 @@ def run_with_timeout(
 
     pool = ThreadPoolExecutor(max_workers=1)
     fut = pool.submit(_bound)
+    # Keep the drain heartbeat alive while waiting — long commercial HTTP
+    # (USAspending / supplier sites) exceeds STALL_SILENCE without this.
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
     try:
-        out = fut.result(timeout=max(1.0, float(timeout_sec)))
-        beat("step_done", label)
-        return True, out
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FuturesTimeout()
+            try:
+                out = fut.result(timeout=min(5.0, remaining))
+                beat("step_done", label)
+                return True, out
+            except FuturesTimeout:
+                if time.monotonic() >= deadline:
+                    raise
+                beat("step_wait", label)
     except FuturesTimeout:
         print(
             f"drain_watchdog step_timeout label={label} timeout_sec={timeout_sec}",

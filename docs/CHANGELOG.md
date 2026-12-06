@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Commercial research validation fixes
+
+- Wire `fetch_text` into auto `_step_supplier` (site search was activated without HTTP fetch on some paths).
+- TD SYNNEX: look up all dual-pass line MPNs (not truncated opp-level stem); classify `product_not_in_catalog` vs parse failure.
+- Public price quality: reject generic description queries; drop integer near-duplicates of decimal prices; add manufacturer/specialty search targets.
+- Historical: free quantity from USAspending award-detail description; skip SAM quantity lookups when PDF budget exhausted.
+- Competitive: persist award samples; research_complete no longer treats empty hist/competitive stubs as searched.
+- Build: `20261205-commercial-validation`.
+
 ## 2026-12-05 — Research efficiency surgical fixes
 
 - USAspending search/detail **ResearchCache** (72h); stronger keywords from dual-pass identity; skip redundant keyword calls; honest unit-price counting (no raw award totals as unit $).

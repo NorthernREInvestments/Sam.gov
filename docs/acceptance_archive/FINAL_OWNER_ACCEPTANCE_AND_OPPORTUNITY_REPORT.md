@@ -1,15 +1,38 @@
 # M3 Supply — Owner Acceptance & Operational Readiness
 
-**Updated:** 2026-12-05 (evening verify — Worth / SAM 900 / watchdog / OpenAI ledger)  
+**Updated:** 2026-12-05 (commercial research validation on production inventory)  
 **Production URL:** https://app.m3supplyllc.com  
 **Four-phase flag:** `FOUR_PHASE_RESEARCH_ENABLED=true` (production)  
 **NextBid:** Locked (`NEXTBID_ENABLED=false`, `NEXTBID_EMERGENCY_STOP=true`)  
 **OpenAI paid web_search:** Disabled  
-**OpenAI day ceiling:** temporary **$2** until 17:00 America/Denver today, then auto-revert to **$1** (spend counters not reset)  
+**OpenAI day ceiling:** **$1** (temporary $2 window expired 17:00 Denver)  
 **Rollback:** set `FOUR_PHASE_RESEARCH_ENABLED=false` (immediate); prior Railway image redeployable  
-**Build:** `20261205-research-efficiency` (live — SAM rootcause + research efficiency surgical fixes)
+**Build:** `20261205-commercial-validation`
 
 This is the **single current** owner acceptance / deployment report.
+
+### Commercial research validation (2026-12-05 night)
+
+End-to-end validation on dual-pass-complete and high-evidence inventory. Objective: usable commercial evidence, not green checkmarks.
+
+| Metric | Before validation pass | After (same DB) |
+|---|---:|---:|
+| Worth Reviewing | 4 | **2** (honest — false flags cleared) |
+| research_complete | 33 | **30** (empty hist stubs no longer count) |
+| Independent reseller signal | 92→108 | **118** |
+| Usable historical unit prices | 4 | **3** |
+| TD API price OK | 0 | **1** |
+| Public commercial prices | 0–1 | **1** (e.g. Wynn Depot MPN `084921` = **$265.60** list) |
+| dual_pass commercial_prices rows | 0–1 | **2** |
+| Valued (estimated_value_min set) | 39 | **40** |
+
+**Supplier truth:** TD SYNNEX auth/PA works (probe OK). Most researched MPNs return honest `product_not_in_catalog` (Keysight FieldFox options, many safety SKUs) — not a silent skip. Public site search now fetches pages; generic “Installation” false prices rejected; decimal/integer near-duplicates dropped.
+
+**Worth blockers on dual-pass-complete non-Worth (top):** `research_not_complete`, `insufficient_commercial_evidence`, `award_basis_extraction_failed`, `value_unproven_above_worth_floor`, extraction failures — not lowered standards. Genuine exclusions (kosher food, regulated fuel, software-only) remain.
+
+**Fixes shipped this pass:** wire `fetch_text` into auto supplier step; multi-MPN TD lookups; preserve prior historical awards on empty refresh; commercial step timeout 45s + heartbeat during wait (15s free timeout was aborting site search); manufacturer public search targets; USAspending detail quantity channel; skip SAM qty lookups when PDF budget exhausted.
+
+**Tonight / tomorrow:** free concurrent commercial research continues under $1 OpenAI / 0 SAM. After SAM reset: validation hold (≥3 live OK) → docs → dual-pass → commercial ladder. No budget/standards/architecture changes.
 
 ### Owner evening verify (2026-12-05)
 

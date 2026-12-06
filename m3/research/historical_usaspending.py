@@ -157,6 +157,21 @@ def search_awards_by_keyword(
             item["solicitation_id"] = latest.get("solicitation_identifier")
         if d.get("date_signed"):
             item["award_date_signed"] = d.get("date_signed")
+        # Prefer the richest free description for quantity extraction.
+        detail_desc_parts = [
+            d.get("description"),
+            latest.get("product_or_service_description"),
+            latest.get("transaction_description"),
+            item.get("description"),
+        ]
+        detail_desc = " | ".join(
+            str(p).strip() for p in detail_desc_parts if p and str(p).strip()
+        )
+        if detail_desc and (
+            not item.get("description")
+            or len(detail_desc) > len(str(item.get("description") or ""))
+        ):
+            item["description"] = detail_desc[:2000]
         item["award_detail"] = {
             "total_obligation": d.get("total_obligation"),
             "base_and_all_options": d.get("base_and_all_options"),
@@ -166,8 +181,24 @@ def search_awards_by_keyword(
             "type_of_contract_pricing_description": latest.get("type_of_contract_pricing_description"),
             "naics": latest.get("naics"),
             "psc": latest.get("product_or_service_code"),
+            "description": detail_desc[:2000] if detail_desc else None,
             "source_url": f"{USASPENDING_UI}award/{gid}",
         }
+        # Free quantity channel: unambiguous qty printed on the award itself.
+        if item.get("quantity") in (None, "", "null") and detail_desc:
+            try:
+                from m3.research.historical_quantity import extract_single_quantity_from_text
+
+                found_qty = extract_single_quantity_from_text(detail_desc)
+            except Exception:
+                found_qty = None
+            if found_qty and found_qty.get("quantity"):
+                item["quantity"] = found_qty["quantity"]
+                item["unit_of_measure"] = found_qty.get("unit_of_measure") or "EA"
+                item["quantity_source"] = "usaspending_award_detail_description"
+                item["quantity_evidence"] = found_qty.get("quantity_evidence") or detail_desc[:160]
+                item["quantity_verified"] = True
+                item.setdefault("single_product", True)
         if latest.get("number_of_offers_received") not in (None, ""):
             try:
                 item["bidder_count"] = int(str(latest.get("number_of_offers_received")).strip())
