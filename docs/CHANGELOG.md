@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Qty extract + UI refresh after docs (pipeline expansion)
+
+- CLIN/schedule `0001AA … 35 EA SHIP TO` now beats FAR word-paren boilerplate (`two (2) sides` / shelf-life codes) that was wiping scalar qty to null.
+- After doc_capture: refresh `unavailable_reasons` / field_status; clear sticky dual_pass `no_extracted_text_yet` when text exists; re-run worth gate.
+- Drain reparses researched docs with text but missing qty (no SAM credits).
+- Build: `20261205-qty-ui-pipeline-refresh`.
+
 ## 2026-12-05 — Ignore 900 soft-cap tonight; probe on production until 429
 
 - Owner: `SAM_PDF_IGNORE_SOFT_CAP=1` — internal 900 ledger no longer blocks file downloads; spend still recorded.

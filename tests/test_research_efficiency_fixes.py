@@ -359,3 +359,52 @@ def test_empty_historical_stub_not_research_complete():
     result = evaluate_research_completion(opp)
     assert result["checks"]["historical"]["status"] in {"missing", "incomplete"}
     assert result["research_complete"] is False
+
+
+def test_clin_schedule_ea_beats_far_boilerplate_word_paren():
+    """NAVSUP RFQ '0001AA … 35 EA SHIP TO' must win over 'two (2) sides' FAR noise."""
+    from m3.research.extract_fields import extract_quantity_fields
+
+    text = (
+        "PACKAGING IS IN ACCORDANCE WITH MIL-STD-2073 "
+        "0001AA N00104-25-X-8172 N50286 35 EA SHIP TO TP: 3 "
+        "0001AB SEE DD FORM 1423 1 LO NSP EXHIBIT A\n"
+        "TAILPIECE,UNION NSN 4730-01-651-0817\n"
+        + ("boilerplate " * 200)
+        + "marked on two (2) sides and two (2) ends as follows: -------- "
+        "one (1) is the DOD shelf-life code and two (2) and three (3) "
+        "combined form the Navy-unique shelf-life action codes used by storage activities"
+    )
+    qty = extract_quantity_fields(text, title="TAILPIECE,UNION")
+    assert qty.get("quantity") == "35"
+    assert qty.get("quantity_extracted") is True
+    assert qty.get("quantity_semantic") != "MULTI_LINE_ITEM"
+
+
+def test_enrich_clears_stale_documents_reason_after_doc_capture():
+    from m3.research.enrich import enrich_opportunity_fields
+
+    out = enrich_opportunity_fields(
+        {
+            "title": "TAILPIECE,UNION",
+            "official_url": "https://sam.gov/opp/abc/view",
+            "quantity": "35",
+            "evidence": {
+                "unavailable_reasons": {
+                    "documents": "Listing URL present; attachment inventory not yet researched.",
+                    "quantity": "Quantity not published on the listing retrieved by M3.",
+                },
+                "doc_capture": {
+                    "status": "researched",
+                    "downloaded_count": 1,
+                    "quantity": "35",
+                    "text_chars": 8000,
+                },
+                "package_retrieval": {"downloaded_count": 1, "ok": True},
+            },
+        }
+    )
+    reasons = out.get("unavailable_reasons") or {}
+    assert "documents" not in reasons
+    assert "quantity" not in reasons
+    assert (out.get("field_status") or {}).get("documents") == "verified"

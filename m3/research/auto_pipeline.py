@@ -3152,6 +3152,137 @@ def _refresh_supplier_then_value(db: Session, opp: Opportunity) -> None:
     _step_value_research(opp)
 
 
+def reparse_doc_capture_from_package(db: Session, opp: Opportunity) -> dict[str, Any]:
+    """Re-run deterministic qty/identity extract on already-downloaded docs.
+
+    Used when docs landed but extract missed CLIN schedule qty (or UI went stale).
+    No SAM download credits.
+    """
+    extracted = _extract_package_text(db, opp)
+    text = extracted.get("text") or ""
+    if not extracted.get("ok") or len(text) < 80:
+        return {"ok": False, "reason": extracted.get("reason") or "no_text"}
+    from m3.research.extract_fields import extract_identity_fields, extract_quantity_fields
+    from m3.research.valuation import extract_published_estimates
+
+    qty = extract_quantity_fields(text, title=str(opp.title or ""))
+    ident = extract_identity_fields(text, title=str(opp.title or opp.display_title or ""))
+    estimates = extract_published_estimates(text, source="solicitation_documents")
+    raw = _raw(opp)
+    prior = dict(raw.get("doc_capture") or {})
+    capture = {
+        **prior,
+        "at": _utc(),
+        "status": "researched",
+        "text_chars": len(text),
+        "documents": extracted.get("docs") or prior.get("documents") or [],
+        "failure_reason": None,
+        "quantity": qty.get("quantity"),
+        "quantity_unit": qty.get("quantity_unit"),
+        "quantity_kind": qty.get("quantity_kind"),
+        "quantity_semantic": qty.get("quantity_semantic"),
+        "quantity_extracted": bool(qty.get("quantity_extracted")),
+        "line_items": (qty.get("line_items") or [])[:40],
+        "manufacturer_part_number": ident.get("manufacturer_part_number")
+        or prior.get("manufacturer_part_number"),
+        "nsn": ident.get("nsn") or prior.get("nsn"),
+        "set_aside_extracted": ident.get("set_aside_extracted")
+        or prior.get("set_aside_extracted"),
+        "delivery_location": ident.get("delivery_location_extracted")
+        or prior.get("delivery_location"),
+        "published_estimates": estimates,
+        "reparsed_at": _utc(),
+        "reparse_reason": "clin_schedule_qty_refresh",
+    }
+    raw["doc_capture"] = capture
+    if estimates:
+        raw["published_estimates"] = estimates
+    mpn = ident.get("manufacturer_part_number")
+    if mpn and not (raw.get("mpn") or raw.get("part_number")):
+        raw["mpn"] = str(mpn)[:64]
+        raw["part_number"] = str(mpn)[:64]
+    if ident.get("nsn") and not raw.get("nsn"):
+        raw["nsn"] = str(ident["nsn"])[:32]
+    qty_scalar = qty.get("quantity")
+    if (
+        qty.get("quantity_extracted")
+        and qty.get("quantity_is_ordered")
+        and qty_scalar not in (None, "")
+        and not (opp.quantity or "").strip()
+    ):
+        opp.quantity = str(qty_scalar)[:120]
+    dual = dict(raw.get("dual_pass") or {})
+    if dual.get("reason") == "no_extracted_text_yet":
+        dual.update(
+            {
+                "reason": "docs_text_ready_pending_dual_pass",
+                "text_chars": len(text),
+                "at": _utc(),
+            }
+        )
+        raw["dual_pass"] = dual
+    opp.raw_evidence = raw
+    _refresh_display_title(opp)
+    _refresh_ui_fields_after_docs(opp)
+    try:
+        _step_value_research(opp)
+    except Exception:
+        pass
+    try:
+        apply_worth_reviewing_flag(opp)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "quantity": capture.get("quantity"),
+        "quantity_semantic": capture.get("quantity_semantic"),
+        "text_chars": len(text),
+        "worth": bool((_raw(opp) or {}).get("worth_reviewing_commercial")),
+    }
+
+
+def _refresh_ui_fields_after_docs(opp: Opportunity) -> None:
+    """Scrub stale unavailable_reasons after doc_capture finds real evidence."""
+    from m3.research.enrich import enrich_opportunity_fields
+
+    raw = _raw(opp)
+    item = {
+        "title": opp.title,
+        "deadline_at": opp.deadline_at.isoformat() if opp.deadline_at else None,
+        "deadline_timezone": raw.get("deadline_timezone"),
+        "geo_state": opp.geo_state,
+        "geo_city": raw.get("geo_city"),
+        "quantity": opp.quantity,
+        "set_aside": opp.set_aside,
+        "set_aside_verified": opp.set_aside_verified,
+        "solicitation_number": opp.solicitation_number,
+        "buyer_name": opp.buyer_name,
+        "product_category": opp.product_category,
+        "official_url": opp.official_url,
+        "documents_available": opp.documents_available,
+        "estimated_value_min": opp.estimated_value_min,
+        "estimated_value_max": opp.estimated_value_max,
+        "estimated_value_unknown": opp.estimated_value_unknown,
+        "manufacturer": raw.get("manufacturer"),
+        "evidence": raw,
+    }
+    out = enrich_opportunity_fields(item)
+    new_raw = dict(out.get("evidence") or raw)
+    new_raw["field_status"] = out.get("field_status") or {}
+    new_raw["unavailable_reasons"] = out.get("unavailable_reasons") or {}
+    if out.get("geo_city"):
+        new_raw["geo_city"] = out["geo_city"]
+    if out.get("geo_state") and not (opp.geo_state or "").strip():
+        opp.geo_state = str(out["geo_state"])[:8]
+    if out.get("quantity") and not (opp.quantity or "").strip():
+        opp.quantity = str(out["quantity"])[:120]
+    if out.get("set_aside") and not (opp.set_aside or "").strip():
+        opp.set_aside = str(out["set_aside"])[:80]
+    if out.get("documents_available"):
+        opp.documents_available = str(out["documents_available"])[:32]
+    opp.raw_evidence = new_raw
+
+
 def _extract_package_text(db: Session, opp: Opportunity) -> dict[str, Any]:
     """Deterministic text extraction over already-downloaded package docs.
 
@@ -3470,14 +3601,33 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         and not (opp.quantity or "").strip()
     ):
         opp.quantity = str(qty_scalar)[:120]
+    # Docs arrived with text: clear sticky dual_pass "no text" so drain advances.
+    dual = dict(raw.get("dual_pass") or {})
+    if len(text) > 200 and dual.get("reason") == "no_extracted_text_yet":
+        dual.update(
+            {
+                "reason": "docs_text_ready_pending_dual_pass",
+                "ok": False,
+                "complete": False,
+                "text_chars": len(text),
+                "at": _utc(),
+            }
+        )
+        raw["dual_pass"] = dual
     opp.raw_evidence = raw
     _refresh_display_title(opp)
+    _refresh_ui_fields_after_docs(opp)
     # Docs often reveal MPN/qty after the first supplier/value pass — refresh both.
     try:
         _step_supplier(db, opp)
     except Exception:
         pass
     _step_value_research(opp)
+    # Re-run worth gate when qty/docs just landed.
+    try:
+        apply_worth_reviewing_flag(opp)
+    except Exception:
+        pass
     return {
         "ok": True,
         "action": ACTION_DOC_CAPTURE,
@@ -6300,6 +6450,20 @@ def run_auto_pipeline_pass(
         # contract waiting on doc_capture cannot move — don't burn pass
         # slots re-confirming that; contracts behind it with free steps
         # keep advancing ("API exhausted ≠ everything stops").
+        # Docs already on disk but qty/UI stale: reparse without SAM credits.
+        dc0 = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        if (
+            str(dc0.get("status") or "") == "researched"
+            and int(dc0.get("text_chars") or 0) > 500
+            and dc0.get("quantity") in (None, "")
+            and not dc0.get("reparsed_at")
+        ):
+            try:
+                reparse_doc_capture_from_package(db, opp)
+                db.add(opp)
+                raw = _raw(opp)
+            except Exception:
+                pass
         first_action = decide_next_action(opp)
         if worth_path_only:
             from m3.config import get_settings as _gs

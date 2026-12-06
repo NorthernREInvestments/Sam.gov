@@ -234,8 +234,21 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
         field_status["product_description"] = "not_yet_researched"
         reasons["product_description"] = "Product description not yet extracted beyond the official title."
 
-    # Quantity hints in title
-    if not out.get("quantity"):
+    # Quantity: opportunity/doc_capture first, then title hints
+    dc = evidence.get("doc_capture") if isinstance(evidence.get("doc_capture"), dict) else {}
+    dc_qty = dc.get("quantity")
+    if not out.get("quantity") and dc_qty not in (None, "", False):
+        out["quantity"] = str(dc_qty)[:120]
+        field_status["quantity"] = "verified"
+        evidence["quantity_from"] = "doc_capture"
+        reasons.pop("quantity", None)
+    elif not out.get("quantity") and dc.get("quantity_extracted") and (dc.get("line_items") or []):
+        field_status["quantity"] = "research_in_progress"
+        reasons["quantity"] = (
+            "Multi-line quantities extracted from documents; scalar buy qty not collapsed."
+        )
+        evidence["quantity_from"] = "doc_capture_line_items"
+    elif not out.get("quantity"):
         qm = re.search(r"(?i)\b(?:one\s*\(\s*1\s\)|qty[:\s]*(\d+)|(\d+)\s*(?:each|ea|units?))\b", title)
         if qm:
             out["quantity"] = next((g for g in qm.groups() if g), "1")
@@ -318,9 +331,22 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
         field_status["estimated_value"] = "verified"
         reasons.pop("estimated_value", None)
 
-    # Documents
+    # Documents — prefer researched package / doc_capture over listing-only stale note
     url = out.get("official_url") or ""
-    if url.lower().endswith((".pdf", ".doc", ".docx", ".xlsx", ".xls")):
+    pr = evidence.get("package_retrieval") if isinstance(evidence.get("package_retrieval"), dict) else {}
+    sd = evidence.get("sam_documents") if isinstance(evidence.get("sam_documents"), dict) else {}
+    docs_on_hand = (
+        int(pr.get("downloaded_count") or 0) > 0
+        or int(sd.get("saved") or 0) > 0
+        or int(dc.get("downloaded_count") or 0) > 0
+        or str(dc.get("status") or "").startswith("researched")
+    )
+    if docs_on_hand:
+        out["documents_available"] = "yes"
+        field_status["documents"] = "verified"
+        reasons.pop("documents", None)
+        evidence["documents_from"] = "doc_capture_or_package"
+    elif url.lower().endswith((".pdf", ".doc", ".docx", ".xlsx", ".xls")):
         out["documents_available"] = "yes"
         field_status["documents"] = "verified"
         reasons.pop("documents", None)
@@ -337,18 +363,29 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
 
     # Manufacturer / MPN hints (do not invent)
     if not out.get("manufacturer"):
-        # Only keep if "MFR.:" style appears
-        mm = re.search(r"(?i)MFR\.?\s*:\s*([A-Z0-9][A-Z0-9 &./-]{1,60})", title)
-        if mm:
-            out["manufacturer"] = mm.group(1).strip()
-            field_status["manufacturer"] = "verified"
+        mpn = evidence.get("mpn") or evidence.get("part_number") or dc.get("manufacturer_part_number")
+        if mpn:
+            field_status["manufacturer"] = "research_in_progress"
             reasons.pop("manufacturer", None)
+            evidence["mpn_from_docs"] = str(mpn)[:64]
         else:
-            field_status["manufacturer"] = "not_published"
-            reasons["manufacturer"] = "Manufacturer not stated on the retrieved listing title."
+            # Only keep if "MFR.:" style appears
+            mm = re.search(r"(?i)MFR\.?\s*:\s*([A-Z0-9][A-Z0-9 &./-]{1,60})", title)
+            if mm:
+                out["manufacturer"] = mm.group(1).strip()
+                field_status["manufacturer"] = "verified"
+                reasons.pop("manufacturer", None)
+            else:
+                field_status["manufacturer"] = "not_published"
+                reasons["manufacturer"] = "Manufacturer not stated on the retrieved listing title."
     else:
         field_status["manufacturer"] = "verified"
         reasons.pop("manufacturer", None)
+
+    if dc.get("set_aside_extracted") and not out.get("set_aside"):
+        out["set_aside"] = str(dc.get("set_aside_extracted"))[:80]
+        field_status["set_aside"] = "verified"
+        reasons.pop("set_aside", None)
 
     # Never keep "missing" notes for fields we already verified from listing or documents.
     reasons = {

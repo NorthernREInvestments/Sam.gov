@@ -497,11 +497,18 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
 
     # 3b) "Five (5) / Twenty-Five (25) New ..." — prefer TITLE; also allow bid-schedule excerpts
     # Body legal boilerplate ("one (1) original") rejected via follow-token rules.
-    title_and_schedule = f"{title or ''}\n{(text or '')[:8000]}"
+    # Schedule qty often sits on page 1 of SF-18 / NAVSUP RFQs well within 12k,
+    # but keep headroom past mashed form headers.
+    title_and_schedule = f"{title or ''}\n{(text or '')[:12000]}"
     _PRODUCT_CTX = re.compile(
         r"(?i)\b(new|unused|purchase|purchasing|furnish|furnishing|supply|supplied|"
-        r"equipment|vehicle|pump|generator|trailer|pager|lift|unit|each|qty|quantity|"
-        r"line\s*item|deliver|delivery\s+of)\b"
+        r"equipment|vehicle|pump|generator|trailer|pager|lift|unit|each|ea\.?|qty|quantity|"
+        r"line\s*item|deliver|delivery\s+of|ship\s*to|clin|nsn|nii?n|"
+        r"0001[a-z]{0,2}|supplies?/services?|requisition|tailpiece|parts?\s*kit)\b"
+    )
+    # CLIN / delivery schedule: "0001AA N00104-25-X-8172 N50286 35 EA SHIP TO"
+    _CLIN_SCHEDULE_EA = re.compile(
+        r"(?i)\b(000\d[A-Z]{0,2})\b(?:[^\n]{0,80}?)\b(\d{1,7})\s*(EA|EACH)\b"
     )
     for m in WORD_PAREN_QTY_RE.finditer(title_and_schedule):
         spelled = m.group(1)
@@ -538,7 +545,21 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         if 1900 <= val <= 2100:
             continue
         snip = title_and_schedule[max(0, m.start() - 80) : m.end() + 24]
-        _add(val, "EA", snip, "ORDERED_QUANTITY", ordered=True)
+        _add(val, "EA", snip, "ORDERED_QUANTITY", ordered=True, priority=40)
+    # CLIN / ship-to schedule rows beat FAR boilerplate word-paren noise.
+    for m in _CLIN_SCHEDULE_EA.finditer(title_and_schedule):
+        val = _num(m.group(2))
+        if val is None or 1900 <= val <= 2100:
+            continue
+        snip = title_and_schedule[max(0, m.start() - 20) : m.end() + 24]
+        _add(
+            val,
+            "EA",
+            snip[:160],
+            "LINE_ITEM_QUANTITY",
+            ordered=True,
+            priority=90,
+        )
     for m in BARE_EA_RE.finditer(title_and_schedule):
         val = _num(m.group(1))
         unit = m.group(2)
@@ -563,7 +584,7 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             ):
                 _add(val, unit, ctx[:120], "UNKNOWN_NUMERIC_VALUE", ordered=False)
                 continue
-        _add(val, unit, ctx[:120], "ORDERED_QUANTITY", ordered=True)
+        _add(val, unit, ctx[:120], "ORDERED_QUANTITY", ordered=True, priority=50)
 
     # 3c) Spelled quantities without reliable paren: "fifteen units"
     for m in SPELLED_QTY_RE.finditer(title_and_schedule):
@@ -682,7 +703,11 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             r"(?i)\b("
             r"service|services|maintenance|repair|hour|hours|day|days|option|"
             r"contracts?|awards?|vendors?|consultants?|bidders?|proposals?|"
-            r"will\s+be\s+awarded|to\s+be\s+awarded"
+            r"will\s+be\s+awarded|to\s+be\s+awarded|"
+            # FAR / packaging boilerplate mistaken for product line items
+            r"shelf-?life|dod\s+shelf|ends?\s+as\s+follows|combined\s+form|"
+            r"action\s+codes?|storage\s+activit|is\s+the\s+dod|^sides$|"
+            r"-+"
             r")\b",
             product or "",
         ):
@@ -823,40 +848,61 @@ def extract_quantity_fields(text: str, *, title: str = "") -> dict[str, Any]:
             "verified_line_items": [only],
         }
 
-    # Distinct product lines → do not report a single misleading scalar
+    # Distinct product lines → do not report a single misleading scalar.
+    # But if a high-priority CLIN/schedule ordered qty exists, prefer that over
+    # word-paren "multi-line" noise from FAR boilerplate.
     if len(distinct_lines) >= 2:
-        evidence.append(f"multi_line_products:{len(distinct_lines)}")
-        for li in distinct_lines:
-            if not any(
-                _norm_item_identity(x) == _norm_item_identity(li) for x in line_items
-            ):
-                line_items.append(
-                    {
-                        "line_ref": li.get("line_ref"),
-                        "quantity": li["quantity"],
-                        "product_description": li["product_description"],
-                        "snippet": li["snippet"],
-                        "semantic": "LINE_ITEM_QUANTITY",
-                        "span_start": li.get("span_start"),
-                        "span_end": li.get("span_end"),
-                        "source_offset": li.get("source_offset"),
-                    }
+        strong_ordered = [
+            c
+            for c in ordered
+            if int(c.get("priority") or 0) >= 80
+            or (
+                c.get("semantic") in {"LINE_ITEM_QUANTITY", "ORDERED_QUANTITY"}
+                and re.search(
+                    r"(?i)\b(000\d|clin|ship\s*to|nsn)\b",
+                    str(c.get("snippet") or ""),
                 )
-        result = {
-            "quantity": None,
-            "quantity_unit": None,
-            "quantity_kind": "fixed",
-            "quantity_semantic": "MULTI_LINE_ITEM",
-            "quantity_status": "MULTI_LINE_ITEM",
-            "quantity_evidence": evidence + [li["snippet"] for li in distinct_lines[:6]],
-            "quantity_candidates": candidates[:8],
-            "line_items": line_items[:20],
-            "quantity_extracted": True,
-            "quantity_is_ordered": True,
-            "quantity_line_count": len(distinct_lines),
-            "verified_line_items": distinct_lines,
-        }
-        return result
+            )
+        ]
+        if strong_ordered:
+            primary = strong_ordered[0]
+            qty_kind = "fixed"
+            semantic = primary.get("semantic") or "LINE_ITEM_QUANTITY"
+            evidence.append("clin_schedule_overrides_word_paren_multiline")
+            # Fall through to scalar result using primary
+        else:
+            evidence.append(f"multi_line_products:{len(distinct_lines)}")
+            for li in distinct_lines:
+                if not any(
+                    _norm_item_identity(x) == _norm_item_identity(li) for x in line_items
+                ):
+                    line_items.append(
+                        {
+                            "line_ref": li.get("line_ref"),
+                            "quantity": li["quantity"],
+                            "product_description": li["product_description"],
+                            "snippet": li["snippet"],
+                            "semantic": "LINE_ITEM_QUANTITY",
+                            "span_start": li.get("span_start"),
+                            "span_end": li.get("span_end"),
+                            "source_offset": li.get("source_offset"),
+                        }
+                    )
+            result = {
+                "quantity": None,
+                "quantity_unit": None,
+                "quantity_kind": "fixed",
+                "quantity_semantic": "MULTI_LINE_ITEM",
+                "quantity_status": "MULTI_LINE_ITEM",
+                "quantity_evidence": evidence + [li["snippet"] for li in distinct_lines[:6]],
+                "quantity_candidates": candidates[:8],
+                "line_items": line_items[:20],
+                "quantity_extracted": True,
+                "quantity_is_ordered": True,
+                "quantity_line_count": len(distinct_lines),
+                "verified_line_items": distinct_lines,
+            }
+            return result
 
     result: dict[str, Any] = {
         "quantity": (
