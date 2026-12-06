@@ -2,6 +2,17 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Autonomous catch-up (shortlist root causes)
+
+- Kill regex: bare `custom` no longer hard-eliminates (cones “custom stenciling”);
+  require `custom print/printing/binding`. Softened SOW/PWS/brand-name/auth/install
+  out of funnel hard-kills.
+- Discovery: `is_product_only=false` with want=PRODUCT still FETCH_DOCUMENTS;
+  step-3 MIX/install-adjacent research-queues instead of trash.
+- OpenAI lane advances `doc_capture`/`package` for empty packages and
+  finish-line/high-value rows (no more dual seats with 0 pages).
+  Build: `20261206-autonomous-catchup`.
+
 ## 2026-12-06 — Sticky owner_worth_hold
 
 - `apply_worth_reviewing_flag` honors `raw_evidence.owner_worth_hold` so audit holds

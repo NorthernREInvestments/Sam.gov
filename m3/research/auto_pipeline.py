@@ -1021,19 +1021,18 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"coarse\s+aggregate|bucket\s+truck|work\s+truck|kenworth|"
     r"incident\s+management\s+response\s+truck|"
     r"communications?\s+support|lump\s+sum\s+contract|"
-    r"purchase\s+(?:&|and)\s+installation|"
     # Not a firm product buy — park after docs, do not keep hunting qty.
     r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
     r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
     r"indefinite\s+delivery\s+contract|\bidc\b|"
-    r"performance\s+work\s+statement|\bpws\b|statement\s+of\s+work|"
     r"certification\s+course|paramedic\s+training|"
-    # Custom production / fulfillment — not straightforward product resale.
-    r"custom(?:\s+printing|\s+print|\s+binding)?|printing\s+and\s+binding|"
+    # Custom print/bind shops only — bare "custom" (e.g. custom stenciling on
+    # traffic cones) must NOT hard-kill product RFQs (owner shortlist 2026-12-06).
+    # SOW/PWS/brand-name/auth-letter/purchase+install are soft Worth flags elsewhere,
+    # not funnel hard-eliminates — real product buys often include that language.
+    r"custom\s+(?:printing|print|binding)|printing\s+and\s+binding|"
     r"pre-?production\s+proof|electronic\s+proofs|physical\s+samples|"
     r"embroidery|custom\s+patches|measure\s+and\s+fit|fitting\s+within|"
-    r"manufacturer\s+authorization|authorized\s+distributor\s+letter|"
-    r"no\s+substitutions|brand\s+name\s+only|"
     # Aerospace OEM / first-article manufacturing — not reseller-shaped.
     r"first\s+article(?:\s+test|\s+contractor)?|fat\s+report|"
     r"bearing\s+carbon\s+seal|end\s+item\s+f100"
@@ -7679,6 +7678,7 @@ def run_auto_pipeline_pass(
                     ),
                     Opportunity.raw_evidence.contains({"queued_for_openai_resume": True}),
                     Opportunity.raw_evidence.contains({"high_value_priority": True}),
+                    Opportunity.raw_evidence.contains({"finish_line_priority": True}),
                 )
             )
             .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
@@ -7971,13 +7971,31 @@ def run_auto_pipeline_pass(
                 pass
         first_action = decide_next_action(opp)
         # OpenAI lane shares the drain wall with SAM/portal doc workers. Skip
-        # doc/package/value churn here so focus spends on dual-pass → Worth.
+        # doc/package/value churn here so focus spends on dual-pass → Worth —
+        # EXCEPT empty packages / finish-line rows: skipping those left Welders/
+        # WAPA dual seats with 0 durable pages until owner shortlist force.
         if allow_openai and first_action not in {
             ACTION_DUAL_PASS,
             ACTION_WORTH_GATE,
             ACTION_QUOTE_WORTHY,
         }:
-            continue
+            if first_action in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+                pr_oa = (
+                    raw.get("package_retrieval")
+                    if isinstance(raw.get("package_retrieval"), dict)
+                    else {}
+                )
+                dl_oa = int(pr_oa.get("downloaded_count") or 0)
+                finish_oa = bool(
+                    raw.get("finish_line_priority")
+                    or raw.get("high_value_priority")
+                    or raw.get("owner_shortlist")
+                )
+                empty_oa = dl_oa <= 0 and not pr_oa.get("no_attachments")
+                if not (finish_oa or empty_oa):
+                    continue
+            else:
+                continue
         try:
             from m3.research.drain_watchdog import beat as _pass_beat
 

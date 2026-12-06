@@ -852,6 +852,14 @@ def test_not_biddable_regex_catches_road_leo_meat_mistags():
     assert not _NOT_BIDDABLE_PRODUCT_RE.search("PV90-4 Ground Power Unit (GPU)")
     assert not _NOT_BIDDABLE_PRODUCT_RE.search("Diagnostic Scan Tools")
     assert not _NOT_BIDDABLE_PRODUCT_RE.search("B-52 Hydraulic Brake Valve Assembly")
+    # Bare "custom" must not kill product RFQs (AF cones custom stenciling).
+    assert not _NOT_BIDDABLE_PRODUCT_RE.search(
+        "Traffic Safety Cones with custom stenciling for EGLIN AFB"
+    )
+    assert not _NOT_BIDDABLE_PRODUCT_RE.search(
+        "Statement of Work brand name only manufacturer authorization"
+    )
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("Custom printing and binding of title forms")
 
 
 def test_package_blob_kind_uses_filename_and_magic():

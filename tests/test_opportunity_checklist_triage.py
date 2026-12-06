@@ -75,6 +75,21 @@ def test_normalize_mix_skips():
     assert n == "SKIP"
 
 
+def test_normalize_product_install_adjacent_still_fetches():
+    """Product + incidental install (is_product_only=false) must FETCH, not SKIP."""
+    d, n = normalize_decision(
+        {
+            "want_type": "PRODUCT",
+            "decision": "PRODUCT",
+            "next_step": "FETCH_DOCUMENTS",
+            "agency_is_buying": True,
+            "is_product_only": False,
+        }
+    )
+    assert d == "PRODUCT"
+    assert n == "FETCH_DOCUMENTS"
+
+
 def test_non_competitive_listing_filter():
     from m3.research.nextbid_owner_filters import (
         is_competitive_listing_candidate,
@@ -329,6 +344,19 @@ def test_authorize_document_fetch_requires_strict_product():
         opportunity=opp,
     )
     assert blocked["authorized"] is False
+    # Product want with install-adjacent flag still authorizes docs.
+    install_adj = authorize_document_fetch(
+        {
+            "ok": True,
+            "want_type": "PRODUCT",
+            "decision": "PRODUCT",
+            "next_step": "FETCH_DOCUMENTS",
+            "parsed": {"agency_is_buying": True, "is_product_only": False},
+        },
+        opportunity=opp,
+    )
+    assert install_adj["authorized"] is True
+    assert "install_adjacent" in str(install_adj.get("reason") or "")
 
 
 def test_document_fetch_plan_skips_document0_when_real_pdf_exists():

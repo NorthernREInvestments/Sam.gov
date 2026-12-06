@@ -1308,10 +1308,39 @@ def step3_body_triage(
             and gate.get("authorized")
         ):
             kept.append(row)
-        else:
-            row["trash_reason"] = gate.get("reason") or triage.get("why") or "body_triage_not_product"
-            row["trash_step"] = 3
-            trashed.append(row)
+            continue
+        # MIX / install-adjacent product: research-queue, never step-3 trash.
+        # Separable goods still need docs; funnel/Worth judge install labor later
+        # (owner shortlist gap 2026-12-06 — cones/welders-class never imported).
+        want_u = str(triage.get("want_type") or "").upper()
+        decision_u = str(triage.get("decision") or "").upper()
+        gate_reason = str(gate.get("reason") or "")
+        mix_adjacent = want_u in {"MIX", "PRODUCT"} and (
+            decision_u in {"SERVICE_OR_MIX", "MIX"}
+            or gate_reason
+            in {
+                "is_product_only_false",
+                "product_purchase_confirmed_install_adjacent",
+            }
+            or "is_product_only_false" in gate_reason
+            or (
+                gate_reason.startswith("not_strict_product")
+                and want_u == "PRODUCT"
+            )
+        )
+        if triage.get("ok") and mix_adjacent and want_u != "SERVICE":
+            row["scheduled_no_openai"] = False
+            row["research_queue"] = True
+            row["mix_or_install_adjacent"] = True
+            row["docs_fetch_gate"] = {
+                "authorized": bool(gate.get("authorized")),
+                "reason": gate_reason or "mix_adjacent_research_queue",
+            }
+            kept.append(row)
+            continue
+        row["trash_reason"] = gate_reason or triage.get("why") or "body_triage_not_product"
+        row["trash_step"] = 3
+        trashed.append(row)
     return {
         "step": 3,
         "name": "BODY_TRIAGE",

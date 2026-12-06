@@ -299,7 +299,10 @@ def normalize_decision(parsed: dict[str, Any]) -> tuple[str, str]:
     # while want_type=PRODUCT on a clear goods buy.
     if want in {"SERVICE", "MIX"}:
         return "SERVICE_OR_MIX", "SKIP"
-    if agency_buying is False or is_product_only is False:
+    # Agency not buying → skip. Product + incidental install/labor
+    # (is_product_only=false) still fetches docs — separable goods lines are
+    # judged later; hard-SKIP was trashing cones/welders-class RFQs.
+    if agency_buying is False:
         return "SERVICE_OR_MIX", "SKIP"
     if want == "PRODUCT":
         if next_step == "OWNER_REVIEW_RAW":
@@ -570,14 +573,19 @@ def authorize_document_fetch(
         return {"authorized": False, "reason": f"next_step_blocks_fetch:{next_step}"}
     if agency_buying is False:
         return {"authorized": False, "reason": "agency_is_buying_false"}
-    if is_product_only is False:
-        return {"authorized": False, "reason": "is_product_only_false"}
+    # is_product_only=false (product + install/stencil/etc.) still authorizes
+    # document fetch so MIX-adjacent goods buys are researched, not trashed.
     return {
         "authorized": True,
-        "reason": "strict_product_purchase_confirmed",
+        "reason": (
+            "product_purchase_confirmed_install_adjacent"
+            if is_product_only is False
+            else "strict_product_purchase_confirmed"
+        ),
         "want_type": want,
         "decision": decision,
         "next_step": next_step,
+        "is_product_only": is_product_only,
     }
 
 
