@@ -1014,7 +1014,14 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"e-?cigarettes?|tobacco\s+cessation|related\s+audits|"
     r"site\s+electrical\s+reconfiguration|repair\s+fan|"
     r"codes?\s+enforcement\s+system|early\s+intervention\s+system|"
-    r"file\s+number\s*:|"
+    r"file\s+number\s*:|file\s+number\b|"
+    # Grants / construction vehicles / field work — not reseller product duals.
+    r"americorps|grant\s+applications?|\bNDA\b|"
+    r"playground|baseball\s+field|field\s+improvements?|"
+    r"coarse\s+aggregate|bucket\s+truck|work\s+truck|kenworth|"
+    r"incident\s+management\s+response\s+truck|"
+    r"communications?\s+support|lump\s+sum\s+contract|"
+    r"purchase\s+(?:&|and)\s+installation|"
     # Not a firm product buy — park after docs, do not keep hunting qty.
     r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
     r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
@@ -1030,7 +1037,8 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     # Aerospace OEM / first-article manufacturing — not reseller-shaped.
     r"first\s+article(?:\s+test|\s+contractor)?|fat\s+report|"
     r"bearing\s+carbon\s+seal|end\s+item\s+f100"
-    r")\b"
+    # No trailing \b — patterns ending in ':' otherwise never match.
+    r")"
 )
 
 

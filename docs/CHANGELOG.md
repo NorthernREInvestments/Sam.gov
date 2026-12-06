@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Funnel dual regex: no trailing word-boundary
+
+- Trailing `\b` on `_NOT_BIDDABLE_PRODUCT_RE` skipped titles like `File Number:` (colon is non-word).
+- Added grant/vehicle/playground/NDA/aggregate killers; purged 8 more dual seats (dual 23→15, all product-shaped). Build: `20261206-funnel-product3`.
+
 ## 2026-12-06 — Funnel: hard-kill non-product dual seats
 
 - ~80% of funnel dual seats were custodial/roof/MAPS/janitorial mis-tagged `product_supply`.
