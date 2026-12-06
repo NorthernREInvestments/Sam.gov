@@ -355,20 +355,23 @@ def note_download_success() -> None:
 def validation_snapshot() -> dict[str, Any]:
     _ensure_day()
     used = int(budget.used_today(budget.KIND_PDF))
-    ok = int(_metrics.get("download_success") or 0) + int(_metrics.get("download_reused") or 0)
     # Reused don't count toward validation of live path; prefer live successes.
     live_ok = int(_metrics.get("download_success") or 0)
     passed = live_ok >= _VALIDATION_MIN_OK
-    # Once past validation credit window with enough OK, or explicitly passed.
-    in_window = used < _VALIDATION_CREDITS and not passed
+    # Hold unrestricted queue until live validation passes — never open the
+    # floodgates merely because validation credits were burned on failures.
+    if (not passed) and used >= _VALIDATION_CREDITS and not circuit_paused():
+        pause_circuit(
+            f"validation_failed_live_ok={live_ok}_need={_VALIDATION_MIN_OK}_used={used}"
+        )
     return {
         "validation_credits": _VALIDATION_CREDITS,
         "validation_min_ok": _VALIDATION_MIN_OK,
         "pdf_used": used,
         "live_download_success": live_ok,
-        "passed": passed or (used >= _VALIDATION_CREDITS and live_ok >= _VALIDATION_MIN_OK),
-        "hold_unrestricted": in_window and not passed,
-        "mode": "validation" if (in_window and not passed) else "unrestricted",
+        "passed": passed,
+        "hold_unrestricted": not passed,
+        "mode": "unrestricted" if passed else "validation",
     }
 
 
