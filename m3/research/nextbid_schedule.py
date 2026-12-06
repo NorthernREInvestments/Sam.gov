@@ -816,6 +816,18 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["bool_qty_cleared"] = int(bool_qty.get("cleared") or 0)
             except Exception as _bq_exc:  # noqa: BLE001
                 phase_timings["bool_qty_error"] = f"{type(_bq_exc).__name__}"[:60]
+            # Daily OpenAI reset: clear sticky dual-pass pauses so $10k+ product
+            # packages with local PDFs can finish instead of sitting queued forever.
+            try:
+                from m3.research.auto_pipeline import resume_openai_budget_paused_dual_pass
+
+                oai_resume = resume_openai_budget_paused_dual_pass(
+                    adb, limit=40, min_remaining_usd=0.05, commit=True
+                )
+                phase_timings["openai_budget_resumed"] = int(oai_resume.get("resumed") or 0)
+                phase_timings["openai_budget_remaining_usd"] = oai_resume.get("remaining_usd")
+            except Exception as _or_exc:  # noqa: BLE001
+                phase_timings["openai_budget_resume_error"] = f"{type(_or_exc).__name__}"[:60]
 
             # Keep reopen/repair short so the download + commercial windows are not eaten.
             t_repair = _time.monotonic()

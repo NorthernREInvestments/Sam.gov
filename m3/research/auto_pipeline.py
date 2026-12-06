@@ -1460,8 +1460,12 @@ def decide_next_action(opp: Opportunity) -> str:
     if dual_now and not (lines_ok and award_ok and ship_ok):
         retry = int(dual_now.get("profile_retry_count") or 0)
         cov = dual_now.get("coverage") if isinstance(dual_now.get("coverage"), dict) else {}
-        # OpenAI page budget exhausted with zero pages read: park — do not spin.
+        # Sticky pause from a prior exhausted day must not permanently idle the
+        # row. Free passes still skip via priority (dual_waiting_budget); the
+        # OpenAI lane clears the stamp when daily budget remains.
         if cov.get("budget_paused") and int(cov.get("pages_analyzed") or 0) <= 0:
+            if dual_now.get("queued_for_budget"):
+                return ACTION_DUAL_PASS
             return ACTION_DONE
         # After free retries + reserved OpenAI retry, stop re-entering dual_pass
         # (that starved PDF downloads and froze overnight OpenAI spend).
@@ -2412,6 +2416,121 @@ def reopen_fake_dual_pass_completions(
         "healed_method": healed,
         "samples": samples,
         "note": "Fake dual-pass completes cleared; OpenAI method stamps healed.",
+    }
+
+
+def resume_openai_budget_paused_dual_pass(
+    db: Session,
+    *,
+    limit: int = 40,
+    min_remaining_usd: float = 0.05,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Clear sticky dual-pass budget pauses when today's OpenAI ceiling has room.
+
+    Yesterday's exhausted-day stamps left ~100 product rows queued forever even
+    after the daily cap reset — including $100k+ packages with local PDFs ready.
+    Prefer small, high-value product packages so remaining dollars finish Worth.
+    """
+    from m3.provenance import ACTIVE_OPP_STATUSES
+    from m3.research.budget import spending_snapshot
+    from sqlalchemy.orm.attributes import flag_modified
+
+    snap = spending_snapshot(db) or {}
+    remaining = float(snap.get("today_remaining_usd") or 0.0)
+    if remaining < float(min_remaining_usd) or not snap.get("paid_research_enabled"):
+        return {
+            "ok": True,
+            "skipped": "openai_budget_unavailable",
+            "remaining_usd": remaining,
+            "resumed": 0,
+        }
+
+    cap = max(1, int(limit or 40))
+    candidates: list[tuple[float, int, Opportunity, dict[str, Any]]] = []
+    for opp in (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+        .yield_per(200)
+    ):
+        raw = _raw(opp)
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        if not dual:
+            continue
+        cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+        waiting = bool(dual.get("queued_for_budget") or cov.get("budget_paused"))
+        if not waiting:
+            continue
+        if int(cov.get("pages_analyzed") or 0) > 0 and not cov.get("budget_paused"):
+            # Mid-package progress without a pause stamp — leave alone.
+            if not dual.get("queued_for_budget"):
+                continue
+        req = (opp.requirement_class or "").lower()
+        if req in {"services", "service", "construction"}:
+            continue
+        if _title_non_product_blocker(opp) or _scope_and_license_blockers(opp):
+            continue
+        vr = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+        try:
+            amount = float(vr.get("amount") or 0)
+        except Exception:
+            amount = 0.0
+        pages = int(cov.get("pages_total") or dual.get("pages_total") or 99)
+        # Rank: known $10k+ first, then smaller packages (cheaper to finish).
+        value_rank = amount if amount >= 10_000 else (1.0 if raw.get("high_value_priority") else 0.0)
+        candidates.append((value_rank, pages, opp, raw))
+
+    candidates.sort(key=lambda row: (-row[0], row[1]))
+    resumed = 0
+    samples: list[dict[str, Any]] = []
+    for value_rank, pages, opp, raw in candidates[:cap]:
+        dual = dict(raw.get("dual_pass") or {})
+        cov = dict(dual.get("coverage") or {})
+        cov["budget_paused"] = False
+        cov.pop("pause_reason", None)
+        dual["coverage"] = cov
+        dual.pop("queued_for_budget", None)
+        dual["budget_resume_at"] = _utc()
+        dual["budget_resume_remaining_usd"] = remaining
+        dual["complete"] = False
+        dual["review_complete"] = False
+        raw["dual_pass"] = dual
+        raw["queued_for_openai_resume"] = True
+        if value_rank >= 10_000 or raw.get("high_value_priority"):
+            raw["high_value_priority"] = True
+        opp.raw_evidence = raw
+        state = pipeline_state(opp)
+        completed = [a for a in (state.get("completed") or []) if a != ACTION_DUAL_PASS]
+        state["completed"] = completed
+        state["next_action"] = ACTION_DUAL_PASS
+        outstanding = [a for a in (state.get("outstanding") or []) if a != ACTION_DUAL_PASS]
+        outstanding.insert(0, ACTION_DUAL_PASS)
+        state["outstanding"] = outstanding
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        resumed += 1
+        if len(samples) < 15:
+            samples.append(
+                {
+                    "sol": opp.solicitation_number,
+                    "amount": value_rank or None,
+                    "pages": pages,
+                    "title": (opp.title or "")[:60],
+                }
+            )
+    if commit and resumed:
+        db.commit()
+    return {
+        "ok": True,
+        "remaining_usd": remaining,
+        "candidates": len(candidates),
+        "resumed": resumed,
+        "samples": samples,
+        "note": "Sticky OpenAI budget pauses cleared for dual-pass resume.",
     }
 
 
@@ -6991,9 +7110,11 @@ def run_auto_pipeline_pass(
         dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
         dual_waiting_budget = bool(dual.get("queued_for_budget"))
         pipe_next = str(pipe.get("next_action") or "")
+        # Free rounds must not spin on budget-paused dual-pass. OpenAI lanes
+        # (allow_openai=True) exist to resume those rows once daily $ remains.
         dual_outstanding = (
             (ACTION_DUAL_PASS in outstanding or pipe_next == ACTION_DUAL_PASS)
-            and not dual_waiting_budget
+            and (allow_openai or not dual_waiting_budget)
         )
         doc_outstanding = bool(
             {ACTION_DOC_CAPTURE, ACTION_PACKAGE} & outstanding
@@ -7010,9 +7131,10 @@ def run_auto_pipeline_pass(
             resume = 0 if (
                 free_dual_movable
                 or doc_outstanding
-                or ((o.status or "") == "researching" and not dual_waiting_budget)
+                or ((o.status or "") == "researching" and (allow_openai or not dual_waiting_budget))
                 or raw.get("queued_for_openai_resume")
                 or (allow_openai and dual_outstanding)
+                or (allow_openai and dual_waiting_budget and pipe_next == ACTION_DUAL_PASS)
             ) else 1
         worth = 0 if (
             raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")

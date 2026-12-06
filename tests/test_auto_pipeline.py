@@ -1176,6 +1176,88 @@ def test_dual_review_complete_requires_openai_coverage():
     assert _parse_qty("35") == 35.0
 
 
+def test_resume_openai_budget_paused_dual_pass(monkeypatch):
+    """Sticky yesterday pauses clear when today's OpenAI ceiling has room."""
+    from m3.research import auto_pipeline as ap
+
+    class _FakeQuery:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def filter(self, *_a, **_k):
+            return self
+
+        def yield_per(self, _n):
+            return list(self._rows)
+
+    class _FakeDB:
+        def __init__(self, rows):
+            self.rows = rows
+            self.committed = False
+            self.added = []
+
+        def query(self, *_a, **_k):
+            return _FakeQuery(self.rows)
+
+        def add(self, obj):
+            self.added.append(obj)
+
+        def commit(self):
+            self.committed = True
+
+    paused = _opp(
+        raw_evidence={
+            "value_research": {
+                "class": "supported_preliminary_estimate",
+                "amount": 929902.47,
+                "gate": {"ok": True, "value": 929902.47, "threshold": 10000.0},
+            },
+            "dual_pass": {
+                "queued_for_budget": True,
+                "coverage": {
+                    "pages_total": 9,
+                    "pages_analyzed": 0,
+                    "budget_paused": True,
+                    "pause_reason": "openai_daily_ceiling",
+                },
+            },
+            "auto_pipeline": {"next_action": "dual_pass_review", "completed": [], "outstanding": []},
+        }
+    )
+    paused.solicitation_number = "W912LM26QA004"
+    paused.title = "Digital Torque Multiplier"
+    paused.requirement_class = "product_supply"
+    paused.status = "saved"
+
+    service = _opp(
+        raw_evidence={
+            "value_research": {"amount": 50000},
+            "dual_pass": {
+                "queued_for_budget": True,
+                "coverage": {"pages_total": 5, "pages_analyzed": 0, "budget_paused": True},
+            },
+        }
+    )
+    service.solicitation_number = "SVC-1"
+    service.title = "Janitorial Services Building A"
+    service.requirement_class = "services"
+    service.status = "saved"
+
+    db = _FakeDB([paused, service])
+    monkeypatch.setattr(
+        "m3.research.budget.spending_snapshot",
+        lambda *_a, **_k: {"today_remaining_usd": 0.82, "paid_research_enabled": True},
+    )
+    out = ap.resume_openai_budget_paused_dual_pass(db, limit=10, commit=True)
+    assert out.get("resumed") == 1
+    assert db.committed is True
+    dual = paused.raw_evidence["dual_pass"]
+    assert dual.get("queued_for_budget") in (None, False)
+    assert dual.get("coverage", {}).get("budget_paused") is False
+    assert paused.raw_evidence.get("auto_pipeline", {}).get("next_action") == ap.ACTION_DUAL_PASS
+    assert paused.raw_evidence.get("high_value_priority") is True
+
+
 def test_deterministic_profile_does_not_skip_openai(monkeypatch):
     """Owner rule: complete local schedule still requires OpenAI package analysis."""
     from m3.research.auto_pipeline import ACTION_DUAL_PASS, _step_dual_pass
