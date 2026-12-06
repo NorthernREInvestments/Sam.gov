@@ -205,6 +205,10 @@ def _fold_site_prices_into_supplier(raw: dict[str, Any], site: dict[str, Any]) -
 
 def _next_phase(case: dict[str, Any]) -> str:
     if case.get("closed"):
+        # Incomplete OpenAI coverage must not stay idle behind a soft not_worth
+        # close — funnel dual seats were starving spend this way (2026-12-06).
+        if case.get("openai_coverage_pending"):
+            return "research"
         return "idle"
     if not case.get("find_done"):
         return "find"

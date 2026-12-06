@@ -288,6 +288,84 @@ def test_legacy_does_not_run_while_four_phase_is_busy():
     assert result["advanced"] is False
 
 
+def test_four_phase_idle_falls_through_when_ladder_still_has_dual(monkeypatch):
+    """Closed/idle four-phase must not leave funnel dual seats un-advanced."""
+    from m3.research import auto_pipeline as ap
+    from m3.research.auto_pipeline import ACTION_DUAL_PASS, advance_one
+
+    monkeypatch.setenv("FOUR_PHASE_RESEARCH_ENABLED", "true")
+    get_settings.cache_clear()
+
+    def _idle_four(db, opp, allow_openai=True):
+        return {
+            "ok": True,
+            "action": "idle",
+            "phase": "idle",
+            "advanced": False,
+            "phase_now": "idle",
+            "workflow": "four_phase",
+        }
+
+    monkeypatch.setattr("m3.research.case_flow.advance_four_phase", _idle_four)
+    monkeypatch.setattr(ap, "decide_next_action", lambda _o: ACTION_DUAL_PASS)
+    monkeypatch.setattr(
+        ap,
+        "_step_dual_pass",
+        lambda _db, _opp, allow_openai=True: {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "complete": True,
+            "reused": True,
+        },
+    )
+    monkeypatch.setattr(
+        ap,
+        "_step_value_research",
+        lambda _opp: {"ok": True, "action": ap.ACTION_VALUE},
+    )
+    monkeypatch.setattr(
+        ap,
+        "apply_worth_reviewing_flag",
+        lambda _opp: {"worth_reviewing": False, "promising": False, "blockers": []},
+    )
+
+    class _DB:
+        def add(self, *_a, **_k):
+            return None
+
+        def rollback(self):
+            return None
+
+    opp = _opp(
+        raw_evidence={
+            "case": {"closed": "not_worth", "decide_done": True, "research_done": True},
+            "auto_pipeline": {"next_action": ACTION_DUAL_PASS, "outstanding": [ACTION_DUAL_PASS]},
+            "dual_pass": {
+                "review_complete": True,
+                "document_understanding_method": "openai_dual_pass",
+                "coverage": {
+                    "pages_total": 1,
+                    "pages_analyzed": 1,
+                    "pages_independent_review": 1,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "inventory_complete": True,
+                },
+                "line_items": [{"description": "widget", "quantity": "1"}],
+                "award_basis": {"type": "all_or_none"},
+                "shipping_delivery": {"fob": "destination", "freight_paid_by": "seller"},
+            },
+        }
+    )
+    opp.committed_award_value = None
+    result = advance_one(_DB(), opp, allow_openai=True)
+    case = (opp.raw_evidence or {}).get("case") or {}
+    assert case.get("closed") in (None, "")
+    assert result.get("action") == ACTION_DUAL_PASS or result.get("advanced") is True
+    get_settings.cache_clear()
+    monkeypatch.delenv("FOUR_PHASE_RESEARCH_ENABLED", raising=False)
+
+
 def test_undated_busy_lock_is_treated_as_stale():
     """Crash/redeploy must not leave an undated busy lock forever."""
     from m3.research.case_flow import _busy_stale

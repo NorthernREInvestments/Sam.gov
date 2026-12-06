@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Four-phase idle no longer starves dual/commercial
+
+- `advance_one` falls through to legacy ladder when four-phase returns idle but
+  `decide_next_action` still has dual/value/supplier work.
+- Clears stale `case.closed=not_worth` that left funnel seats on `dual_pass_review`
+  with $0 OpenAI progress. Build: `20261206-fourphase-fallback`.
+
 ## 2026-12-06 — Installation blocker: no bare FAR/PWS hits
 
 - Bare `installation` in package text demoted Pressure Gage + Scan Tools (owner keep).

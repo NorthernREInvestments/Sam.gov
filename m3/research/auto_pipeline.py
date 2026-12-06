@@ -1509,6 +1509,15 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     raw["owner_pursuit_review"] = bool(decision["worth_reviewing"])
     raw["documents_read"] = bool(decision.get("documents_read"))
     raw["research_complete"] = bool(decision.get("research_complete"))
+    # Keep commercial_promise stamp in lockstep with live eval — stale
+    # promising=false + Worth=true confused audits after install-hygiene restore.
+    promise = evaluate_commercial_promise(opp)
+    raw["commercial_promise"] = {
+        "promising": bool(promise.get("promising")),
+        "reasons": promise.get("reasons") or [],
+        "blockers": promise.get("blockers") or [],
+        "at": _utc(),
+    }
     completion = decision.get("research_completion")
     if isinstance(completion, dict):
         raw["research_completion"] = {
@@ -7237,9 +7246,39 @@ def advance_one(
     if get_settings().four_phase_research_enabled:
         from m3.research.case_flow import advance_four_phase
 
-        return advance_four_phase(db, opp, allow_openai=allow_openai)
+        four = advance_four_phase(db, opp, allow_openai=allow_openai)
+        # Four-phase often parks as closed/not_worth+idle while the funnel
+        # ladder still has dual/value/supplier work (stale dual_pass_review
+        # seats starved OpenAI spend). Fall through to legacy when the ladder
+        # still has a real next step.
+        ladder_next = decide_next_action(opp)
+        four_idle = (
+            not four.get("advanced")
+            or str(four.get("action") or four.get("phase") or "") in {"idle", ACTION_DONE}
+            or str(four.get("phase_now") or "") == "idle"
+        )
+        if not four_idle or ladder_next in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+            return four
+        # Clear stale four-phase closed so legacy commercial/dual can run.
+        raw_fb = _raw(opp)
+        case_fb = raw_fb.get("case") if isinstance(raw_fb.get("case"), dict) else {}
+        if case_fb.get("closed"):
+            case_fb = dict(case_fb)
+            case_fb.pop("closed", None)
+            case_fb["decide_done"] = False
+            if ladder_next == ACTION_DUAL_PASS:
+                case_fb["research_done"] = False
+                case_fb["openai_coverage_pending"] = True
+            case_fb["legacy_fallback_at"] = _utc()
+            case_fb["legacy_fallback_reason"] = f"ladder_next:{ladder_next}"
+            raw_fb["case"] = case_fb
+            opp.raw_evidence = raw_fb
+        # Continue into legacy ladder below.
+    else:
+        four = None
 
     # Legacy ladder owns the row until the step returns (or TTL expires).
+    raw = _raw(opp)
     raw_case = raw.get("case") if isinstance(raw.get("case"), dict) else {}
     raw_case = dict(raw_case)
     raw_case["busy"] = "legacy"
