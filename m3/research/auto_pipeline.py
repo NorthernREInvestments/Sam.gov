@@ -2056,6 +2056,21 @@ def apply_external_portal_evidence(
     else:
         capture_note = None
 
+    from m3.research.external_portal import PORTAL_ATTACH_PASS
+
+    # Always persist an attachments-pass record (even empty) so reopen logic
+    # knows this page was double-checked for on-page docs.
+    addl_record = (
+        addl
+        if addl
+        else {
+            "index_urls": [],
+            "saved": [],
+            "failed": [],
+            "identified_count": 0,
+            "downloaded_count": 0,
+        }
+    )
     capture = {
         "at": _utc(),
         "status": "researched_external_portal_html"
@@ -2064,13 +2079,14 @@ def apply_external_portal_evidence(
         "downloaded_count": len(saved_docs),
         "identified_count": max(
             len(link_list),
-            int(addl.get("identified_count") or 0),
+            int(addl_record.get("identified_count") or 0),
             len(saved_docs),
         ),
         "text_chars": len(evidence) if evidence else int(result.get("text_chars") or 0),
         "documents": doc_rows,
         "external_attachment_links": link_list[:12],
-        "additional_documents": addl or None,
+        "additional_documents": addl_record,
+        "portal_addl_docs_pass": PORTAL_ATTACH_PASS,
         "external_portal_research": {
             "ok": bool(research.get("ok")),
             "tried": research.get("tried"),
@@ -2167,6 +2183,100 @@ def apply_external_portal_evidence(
         ),
         "sam_api_credits_used": 0,
         "portal": research,
+    }
+
+
+def reopen_portal_attachment_debt(
+    db: Session,
+    *,
+    limit: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Queue every pre-change portal/HTML row for an attachments double-check.
+
+    Free (no SAM credits). Clears doc_capture completion so the portal lane
+    re-fetches each page and chases Additional Documents / file links.
+    """
+    from m3.provenance import ACTIVE_OPP_STATUSES
+    from m3.research.external_portal import portal_html_missing_additional_docs
+    from sqlalchemy.orm.attributes import flag_modified
+
+    scanned = 0
+    reopened = 0
+    by_status: dict[str, int] = {}
+    samples: list[dict[str, Any]] = []
+    cap = int(limit) if limit is not None and int(limit) > 0 else None
+    for opp in (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+        .yield_per(200)
+    ):
+        raw = _raw(opp)
+        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        st = str(dc.get("status") or "")
+        if st not in {
+            "researched_external_portal_html",
+            "researched_external_portal",
+            "external_portal_fetch_failed",
+        }:
+            continue
+        scanned += 1
+        if not portal_html_missing_additional_docs(dc):
+            continue
+        state = pipeline_state(opp)
+        completed = [
+            a
+            for a in (state.get("completed") or [])
+            if a not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}
+        ]
+        state["completed"] = completed
+        state["next_action"] = ACTION_DOC_CAPTURE
+        outstanding = list(state.get("outstanding") or [])
+        if ACTION_DOC_CAPTURE not in outstanding:
+            outstanding.insert(0, ACTION_DOC_CAPTURE)
+        state["outstanding"] = outstanding
+        raw["portal_attach_reopen"] = {
+            "at": _utc(),
+            "reason": "pre_attach_chase_double_check",
+            "from_status": st,
+            "had_additional_documents": isinstance(dc.get("additional_documents"), dict),
+            "prior_downloaded_count": int(dc.get("downloaded_count") or 0),
+        }
+        # Keep status so the isolated doc worker hits the terminal+missing path
+        # and re-runs apply_external_portal_evidence (attachment chase).
+        opp.raw_evidence = raw
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        reopened += 1
+        by_status[st] = int(by_status.get(st) or 0) + 1
+        if len(samples) < 12:
+            epr = (
+                dc.get("external_portal_research")
+                if isinstance(dc.get("external_portal_research"), dict)
+                else {}
+            )
+            samples.append(
+                {
+                    "sol": opp.solicitation_number,
+                    "from_status": st,
+                    "url": epr.get("source_url"),
+                }
+            )
+        if cap is not None and reopened >= cap:
+            break
+    if commit and reopened:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "reopened": reopened,
+        "by_status": by_status,
+        "samples": samples,
+        "note": "Portal HTML attachment double-check queued (free).",
     }
 
 
@@ -4353,7 +4463,13 @@ def _advance_doc_opp_isolated(
                     if isinstance(raw_after.get("doc_capture"), dict)
                     else {}
                 )
-                dc_after["portal_addl_docs_pass"] = "v1"
+                from m3.research.external_portal import PORTAL_ATTACH_PASS as _PAP
+
+                # apply_external_portal_evidence already stamps PORTAL_ATTACH_PASS;
+                # keep explicit for reopen path safety.
+                dc_after["portal_addl_docs_pass"] = str(
+                    dc_after.get("portal_addl_docs_pass") or _PAP
+                )
                 raw_after["doc_capture"] = dc_after
                 opp.raw_evidence = raw_after
                 state = pipeline_state(opp)
@@ -4657,23 +4773,38 @@ def run_parallel_doc_capture_batch(
         if lane_key == "portal_links":
             from m3.research.external_portal import portal_html_missing_additional_docs
 
-            portal_addl_rows = (
-                db.query(Opportunity)
-                .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
-                .filter(
-                    Opportunity.raw_evidence.contains(
-                        {"doc_capture": {"status": "researched_external_portal_html"}}
+            # Pull all portal terminals lacking attachments pass v2 (HTML + legacy + failed).
+            portal_addl_rows = []
+            for st_key in (
+                "researched_external_portal_html",
+                "researched_external_portal",
+                "external_portal_fetch_failed",
+            ):
+                portal_addl_rows.extend(
+                    db.query(Opportunity)
+                    .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+                    .filter(
+                        Opportunity.raw_evidence.contains(
+                            {"doc_capture": {"status": st_key}}
+                        )
                     )
+                    .order_by(Opportunity.deadline_at.asc().nulls_last())
+                    .limit(max(1, int(limit)) * 3)
+                    .all()
                 )
-                .order_by(Opportunity.deadline_at.asc().nulls_last())
-                .limit(max(1, int(limit)) * 4)
-                .all()
-            )
-            portal_addl_rows = [
-                o for o in portal_addl_rows if portal_html_missing_additional_docs(
-                    (_raw(o).get("doc_capture") if isinstance(_raw(o).get("doc_capture"), dict) else {})
-                )
-            ]
+            seen_ids: set[str] = set()
+            filtered: list[Opportunity] = []
+            for o in portal_addl_rows:
+                oid = str(o.id)
+                if oid in seen_ids:
+                    continue
+                seen_ids.add(oid)
+                dc_o = _raw(o).get("doc_capture")
+                if portal_html_missing_additional_docs(
+                    dc_o if isinstance(dc_o, dict) else {}
+                ):
+                    filtered.append(o)
+            portal_addl_rows = filtered
 
         def _doc_rank(o: Opportunity) -> tuple:
             raw = _raw(o)

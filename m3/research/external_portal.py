@@ -199,27 +199,26 @@ def extract_neco_additional_document_index_urls(
     return extract_portal_attachment_index_urls(html, page_url=page_url)
 
 
-def portal_html_missing_additional_docs(doc_capture: dict[str, Any] | None) -> bool:
-    """True when portal HTML was kept but on-page attachments were never chased.
+# Stamp after a real on-page attachments chase. Pre-change portal HTML lacks this.
+PORTAL_ATTACH_PASS = "v2"
 
-    Applies to **every** external/portal HTML terminal — not just NECO.
+
+def portal_html_missing_additional_docs(doc_capture: dict[str, Any] | None) -> bool:
+    """True when portal/HTML work has not completed the attachments double-check.
+
+    Owner: we cannot afford to miss attachments on anything done before the
+    chase shipped. Any portal terminal without ``portal_addl_docs_pass=v2``
+    must be reopened — do **not** trust note text or a missing addl blob.
     """
     dc = doc_capture if isinstance(doc_capture, dict) else {}
-    if str(dc.get("status") or "") != "researched_external_portal_html":
+    st = str(dc.get("status") or "")
+    if st not in {
+        "researched_external_portal_html",
+        "researched_external_portal",
+        "external_portal_fetch_failed",
+    }:
         return False
-    addl = dc.get("additional_documents")
-    if isinstance(addl, dict):
-        # Capture already ran (even if zero files / empty index).
-        return False
-    epr = (
-        dc.get("external_portal_research")
-        if isinstance(dc.get("external_portal_research"), dict)
-        else {}
-    )
-    if "additional documents" in str(epr.get("note") or "").lower():
-        return False
-    # Any successful portal HTML without an attachments pass owes a chase.
-    return bool(epr.get("ok") is not False)
+    return str(dc.get("portal_addl_docs_pass") or "") != PORTAL_ATTACH_PASS
 
 
 def extract_portal_attachment_file_urls(

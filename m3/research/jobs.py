@@ -3739,6 +3739,19 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     p_reopen.add_argument("--limit", type=int, default=500)
+    p_portal_attach = sub.add_parser(
+        "reopen-portal-attachments",
+        help=(
+            "Double-check every pre-change portal/HTML row for on-page "
+            "attachments (Additional Documents / PDFs). Free — no SAM credits."
+        ),
+    )
+    p_portal_attach.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Max rows to reopen (0 = all owing the attachments pass)",
+    )
     sub.add_parser(
         "hist-qty-gap-audit",
         help=(
@@ -4209,6 +4222,14 @@ def main(argv: list[str] | None = None) -> int:
             from m3.research.auto_pipeline import bulk_reopen_false_research_completions
 
             out = bulk_reopen_false_research_completions(db, limit=int(args.limit or 500))
+            print(json.dumps(out, indent=2, default=str))
+        elif args.cmd == "reopen-portal-attachments":
+            from m3.research.auto_pipeline import reopen_portal_attachment_debt
+
+            lim = int(getattr(args, "limit", 0) or 0)
+            out = reopen_portal_attachment_debt(
+                db, limit=(lim if lim > 0 else None), commit=True
+            )
             print(json.dumps(out, indent=2, default=str))
         elif args.cmd == "hist-qty-gap-audit":
             from collections import Counter

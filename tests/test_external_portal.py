@@ -61,6 +61,8 @@ def test_neco_url_from_navy_sol():
 
 
 def test_portal_html_missing_additional_docs_detects_legacy():
+    from m3.research.external_portal import PORTAL_ATTACH_PASS
+
     legacy = {
         "status": "researched_external_portal_html",
         "downloaded_count": 0,
@@ -68,28 +70,24 @@ def test_portal_html_missing_additional_docs_detects_legacy():
         "external_portal_research": {
             "source": "neco_portal_html",
             "source_url": "https://www.neco.navy.mil/biz_ops/840-v5.aspx?sol=N0010427QTA23",
-            "note": "Public portal HTML — no SAM Opportunities API credits used.",
+            # Note text alone must NOT clear the debt.
+            "note": "Public portal HTML + Additional Documents — no SAM Opportunities API credits used.",
         },
     }
     assert portal_html_missing_additional_docs(legacy) is True
-    # Non-NECO portal HTML also owes an attachments pass.
-    generic = {
-        "status": "researched_external_portal_html",
-        "downloaded_count": 0,
-        "additional_documents": None,
-        "external_portal_research": {
-            "ok": True,
-            "source": "external_portal_html",
-            "source_url": "https://procurement.example.gov/opp/123",
-            "note": "Public portal HTML — no SAM Opportunities API credits used.",
-        },
-    }
-    assert portal_html_missing_additional_docs(generic) is True
-    legacy_done = {
+    # Non-NECO + legacy dead-end + fetch_failed also owe the pass.
+    for st in (
+        "researched_external_portal_html",
+        "researched_external_portal",
+        "external_portal_fetch_failed",
+    ):
+        assert portal_html_missing_additional_docs({"status": st}) is True
+    done = {
         **legacy,
         "additional_documents": {"index_urls": [], "downloaded_count": 0, "identified_count": 0},
+        "portal_addl_docs_pass": PORTAL_ATTACH_PASS,
     }
-    assert portal_html_missing_additional_docs(legacy_done) is False
+    assert portal_html_missing_additional_docs(done) is False
 
 
 def test_additional_documents_anchor_text_match():

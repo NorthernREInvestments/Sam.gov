@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Double-check all pre-change portal HTML for attachments
+
+- Owner: cannot miss attachments on anything done before the chase. Any portal terminal without `portal_addl_docs_pass=v2` is debt.
+- Job `reopen-portal-attachments` queues all ~HTML/legacy/failed portal rows back onto the free portal lane.
+- Note text alone no longer clears the debt. Build: `20261205-portal-attach-recheck`.
+
 ## 2026-12-05 — All portal HTML checked for attachments
 
 - Owner: **every** external/portal HTML page must be scanned for attachment indexes + PDF/DOCX/XLSX/ZIP (same host) — not NECO-only.
