@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — More doc workers (10 → 16)
+
+- `M3_DOC_CAPTURE_WORKERS` default/prod **16** (hard cap 24); SAM API semaphore raised to match (was stuck at 12).
+- Watch `rate_limited` / bad_request; soft-cap still ignored tonight.
+- Build: `20261205-doc-workers-16`.
+
 ## 2026-12-05 — SAM downloads stalling: ledger race + empty queue monopoly
 
 - Root cause: concurrent doc workers shared `download_policy.tmp`; one `replace` deleted another's temp → `FileNotFoundError` aborted live `list_resources` / downloads (not 429 / soft-cap).

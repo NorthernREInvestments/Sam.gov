@@ -4240,18 +4240,18 @@ def bulk_reopen_false_research_completions(
 
 
 def doc_capture_worker_count() -> int:
-    """Bounded concurrent document workers (default 10, hard cap 20).
+    """Bounded concurrent document workers (default 16, hard cap 24).
 
     Scale via ``M3_DOC_CAPTURE_WORKERS``. Railway headroom is large (~3% of 32
     vCPU observed); external SAM PDF budget + ``_DOC_API_SEMAPHORE`` remain the
-    real ceilings. Raise gradually (5 → 10 → 20) and watch PDF/API errors.
+    real ceilings. Raise gradually and watch PDF/API errors / 429s.
     """
-    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "10").strip()
+    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "16").strip()
     try:
         n = int(float(raw))
     except ValueError:
-        n = 10
-    return max(1, min(20, n))
+        n = 16
+    return max(1, min(24, n))
 
 
 _DOC_CAPTURE_TERMINAL = frozenset(
@@ -4280,9 +4280,9 @@ def _doc_api_semaphore() -> threading.Semaphore:
     global _DOC_API_SEMAPHORE
     with _DOC_API_SEMAPHORE_LOCK:
         if _DOC_API_SEMAPHORE is None:
-            # Allow roughly worker-count concurrent API pulls, hard-capped at 12
-            # so 20 workers still share a bounded outbound stampede.
-            n = min(12, max(4, doc_capture_worker_count()))
+            # Match worker depth so raising M3_DOC_CAPTURE_WORKERS actually
+            # increases concurrent SAM pulls (was hard-capped at 12).
+            n = min(20, max(4, doc_capture_worker_count()))
             _DOC_API_SEMAPHORE = threading.Semaphore(n)
         return _DOC_API_SEMAPHORE
 
@@ -4536,7 +4536,7 @@ def run_parallel_doc_capture_batch(
     """
     from m3.db import SessionLocal
 
-    workers = doc_capture_worker_count() if max_workers is None else max(1, min(20, int(max_workers)))
+    workers = doc_capture_worker_count() if max_workers is None else max(1, min(24, int(max_workers)))
     db = SessionLocal()
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []
@@ -4878,7 +4878,7 @@ def run_parallel_free_research_batch(
 
     from m3.db import SessionLocal
 
-    workers = doc_capture_worker_count() if max_workers is None else max(1, min(20, int(max_workers)))
+    workers = doc_capture_worker_count() if max_workers is None else max(1, min(24, int(max_workers)))
     free_actions = {
         ACTION_VALUE,
         ACTION_HISTORICAL,
