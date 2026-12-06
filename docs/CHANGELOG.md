@@ -2,12 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
-## 2026-12-05 — Doc workers wide open (64; hard cap 256)
+## 2026-12-05 — Throughput: only SAM/OpenAI should pace us
 
-- Owner: stop babysitting concurrency. Prod `M3_DOC_CAPTURE_WORKERS=64`; code hard cap **256**.
-- SAM API semaphore matches workers 1:1 (no hidden 12/20 throttle). Doc batch size/wall scales with workers.
-- 1600 threads would thrash Postgres; real overnight stop remains SAM HTTP 429.
-- Build: `20261205-doc-workers-64`.
+- Drain wall **600s**, interval **45s**; doc/free batches use the full free window (no 55–100s toy slices).
+- Doc workers default/prod **96** (cap 256); step timeouts raised so watchdog does not cancel mid-download.
+- Worth/OpenAI focus uncapped from the old 12 — daily/job budgets remain the spend ceiling.
+- Build: `20261205-throughput-unthrottled`.
 
 ## 2026-12-05 — SAM downloads stalling: ledger race + empty queue monopoly
 

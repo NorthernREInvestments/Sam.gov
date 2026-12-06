@@ -3,7 +3,7 @@
 Owner schedule (local SCHEDULER_TIMEZONE, default America/Denver, DST-aware):
 - Free portals: 08:00 and 15:00 — state/local board + change-watch + OpenAI within budget
 - SAM.gov federal: 05:00, 12:00, 17:00 — discovery + OpenAI triage; PDFs only after OpenAI authorizes
-- Auto funnel drain: every ~90s — advances UI-ready keeps through commercial pipeline
+- Auto funnel drain: every ~45s / 600s wall — advances UI-ready keeps; SAM/OpenAI pace spend
 - Production quality audit: hourly — re-extract stuck .bin/OOXML docs + scrub stale missing-field UI
 - Paid (NextBid): 08:00 — budgeted API calls only (locked unless owner unlocks)
 
@@ -15,6 +15,7 @@ SCHEDULER_ENABLED=false keeps daemons from starting.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -68,10 +69,10 @@ _auto_pipe_scheduler_lock = threading.Lock()
 _auto_pipe_scheduler_started = False
 _auto_pipe_stop_event = threading.Event()
 _auto_pipe_last_result: dict[str, Any] | None = None
-# Shorter cadence: long single drains were monopolizing the worker 30+ min
-# and starving the next cycle. Budgets still hard-cap spend.
-_AUTO_PIPE_INTERVAL_SEC = 90
-_AUTO_PIPE_WALL_CLOCK_SEC = 210  # hard stop so cycles stay snappy
+# Throughput mode: only SAM/OpenAI spend should pace us. Wall/interval are
+# housekeeping so a stuck drain can recycle — not artificial work throttles.
+_AUTO_PIPE_INTERVAL_SEC = int(os.getenv("M3_DRAIN_INTERVAL_SEC") or "45")
+_AUTO_PIPE_WALL_CLOCK_SEC = int(os.getenv("M3_DRAIN_WALL_SEC") or "600")
 
 
 def _status_path() -> Path:
@@ -761,12 +762,8 @@ def _run_post_acquisition_auto_pipeline(
 ) -> dict[str, Any]:
     """Drain the commercial funnel after a discovery slot so new keeps hit the UI.
 
-    Speed layout (owner 30–40 Worth/day):
-      1) bulk reopen empty dual_pass → doc_capture (DB only)
-      2) free worth-path pass (docs + deterministic profiles)
-      3) short free general pass if wall-clock remains
-      4) bounded OpenAI dual-pass if wall-clock + budget remain
-    Wall-clock cap prevents 30+ minute monopolizing drains.
+    Speed layout: burn free work first (docs + commercial), then spend OpenAI
+    until daily/job ceilings. Internal wall/interval are recycle guards only.
     """
     import time as _time
 
@@ -782,10 +779,9 @@ def _run_post_acquisition_auto_pipeline(
     parallel_free: dict[str, Any] = {}
     phase_timings: dict[str, float] = {}
     stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
-    # Fixed slice so free PDF work and OpenAI cannot starve each other.
-    # 210s wall ≈ worth-path + optional general free + guaranteed OpenAI.
-    openai_reserve_sec = 90.0 if allow_openai else 0.0
-    min_free_general_sec = 35.0
+    # Reserve a real OpenAI window; give the rest of the wall to docs/free work.
+    openai_reserve_sec = 120.0 if allow_openai else 0.0
+    min_free_general_sec = 20.0
     free_stop_at = stop_at - openai_reserve_sec
     try:
         from m3.research.drain_watchdog import beat as _watchdog_beat
@@ -794,7 +790,7 @@ def _run_post_acquisition_auto_pipeline(
         try:
             _watchdog_beat("bulk_reopen")
             t_bulk = _time.monotonic()
-            bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=100)
+            bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=400)
             phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
             from m3.research.auto_pipeline import (
                 bulk_repair_stale_next_action_docs_first,
@@ -806,29 +802,24 @@ def _run_post_acquisition_auto_pipeline(
 
             # Keep reopen/repair short so the download + commercial windows are not eaten.
             t_repair = _time.monotonic()
-            stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=200)
+            stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=500)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
-            false_reopen = bulk_reopen_false_research_completions(adb, limit=120)
+            false_reopen = bulk_reopen_false_research_completions(adb, limit=300)
             phase_timings["false_research_reopened"] = int(false_reopen.get("reopened") or 0)
             phase_timings["competitive_reclassified"] = int(
                 false_reopen.get("competitive_reclassified") or 0
             )
-            base_focus = int(focus_limit) if focus_limit is not None else 25
+            base_focus = int(focus_limit) if focus_limit is not None else 80
 
-            # Parallel doc retrieve/extract (four-phase + legacy share advance_one).
-            # Bounded workers; SAM PDF ledger is process-locked; busy mutex per opp.
-            # Use most of the free window (not a 60s toy slice) — Railway CPU was ~2–4%
-            # while 5k+ docs sat queued; artificial time caps were the limiter.
+            # Parallel doc retrieve/extract — use the full free window; workers
+            # + SAM 429 are the only pace. No toy 55–100s sub-slices.
             if _time.monotonic() < free_stop_at - 5:
                 _watchdog_beat("parallel_docs")
                 t_docs = _time.monotonic()
-                # Wide concurrent doc pull — wall clock uses most of free window.
                 doc_workers_n = int(doc_capture_worker_count())
-                doc_slice = min(
-                    free_stop_at, _time.monotonic() + max(100.0, float(doc_workers_n) * 2.5)
-                )
-                doc_limit = max(60, doc_workers_n * 6)
+                doc_slice = free_stop_at
+                doc_limit = max(120, doc_workers_n * 8)
                 doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
                 # After SAM day reset: validate on a small live sample before
                 # unrestricted PDF queue processing.
@@ -871,12 +862,13 @@ def _run_post_acquisition_auto_pipeline(
                 except Exception:
                     pass
             # Parallel free commercial research across many opps (no OpenAI).
-            if _time.monotonic() < free_stop_at - 8:
+            if _time.monotonic() < free_stop_at - 5:
                 _watchdog_beat("parallel_free")
                 t_free_p = _time.monotonic()
-                free_slice = min(free_stop_at, _time.monotonic() + 55.0)
+                free_slice = free_stop_at
+                free_limit = max(80, int(doc_capture_worker_count()) * 4)
                 parallel_free = run_parallel_free_research_batch(
-                    limit=40,
+                    limit=free_limit,
                     max_workers=None,
                     max_steps_per_opp=4,
                     stop_at_monotonic=free_slice,
@@ -900,10 +892,10 @@ def _run_post_acquisition_auto_pipeline(
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
-                        limit=max(limit, 120),
-                        max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
+                        limit=max(limit, 300),
+                        max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
                         allow_openai=False,
-                        focus_limit=max(80, base_focus * 3),
+                        focus_limit=max(200, base_focus * 4),
                         worth_path_only=True,
                         stop_at_monotonic=free_stop_at,
                     )
@@ -913,17 +905,17 @@ def _run_post_acquisition_auto_pipeline(
                     "worth_path_done",
                     f"adv={(round_results[-1] or {}).get('advanced_steps')}",
                 )
-            # 2) Short free general pass only if a real slice remains before OpenAI.
+            # 2) Free general pass if time remains before OpenAI reserve.
             free_left = free_stop_at - _time.monotonic()
             if free_left >= min_free_general_sec:
                 t_free = _time.monotonic()
                 round_results.append(
                     run_auto_pipeline_pass(
                         adb,
-                        limit=max(limit, 100),
-                        max_steps_per_opp=min(4, max(2, int(max_steps_per_opp))),
+                        limit=max(limit, 250),
+                        max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
                         allow_openai=False,
-                        focus_limit=max(40, base_focus * 2),
+                        focus_limit=max(150, base_focus * 3),
                         worth_path_only=False,
                         stop_at_monotonic=free_stop_at,
                     )
@@ -943,11 +935,11 @@ def _run_post_acquisition_auto_pipeline(
                         "free_left_sec": round(free_left, 1),
                     }
                 )
-            # 3) Guaranteed OpenAI window — never skipped because free overran.
+            # 3) Guaranteed OpenAI window — spend until budget/HTTP limits, not focus=12.
             if allow_openai:
                 now_m = _time.monotonic()
-                openai_stop = stop_at if now_m < stop_at - 2 else now_m + 45.0
-                openai_focus = min(12, max(8, base_focus // 2))
+                openai_stop = stop_at if now_m < stop_at - 2 else now_m + 90.0
+                openai_focus = max(24, base_focus)
                 print(
                     f"auto_pipeline_drain openai_window start focus={openai_focus} "
                     f"remain={max(0.0, openai_stop - now_m):.0f}s",
@@ -961,8 +953,8 @@ def _run_post_acquisition_auto_pipeline(
                     round_results.append(
                         run_auto_pipeline_pass(
                             adb,
-                            limit=min(limit, 40),
-                            max_steps_per_opp=2,
+                            limit=max(limit, 80),
+                            max_steps_per_opp=3,
                             allow_openai=True,
                             focus_limit=openai_focus,
                             worth_path_only=False,
@@ -1186,7 +1178,7 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     _watchdog_beat("drain_start", f"forced={force} generation={drain_gen}")
     try:
         result = _run_post_acquisition_auto_pipeline(
-            rounds=3, limit=120, max_steps_per_opp=6, allow_openai=True, focus_limit=25
+            rounds=3, limit=300, max_steps_per_opp=8, allow_openai=True, focus_limit=80
         )
         if isinstance(result, dict):
             result["drain_generation"] = drain_gen

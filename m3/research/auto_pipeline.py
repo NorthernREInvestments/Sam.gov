@@ -4242,14 +4242,14 @@ def bulk_reopen_false_research_completions(
 def doc_capture_worker_count() -> int:
     """Concurrent document workers — owner-scaled via ``M3_DOC_CAPTURE_WORKERS``.
 
-    Default 64. Hard cap 256 (not 1600: beyond that we thrash Postgres sessions
-    and mostly manufacture SAM 429s). Real stop for tonight remains HTTP 429.
+    Default 96. Hard cap 256. Real stop for tonight remains SAM HTTP 429 /
+    OpenAI daily ceilings — not our worker count.
     """
-    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "64").strip()
+    raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "96").strip()
     try:
         n = int(float(raw))
     except ValueError:
-        n = 64
+        n = 96
     return max(1, min(256, n))
 
 

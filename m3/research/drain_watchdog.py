@@ -24,12 +24,13 @@ from m3.config import get_settings
 STALL_SILENCE_SEC = 15.0
 # Grace for lock steal so a beat and a check cannot race.
 LOCK_STALE_SEC = 20.0
-# Per-step soft timeouts (known-long ops get a longer leash but still beat).
-STEP_TIMEOUT_FREE_SEC = 15.0
+# Per-step soft timeouts — long enough that SAM/OpenAI HTTP is the pace,
+# not our watchdog canceling in-flight downloads mid-byte.
+STEP_TIMEOUT_FREE_SEC = 30.0
 # Historical / supplier / competitive / value need live HTTP; keep beating.
-STEP_TIMEOUT_COMMERCIAL_SEC = 45.0
-STEP_TIMEOUT_DOC_SEC = 45.0
-STEP_TIMEOUT_OPENAI_SEC = 90.0
+STEP_TIMEOUT_COMMERCIAL_SEC = 90.0
+STEP_TIMEOUT_DOC_SEC = 120.0
+STEP_TIMEOUT_OPENAI_SEC = 180.0
 
 _T = TypeVar("_T")
 
