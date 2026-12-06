@@ -21,16 +21,18 @@ from typing import Any, Callable, TypeVar
 from m3.config import get_settings
 
 # Soft stall threshold — silent (no heartbeat) for this long ⇒ recover.
+# Keep tight: hung drains must not sit quiet. Long work must keep beating.
 STALL_SILENCE_SEC = 15.0
 # Grace for lock steal so a beat and a check cannot race.
 LOCK_STALE_SEC = 20.0
-# Per-step soft timeouts — long enough that SAM/OpenAI HTTP is the pace,
-# not our watchdog canceling in-flight downloads mid-byte.
-STEP_TIMEOUT_FREE_SEC = 30.0
-# Historical / supplier / competitive / value need live HTTP; keep beating.
-STEP_TIMEOUT_COMMERCIAL_SEC = 90.0
-STEP_TIMEOUT_DOC_SEC = 120.0
-STEP_TIMEOUT_OPENAI_SEC = 180.0
+# Per-step soft timeouts — modest bump over baseline so real HTTP can finish,
+# but still short enough that a wedged step cannot monopolize the drain.
+STEP_TIMEOUT_FREE_SEC = 20.0
+STEP_TIMEOUT_COMMERCIAL_SEC = 60.0
+STEP_TIMEOUT_DOC_SEC = 75.0
+STEP_TIMEOUT_OPENAI_SEC = 120.0
+# How often the background poller looks for heartbeat silence.
+WATCHDOG_POLL_SEC = 3.0
 
 _T = TypeVar("_T")
 
@@ -334,12 +336,13 @@ def start_watchdog_thread() -> bool:
                 check_and_recover()
             except Exception as exc:  # noqa: BLE001
                 print(f"drain_watchdog loop_error={type(exc).__name__}:{exc}"[:160], flush=True)
-            _watchdog_stop.wait(5.0)
+            _watchdog_stop.wait(WATCHDOG_POLL_SEC)
 
     th = threading.Thread(target=_loop, name="m3-drain-watchdog", daemon=True)
     th.start()
     print(
-        f"drain_watchdog started silence_sec={STALL_SILENCE_SEC} lock_stale_sec={LOCK_STALE_SEC}",
+        f"drain_watchdog started silence_sec={STALL_SILENCE_SEC} "
+        f"lock_stale_sec={LOCK_STALE_SEC} poll_sec={WATCHDOG_POLL_SEC}",
         flush=True,
     )
     return True

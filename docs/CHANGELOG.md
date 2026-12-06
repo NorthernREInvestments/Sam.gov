@@ -2,10 +2,17 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Watchdog stays awake (reasonable step leashes)
+
+- Step timeouts pulled back to modest bumps: free 20s / commercial 60s / doc 75s / OpenAI 120s.
+- Stall silence stays **15s**; watchdog poll **3s** so hung drains recover fast. Long work must keep beating.
+- Throughput wall/workers unchanged; tonight still download until SAM 429 (soft-cap ignored).
+- Build: `20261205-watchdog-tight`.
+
 ## 2026-12-05 — Throughput: only SAM/OpenAI should pace us
 
 - Drain wall **600s**, interval **45s**; doc/free batches use the full free window (no 55–100s toy slices).
-- Doc workers default/prod **96** (cap 256); step timeouts raised so watchdog does not cancel mid-download.
+- Doc workers default/prod **96** (cap 256).
 - Worth/OpenAI focus uncapped from the old 12 — daily/job budgets remain the spend ceiling.
 - Build: `20261205-throughput-unthrottled`.
 
