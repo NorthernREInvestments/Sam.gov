@@ -2058,37 +2058,41 @@ def apply_external_portal_evidence(
 
     from m3.research.external_portal import PORTAL_ATTACH_PASS
 
-    # Always persist an attachments-pass record (even empty) so reopen logic
-    # knows this page was double-checked for on-page docs.
+    research_ok = bool(research.get("ok"))
+    # Persist attachments-pass record only after a successful HTML fetch + chase.
+    # Failed fetches must NOT stamp the pass — otherwise we permanently skip them.
     addl_record = (
         addl
         if addl
-        else {
-            "index_urls": [],
-            "saved": [],
-            "failed": [],
-            "identified_count": 0,
-            "downloaded_count": 0,
-        }
+        else (
+            {
+                "index_urls": [],
+                "saved": [],
+                "failed": [],
+                "identified_count": 0,
+                "downloaded_count": 0,
+            }
+            if research_ok
+            else None
+        )
     )
     capture = {
         "at": _utc(),
         "status": "researched_external_portal_html"
-        if research.get("ok")
+        if research_ok
         else "external_portal_fetch_failed",
         "downloaded_count": len(saved_docs),
         "identified_count": max(
             len(link_list),
-            int(addl_record.get("identified_count") or 0),
+            int((addl_record or {}).get("identified_count") or 0),
             len(saved_docs),
         ),
         "text_chars": len(evidence) if evidence else int(result.get("text_chars") or 0),
         "documents": doc_rows,
         "external_attachment_links": link_list[:12],
         "additional_documents": addl_record,
-        "portal_addl_docs_pass": PORTAL_ATTACH_PASS,
         "external_portal_research": {
-            "ok": bool(research.get("ok")),
+            "ok": research_ok,
             "tried": research.get("tried"),
             "attempts": research.get("attempts"),
             "source": result.get("source"),
@@ -2098,9 +2102,14 @@ def apply_external_portal_evidence(
             "register_note": capture_note,
         },
         "failure_reason": None
-        if research.get("ok")
+        if research_ok
         else "external_portal_html_fetch_failed",
     }
+    if research_ok:
+        capture["portal_addl_docs_pass"] = PORTAL_ATTACH_PASS
+    else:
+        # Clear any prior false stamp so the portal lane retries after SSL/curl fixes.
+        capture.pop("portal_addl_docs_pass", None)
     if qty is not None:
         try:
             qf = float(qty)

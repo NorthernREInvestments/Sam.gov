@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Portal NECO SSL: install curl; never stamp pass on fetch fail
+
+- Prod NECO fetches were failing `CERTIFICATE_VERIFY_FAILED` because the slim image had no `curl` (httpx fallback).
+- Dockerfile installs `curl` + `ca-certificates`. Failed portal fetches no longer stamp `portal_addl_docs_pass` (so they retry).
+- Build: `20261206-portal-curl-ssl`.
+
 ## 2026-12-05 — Double-check all pre-change portal HTML for attachments
 
 - Owner: cannot miss attachments on anything done before the chase. Any portal terminal without `portal_addl_docs_pass=v2` is debt.

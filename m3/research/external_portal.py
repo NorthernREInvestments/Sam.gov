@@ -83,8 +83,15 @@ def fetch_portal_html(url: str, *, timeout: float = 30.0) -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "error": f"url_rejected:{exc}", "url": url}
 
-    curl = "curl.exe" if sys.platform.startswith("win") else "curl"
-    if shutil.which(curl):
+    # Prefer curl — NECO/DIBBS often break plain httpx TLS in slim containers.
+    curl_candidates = []
+    if sys.platform.startswith("win"):
+        curl_candidates.append("curl.exe")
+    else:
+        curl_candidates.extend(["curl", "/usr/bin/curl"])
+    curl = next((c for c in curl_candidates if shutil.which(c) or Path(c).is_file()), None)
+    curl_error: str | None = None
+    if curl:
         tmp = Path(tempfile.mkstemp(prefix="m3_portal_")[1])
         try:
             cmd = [
@@ -122,30 +129,36 @@ def fetch_portal_html(url: str, *, timeout: float = 30.0) -> dict[str, Any]:
                     "html": body,
                     "via": "curl",
                 }
-            return {
-                "ok": False,
-                "error": f"http_{status or '0'}",
-                "url": final,
-                "via": "curl",
-            }
+            err_tail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:160]
+            curl_error = f"http_{status or '0'}" + (f":{err_tail}" if err_tail else "")
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "url": safe}
+            curl_error = f"{type(exc).__name__}:{exc}"
         finally:
             try:
                 tmp.unlink(missing_ok=True)
             except Exception:
                 pass
 
-    # Last resort: httpx (often fails SSL on NECO).
+    # Last resort: httpx (often fails SSL on NECO when curl is missing).
     try:
         from m3.research.http_util import fetch_text
 
         status, final, text = fetch_text(safe, timeout=timeout)
         if status < 400 and text:
             return {"ok": True, "status": status, "url": final, "html": text, "via": "httpx"}
-        return {"ok": False, "error": f"http_{status}", "url": final, "via": "httpx"}
+        return {
+            "ok": False,
+            "error": f"http_{status}" + (f";curl:{curl_error}" if curl_error else ""),
+            "url": final,
+            "via": "httpx",
+        }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "url": safe}
+        detail = f"{type(exc).__name__}:{exc}"
+        if curl_error:
+            detail = f"{detail};curl:{curl_error}"
+        elif curl is None:
+            detail = f"{detail};curl_missing"
+        return {"ok": False, "error": detail, "url": safe}
 
 
 def _strip_tags(html: str) -> str:
