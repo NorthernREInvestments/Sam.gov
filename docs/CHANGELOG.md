@@ -2,7 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
-## 2026-12-06 — Reopen duals with missing package blobs`n`n- Dual seats with download stamps but no durable `/data/package_blobs` file were looping on truncated 8k excerpts (`package_prep_truncated`) with `## 2026-12-06 — Four-phase idle` OpenAI spend.`n- `_step_dual_pass` now requeues those to doc_capture. Build: `20261206-missing-blob-reopen`.`n`n## 2026-12-06 — Four-phase idle no longer starves dual/commercial
+## 2026-12-06 — Reopen duals with missing package blobs
+
+- Dual seats with download stamps but no durable `/data/package_blobs` file were
+  looping on truncated 8k excerpts (`package_prep_truncated`) with $0 OpenAI spend.
+- `_step_dual_pass` now requeues those to doc_capture. Build: `20261206-missing-blob-reopen`.
+
+## 2026-12-06 — Four-phase idle no longer starves dual/commercial
 
 - `advance_one` falls through to legacy ladder when four-phase returns idle but
   `decide_next_action` still has dual/value/supplier work.
