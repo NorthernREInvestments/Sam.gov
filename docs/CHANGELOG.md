@@ -2,6 +2,20 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Fix doc-lane DB storm (idle-in-transaction kills)
+
+- Root cause: 96 doc workers held open DB transactions across SAM/portal HTTP; Postgres `idle_in_transaction_session_timeout=30s` killed them mid-download → OperationalError / PendingRollbackError (365/366 “errors”, near-zero downloads).
+- Raise idle-in-txn timeout to 5m (still bounded); enlarge pool (25+55); recycle connections.
+- Release/commit txn before SAM download I/O; close pre-check session before network steps; classify `db_conn` skips in logs.
+- Build: `20261206-db-idle-txn`.
+
+## 2026-12-06 — Repo hygiene: remove obsolete runners / TEMP / stale docs
+
+- Deleted `scripts/archive/build_runners/*` (Build 001–002p acceptance/runners).
+- Cleared `TEMP/` diagnostic dumps and local `data/acceptance` job residue.
+- Removed active-docs dumps `BUILD_002I_VERIFIED_OPPORTUNITIES.json` and stale `RELEASE_ROADMAP.md` (002I copy remains in `docs/acceptance_archive/`).
+- Kept all `tests/test_*.py` — every module still targets live `m3/` code.
+
 ## 2026-12-06 — Worth efficiency: fake dual, bool qty, OpenAI queue
 
 - Clear `review_complete` without OpenAI method (deterministic leftovers); requeue for real dual-pass.

@@ -151,10 +151,19 @@ def collect_population() -> dict[str, Any]:
                     _merge_row(r)
                     cache_listing_ids += 1
 
-    prior = _load_json(docs / "BUILD_002I_VERIFIED_OPPORTUNITIES.json") or {}
+    archive = docs / "acceptance_archive"
+    prior = (
+        _load_json(archive / "BUILD_002I_VERIFIED_OPPORTUNITIES.json")
+        or _load_json(docs / "BUILD_002I_VERIFIED_OPPORTUNITIES.json")
+        or {}
+    )
     prior_ops = list(prior.get("opportunities") or [])
-    j_acc = _load_json(docs / "BUILD_002J_ACCEPTANCE.json") or {}
-    i_acc = _load_json(docs / "BUILD_002I_NEXTBID_ACCEPTANCE.json") or {}
+    j_acc = _load_json(archive / "BUILD_002J_ACCEPTANCE.json") or _load_json(docs / "BUILD_002J_ACCEPTANCE.json") or {}
+    i_acc = (
+        _load_json(archive / "BUILD_002I_NEXTBID_ACCEPTANCE.json")
+        or _load_json(docs / "BUILD_002I_NEXTBID_ACCEPTANCE.json")
+        or {}
+    )
 
     return {
         "by_id": by_id,

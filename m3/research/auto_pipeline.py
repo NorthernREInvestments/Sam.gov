@@ -4108,6 +4108,23 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
     }
 
 
+def _release_db_txn_before_io(db: Session) -> None:
+    """Commit/rollback so HTTP waits are not Postgres 'idle in transaction'.
+
+    Parallel doc workers were holding open transactions across SAM/portal
+    downloads; with idle_in_transaction_session_timeout the server killed the
+    connection mid-wait and the batch logged hundreds of OperationalErrors.
+    """
+    try:
+        if db.in_transaction():
+            db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
     from m3.research.package import acquire_solicitation_package
 
@@ -4145,6 +4162,8 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
 
             from m3.research.sam_documents import download_docs_for_pipeline_item
 
+            # Persist package row work, then drop the txn before HTTP.
+            _release_db_txn_before_io(db)
             notice_id = _sam_notice_id(opp)
             raw0 = _raw(opp)
             sam_item = {
@@ -4791,6 +4810,14 @@ def _advance_doc_opp_isolated(
                 }
         except Exception:
             pass
+        # Drop the pre-check session before network steps — holding it open doubled
+        # pool usage and left dozens of idle-in-transaction backends during HTTP.
+        sol_cached = str(getattr(opp, "solicitation_number", None) or opp_id)[:64]
+        try:
+            db.close()
+        except Exception:
+            pass
+        db = None  # type: ignore[assignment]
         with _doc_api_semaphore():
             # At most one capture + one package pull per opp in this worker.
             steps = max(1, min(2, int(max_steps)))
@@ -4800,13 +4827,14 @@ def _advance_doc_opp_isolated(
                 run_with_timeout,
             )
 
+            last_next_action = None
             for fn in (_step_doc_capture, _step_package)[:steps]:
                 if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
                     stop_at_monotonic
                 ):
                     break
                 step_t0 = _time_mod.monotonic()
-                sol_label = str(getattr(opp, "solicitation_number", None) or opp_id)[:64]
+                sol_label = sol_cached
                 _wd_beat("doc_step", f"{fn.__name__}:{sol_label}")
                 step_fn = fn
                 captured_oid = opp_id
@@ -4824,6 +4852,8 @@ def _advance_doc_opp_isolated(
                         o2 = sdb.get(Opportunity, oid2)
                         if o2 is None:
                             return {"ok": False, "error": "missing_opp"}
+                        # End the SELECT txn before long HTTP inside step_fn.
+                        _release_db_txn_before_io(sdb)
                         res = dict(step_fn(sdb, o2) or {})
                         state = pipeline_state(o2)
                         action_name = str(res.get("action") or "")
@@ -4857,9 +4887,15 @@ def _advance_doc_opp_isolated(
                             sdb.rollback()
                         except Exception:
                             pass
+                        err = f"{type(exc).__name__}:{exc}"[:200]
+                        skipped = None
+                        low = err.lower()
+                        if "operationalerror" in low or "ssl connection" in low or "pendingrollback" in low:
+                            skipped = "db_conn"
                         return {
                             "ok": False,
-                            "error": f"{type(exc).__name__}:{exc}"[:200],
+                            "error": err,
+                            "skipped": skipped,
                             "advanced_steps": 0,
                         }
                     finally:
@@ -4876,23 +4912,13 @@ def _advance_doc_opp_isolated(
                 out = dict(out or {}) if isinstance(out, dict) else {"ok": False}
                 out["elapsed_sec"] = round(_time_mod.monotonic() - step_t0, 3)
                 details.append(out)
+                if out.get("next_action"):
+                    last_next_action = out.get("next_action")
                 if not _ok_step or out.get("skipped") == "watchdog_step_timeout":
                     break
                 if out.get("ok") or out.get("downloaded_count") or out.get("advanced"):
                     advanced += 1
                 if out.get("queued"):
-                    break
-                # Refresh local handle after isolated commit.
-                try:
-                    db.expire_all()
-                    try:
-                        oid_r = UUID(str(opp_id))
-                    except Exception:
-                        oid_r = opp_id  # type: ignore[assignment]
-                    opp = db.get(Opportunity, oid_r)
-                    if opp is None:
-                        break
-                except Exception:
                     break
         return {
             "ok": True,
@@ -4900,14 +4926,15 @@ def _advance_doc_opp_isolated(
             "advanced_steps": advanced,
             "details": details[:6],
             "elapsed_sec": round(_time_mod.monotonic() - t0, 3),
-            "solicitation_number": getattr(opp, "solicitation_number", None),
-            "next_action": (pipeline_state(opp).get("next_action") if opp is not None else None),
+            "solicitation_number": sol_cached,
+            "next_action": last_next_action,
         }
     except Exception as exc:  # noqa: BLE001
-        try:
-            db.rollback()
-        except Exception:
-            pass
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
         return {
             "ok": False,
             "opportunity_id": opp_id,
@@ -4916,10 +4943,11 @@ def _advance_doc_opp_isolated(
             "elapsed_sec": round(_time_mod.monotonic() - t0, 3),
         }
     finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         _release_doc_opp(opp_id)
 
 
@@ -5306,7 +5334,27 @@ def run_parallel_doc_capture_batch(
     portal_or_empty = 0
     skip_counts: dict[str, int] = {}
     for r in results:
-        sk = str(r.get("skipped") or "") or ("error" if r.get("error") else "ok")
+        sk = str(r.get("skipped") or "")
+        if not sk:
+            err = str(r.get("error") or "")
+            low = err.lower()
+            if "operationalerror" in low or "ssl connection" in low or "pendingrollback" in low:
+                sk = "db_conn"
+            elif err:
+                sk = "error"
+            else:
+                sk = "ok"
+        # Nested step details may carry db_conn when the outer wrapper looked ok.
+        if sk == "ok":
+            for d in r.get("details") or []:
+                if isinstance(d, dict) and d.get("skipped") == "db_conn":
+                    sk = "db_conn"
+                    break
+                if isinstance(d, dict) and d.get("error") and not d.get("ok"):
+                    el = str(d.get("error") or "").lower()
+                    if "operationalerror" in el or "ssl connection" in el:
+                        sk = "db_conn"
+                        break
         skip_counts[sk] = int(skip_counts.get(sk) or 0) + 1
         for d in r.get("details") or []:
             if not isinstance(d, dict):
@@ -5479,6 +5527,17 @@ def run_parallel_free_research_batch(
             opp = sdb.get(Opportunity, uuid_oid)
             if opp is None:
                 return {"ok": False, "opportunity_id": oid, "advanced_steps": 0, "error": "missing"}
+            sol_label = str(getattr(opp, "solicitation_number", None) or oid)[:64]
+            try:
+                na_seed = decide_next_action(opp)
+            except Exception:
+                na_seed = ""
+            # Don't hold the pre-check session across free HTTP / USAspending waits.
+            try:
+                sdb.close()
+            except Exception:
+                pass
+            sdb = None  # type: ignore[assignment]
             steps = max(1, min(6, int(max_steps_per_opp)))
             for _ in range(steps):
                 if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
@@ -5490,15 +5549,9 @@ def run_parallel_free_research_batch(
                     run_with_timeout,
                 )
 
-                sol_label = str(getattr(opp, "solicitation_number", None) or oid)[:64]
                 _wd_beat("parallel_free_step", sol_label)
                 step_oid = uuid_oid
-                try:
-                    na_now = decide_next_action(
-                        sdb.get(Opportunity, uuid_oid) or opp  # type: ignore[arg-type]
-                    )
-                except Exception:
-                    na_now = ""
+                na_now = na_seed
                 free_timeout = (
                     STEP_TIMEOUT_COMMERCIAL_SEC
                     if na_now
@@ -5520,6 +5573,7 @@ def run_parallel_free_research_batch(
                         o2 = sdb2.get(Opportunity, step_oid)
                         if o2 is None:
                             return {"ok": False, "error": "missing", "advanced": False}
+                        _release_db_txn_before_io(sdb2)
                         res = advance_one(sdb2, o2, allow_openai=False)
                         try:
                             _fm(o2, "raw_evidence")
@@ -5555,14 +5609,8 @@ def run_parallel_free_research_batch(
                     advanced += 1
                 if not _ok_step or out.get("skipped") == "watchdog_step_timeout":
                     break
-                try:
-                    sdb.expire_all()
-                    opp = sdb.get(Opportunity, uuid_oid)
-                    if opp is None:
-                        break
-                except Exception:
-                    break
-                na = decide_next_action(opp)
+                na = str(out.get("next_action") or na_seed or "")
+                na_seed = na
                 if na not in free_actions or out.get("queued") or out.get("skipped") in {
                     "openai_disabled",
                     "wall_clock",
@@ -5575,8 +5623,8 @@ def run_parallel_free_research_batch(
                 "ok": True,
                 "opportunity_id": oid,
                 "advanced_steps": advanced,
-                "next_action": decide_next_action(opp),
-                "solicitation_number": getattr(opp, "solicitation_number", None),
+                "next_action": na_seed,
+                "solicitation_number": sol_label,
             }
         except Exception as exc:  # noqa: BLE001
             return {
@@ -5586,10 +5634,11 @@ def run_parallel_free_research_batch(
                 "error": f"{type(exc).__name__}:{exc}"[:200],
             }
         finally:
-            try:
-                sdb.close()
-            except Exception:
-                pass
+            if sdb is not None:
+                try:
+                    sdb.close()
+                except Exception:
+                    pass
             _release_doc_opp(oid)
             try:
                 from m3.research.drain_watchdog import bind_drain_generation as _unbind

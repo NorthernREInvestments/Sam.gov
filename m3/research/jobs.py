@@ -1431,7 +1431,7 @@ def cmd_acceptance_002q(db: Session, *, reuse_artifacts: bool = False) -> dict[s
             "data/acceptance/_tmp_stage_b_c_audit.json",
         ],
         "historical_build_reports_archived_to": "docs/acceptance_archive/",
-        "obsolete_build_runners_archived_to": "scripts/archive/build_runners/",
+        "obsolete_build_runners_removed": True,
         "canonical_runner": "python -m m3.research.jobs",
         "components_consolidated": [
             "m3/research/jobs.py",
@@ -1504,7 +1504,7 @@ def cmd_acceptance_002q(db: Session, *, reuse_artifacts: bool = False) -> dict[s
 ## Hygiene
 
 - Temps removed; reports archived under `docs/acceptance_archive/`.
-- Obsolete runners under `scripts/archive/build_runners/`.
+- Obsolete build runners removed (canonical runner only).
 - App import after cleanup: {ui.get('app_import_ok')}
 
 Await owner acceptance before Railway deploy. NextBid remains locked.
