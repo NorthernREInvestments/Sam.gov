@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — All portal HTML checked for attachments
+
+- Owner: **every** external/portal HTML page must be scanned for attachment indexes + PDF/DOCX/XLSX/ZIP (same host) — not NECO-only.
+- Labels: Additional Documents / Attachments / View Documents / Download Documents / Supporting Documents / Attached Files.
+- Legacy `researched_external_portal_html` without an attachments pass is reopened on the portal lane. Build: `20261205-portal-attach-all`.
+
 ## 2026-12-05 — Portal HTML must chase Additional Documents
 
 - Owner: external/portal HTML is not done if the page has attachment links (NECO “Click here for Additional Documents”).

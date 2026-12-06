@@ -4652,7 +4652,7 @@ def run_parallel_doc_capture_batch(
             .limit(max(1, int(limit)) * 2)
             .all()
         )
-        # Older NECO HTML-only terminals never chased Additional Documents —
+        # Older portal HTML-only terminals never chased on-page attachments —
         # pull them into the free portal lane even if next_action already moved on.
         if lane_key == "portal_links":
             from m3.research.external_portal import portal_html_missing_additional_docs

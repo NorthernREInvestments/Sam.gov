@@ -1,6 +1,8 @@
 from m3.research.external_portal import (
     extract_neco_additional_document_index_urls,
     extract_neco_attachment_file_urls,
+    extract_portal_attachment_file_urls,
+    extract_portal_attachment_index_urls,
     neco_url_from_solicitation,
     parse_neco_html,
     portal_html_missing_additional_docs,
@@ -70,6 +72,19 @@ def test_portal_html_missing_additional_docs_detects_legacy():
         },
     }
     assert portal_html_missing_additional_docs(legacy) is True
+    # Non-NECO portal HTML also owes an attachments pass.
+    generic = {
+        "status": "researched_external_portal_html",
+        "downloaded_count": 0,
+        "additional_documents": None,
+        "external_portal_research": {
+            "ok": True,
+            "source": "external_portal_html",
+            "source_url": "https://procurement.example.gov/opp/123",
+            "note": "Public portal HTML — no SAM Opportunities API credits used.",
+        },
+    }
+    assert portal_html_missing_additional_docs(generic) is True
     legacy_done = {
         **legacy,
         "additional_documents": {"index_urls": [], "downloaded_count": 0, "identified_count": 0},
@@ -86,3 +101,20 @@ def test_additional_documents_anchor_text_match():
         html, page_url="https://www.neco.navy.mil/biz_ops/840-v5.aspx?sol=N0010427QTA23"
     )
     assert idxs and "necoattach.aspx" in idxs[0]
+
+
+def test_generic_portal_attachment_links_same_host():
+    html = """
+    <html><body>
+      <a href="/docs/view_attachments.aspx?id=99">View Documents</a>
+      <a href="/files/RFQ-123.pdf">RFQ-123.pdf</a>
+      <a href="https://evil.example/ads/spam.pdf">spam</a>
+    </body></html>
+    """
+    base = "https://procurement.example.gov/opp/123"
+    idxs = extract_portal_attachment_index_urls(html, page_url=base)
+    assert idxs and "view_attachments.aspx" in idxs[0]
+    files = extract_portal_attachment_file_urls(html, page_url=base)
+    assert len(files) == 1
+    assert files[0]["name"] == "RFQ-123.pdf"
+    assert "procurement.example.gov" in files[0]["url"]

@@ -4,8 +4,9 @@ SAM often returns a portal URL instead of PDF bytes. That is not a dead end —
 the HTML page frequently has firm qty, NSN, FOB, and deadline. Fetching these
 links is free (no SAM Opportunities API credits).
 
-NECO also hosts an "Additional Documents" index (``necoattach.aspx``) with the
-solicitation PDF — those bytes must be captured into durable storage too.
+Every portal HTML page must also be checked for attachments: "Additional
+Documents" / Attachments indexes and direct PDF/DOCX/XLSX/ZIP links (same host).
+NECO ``necoattach.aspx`` is the common case; the same chase runs for all portals.
 """
 
 from __future__ import annotations
@@ -27,9 +28,12 @@ _NECO_BASE = "https://www.neco.navy.mil"
 _NECO_ATTACH_INDEX_RE = re.compile(
     r"""(?i)href=["']([^"']*necoattach\.aspx\?[^"']+)["']"""
 )
-# Owner screenshot: "Click here for Additional Documents" — catch by label too.
-_ADDITIONAL_DOCS_ANCHOR_RE = re.compile(
-    r"""(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>\s*[^<]*Additional\s+Documents[^<]*</a>"""
+# Owner: any portal HTML may link attachments — catch by common labels.
+_DOCS_ANCHOR_RE = re.compile(
+    r"""(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>\s*[^<]*"""
+    r"""(?:Additional\s+Documents?|Attachments?|View\s+Documents?|"""
+    r"""Download\s+(?:Documents?|Files?|Attachments?)|Supporting\s+Documents?|"""
+    r"""Solicitation\s+Documents?|Attached\s+Files?)[^<]*</a>"""
 )
 _NECO_FILE_HREF_RE = re.compile(
     r"""(?i)href=["']([^"']*necoattach/[^"']+\.(?:pdf|docx?|xlsx?|zip))["']"""
@@ -37,9 +41,31 @@ _NECO_FILE_HREF_RE = re.compile(
 _GENERIC_FILE_HREF_RE = re.compile(
     r"""(?i)href=["']([^"']+\.(?:pdf|docx?|xlsx?|zip))["']"""
 )
+_FILE_EXT_RE = re.compile(r"(?i)\.(?:pdf|docx?|xlsx?|zip)(?:$|\?)")
 _SOL_FROM_URL_RE = re.compile(
     r"(?i)[?&](?:soln(?:13)?|sol)=([A-Za-z0-9\-]+)"
 )
+
+
+def _same_portal_host(candidate: str, page_url: str | None) -> bool:
+    """Allow same host (or NECO sibling) — never chase random off-portal ads."""
+    try:
+        ch = (urlparse(candidate).hostname or "").lower()
+        ph = (urlparse(page_url or "").hostname or "").lower()
+    except Exception:
+        return False
+    if not ch:
+        return False
+    if ch in _NECO_HOSTS or ch.endswith(".neco.navy.mil"):
+        return True
+    if not ph:
+        return True  # no page host — still require public HTTPS via validate later
+    if ch == ph:
+        return True
+    # www. vs apex
+    if ch.removeprefix("www.") == ph.removeprefix("www."):
+        return True
+    return False
 
 
 def is_neco_url(url: str) -> bool:
@@ -131,10 +157,10 @@ def _strip_tags(html: str) -> str:
     return text.strip()
 
 
-def extract_neco_additional_document_index_urls(
+def extract_portal_attachment_index_urls(
     html: str, *, page_url: str | None = None
 ) -> list[str]:
-    """Find NECO ``Click here for Additional Documents`` index links."""
+    """Find attachment-index links on any portal HTML (NECO Additional Documents, etc.)."""
     base = page_url or _NECO_BASE
     out: list[str] = []
     seen: set[str] = set()
@@ -146,26 +172,37 @@ def extract_neco_additional_document_index_urls(
         full = urljoin(base, h)
         if full in seen:
             return
+        if not _same_portal_host(full, page_url):
+            return
         low = full.lower()
-        if require_attachish and (
-            "necoattach" not in low and "attach" not in low and "document" not in low
+        if require_attachish and not re.search(
+            r"(?i)necoattach|attach|document|download|file", low
         ):
+            return
+        # Direct files belong in the file list, not the index list.
+        if _FILE_EXT_RE.search(low.split("#")[0]):
             return
         seen.add(full)
         out.append(full)
 
     for m in _NECO_ATTACH_INDEX_RE.finditer(html or ""):
         _add(m.group(1) or "", require_attachish=False)
-    for m in _ADDITIONAL_DOCS_ANCHOR_RE.finditer(html or ""):
+    for m in _DOCS_ANCHOR_RE.finditer(html or ""):
         _add(m.group(1) or "", require_attachish=True)
     return out
 
 
-def portal_html_missing_additional_docs(doc_capture: dict[str, Any] | None) -> bool:
-    """True when portal HTML was kept but Additional Documents were never chased.
+def extract_neco_additional_document_index_urls(
+    html: str, *, page_url: str | None = None
+) -> list[str]:
+    """Alias — NECO + generic portal attachment index links."""
+    return extract_portal_attachment_index_urls(html, page_url=page_url)
 
-    Older HTML-only runs stamped ``researched_external_portal_html`` with qty/text
-    and never followed the circled NECO ``Additional Documents`` link.
+
+def portal_html_missing_additional_docs(doc_capture: dict[str, Any] | None) -> bool:
+    """True when portal HTML was kept but on-page attachments were never chased.
+
+    Applies to **every** external/portal HTML terminal — not just NECO.
     """
     dc = doc_capture if isinstance(doc_capture, dict) else {}
     if str(dc.get("status") or "") != "researched_external_portal_html":
@@ -179,32 +216,16 @@ def portal_html_missing_additional_docs(doc_capture: dict[str, Any] | None) -> b
         if isinstance(dc.get("external_portal_research"), dict)
         else {}
     )
-    blob = " ".join(
-        str(x or "")
-        for x in (
-            epr.get("source"),
-            epr.get("source_url"),
-            epr.get("note"),
-            dc.get("extracted_text"),
-        )
-    ).lower()
-    links = dc.get("external_attachment_links") or []
-    for item in links[:8]:
-        if isinstance(item, str):
-            blob += " " + item.lower()
-        elif isinstance(item, dict):
-            blob += " " + str(item.get("url") or "").lower()
-    if "neco" not in blob:
-        return False
     if "additional documents" in str(epr.get("note") or "").lower():
         return False
-    return True
+    # Any successful portal HTML without an attachments pass owes a chase.
+    return bool(epr.get("ok") is not False)
 
 
-def extract_neco_attachment_file_urls(
+def extract_portal_attachment_file_urls(
     html: str, *, page_url: str | None = None
 ) -> list[dict[str, str]]:
-    """Parse Attached Files table on ``necoattach.aspx`` into absolute file URLs."""
+    """Parse PDF/DOCX/XLSX/ZIP hrefs on a portal page (same host only)."""
     base = page_url or _NECO_BASE
     files: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -216,17 +237,37 @@ def extract_neco_attachment_file_urls(
             full = urljoin(base, href)
             if full in seen:
                 continue
-            # Stay on NECO — never chase off-portal ads.
-            try:
-                host = (urlparse(full).hostname or "").lower()
-            except Exception:
-                continue
-            if host not in _NECO_HOSTS and not host.endswith(".neco.navy.mil"):
+            if not _same_portal_host(full, page_url):
                 continue
             seen.add(full)
-            name = Path(urlparse(full).path).name or "neco_attachment.bin"
+            name = Path(urlparse(full).path).name or "portal_attachment.bin"
             files.append({"url": full, "name": name})
+    # Broader discovery (attachment/download path tokens without file ext).
+    try:
+        from m3.research.documents import find_attachment_urls
+
+        for u in find_attachment_urls(html or "", base)[:20]:
+            if u in seen:
+                continue
+            if not _same_portal_host(u, page_url):
+                continue
+            low = u.lower().split("#")[0]
+            if not _FILE_EXT_RE.search(low):
+                # Index-ish paths handled separately.
+                continue
+            seen.add(u)
+            name = Path(urlparse(u).path).name or "portal_attachment.bin"
+            files.append({"url": u, "name": name})
+    except Exception:
+        pass
     return files
+
+
+def extract_neco_attachment_file_urls(
+    html: str, *, page_url: str | None = None
+) -> list[dict[str, str]]:
+    """Alias — portal attachment file URLs (NECO + same-host generic)."""
+    return extract_portal_attachment_file_urls(html, page_url=page_url)
 
 
 def fetch_portal_bytes(url: str, *, timeout: float = 45.0) -> dict[str, Any]:
@@ -297,7 +338,7 @@ def _portal_docs_dir(solicitation_number: str | None = None) -> Path:
     return root
 
 
-def capture_neco_additional_documents(
+def capture_portal_attachments(
     html: str,
     *,
     page_url: str | None = None,
@@ -305,26 +346,56 @@ def capture_neco_additional_documents(
     timeout: float = 45.0,
     max_files: int = 8,
 ) -> dict[str, Any]:
-    """Follow NECO Additional Documents → download PDFs to durable portal_docs.
+    """Follow on-page attachment links → download files to durable portal_docs.
 
-    Free (no SAM API). Bytes are written before return (keep-before-use).
+    Works for NECO Additional Documents **and** any same-host portal HTML with
+    PDF/DOCX/XLSX/ZIP (or Attachments/Documents index pages). Free — no SAM API.
+    Bytes are written before return (keep-before-use).
     """
-    index_urls = extract_neco_additional_document_index_urls(html, page_url=page_url)
-    # Also accept being passed the attach page HTML directly.
-    file_urls = extract_neco_attachment_file_urls(html, page_url=page_url)
+    index_urls = extract_portal_attachment_index_urls(html, page_url=page_url)
+    file_urls = extract_portal_attachment_file_urls(html, page_url=page_url)
     index_attempts: list[dict[str, Any]] = []
     for idx in index_urls[:3]:
+        # Index URL that is already a file.
+        if _FILE_EXT_RE.search((idx or "").lower().split("#")[0]):
+            name = Path(urlparse(idx).path).name or "portal_attachment.bin"
+            file_urls.append({"url": idx, "name": name})
+            index_attempts.append({"url": idx, "ok": True, "error": None, "direct_file": True})
+            continue
         fetched = fetch_portal_html(idx, timeout=min(30.0, timeout))
         attempt = {"url": idx, "ok": bool(fetched.get("ok")), "error": fetched.get("error")}
         index_attempts.append(attempt)
         if not fetched.get("ok"):
             continue
+        idx_html = str(fetched.get("html") or "")
+        idx_url = str(fetched.get("url") or idx)
         file_urls.extend(
-            extract_neco_attachment_file_urls(
-                str(fetched.get("html") or ""),
-                page_url=str(fetched.get("url") or idx),
-            )
+            extract_portal_attachment_file_urls(idx_html, page_url=idx_url)
         )
+        # Nested "Additional Documents" style indexes (one level).
+        for nested in extract_portal_attachment_index_urls(idx_html, page_url=idx_url)[:2]:
+            if nested == idx or nested in {a.get("url") for a in index_attempts}:
+                continue
+            if _FILE_EXT_RE.search((nested or "").lower().split("#")[0]):
+                name = Path(urlparse(nested).path).name or "portal_attachment.bin"
+                file_urls.append({"url": nested, "name": name})
+                continue
+            nested_got = fetch_portal_html(nested, timeout=min(25.0, timeout))
+            index_attempts.append(
+                {
+                    "url": nested,
+                    "ok": bool(nested_got.get("ok")),
+                    "error": nested_got.get("error"),
+                    "nested": True,
+                }
+            )
+            if nested_got.get("ok"):
+                file_urls.extend(
+                    extract_portal_attachment_file_urls(
+                        str(nested_got.get("html") or ""),
+                        page_url=str(nested_got.get("url") or nested),
+                    )
+                )
 
     # De-dupe file URLs
     seen: set[str] = set()
@@ -395,8 +466,26 @@ def capture_neco_additional_documents(
         "saved": saved,
         "failed": failed,
         "store": str(store),
-        "note": "NECO Additional Documents — free portal capture, no SAM credits.",
+        "note": "Portal HTML attachments — free capture, no SAM credits.",
     }
+
+
+def capture_neco_additional_documents(
+    html: str,
+    *,
+    page_url: str | None = None,
+    solicitation_number: str | None = None,
+    timeout: float = 45.0,
+    max_files: int = 8,
+) -> dict[str, Any]:
+    """Alias — capture attachments from any portal HTML (NECO included)."""
+    return capture_portal_attachments(
+        html,
+        page_url=page_url,
+        solicitation_number=solicitation_number,
+        timeout=timeout,
+        max_files=max_files,
+    )
 
 
 def parse_neco_html(html: str, *, source_url: str | None = None) -> dict[str, Any]:
@@ -563,15 +652,13 @@ def research_external_portal_links(
                 parsed["quantity"] = float(found["quantity"])
                 parsed["unit_of_measure"] = found.get("unit_of_measure") or "EA"
                 parsed["quantity_basis"] = "firm"
-            # Same rule as NECO: outside HTML may still have attachment links.
-            addl_idxs = extract_neco_additional_document_index_urls(
-                html, page_url=page_url
-            )
-            if addl_idxs:
-                parsed["additional_documents_index_urls"] = addl_idxs
-            file_hits = extract_neco_attachment_file_urls(html, page_url=page_url)
-            if file_hits:
-                parsed["direct_attachment_urls"] = file_hits
+        # Every portal page: surface attachment indexes / direct files.
+        addl_idxs = extract_portal_attachment_index_urls(html, page_url=page_url)
+        if addl_idxs:
+            parsed["additional_documents_index_urls"] = addl_idxs
+        file_hits = extract_portal_attachment_file_urls(html, page_url=page_url)
+        if file_hits:
+            parsed["direct_attachment_urls"] = file_hits
         attempt["parsed_fields"] = parsed.get("parsed_fields") or {
             k: parsed.get(k) for k in ("quantity", "nsn") if parsed.get(k) is not None
         }
@@ -593,44 +680,34 @@ def research_external_portal_links(
         if best and best.get("quantity") and best.get("nsn"):
             break
 
-    # Always chase Additional Documents / on-page file links from the winning
-    # portal page (free). Owner: HTML-only is not enough when the page links
-    # attachments (NECO "Click here for Additional Documents", etc.).
+    # Owner rule: every portal HTML must be checked for attachments (indexes +
+    # direct files). HTML text alone is not enough when the page links docs.
     attachments: dict[str, Any] | None = None
     if best is not None and best_html:
         page_u = best_page_url or str(best.get("source_url") or "")
-        neco_like = (
-            is_neco_url(page_u)
-            or best.get("additional_documents_index_urls")
-            or "neco" in str(best.get("source") or "").lower()
-            or "neco" in page_u.lower()
+        attachments = capture_portal_attachments(
+            best_html,
+            page_url=page_u,
+            solicitation_number=sol_hint,
+            timeout=timeout,
         )
-        if neco_like or best.get("direct_attachment_urls") or best.get(
-            "additional_documents_index_urls"
-        ):
-            attachments = capture_neco_additional_documents(
-                best_html,
-                page_url=page_u,
-                solicitation_number=sol_hint,
-                timeout=timeout,
-            )
-            best["additional_documents"] = {
-                "index_urls": attachments.get("index_urls") or [],
-                "saved": [
-                    {
-                        "name": s.get("name"),
-                        "url": s.get("url"),
-                        "path": s.get("path"),
-                        "bytes": s.get("bytes"),
-                        "sha256": s.get("sha256"),
-                        "reused": s.get("reused"),
-                    }
-                    for s in (attachments.get("saved") or [])
-                ],
-                "failed": attachments.get("failed") or [],
-                "identified_count": len(attachments.get("identified") or []),
-                "downloaded_count": len(attachments.get("saved") or []),
-            }
+        best["additional_documents"] = {
+            "index_urls": attachments.get("index_urls") or [],
+            "saved": [
+                {
+                    "name": s.get("name"),
+                    "url": s.get("url"),
+                    "path": s.get("path"),
+                    "bytes": s.get("bytes"),
+                    "sha256": s.get("sha256"),
+                    "reused": s.get("reused"),
+                }
+                for s in (attachments.get("saved") or [])
+            ],
+            "failed": attachments.get("failed") or [],
+            "identified_count": len(attachments.get("identified") or []),
+            "downloaded_count": len(attachments.get("saved") or []),
+        }
 
     return {
         "ok": bool(best),
