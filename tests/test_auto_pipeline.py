@@ -971,10 +971,16 @@ def test_blast_booth_installation_blocks_worth():
 def test_decide_hard_stops_custodial_before_dual():
     """Mis-tagged product_supply services must not enter OpenAI dual-pass."""
     from m3.research.auto_pipeline import (
+        ACTION_COMPETITIVE,
         ACTION_DOC_CAPTURE,
         ACTION_DONE,
         ACTION_DUAL_PASS,
+        ACTION_HISTORICAL,
         ACTION_PACKAGE,
+        ACTION_PRELIM_FINANCIAL,
+        ACTION_SUPPLIER,
+        ACTION_VALUE,
+        ACTION_WORTH_GATE,
         decide_next_action,
     )
 
@@ -983,7 +989,16 @@ def test_decide_hard_stops_custodial_before_dual():
         requirement_class="product_supply",
         raw_evidence={
             "auto_pipeline": {
-                "completed": [ACTION_DOC_CAPTURE, ACTION_PACKAGE],
+                "completed": [
+                    ACTION_DOC_CAPTURE,
+                    ACTION_PACKAGE,
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    ACTION_COMPETITIVE,
+                    ACTION_SUPPLIER,
+                    ACTION_PRELIM_FINANCIAL,
+                    ACTION_WORTH_GATE,
+                ],
                 "outstanding": [ACTION_DUAL_PASS],
                 "next_action": ACTION_DUAL_PASS,
             },
