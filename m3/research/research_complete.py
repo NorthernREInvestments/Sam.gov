@@ -74,10 +74,23 @@ def _documents_read(dual: dict[str, Any]) -> bool:
     if not cov:
         summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
         cov = summary.get("coverage") if isinstance(summary.get("coverage"), dict) else {}
+    method = str(dual.get("document_understanding_method") or "").lower()
+    openai_method = method in {"openai_dual_pass", "openai", "openai_four_phase"}
+    cov_openai_shaped = bool(
+        isinstance(cov, dict)
+        and cov
+        and int(cov.get("pages_analyzed") or 0) > 0
+        and cov.get("pass1_complete")
+        and cov.get("pass2_complete")
+    )
+    openai_proof = openai_method or cov_openai_shaped or bool(
+        dual.get("paid_calls") or dual.get("analyzed_at") or dual.get("actual_cost_usd")
+    )
     if isinstance(cov, dict) and cov:
         pages_total = int(cov.get("pages_total") or 0)
         return bool(
-            pages_total > 0
+            openai_proof
+            and pages_total > 0
             and cov.get("pass1_complete")
             and cov.get("pass2_complete")
             and cov.get("inventory_complete")
@@ -89,8 +102,7 @@ def _documents_read(dual: dict[str, Any]) -> bool:
     # Legacy OpenAI stamp without coverage ledger — require explicit review_complete
     # from the OpenAI path (never bare complete=True / deterministic leftovers).
     if dual.get("review_complete") is True:
-        method = str(dual.get("document_understanding_method") or "").lower()
-        return method in {"openai_dual_pass", "openai", "openai_four_phase"}
+        return openai_method
     return False
 
 

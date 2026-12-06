@@ -896,13 +896,28 @@ def _dual_review_complete(dual: dict[str, Any]) -> bool:
     if not isinstance(cov, dict):
         summary = dual.get("summary")
         cov = summary.get("coverage") if isinstance(summary, dict) else None
+    method = str(dual.get("document_understanding_method") or "").lower()
+    openai_method = method in {"openai_dual_pass", "openai", "openai_four_phase"}
+    # Dual-pass coverage ledger (pass1+pass2 pages) is OpenAI-shaped proof even
+    # when older rows forgot document_understanding_method.
+    cov_openai_shaped = bool(
+        isinstance(cov, dict)
+        and cov
+        and int(cov.get("pages_analyzed") or 0) > 0
+        and cov.get("pass1_complete")
+        and cov.get("pass2_complete")
+    )
+    openai_proof = openai_method or cov_openai_shaped or bool(
+        dual.get("paid_calls") or dual.get("analyzed_at") or dual.get("actual_cost_usd")
+    )
     if isinstance(cov, dict) and cov:
         pages_total = int(cov.get("pages_total") or 0)
         package_prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
         if package_prep.get("truncated") or package_prep.get("docs_omitted"):
             return False
         return bool(
-            pages_total > 0
+            openai_proof
+            and pages_total > 0
             and cov.get("pass1_complete")
             and cov.get("pass2_complete")
             and cov.get("inventory_complete")
@@ -914,8 +929,7 @@ def _dual_review_complete(dual: dict[str, Any]) -> bool:
     # stamped the method. Bare review_complete (deterministic assist leftovers)
     # must NOT count as document understanding.
     if dual.get("review_complete") is True:
-        method = str(dual.get("document_understanding_method") or "").lower()
-        return method in {"openai_dual_pass", "openai", "openai_four_phase"}
+        return openai_method
     return False
 
 
@@ -2299,6 +2313,7 @@ def reopen_fake_dual_pass_completions(
 
     scanned = 0
     reopened = 0
+    healed = 0
     samples: list[dict[str, Any]] = []
     cap = int(limit) if limit is not None and int(limit) > 0 else None
     for opp in (
@@ -2311,7 +2326,41 @@ def reopen_fake_dual_pass_completions(
         if not dual:
             continue
         scanned += 1
-        # Only clear stamps that claim document understanding is done.
+        dual = dict(dual)
+        method = str(dual.get("document_understanding_method") or "")
+        cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+        cov_openai_shaped = bool(
+            int(cov.get("pages_analyzed") or 0) > 0
+            and cov.get("pass1_complete")
+            and cov.get("pass2_complete")
+        )
+        # Heal older OpenAI rows that forgot the method stamp (do not re-buy).
+        if cov_openai_shaped and method not in {
+            "openai_dual_pass",
+            "openai",
+            "openai_four_phase",
+        }:
+            dual["document_understanding_method"] = "openai_dual_pass"
+            if not dual.get("analyzed_at"):
+                dual["analyzed_at"] = dual.get("at") or _utc()
+            raw["dual_pass"] = dual
+            opp.raw_evidence = raw
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            healed += 1
+            if len(samples) < 12:
+                samples.append(
+                    {
+                        "sol": opp.solicitation_number,
+                        "healed_method": True,
+                    }
+                )
+            continue
+        # Only clear stamps that claim document understanding is done without
+        # OpenAI-shaped coverage (deterministic leftovers).
         stamped = bool(
             dual.get("review_complete") is True or dual.get("complete") is True
         )
@@ -2319,14 +2368,11 @@ def reopen_fake_dual_pass_completions(
             continue
         if _dual_review_complete(dual):
             continue
-        # Fake or partial stamp — clear and send back to dual_pass.
-        dual = dict(dual)
         dual["review_complete"] = False
         dual["complete"] = False
         dual["ok"] = False
         dual["fake_complete_cleared_at"] = _utc()
         dual["fake_complete_reason"] = "review_complete_without_openai_coverage"
-        method = str(dual.get("document_understanding_method") or "")
         if method in {"deterministic", "deterministic_assist_only", ""}:
             dual["document_understanding_method"] = "deterministic_assist_only"
         dual.pop("openai_skipped_reason", None)
@@ -2357,14 +2403,15 @@ def reopen_fake_dual_pass_completions(
             )
         if cap is not None and reopened >= cap:
             break
-    if commit and reopened:
+    if commit and (reopened or healed):
         db.commit()
     return {
         "ok": True,
         "scanned": scanned,
         "reopened": reopened,
+        "healed_method": healed,
         "samples": samples,
-        "note": "Fake dual-pass completes cleared; queued for OpenAI.",
+        "note": "Fake dual-pass completes cleared; OpenAI method stamps healed.",
     }
 
 
