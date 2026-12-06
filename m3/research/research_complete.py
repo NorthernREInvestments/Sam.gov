@@ -87,8 +87,11 @@ def _documents_read(dual: dict[str, Any]) -> bool:
             and dual.get("document_understanding_method") != "deterministic"
         )
     # Legacy OpenAI stamp without coverage ledger — require explicit review_complete
-    # from the OpenAI path (never bare complete=True / verified_local_schedule).
-    return bool(dual.get("review_complete") is True)
+    # from the OpenAI path (never bare complete=True / deterministic leftovers).
+    if dual.get("review_complete") is True:
+        method = str(dual.get("document_understanding_method") or "").lower()
+        return method in {"openai_dual_pass", "openai", "openai_four_phase"}
+    return False
 
 
 def _usable_line_items(dual: dict[str, Any]) -> list[dict[str, Any]]:

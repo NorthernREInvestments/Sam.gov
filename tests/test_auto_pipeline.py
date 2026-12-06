@@ -1130,7 +1130,7 @@ def test_auto_pipeline_drain_skips_weekend(monkeypatch):
 
 
 def test_dual_review_complete_requires_openai_coverage():
-    from m3.research.auto_pipeline import _dual_review_complete
+    from m3.research.auto_pipeline import _dual_review_complete, _parse_qty
 
     assert (
         _dual_review_complete(
@@ -1149,6 +1149,9 @@ def test_dual_review_complete_requires_openai_coverage():
         )
         is False
     )
+    # Bare review_complete without OpenAI method must not count.
+    assert _dual_review_complete({"review_complete": True}) is False
+    assert _dual_review_complete({"review_complete": True, "ok": True, "complete": True}) is False
     assert (
         _dual_review_complete(
             {
@@ -1167,6 +1170,10 @@ def test_dual_review_complete_requires_openai_coverage():
         )
         is True
     )
+    assert _parse_qty(True) is None
+    assert _parse_qty("True") is None
+    assert _parse_qty("False") is None
+    assert _parse_qty("35") == 35.0
 
 
 def test_deterministic_profile_does_not_skip_openai(monkeypatch):

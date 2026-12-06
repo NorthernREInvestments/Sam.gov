@@ -101,14 +101,16 @@ def enqueue_auto_pipeline(opp: Opportunity, *, reason: str = "promoted_ui_ready"
 def _parse_qty(value: Any) -> float | None:
     if value is None or value == "":
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    # Boolean True from JSON quirks must not become quantity 1.0
+    # Boolean True/False (and their string forms) must never become qty 1.0 / junk.
     if isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        return float(value)
     import re
 
-    s = str(value).replace(",", "")
+    s = str(value).strip().replace(",", "")
+    if s.lower() in {"true", "false", "none", "null", "nan"}:
+        return None
     m = re.search(r"(\d+(?:\.\d+)?)", s)
     if not m:
         return None
@@ -116,6 +118,24 @@ def _parse_qty(value: Any) -> float | None:
         return float(m.group(1))
     except Exception:
         return None
+
+
+def _is_bogus_quantity(value: Any) -> bool:
+    """True for bool / 'True'/'False' pollution that blocks firm-qty valuation."""
+    if isinstance(value, bool):
+        return True
+    if value is None or value == "":
+        return False
+    return str(value).strip().lower() in {"true", "false"}
+
+
+def _assign_firm_quantity(opp: Opportunity, value: Any) -> bool:
+    """Write opp.quantity only when value parses as a real firm number."""
+    q = _parse_qty(value)
+    if q is None:
+        return False
+    opp.quantity = str(int(q) if q == int(q) else q)[:120]
+    return True
 
 
 def _hist_sam_api_allowed() -> bool:
@@ -890,10 +910,12 @@ def _dual_review_complete(dual: dict[str, Any]) -> bool:
             and int(cov.get("pages_analyzed") or 0) >= pages_total
             and int(cov.get("pages_independent_review") or 0) >= pages_total
         )
-    # Legacy OpenAI stamp without coverage ledger — accept only explicit review_complete
-    # from the OpenAI path (never deterministic skip stamps).
+    # Legacy OpenAI stamp without coverage ledger — only when the OpenAI path
+    # stamped the method. Bare review_complete (deterministic assist leftovers)
+    # must NOT count as document understanding.
     if dual.get("review_complete") is True:
-        return True
+        method = str(dual.get("document_understanding_method") or "").lower()
+        return method in {"openai_dual_pass", "openai", "openai_four_phase"}
     return False
 
 
@@ -2195,6 +2217,157 @@ def apply_external_portal_evidence(
     }
 
 
+def scrub_boolean_quantities(
+    db: Session,
+    *,
+    limit: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Clear bool / 'True'/'False' quantity pollution so firm-qty paths work."""
+    from m3.provenance import ACTIVE_OPP_STATUSES
+    from sqlalchemy.orm.attributes import flag_modified
+
+    scanned = 0
+    cleared = 0
+    samples: list[dict[str, Any]] = []
+    cap = int(limit) if limit is not None and int(limit) > 0 else None
+    for opp in (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+        .yield_per(200)
+    ):
+        raw = _raw(opp)
+        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        touched = False
+        before = opp.quantity
+        if _is_bogus_quantity(opp.quantity):
+            opp.quantity = None
+            touched = True
+        if _is_bogus_quantity(raw.get("quantity")):
+            raw.pop("quantity", None)
+            touched = True
+        if isinstance(dc, dict) and _is_bogus_quantity(dc.get("quantity")):
+            dc = dict(dc)
+            dc["quantity"] = None
+            dc["quantity_bogus_cleared_at"] = _utc()
+            raw["doc_capture"] = dc
+            touched = True
+        scanned += 1
+        if not touched:
+            continue
+        opp.raw_evidence = raw
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        cleared += 1
+        if len(samples) < 12:
+            samples.append(
+                {
+                    "sol": opp.solicitation_number,
+                    "before": before,
+                    "dc_before": (dc or {}).get("quantity") if isinstance(dc, dict) else None,
+                }
+            )
+        if cap is not None and cleared >= cap:
+            break
+    if commit and cleared:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "cleared": cleared,
+        "samples": samples,
+        "note": "Boolean quantity pollution cleared.",
+    }
+
+
+def reopen_fake_dual_pass_completions(
+    db: Session,
+    *,
+    limit: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Clear deterministic / bare review_complete stamps; requeue for real OpenAI.
+
+    Owner: document understanding requires OpenAI dual-pass coverage. Fake
+    completes starve the AI lane and block Worth.
+    """
+    from m3.provenance import ACTIVE_OPP_STATUSES
+    from sqlalchemy.orm.attributes import flag_modified
+
+    scanned = 0
+    reopened = 0
+    samples: list[dict[str, Any]] = []
+    cap = int(limit) if limit is not None and int(limit) > 0 else None
+    for opp in (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+        .yield_per(200)
+    ):
+        raw = _raw(opp)
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        if not dual:
+            continue
+        scanned += 1
+        # Only clear stamps that claim document understanding is done.
+        stamped = bool(
+            dual.get("review_complete") is True or dual.get("complete") is True
+        )
+        if not stamped:
+            continue
+        if _dual_review_complete(dual):
+            continue
+        # Fake or partial stamp — clear and send back to dual_pass.
+        dual = dict(dual)
+        dual["review_complete"] = False
+        dual["complete"] = False
+        dual["ok"] = False
+        dual["fake_complete_cleared_at"] = _utc()
+        dual["fake_complete_reason"] = "review_complete_without_openai_coverage"
+        method = str(dual.get("document_understanding_method") or "")
+        if method in {"deterministic", "deterministic_assist_only", ""}:
+            dual["document_understanding_method"] = "deterministic_assist_only"
+        dual.pop("openai_skipped_reason", None)
+        raw["dual_pass"] = dual
+        state = pipeline_state(opp)
+        completed = [a for a in (state.get("completed") or []) if a != ACTION_DUAL_PASS]
+        state["completed"] = completed
+        state["next_action"] = ACTION_DUAL_PASS
+        outstanding = list(state.get("outstanding") or [])
+        if ACTION_DUAL_PASS not in outstanding:
+            outstanding.insert(0, ACTION_DUAL_PASS)
+        state["outstanding"] = outstanding
+        opp.raw_evidence = raw
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        reopened += 1
+        if len(samples) < 12:
+            samples.append(
+                {
+                    "sol": opp.solicitation_number,
+                    "method": method or None,
+                    "had_review_complete": True,
+                }
+            )
+        if cap is not None and reopened >= cap:
+            break
+    if commit and reopened:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "reopened": reopened,
+        "samples": samples,
+        "note": "Fake dual-pass completes cleared; queued for OpenAI.",
+    }
+
+
 def reopen_portal_attachment_debt(
     db: Session,
     *,
@@ -3187,10 +3360,9 @@ def _bridge_package_quantity(db: Session, opp: Opportunity) -> bool:
     hint = pkg.classification_hint if isinstance(pkg.classification_hint, dict) else {}
     detail = pkg.detail_fields if isinstance(pkg.detail_fields, dict) else {}
     qty = hint.get("quantity") or detail.get("extracted_quantity")
-    if qty in (None, ""):
+    if qty in (None, "") or _is_bogus_quantity(qty):
         return False
-    opp.quantity = str(qty)[:120]
-    return True
+    return _assign_firm_quantity(opp, qty)
 
 
 def _refresh_display_title(opp: Opportunity) -> None:
@@ -3369,7 +3541,11 @@ def reparse_doc_capture_from_package(db: Session, opp: Opportunity) -> dict[str,
         "text_chars": len(text),
         "documents": extracted.get("docs") or prior.get("documents") or [],
         "failure_reason": None,
-        "quantity": qty.get("quantity"),
+        "quantity": (
+            None
+            if _is_bogus_quantity(qty.get("quantity"))
+            else qty.get("quantity")
+        ),
         "quantity_unit": qty.get("quantity_unit"),
         "quantity_kind": qty.get("quantity_kind"),
         "quantity_semantic": qty.get("quantity_semantic"),
@@ -3400,9 +3576,14 @@ def reparse_doc_capture_from_package(db: Session, opp: Opportunity) -> dict[str,
         qty.get("quantity_extracted")
         and qty.get("quantity_is_ordered")
         and qty_scalar not in (None, "")
-        and not (opp.quantity or "").strip()
+        and not isinstance(qty_scalar, bool)
+        and not _is_bogus_quantity(qty_scalar)
+        and (
+            not (opp.quantity or "").strip()
+            or _is_bogus_quantity(opp.quantity)
+        )
     ):
-        opp.quantity = str(qty_scalar)[:120]
+        _assign_firm_quantity(opp, qty_scalar)
     dual = dict(raw.get("dual_pass") or {})
     if dual.get("reason") == "no_extracted_text_yet":
         dual.update(
@@ -3809,9 +3990,13 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         and qty.get("quantity_is_ordered")
         and qty_scalar not in (None, "")
         and not isinstance(qty_scalar, bool)
-        and not (opp.quantity or "").strip()
+        and not _is_bogus_quantity(qty_scalar)
+        and (
+            not (opp.quantity or "").strip()
+            or _is_bogus_quantity(opp.quantity)
+        )
     ):
-        opp.quantity = str(qty_scalar)[:120]
+        _assign_firm_quantity(opp, qty_scalar)
     # Docs arrived with text: clear sticky dual_pass "no text" so drain advances.
     dual = dict(raw.get("dual_pass") or {})
     if len(text) > 200 and dual.get("reason") == "no_extracted_text_yet":
@@ -6801,9 +6986,30 @@ def run_auto_pipeline_pass(
             deadline_rank = (dl - datetime.now(timezone.utc)).total_seconds()
         else:
             deadline_rank = 1e12
+        # OpenAI rounds: prefer dual_pass with local docs + firm qty that still
+        # need real OpenAI coverage — not fake-complete / empty-package junk.
+        oai_pref = 0
+        if allow_openai:
+            real_done = _dual_review_complete(dual)
+            pr0 = (
+                raw.get("package_retrieval")
+                if isinstance(raw.get("package_retrieval"), dict)
+                else {}
+            )
+            dl_n = int(pr0.get("downloaded_count") or 0)
+            firm = _current_solicitation_quantity(o) is not None
+            if dual_outstanding and not real_done and dl_n > 0 and firm:
+                oai_pref = 0
+            elif dual_outstanding and not real_done and dl_n > 0:
+                oai_pref = 1
+            elif dual_outstanding and not real_done:
+                oai_pref = 2
+            else:
+                oai_pref = 3
         # worth_path → hist_docs (unit $ waiting on current qty) → high_value → deadline
         return (
             refresh,
+            oai_pref if allow_openai else 0,
             product_rank,
             worth_path,
             hist_docs,

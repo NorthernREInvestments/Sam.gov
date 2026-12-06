@@ -3752,6 +3752,19 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Max rows to reopen (0 = all owing the attachments pass)",
     )
+    p_fake_dual = sub.add_parser(
+        "reopen-fake-dual-pass",
+        help=(
+            "Clear dual_pass review_complete stamps that lack OpenAI coverage; "
+            "requeue for real dual-pass (free DB-only)"
+        ),
+    )
+    p_fake_dual.add_argument("--limit", type=int, default=0)
+    p_bool_qty = sub.add_parser(
+        "scrub-bool-qty",
+        help="Clear boolean True/False quantity pollution (free DB-only)",
+    )
+    p_bool_qty.add_argument("--limit", type=int, default=0)
     sub.add_parser(
         "hist-qty-gap-audit",
         help=(
@@ -4228,6 +4241,22 @@ def main(argv: list[str] | None = None) -> int:
 
             lim = int(getattr(args, "limit", 0) or 0)
             out = reopen_portal_attachment_debt(
+                db, limit=(lim if lim > 0 else None), commit=True
+            )
+            print(json.dumps(out, indent=2, default=str))
+        elif args.cmd == "reopen-fake-dual-pass":
+            from m3.research.auto_pipeline import reopen_fake_dual_pass_completions
+
+            lim = int(getattr(args, "limit", 0) or 0)
+            out = reopen_fake_dual_pass_completions(
+                db, limit=(lim if lim > 0 else None), commit=True
+            )
+            print(json.dumps(out, indent=2, default=str))
+        elif args.cmd == "scrub-bool-qty":
+            from m3.research.auto_pipeline import scrub_boolean_quantities
+
+            lim = int(getattr(args, "limit", 0) or 0)
+            out = scrub_boolean_quantities(
                 db, limit=(lim if lim > 0 else None), commit=True
             )
             print(json.dumps(out, indent=2, default=str))

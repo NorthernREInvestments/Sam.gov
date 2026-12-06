@@ -800,9 +800,22 @@ def _run_post_acquisition_auto_pipeline(
                 bulk_repair_stale_next_action_docs_first,
                 bulk_reopen_false_research_completions,
                 doc_capture_worker_count,
+                reopen_fake_dual_pass_completions,
                 run_parallel_doc_capture_batch,
                 run_parallel_free_research_batch,
+                scrub_boolean_quantities,
             )
+            # Efficiency: clear fake dual completes + bool qty before OpenAI lane.
+            try:
+                fake_dual = reopen_fake_dual_pass_completions(adb, limit=400, commit=True)
+                phase_timings["fake_dual_reopened"] = int(fake_dual.get("reopened") or 0)
+            except Exception as _fd_exc:  # noqa: BLE001
+                phase_timings["fake_dual_error"] = f"{type(_fd_exc).__name__}"[:60]
+            try:
+                bool_qty = scrub_boolean_quantities(adb, limit=200, commit=True)
+                phase_timings["bool_qty_cleared"] = int(bool_qty.get("cleared") or 0)
+            except Exception as _bq_exc:  # noqa: BLE001
+                phase_timings["bool_qty_error"] = f"{type(_bq_exc).__name__}"[:60]
 
             # Keep reopen/repair short so the download + commercial windows are not eaten.
             t_repair = _time.monotonic()

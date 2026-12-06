@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Worth efficiency: fake dual, bool qty, OpenAI queue
+
+- Clear `review_complete` without OpenAI method (deterministic leftovers); requeue for real dual-pass.
+- Scrub boolean/`True` quantity pollution; reject on write.
+- OpenAI lane prioritizes dual_pass with local docs + firm qty still needing coverage.
+- Jobs: `reopen-fake-dual-pass`, `scrub-bool-qty`. Build: `20261206-worth-efficiency`.
+
 ## 2026-12-06 — OpenAI dual-pass concurrent with doc downloads
 
 - Owner: docs and OpenAI should run at the same time. Drain now runs three lanes in parallel — SAM files, portal links, and OpenAI dual-pass (own DB session) for the full wall clock.
