@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Drain session revive after parallel free
+
+- After parallel doc/free lanes, plain `rollback` was not enough — main session stayed in `PendingRollbackError` and aborted worth-path / free-general (OpenAI lane result often never collected).
+- Revive = ping or close/reopen `SessionLocal` before worth-path and free-general; catch per-phase so one bad session cannot kill the whole drain. Build: `20261206-drain-revive`.
+
 ## 2026-12-06 — OpenAI thrift: free kills first, conditional pass2
 
 - Ladder: virgin duals no longer jump ahead of free value/hist/supplier/worth-gate; only mid-OpenAI resumes (`pages_analyzed>0` / `budget_resume_at`) skip ahead.

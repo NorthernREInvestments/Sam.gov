@@ -775,6 +775,29 @@ def _run_post_acquisition_auto_pipeline(
         run_auto_pipeline_pass,
     )
 
+    def _revive_drain_session(db):
+        """Close/reopen when parallel lanes leave the main session unusable.
+
+        A plain rollback is not enough after idle-in-txn kills or pool
+        invalidation — the next query still raises PendingRollbackError and
+        aborts the whole drain (worth-path + free-general never run).
+        """
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        try:
+            from sqlalchemy import text as _text
+
+            db.execute(_text("SELECT 1"))
+            return db
+        except Exception:
+            try:
+                db.close()
+            except Exception:
+                pass
+            return _SL()
+
     round_results: list[dict[str, Any]] = []
     bulk: dict[str, Any] = {}
     parallel_docs: dict[str, Any] = {}
@@ -1017,57 +1040,61 @@ def _run_post_acquisition_auto_pipeline(
                         "parallel_free_done",
                         f"adv={phase_timings['parallel_free_advanced']}",
                     )
-                    try:
-                        adb.rollback()
-                        adb.expire_all()
-                    except Exception:
-                        try:
-                            adb.rollback()
-                        except Exception:
-                            pass
+                    adb = _revive_drain_session(adb)
                 # Worth path + free general on main session (no OpenAI — lane owns AI).
                 if _time.monotonic() < free_stop_at - 5:
-                    try:
-                        adb.rollback()
-                    except Exception:
-                        pass
+                    adb = _revive_drain_session(adb)
                     _watchdog_beat("worth_path")
                     t_worth = _time.monotonic()
-                    round_results.append(
-                        run_auto_pipeline_pass(
-                            adb,
-                            limit=max(limit, 300),
-                            max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
-                            allow_openai=False,
-                            focus_limit=max(200, base_focus * 4),
-                            worth_path_only=True,
-                            stop_at_monotonic=free_stop_at,
+                    try:
+                        round_results.append(
+                            run_auto_pipeline_pass(
+                                adb,
+                                limit=max(limit, 300),
+                                max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
+                                allow_openai=False,
+                                focus_limit=max(200, base_focus * 4),
+                                worth_path_only=True,
+                                stop_at_monotonic=free_stop_at,
+                            )
                         )
-                    )
-                    phase_timings["worth_path_sec"] = round(_time.monotonic() - t_worth, 2)
-                    _watchdog_beat(
-                        "worth_path_done",
-                        f"adv={(round_results[-1] or {}).get('advanced_steps')}",
-                    )
+                    except Exception as _worth_exc:  # noqa: BLE001
+                        phase_timings["worth_path_error"] = (
+                            f"{type(_worth_exc).__name__}:{_worth_exc}"[:120]
+                        )
+                        adb = _revive_drain_session(adb)
+                    else:
+                        phase_timings["worth_path_sec"] = round(
+                            _time.monotonic() - t_worth, 2
+                        )
+                        _watchdog_beat(
+                            "worth_path_done",
+                            f"adv={(round_results[-1] or {}).get('advanced_steps')}",
+                        )
                 free_left = free_stop_at - _time.monotonic()
                 if free_left >= min_free_general_sec:
-                    try:
-                        adb.rollback()
-                    except Exception:
-                        pass
+                    adb = _revive_drain_session(adb)
                     t_free = _time.monotonic()
-                    round_results.append(
-                        run_auto_pipeline_pass(
-                            adb,
-                            limit=max(limit, 250),
-                            max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
-                            allow_openai=False,
-                            focus_limit=max(150, base_focus * 3),
-                            worth_path_only=False,
-                            stop_at_monotonic=free_stop_at,
+                    try:
+                        round_results.append(
+                            run_auto_pipeline_pass(
+                                adb,
+                                limit=max(limit, 250),
+                                max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
+                                allow_openai=False,
+                                focus_limit=max(150, base_focus * 3),
+                                worth_path_only=False,
+                                stop_at_monotonic=free_stop_at,
+                            )
                         )
-                    )
-                    phase_timings["free_general_sec"] = round(_time.monotonic() - t_free, 2)
+                        phase_timings["free_general_sec"] = round(
+                            _time.monotonic() - t_free, 2
+                        )
+                    except Exception as _free_exc:  # noqa: BLE001
+                        phase_timings["free_general_error"] = (
+                            f"{type(_free_exc).__name__}:{_free_exc}"[:120]
+                        )
+                        adb = _revive_drain_session(adb)
 
                 if fut_openai is not None:
                     openai_lane = fut_openai.result()
@@ -1100,20 +1127,16 @@ def _run_post_acquisition_auto_pipeline(
                 f"portal_adv={phase_timings['parallel_portal_advanced']} "
                 f"openai_adv={phase_timings.get('openai_lane_advanced')}",
             )
-            try:
-                adb.rollback()
-                adb.expire_all()
-            except Exception:
-                try:
-                    adb.rollback()
-                except Exception:
-                    pass
+            adb = _revive_drain_session(adb)
         finally:
             try:
                 adb.rollback()
             except Exception:
                 pass
-            adb.close()
+            try:
+                adb.close()
+            except Exception:
+                pass
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
