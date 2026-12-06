@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — OpenAI dual-pass concurrent with doc downloads
+
+- Owner: docs and OpenAI should run at the same time. Drain now runs three lanes in parallel — SAM files, portal links, and OpenAI dual-pass (own DB session) for the full wall clock.
+- Removes the old “docs first, OpenAI last 120s” reserve that starved dual-pass overnight. Build: `20261206-openai-concurrent`.
+
 ## 2026-12-06 — Portal NECO SSL: install curl; never stamp pass on fetch fail
 
 - Prod NECO fetches were failing `CERTIFICATE_VERIFY_FAILED` because the slim image had no `curl` (httpx fallback).

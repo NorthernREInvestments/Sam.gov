@@ -762,10 +762,12 @@ def _run_post_acquisition_auto_pipeline(
 ) -> dict[str, Any]:
     """Drain the commercial funnel after a discovery slot so new keeps hit the UI.
 
-    Speed layout: burn free work first (docs + commercial), then spend OpenAI
-    until daily/job ceilings. Internal wall/interval are recycle guards only.
+    Speed layout: SAM docs + portal links + OpenAI dual-pass run **concurrently**
+    (own DB sessions). Free commercial fills remaining wall. Daily/job ceilings
+    still bound OpenAI spend. Internal wall/interval are recycle guards only.
     """
     import time as _time
+    from concurrent.futures import ThreadPoolExecutor
 
     from m3.db import SessionLocal as _SL
     from m3.research.auto_pipeline import (
@@ -776,13 +778,15 @@ def _run_post_acquisition_auto_pipeline(
     round_results: list[dict[str, Any]] = []
     bulk: dict[str, Any] = {}
     parallel_docs: dict[str, Any] = {}
+    parallel_portal: dict[str, Any] = {}
     parallel_free: dict[str, Any] = {}
+    openai_lane: dict[str, Any] = {}
     phase_timings: dict[str, float] = {}
     stop_at = _time.monotonic() + float(_AUTO_PIPE_WALL_CLOCK_SEC)
-    # Reserve a real OpenAI window; give the rest of the wall to docs/free work.
-    openai_reserve_sec = 120.0 if allow_openai else 0.0
+    # OpenAI runs alongside docs for the full wall — no end-of-cycle reserve.
+    openai_reserve_sec = 0.0
     min_free_general_sec = 20.0
-    free_stop_at = stop_at - openai_reserve_sec
+    free_stop_at = stop_at
     try:
         from m3.research.drain_watchdog import beat as _watchdog_beat
 
@@ -811,198 +815,214 @@ def _run_post_acquisition_auto_pipeline(
                 false_reopen.get("competitive_reclassified") or 0
             )
             base_focus = int(focus_limit) if focus_limit is not None else 80
+            openai_focus = max(24, base_focus)
 
-            # Dual lanes in parallel: SAM file downloads AND portal/link clearing.
-            # Same pool used to make them fight; links starved PDF burns.
-            if _time.monotonic() < free_stop_at - 5:
-                _watchdog_beat("parallel_docs")
-                t_docs = _time.monotonic()
-                doc_workers_n = int(doc_capture_worker_count())
-                doc_slice = free_stop_at
-                doc_limit = max(120, doc_workers_n * 8)
-                portal_limit = max(80, doc_workers_n * 4)
-                doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
-                portal_workers = max(16, min(48, doc_workers_n // 2 or 16))
-                # After SAM day reset: validate on a small live sample before
-                # unrestricted PDF queue processing.
+            def _openai_lane_worker() -> dict[str, Any]:
+                """Own DB session — OpenAI dual-pass while docs/portal also run."""
+                odb = _SL()
+                t0 = _time.monotonic()
                 try:
-                    from m3.research.sam_download_policy import (
-                        validation_blocks_unrestricted_queue,
-                        validation_snapshot,
+                    print(
+                        f"auto_pipeline_drain openai_lane start focus={openai_focus} "
+                        f"remain={max(0.0, stop_at - _time.monotonic()):.0f}s",
+                        flush=True,
                     )
-
-                    if validation_blocks_unrestricted_queue():
-                        doc_limit = 6
-                        doc_workers = 2
-                        portal_limit = 20
-                        portal_workers = 8
-                        print(
-                            "sam_pdf_validation_hold "
-                            f"{validation_snapshot()} limiting docs "
-                            f"limit={doc_limit} workers={doc_workers}",
-                            flush=True,
+                    _watchdog_beat("openai_lane", f"focus={openai_focus}")
+                    # Multiple short passes so newly-doc'd rows can enter dual_pass
+                    # mid-cycle while downloads continue on the other lanes.
+                    passes: list[dict[str, Any]] = []
+                    while _time.monotonic() < stop_at - 3:
+                        rem = stop_at - _time.monotonic()
+                        if rem < 8:
+                            break
+                        passes.append(
+                            run_auto_pipeline_pass(
+                                odb,
+                                limit=max(limit, 80),
+                                max_steps_per_opp=3,
+                                allow_openai=True,
+                                focus_limit=openai_focus,
+                                worth_path_only=False,
+                                stop_at_monotonic=min(stop_at, _time.monotonic() + min(90.0, rem)),
+                            )
                         )
-                except Exception:
-                    pass
-                from concurrent.futures import ThreadPoolExecutor
-
-                with ThreadPoolExecutor(max_workers=2) as _lane_pool:
-                    fut_sam = _lane_pool.submit(
-                        run_parallel_doc_capture_batch,
-                        limit=doc_limit,
-                        max_workers=doc_workers,
-                        max_steps_per_opp=2,
-                        stop_at_monotonic=doc_slice,
-                        lane="sam_files",
+                        try:
+                            odb.expire_all()
+                        except Exception:
+                            pass
+                    advanced = sum(int(p.get("advanced_steps") or 0) for p in passes)
+                    print(
+                        f"auto_pipeline_drain openai_lane done passes={len(passes)} "
+                        f"advanced={advanced}",
+                        flush=True,
                     )
-                    fut_portal = _lane_pool.submit(
-                        run_parallel_doc_capture_batch,
-                        limit=portal_limit,
-                        max_workers=portal_workers,
-                        max_steps_per_opp=2,
-                        stop_at_monotonic=doc_slice,
-                        lane="portal_links",
-                    )
-                    parallel_docs = fut_sam.result()
-                    parallel_portal = fut_portal.result()
-                phase_timings["parallel_docs_sec"] = round(_time.monotonic() - t_docs, 2)
-                phase_timings["parallel_docs_files"] = int(
-                    parallel_docs.get("files_downloaded") or 0
-                )
-                phase_timings["parallel_docs_portal_or_empty"] = int(
-                    (parallel_docs.get("portal_or_empty_terminals") or 0)
-                    + (parallel_portal.get("portal_or_empty_terminals") or 0)
-                    + (parallel_portal.get("advanced_steps") or 0)
-                )
-                phase_timings["parallel_portal_advanced"] = int(
-                    parallel_portal.get("advanced_steps") or 0
-                )
-                _watchdog_beat(
-                    "parallel_docs_done",
-                    f"files={phase_timings['parallel_docs_files']} "
-                    f"portal_adv={phase_timings['parallel_portal_advanced']}",
-                )
-                try:
-                    adb.expire_all()
-                except Exception:
-                    pass
-            # Parallel free commercial research across many opps (no OpenAI).
-            if _time.monotonic() < free_stop_at - 5:
-                _watchdog_beat("parallel_free")
-                t_free_p = _time.monotonic()
-                free_slice = free_stop_at
-                free_limit = max(80, int(doc_capture_worker_count()) * 4)
-                parallel_free = run_parallel_free_research_batch(
-                    limit=free_limit,
-                    max_workers=None,
-                    max_steps_per_opp=4,
-                    stop_at_monotonic=free_slice,
-                )
-                phase_timings["parallel_free_sec"] = round(_time.monotonic() - t_free_p, 2)
-                phase_timings["parallel_free_advanced"] = int(
-                    parallel_free.get("advanced_steps") or 0
-                )
-                _watchdog_beat(
-                    "parallel_free_done",
-                    f"adv={phase_timings['parallel_free_advanced']}",
-                )
-                try:
-                    adb.expire_all()
-                except Exception:
-                    pass
-            # 1) Worth path only — PDFs + free buying-profile recovery.
-            if _time.monotonic() < free_stop_at - 5:
-                _watchdog_beat("worth_path")
-                t_worth = _time.monotonic()
-                round_results.append(
-                    run_auto_pipeline_pass(
-                        adb,
-                        limit=max(limit, 300),
-                        max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
-                        allow_openai=False,
-                        focus_limit=max(200, base_focus * 4),
-                        worth_path_only=True,
-                        stop_at_monotonic=free_stop_at,
-                    )
-                )
-                phase_timings["worth_path_sec"] = round(_time.monotonic() - t_worth, 2)
-                _watchdog_beat(
-                    "worth_path_done",
-                    f"adv={(round_results[-1] or {}).get('advanced_steps')}",
-                )
-            # 2) Free general pass if time remains before OpenAI reserve.
-            free_left = free_stop_at - _time.monotonic()
-            if free_left >= min_free_general_sec:
-                t_free = _time.monotonic()
-                round_results.append(
-                    run_auto_pipeline_pass(
-                        adb,
-                        limit=max(limit, 250),
-                        max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
-                        allow_openai=False,
-                        focus_limit=max(150, base_focus * 3),
-                        worth_path_only=False,
-                        stop_at_monotonic=free_stop_at,
-                    )
-                )
-                phase_timings["free_general_sec"] = round(_time.monotonic() - t_free, 2)
-            else:
-                round_results.append(
-                    {
+                    return {
                         "ok": True,
-                        "advanced_steps": 0,
-                        "detail_count": 0,
-                        "focused": 0,
-                        "allow_openai": False,
-                        "worth_path_only": False,
-                        "timed_out": False,
-                        "skipped": "insufficient_time_before_openai_reserve",
-                        "free_left_sec": round(free_left, 1),
+                        "allow_openai": True,
+                        "passes": len(passes),
+                        "advanced_steps": advanced,
+                        "elapsed_sec": round(_time.monotonic() - t0, 2),
+                        "round_results": passes,
+                        "timed_out": any(bool(p.get("timed_out")) for p in passes),
                     }
+                except Exception as oai_exc:  # noqa: BLE001
+                    return {
+                        "ok": False,
+                        "allow_openai": True,
+                        "advanced_steps": 0,
+                        "error": f"{type(oai_exc).__name__}:{oai_exc}"[:200],
+                        "elapsed_sec": round(_time.monotonic() - t0, 2),
+                    }
+                finally:
+                    odb.close()
+
+            # Three lanes at once: SAM files + portal links + OpenAI dual-pass.
+            doc_workers_n = int(doc_capture_worker_count())
+            doc_limit = max(120, doc_workers_n * 8)
+            portal_limit = max(80, doc_workers_n * 4)
+            doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
+            portal_workers = max(16, min(48, doc_workers_n // 2 or 16))
+            try:
+                from m3.research.sam_download_policy import (
+                    validation_blocks_unrestricted_queue,
+                    validation_snapshot,
                 )
-            # 3) Guaranteed OpenAI window — spend until budget/HTTP limits, not focus=12.
-            if allow_openai:
-                now_m = _time.monotonic()
-                openai_stop = stop_at if now_m < stop_at - 2 else now_m + 90.0
-                openai_focus = max(24, base_focus)
-                print(
-                    f"auto_pipeline_drain openai_window start focus={openai_focus} "
-                    f"remain={max(0.0, openai_stop - now_m):.0f}s",
-                    flush=True,
+
+                if validation_blocks_unrestricted_queue():
+                    doc_limit = 6
+                    doc_workers = 2
+                    portal_limit = 20
+                    portal_workers = 8
+                    print(
+                        "sam_pdf_validation_hold "
+                        f"{validation_snapshot()} limiting docs "
+                        f"limit={doc_limit} workers={doc_workers}",
+                        flush=True,
+                    )
+            except Exception:
+                pass
+
+            _watchdog_beat("parallel_docs_and_openai")
+            t_docs = _time.monotonic()
+            lane_n = 3 if allow_openai else 2
+            with ThreadPoolExecutor(max_workers=lane_n) as _lane_pool:
+                fut_sam = _lane_pool.submit(
+                    run_parallel_doc_capture_batch,
+                    limit=doc_limit,
+                    max_workers=doc_workers,
+                    max_steps_per_opp=2,
+                    stop_at_monotonic=free_stop_at,
+                    lane="sam_files",
                 )
-                _watchdog_beat("openai_window", f"focus={openai_focus}")
-                t_oai = _time.monotonic()
-                try:
-                    # Keep on the same DB session/thread — SQLAlchemy sessions are not
-                    # thread-safe; wall-clock + OpenAI HTTP timeout bound the slice.
+                fut_portal = _lane_pool.submit(
+                    run_parallel_doc_capture_batch,
+                    limit=portal_limit,
+                    max_workers=portal_workers,
+                    max_steps_per_opp=2,
+                    stop_at_monotonic=free_stop_at,
+                    lane="portal_links",
+                )
+                fut_openai = (
+                    _lane_pool.submit(_openai_lane_worker) if allow_openai else None
+                )
+                parallel_docs = fut_sam.result()
+                parallel_portal = fut_portal.result()
+                # Docs finished — keep free commercial going while OpenAI may still run.
+                if _time.monotonic() < free_stop_at - 5:
+                    _watchdog_beat("parallel_free")
+                    t_free_p = _time.monotonic()
+                    free_limit = max(80, int(doc_capture_worker_count()) * 4)
+                    parallel_free = run_parallel_free_research_batch(
+                        limit=free_limit,
+                        max_workers=None,
+                        max_steps_per_opp=4,
+                        stop_at_monotonic=free_stop_at,
+                    )
+                    phase_timings["parallel_free_sec"] = round(
+                        _time.monotonic() - t_free_p, 2
+                    )
+                    phase_timings["parallel_free_advanced"] = int(
+                        parallel_free.get("advanced_steps") or 0
+                    )
+                    _watchdog_beat(
+                        "parallel_free_done",
+                        f"adv={phase_timings['parallel_free_advanced']}",
+                    )
+                    try:
+                        adb.expire_all()
+                    except Exception:
+                        pass
+                # Worth path + free general on main session (no OpenAI — lane owns AI).
+                if _time.monotonic() < free_stop_at - 5:
+                    _watchdog_beat("worth_path")
+                    t_worth = _time.monotonic()
                     round_results.append(
                         run_auto_pipeline_pass(
                             adb,
-                            limit=max(limit, 80),
-                            max_steps_per_opp=3,
-                            allow_openai=True,
-                            focus_limit=openai_focus,
-                            worth_path_only=False,
-                            stop_at_monotonic=openai_stop,
+                            limit=max(limit, 300),
+                            max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
+                            allow_openai=False,
+                            focus_limit=max(200, base_focus * 4),
+                            worth_path_only=True,
+                            stop_at_monotonic=free_stop_at,
                         )
                     )
-                except Exception as oai_exc:  # noqa: BLE001
-                    round_results.append(
-                        {
-                            "ok": False,
-                            "advanced_steps": 0,
-                            "allow_openai": True,
-                            "error": f"{type(oai_exc).__name__}:{oai_exc}"[:200],
-                        }
+                    phase_timings["worth_path_sec"] = round(_time.monotonic() - t_worth, 2)
+                    _watchdog_beat(
+                        "worth_path_done",
+                        f"adv={(round_results[-1] or {}).get('advanced_steps')}",
                     )
-                    phase_timings["openai_error"] = f"{type(oai_exc).__name__}"[:80]
-                phase_timings["openai_sec"] = round(_time.monotonic() - t_oai, 2)
-                print(
-                    f"auto_pipeline_drain openai_window done "
-                    f"advanced={(round_results[-1] or {}).get('advanced_steps')} "
-                    f"err={(round_results[-1] or {}).get('error')}",
-                    flush=True,
-                )
+                free_left = free_stop_at - _time.monotonic()
+                if free_left >= min_free_general_sec:
+                    t_free = _time.monotonic()
+                    round_results.append(
+                        run_auto_pipeline_pass(
+                            adb,
+                            limit=max(limit, 250),
+                            max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
+                            allow_openai=False,
+                            focus_limit=max(150, base_focus * 3),
+                            worth_path_only=False,
+                            stop_at_monotonic=free_stop_at,
+                        )
+                    )
+                    phase_timings["free_general_sec"] = round(_time.monotonic() - t_free, 2)
+
+                if fut_openai is not None:
+                    openai_lane = fut_openai.result()
+                    for p in openai_lane.get("round_results") or []:
+                        if isinstance(p, dict):
+                            round_results.append(p)
+                    if openai_lane.get("error"):
+                        phase_timings["openai_error"] = str(openai_lane.get("error"))[:80]
+                    phase_timings["openai_sec"] = float(openai_lane.get("elapsed_sec") or 0)
+                    phase_timings["openai_lane_advanced"] = int(
+                        openai_lane.get("advanced_steps") or 0
+                    )
+                    phase_timings["openai_lane_passes"] = int(openai_lane.get("passes") or 0)
+
+            phase_timings["parallel_docs_sec"] = round(_time.monotonic() - t_docs, 2)
+            phase_timings["parallel_docs_files"] = int(
+                parallel_docs.get("files_downloaded") or 0
+            )
+            phase_timings["parallel_docs_portal_or_empty"] = int(
+                (parallel_docs.get("portal_or_empty_terminals") or 0)
+                + (parallel_portal.get("portal_or_empty_terminals") or 0)
+                + (parallel_portal.get("advanced_steps") or 0)
+            )
+            phase_timings["parallel_portal_advanced"] = int(
+                parallel_portal.get("advanced_steps") or 0
+            )
+            _watchdog_beat(
+                "parallel_docs_done",
+                f"files={phase_timings['parallel_docs_files']} "
+                f"portal_adv={phase_timings['parallel_portal_advanced']} "
+                f"openai_adv={phase_timings.get('openai_lane_advanced')}",
+            )
+            try:
+                adb.expire_all()
+            except Exception:
+                pass
         finally:
             adb.close()
     except Exception as exc:  # noqa: BLE001
@@ -1012,6 +1032,7 @@ def _run_post_acquisition_auto_pipeline(
             "bulk_reopen": bulk,
             "parallel_docs": parallel_docs,
             "parallel_free": parallel_free,
+            "openai_lane": openai_lane,
             "phase_timings": phase_timings,
             "rounds": round_results,
         }
@@ -1027,19 +1048,35 @@ def _run_post_acquisition_auto_pipeline(
             "portal_or_empty_terminals": parallel_docs.get("portal_or_empty_terminals"),
             "elapsed_sec": parallel_docs.get("elapsed_sec"),
         },
+        "parallel_portal": {
+            "candidates": parallel_portal.get("candidates"),
+            "advanced_steps": parallel_portal.get("advanced_steps"),
+            "elapsed_sec": parallel_portal.get("elapsed_sec"),
+        },
         "parallel_free": {
             "candidates": parallel_free.get("candidates"),
             "advanced_steps": parallel_free.get("advanced_steps"),
             "elapsed_sec": parallel_free.get("elapsed_sec"),
         },
+        "openai_lane": {
+            "ok": openai_lane.get("ok"),
+            "passes": openai_lane.get("passes"),
+            "advanced_steps": openai_lane.get("advanced_steps"),
+            "elapsed_sec": openai_lane.get("elapsed_sec"),
+            "error": openai_lane.get("error"),
+        },
         "phase_timings": phase_timings,
         "wall_clock_sec": _AUTO_PIPE_WALL_CLOCK_SEC,
         "openai_reserve_sec": openai_reserve_sec,
-        "openai_round_ran": bool(openai_rounds),
+        "openai_concurrent": True,
+        "openai_round_ran": bool(openai_rounds) or bool(openai_lane.get("passes")),
         "advanced_steps_total": sum(int(r.get("advanced_steps") or 0) for r in round_results)
         + int(parallel_docs.get("advanced_steps") or 0)
+        + int(parallel_portal.get("advanced_steps") or 0)
         + int(parallel_free.get("advanced_steps") or 0),
-        "any_timed_out": any(bool(r.get("timed_out")) for r in round_results),
+        # openai advanced already counted via round_results appends
+        "any_timed_out": any(bool(r.get("timed_out")) for r in round_results)
+        or bool(openai_lane.get("timed_out")),
         "round_results": [
             {
                 "advanced_steps": r.get("advanced_steps"),
