@@ -7086,8 +7086,35 @@ def run_auto_pipeline_pass(
             .limit(candidate_limit)
             .all()
         )
+    elif allow_openai:
+        # OpenAI lane must pull dual-pass / worth-gate rows directly. A plain
+        # deadline window of 5k is dominated by doc/package/value churn; after
+        # skipping those the pass timed out at focused=0 with $0 spend.
+        candidate_limit = 1500
+        rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .filter(
+                or_(
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_DUAL_PASS}}
+                    ),
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_WORTH_GATE}}
+                    ),
+                    Opportunity.raw_evidence.contains(
+                        {"auto_pipeline": {"next_action": ACTION_QUOTE_WORTHY}}
+                    ),
+                    Opportunity.raw_evidence.contains({"queued_for_openai_resume": True}),
+                    Opportunity.raw_evidence.contains({"high_value_priority": True}),
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
+            .limit(candidate_limit)
+            .all()
+        )
     else:
-        candidate_limit = 12000 if not allow_openai else 5000
+        candidate_limit = 12000
         rows = (
             db.query(Opportunity)
             .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
