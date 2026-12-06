@@ -6231,14 +6231,19 @@ def run_parallel_free_research_batch(
     }
 
 
-def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
-    """Send empty-package dual_pass rows back to doc download / capture.
+def _reopen_doc_pipeline_for_empty_package(
+    opp: Opportunity, *, reason: str = "empty_package_before_dual_pass"
+) -> dict[str, Any]:
+    """Send empty/missing-blob dual_pass rows back to doc download / capture.
 
     Sticky ``no_extracted_text_yet`` dual_pass outstanding starved free value
     work (candidate window filled with OpenAI-only no-ops) and burned OpenAI
-    focus without calling the API. Re-open while SAM PDF credits remain.
+    focus without calling the API. Also covers ``missing_blob`` rows that only
+    have an 8k ``stored_excerpt`` — dual sat on ``package_prep_truncated`` with
+    $0 spend (SIMPLOT / Landscape Materials, 2026-12-06).
     """
-    if _no_analyzable_local_package(_raw(opp)):
+    force_missing_blob = reason == "missing_blob_truncated_excerpt"
+    if (not force_missing_blob) and _no_analyzable_local_package(_raw(opp)):
         return {"ok": False, "skipped": "no_analyzable_local_package"}
     state = pipeline_state(opp)
     state["completed"] = [
@@ -6260,28 +6265,38 @@ def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
             "reason": "no_extracted_text_yet",
             "complete": False,
             "review_complete": False,
+            "coverage_blocker": None,
             "reopened_for_docs_at": _utc(),
+            "reopen_reason": reason,
             "at": _utc(),
         }
     )
     dual.pop("queued_for_budget", None)
+    dual.pop("package_prep", None)
     raw["dual_pass"] = dual
     pr = dict(raw.get("package_retrieval") or {})
-    if int(pr.get("downloaded_count") or 0) <= 0:
+    if int(pr.get("downloaded_count") or 0) <= 0 or force_missing_blob:
         pr["ok"] = False
-        pr["reopen_reason"] = "empty_package_before_dual_pass"
+        pr["downloaded_count"] = 0 if force_missing_blob else int(pr.get("downloaded_count") or 0)
+        pr["reopen_reason"] = reason
         pr["at"] = _utc()
         raw["package_retrieval"] = pr
     cap = dict(raw.get("doc_capture") or {})
-    if str(cap.get("status") or "").startswith("researched") or not cap:
+    if str(cap.get("status") or "").startswith("researched") or not cap or force_missing_blob:
         cap.update(
             {
                 "at": _utc(),
                 "status": "queued_retrieval_pending",
-                "reason": "reopened_empty_package_for_download",
+                "reason": reason,
             }
         )
         raw["doc_capture"] = cap
+    # Four-phase: keep OpenAI coverage pending after blob restore.
+    case = dict(raw.get("case") or {})
+    case.pop("closed", None)
+    case["research_done"] = False
+    case["openai_coverage_pending"] = True
+    raw["case"] = case
     opp.raw_evidence = raw
     return {
         "ok": True,
@@ -6290,6 +6305,7 @@ def _reopen_doc_pipeline_for_empty_package(opp: Opportunity) -> dict[str, Any]:
         "complete": False,
         "queued": True,
         "skipped": "no_extracted_text_reopened_docs",
+        "reason": reason,
     }
 
 
@@ -6816,6 +6832,17 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     raw_prep = _raw(opp)
     raw_prep["dual_pass"] = existing
     opp.raw_evidence = raw_prep
+
+    # Stale download stamps with no durable blob → truncated excerpt only.
+    # Re-queue docs instead of looping dual with package_prep_truncated.
+    missing_blob = any(
+        isinstance(row, dict) and row.get("missing_blob")
+        for row in (prep.get("document_rows") or [])
+    )
+    if missing_blob and (prep.get("truncated") or int(prep.get("pages_total") or 0) <= 1):
+        return _reopen_doc_pipeline_for_empty_package(
+            opp, reason="missing_blob_truncated_excerpt"
+        )
 
     # Free assist first: FOB/award/qty teachings fill blanks without spend.
     # This never marks OpenAI document understanding complete.
