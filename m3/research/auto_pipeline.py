@@ -4338,9 +4338,56 @@ def _advance_doc_opp_isolated(
                 "opportunity_id": opp_id,
             }
         # Already finished document stage — advance pipeline pointer, do not re-hit APIs.
+        # Exception: NECO/portal HTML that never chased "Additional Documents".
         cap0 = raw0.get("doc_capture") if isinstance(raw0.get("doc_capture"), dict) else {}
         cap_status = str(cap0.get("status") or "")
         if cap_status in _DOC_CAPTURE_TERMINAL:
+            from m3.research.external_portal import portal_html_missing_additional_docs
+
+            if portal_html_missing_additional_docs(cap0):
+                links = cap0.get("external_attachment_links") or []
+                portal_res = apply_external_portal_evidence(opp, links if links else None)
+                raw_after = _raw(opp)
+                dc_after = (
+                    raw_after.get("doc_capture")
+                    if isinstance(raw_after.get("doc_capture"), dict)
+                    else {}
+                )
+                dc_after["portal_addl_docs_pass"] = "v1"
+                raw_after["doc_capture"] = dc_after
+                opp.raw_evidence = raw_after
+                state = pipeline_state(opp)
+                _mark_done(state, ACTION_DOC_CAPTURE)
+                if int(dc_after.get("downloaded_count") or 0) > 0:
+                    _mark_done(state, ACTION_PACKAGE)
+                state["next_action"] = decide_next_action(opp)
+                save_pipeline_state(opp, state)
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(opp)
+                db.commit()
+                return {
+                    "ok": True,
+                    "opportunity_id": opp_id,
+                    "advanced_steps": 1,
+                    "skipped": None,
+                    "doc_status": dc_after.get("status"),
+                    "downloaded_count": int(dc_after.get("downloaded_count") or 0),
+                    "portal_additional_docs": True,
+                    "status": portal_res.get("status"),
+                    "next_action": state.get("next_action"),
+                    "elapsed_sec": round(_time_mod.monotonic() - t0, 3),
+                    "solicitation_number": getattr(opp, "solicitation_number", None),
+                    "details": [
+                        {
+                            "action": ACTION_DOC_CAPTURE,
+                            "status": dc_after.get("status"),
+                            "downloaded_count": int(dc_after.get("downloaded_count") or 0),
+                        }
+                    ],
+                }
             state = pipeline_state(opp)
             _mark_done(state, ACTION_DOC_CAPTURE)
             if cap_status.startswith("researched") and not str(cap_status).endswith("no_attachments"):
@@ -4572,6 +4619,7 @@ def run_parallel_doc_capture_batch(
     db = SessionLocal()
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []
+    portal_addl_rows: list[Opportunity] = []
     try:
         # Prefer true retrieval backlog over terminal rows that still show
         # next_action=doc_capture (those used to monopolize deadline-ordered slots).
@@ -4604,6 +4652,28 @@ def run_parallel_doc_capture_batch(
             .limit(max(1, int(limit)) * 2)
             .all()
         )
+        # Older NECO HTML-only terminals never chased Additional Documents —
+        # pull them into the free portal lane even if next_action already moved on.
+        if lane_key == "portal_links":
+            from m3.research.external_portal import portal_html_missing_additional_docs
+
+            portal_addl_rows = (
+                db.query(Opportunity)
+                .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+                .filter(
+                    Opportunity.raw_evidence.contains(
+                        {"doc_capture": {"status": "researched_external_portal_html"}}
+                    )
+                )
+                .order_by(Opportunity.deadline_at.asc().nulls_last())
+                .limit(max(1, int(limit)) * 4)
+                .all()
+            )
+            portal_addl_rows = [
+                o for o in portal_addl_rows if portal_html_missing_additional_docs(
+                    (_raw(o).get("doc_capture") if isinstance(_raw(o).get("doc_capture"), dict) else {})
+                )
+            ]
 
         def _doc_rank(o: Opportunity) -> tuple:
             raw = _raw(o)
@@ -4647,8 +4717,16 @@ def run_parallel_doc_capture_batch(
             st = str(cap.get("status") or "")
             portal = _is_portal_link_row(raw)
             # Never-tried rows first on SAM lane; portal lane ranks portal queued first.
+            from m3.research.external_portal import portal_html_missing_additional_docs as _needs_addl
+
+            needs_addl = _needs_addl(cap)
             if lane_key == "portal_links":
-                attempt_rank = 0 if portal else 2
+                if needs_addl:
+                    attempt_rank = 0  # chase Additional Documents first
+                elif portal:
+                    attempt_rank = 1
+                else:
+                    attempt_rank = 2
             elif not st:
                 attempt_rank = 0
             elif portal:
@@ -4688,12 +4766,21 @@ def run_parallel_doc_capture_batch(
                         continue
                     if not portal:
                         continue
+                from m3.research.external_portal import (
+                    portal_html_missing_additional_docs as _needs_addl2,
+                )
+
+                needs_addl2 = _needs_addl2(cap)
                 if st in _DOC_CAPTURE_TERMINAL:
-                    if not allow_terminal:
+                    # Always allow NECO HTML that still owes Additional Documents.
+                    if needs_addl2 and lane_key == "portal_links":
+                        pass
+                    elif not allow_terminal:
                         continue
-                    terminal_n += 1
-                    if terminal_n > max(3, workers // 2):
-                        continue
+                    else:
+                        terminal_n += 1
+                        if terminal_n > max(3, workers // 2):
+                            continue
                 try:
                     from m3.research import sam_budget as _sb
 
@@ -4719,7 +4806,23 @@ def run_parallel_doc_capture_batch(
 
         # Strict priority: real retrieval backlog first. Terminal clearers only fill remainder.
         # (A joint sort previously let early-deadline terminals starve pending downloads.)
-        ids = _take(list(pending_rows), allow_terminal=False, budget=max(1, int(limit)))
+        # Portal lane: Additional-Documents debt first (free), then queued, then other terminals.
+        ids: list[str] = []
+        if lane_key == "portal_links" and portal_addl_rows:
+            ids = _take(
+                list(portal_addl_rows),
+                allow_terminal=True,
+                budget=max(1, int(limit)),
+            )
+        if len(ids) < max(1, int(limit)):
+            seen = set(ids)
+            ids.extend(
+                _take(
+                    [o for o in pending_rows if str(o.id) not in seen],
+                    allow_terminal=False,
+                    budget=max(1, int(limit)) - len(ids),
+                )
+            )
         if len(ids) < max(1, int(limit)):
             seen = set(ids)
             extra = _take(

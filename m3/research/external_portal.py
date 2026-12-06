@@ -27,11 +27,18 @@ _NECO_BASE = "https://www.neco.navy.mil"
 _NECO_ATTACH_INDEX_RE = re.compile(
     r"""(?i)href=["']([^"']*necoattach\.aspx\?[^"']+)["']"""
 )
+# Owner screenshot: "Click here for Additional Documents" — catch by label too.
+_ADDITIONAL_DOCS_ANCHOR_RE = re.compile(
+    r"""(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>\s*[^<]*Additional\s+Documents[^<]*</a>"""
+)
 _NECO_FILE_HREF_RE = re.compile(
     r"""(?i)href=["']([^"']*necoattach/[^"']+\.(?:pdf|docx?|xlsx?|zip))["']"""
 )
 _GENERIC_FILE_HREF_RE = re.compile(
     r"""(?i)href=["']([^"']+\.(?:pdf|docx?|xlsx?|zip))["']"""
+)
+_SOL_FROM_URL_RE = re.compile(
+    r"(?i)[?&](?:soln(?:13)?|sol)=([A-Za-z0-9\-]+)"
 )
 
 
@@ -131,16 +138,67 @@ def extract_neco_additional_document_index_urls(
     base = page_url or _NECO_BASE
     out: list[str] = []
     seen: set[str] = set()
-    for m in _NECO_ATTACH_INDEX_RE.finditer(html or ""):
-        href = (m.group(1) or "").strip()
-        if not href:
-            continue
-        full = urljoin(base, href)
+
+    def _add(href: str, *, require_attachish: bool) -> None:
+        h = (href or "").strip()
+        if not h or h.startswith("#") or h.lower().startswith("javascript:"):
+            return
+        full = urljoin(base, h)
         if full in seen:
-            continue
+            return
+        low = full.lower()
+        if require_attachish and (
+            "necoattach" not in low and "attach" not in low and "document" not in low
+        ):
+            return
         seen.add(full)
         out.append(full)
+
+    for m in _NECO_ATTACH_INDEX_RE.finditer(html or ""):
+        _add(m.group(1) or "", require_attachish=False)
+    for m in _ADDITIONAL_DOCS_ANCHOR_RE.finditer(html or ""):
+        _add(m.group(1) or "", require_attachish=True)
     return out
+
+
+def portal_html_missing_additional_docs(doc_capture: dict[str, Any] | None) -> bool:
+    """True when portal HTML was kept but Additional Documents were never chased.
+
+    Older HTML-only runs stamped ``researched_external_portal_html`` with qty/text
+    and never followed the circled NECO ``Additional Documents`` link.
+    """
+    dc = doc_capture if isinstance(doc_capture, dict) else {}
+    if str(dc.get("status") or "") != "researched_external_portal_html":
+        return False
+    addl = dc.get("additional_documents")
+    if isinstance(addl, dict):
+        # Capture already ran (even if zero files / empty index).
+        return False
+    epr = (
+        dc.get("external_portal_research")
+        if isinstance(dc.get("external_portal_research"), dict)
+        else {}
+    )
+    blob = " ".join(
+        str(x or "")
+        for x in (
+            epr.get("source"),
+            epr.get("source_url"),
+            epr.get("note"),
+            dc.get("extracted_text"),
+        )
+    ).lower()
+    links = dc.get("external_attachment_links") or []
+    for item in links[:8]:
+        if isinstance(item, str):
+            blob += " " + item.lower()
+        elif isinstance(item, dict):
+            blob += " " + str(item.get("url") or "").lower()
+    if "neco" not in blob:
+        return False
+    if "additional documents" in str(epr.get("note") or "").lower():
+        return False
+    return True
 
 
 def extract_neco_attachment_file_urls(
@@ -484,8 +542,8 @@ def research_external_portal_links(
         page_url = str(fetched.get("url") or url)
         if is_neco_url(url) or "neco" in url.lower() or "Auto Solicitation" in html:
             parsed = parse_neco_html(html, source_url=page_url)
-            # Pull solicitation # from URL for durable store path.
-            m_sol = re.search(r"(?i)[?&]soln(?:13)?=([A-Za-z0-9\-]+)", page_url or url)
+            # Pull solicitation # from URL for durable store path (?sol= or ?soln=).
+            m_sol = _SOL_FROM_URL_RE.search(page_url or url)
             if m_sol:
                 sol_hint = m_sol.group(1)
         else:
@@ -505,6 +563,15 @@ def research_external_portal_links(
                 parsed["quantity"] = float(found["quantity"])
                 parsed["unit_of_measure"] = found.get("unit_of_measure") or "EA"
                 parsed["quantity_basis"] = "firm"
+            # Same rule as NECO: outside HTML may still have attachment links.
+            addl_idxs = extract_neco_additional_document_index_urls(
+                html, page_url=page_url
+            )
+            if addl_idxs:
+                parsed["additional_documents_index_urls"] = addl_idxs
+            file_hits = extract_neco_attachment_file_urls(html, page_url=page_url)
+            if file_hits:
+                parsed["direct_attachment_urls"] = file_hits
         attempt["parsed_fields"] = parsed.get("parsed_fields") or {
             k: parsed.get(k) for k in ("quantity", "nsn") if parsed.get(k) is not None
         }
@@ -526,36 +593,44 @@ def research_external_portal_links(
         if best and best.get("quantity") and best.get("nsn"):
             break
 
-    # Capture Additional Documents PDFs from the winning NECO page (free).
+    # Always chase Additional Documents / on-page file links from the winning
+    # portal page (free). Owner: HTML-only is not enough when the page links
+    # attachments (NECO "Click here for Additional Documents", etc.).
     attachments: dict[str, Any] | None = None
-    if best is not None and best_html and (
-        is_neco_url(str(best.get("source_url") or best_page_url or ""))
-        or best.get("additional_documents_index_urls")
-        or "neco" in str(best.get("source") or "").lower()
-    ):
-        attachments = capture_neco_additional_documents(
-            best_html,
-            page_url=best_page_url or str(best.get("source_url") or ""),
-            solicitation_number=sol_hint,
-            timeout=timeout,
+    if best is not None and best_html:
+        page_u = best_page_url or str(best.get("source_url") or "")
+        neco_like = (
+            is_neco_url(page_u)
+            or best.get("additional_documents_index_urls")
+            or "neco" in str(best.get("source") or "").lower()
+            or "neco" in page_u.lower()
         )
-        best["additional_documents"] = {
-            "index_urls": attachments.get("index_urls") or [],
-            "saved": [
-                {
-                    "name": s.get("name"),
-                    "url": s.get("url"),
-                    "path": s.get("path"),
-                    "bytes": s.get("bytes"),
-                    "sha256": s.get("sha256"),
-                    "reused": s.get("reused"),
-                }
-                for s in (attachments.get("saved") or [])
-            ],
-            "failed": attachments.get("failed") or [],
-            "identified_count": len(attachments.get("identified") or []),
-            "downloaded_count": len(attachments.get("saved") or []),
-        }
+        if neco_like or best.get("direct_attachment_urls") or best.get(
+            "additional_documents_index_urls"
+        ):
+            attachments = capture_neco_additional_documents(
+                best_html,
+                page_url=page_u,
+                solicitation_number=sol_hint,
+                timeout=timeout,
+            )
+            best["additional_documents"] = {
+                "index_urls": attachments.get("index_urls") or [],
+                "saved": [
+                    {
+                        "name": s.get("name"),
+                        "url": s.get("url"),
+                        "path": s.get("path"),
+                        "bytes": s.get("bytes"),
+                        "sha256": s.get("sha256"),
+                        "reused": s.get("reused"),
+                    }
+                    for s in (attachments.get("saved") or [])
+                ],
+                "failed": attachments.get("failed") or [],
+                "identified_count": len(attachments.get("identified") or []),
+                "downloaded_count": len(attachments.get("saved") or []),
+            }
 
     return {
         "ok": bool(best),

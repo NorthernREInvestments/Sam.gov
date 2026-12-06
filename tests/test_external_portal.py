@@ -3,6 +3,7 @@ from m3.research.external_portal import (
     extract_neco_attachment_file_urls,
     neco_url_from_solicitation,
     parse_neco_html,
+    portal_html_missing_additional_docs,
 )
 
 
@@ -55,3 +56,33 @@ def test_neco_url_from_navy_sol():
     url = neco_url_from_solicitation("N0010427QTA23")
     assert url and "N0010427QTA23" in url
     assert neco_url_from_solicitation("SPRTA1-27-R-0030") is None
+
+
+def test_portal_html_missing_additional_docs_detects_legacy():
+    legacy = {
+        "status": "researched_external_portal_html",
+        "downloaded_count": 0,
+        "additional_documents": None,
+        "external_portal_research": {
+            "source": "neco_portal_html",
+            "source_url": "https://www.neco.navy.mil/biz_ops/840-v5.aspx?sol=N0010427QTA23",
+            "note": "Public portal HTML — no SAM Opportunities API credits used.",
+        },
+    }
+    assert portal_html_missing_additional_docs(legacy) is True
+    legacy_done = {
+        **legacy,
+        "additional_documents": {"index_urls": [], "downloaded_count": 0, "identified_count": 0},
+    }
+    assert portal_html_missing_additional_docs(legacy_done) is False
+
+
+def test_additional_documents_anchor_text_match():
+    html = (
+        '<a href="/biz_ops/necoattach.aspx?soln13=N0010427QTA23">'
+        "Click here for Additional Documents</a>"
+    )
+    idxs = extract_neco_additional_document_index_urls(
+        html, page_url="https://www.neco.navy.mil/biz_ops/840-v5.aspx?sol=N0010427QTA23"
+    )
+    assert idxs and "necoattach.aspx" in idxs[0]

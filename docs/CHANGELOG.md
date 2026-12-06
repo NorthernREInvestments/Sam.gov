@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Portal HTML must chase Additional Documents
+
+- Owner: external/portal HTML is not done if the page has attachment links (NECO “Click here for Additional Documents”).
+- Detect legacy `researched_external_portal_html` rows that never captured `additional_documents`; portal lane reopens them and downloads free NECO PDFs.
+- Anchor-text + `?sol=` / `?soln=` matching hardened. Build: `20261205-portal-addl-docs`.
+
 ## 2026-12-05 — Dual doc lanes: SAM files + portal links in parallel
 
 - Why downloads stalled at 442: one worker pool mixed link-only and file pulls; links won.
