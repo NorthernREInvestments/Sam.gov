@@ -98,6 +98,15 @@ def pdf_daily_budget() -> int:
     return _int_env("SAM_PDF_DOWNLOAD_BUDGET", default=0)
 
 
+def pdf_soft_cap_ignored() -> bool:
+    """Owner overnight override: ignore the internal 900 soft-cap ledger block.
+
+    Spend is still recorded. Stop condition for discovery is SAM HTTP 429,
+    not our counter. Set ``SAM_PDF_IGNORE_SOFT_CAP=1`` (tonight).
+    """
+    return _truthy(os.getenv("SAM_PDF_IGNORE_SOFT_CAP"))
+
+
 def federal_days_back() -> int:
     s = get_settings()
     if s.sam_federal_days_back and s.sam_federal_days_back > 0:
@@ -141,6 +150,9 @@ def remaining_today(kind: str, *, ceiling: int) -> int:
 
 def can_spend(kind: str, units: int, *, ceiling: int) -> bool:
     if units <= 0:
+        return True
+    # Owner: ignore soft-cap so file downloads continue until SAM 429.
+    if kind == KIND_PDF and pdf_soft_cap_ignored():
         return True
     if ceiling <= 0:
         return False
@@ -192,12 +204,14 @@ def search_snapshot() -> dict[str, Any]:
 def pdf_snapshot() -> dict[str, Any]:
     ceiling = pdf_daily_budget()
     used = used_today(KIND_PDF)
+    ignore = pdf_soft_cap_ignored()
     out: dict[str, Any] = {
         "kind": KIND_PDF,
         "day": budget_day_key(),
         "ceiling": ceiling,
         "used": used,
-        "remaining": max(0, ceiling - used),
+        "remaining": 999999 if ignore else max(0, ceiling - used),
+        "soft_cap_ignored": ignore,
         "authorized": sam_live_authorized(),
     }
     try:

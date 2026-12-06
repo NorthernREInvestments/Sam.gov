@@ -13,7 +13,8 @@ Protocol (owner 2026-12-05, refined):
 4. On **429** → STOP → try exactly one more file download.
    - If that also 429s → HARD STOP + timestamp (retry after Denver midnight).
    - If it succeeds → continue.
-5. Soft-cap 900 successful downloads; hold 100 of 1000 as reserve.
+5. Soft-cap 900 / 100 reserve applies only when soft-cap is enforced.
+   Owner may set SAM_PDF_IGNORE_SOFT_CAP=1 so discovery runs until SAM 429.
 """
 
 from __future__ import annotations
@@ -248,9 +249,15 @@ def run_sam_limit_probe(
     if not owner_authorized:
         return {"ok": False, "error": "owner_authorized_required"}
 
+    ignore_soft = budget.pdf_soft_cap_ignored()
+    # Tonight / discovery: do not stop on our 900 bookkeeping — only on 429.
+    effective_soft_cap = 100000 if ignore_soft else int(soft_cap)
+
     if rebaseline:
         owner_rebaseline_pdf_ledger_for_limit_probe(
-            reason="owner_sam_limit_probe_429_only_double_stop_no_link_burns"
+            reason="owner_sam_limit_probe_429_only_ignore_soft_cap"
+            if ignore_soft
+            else "owner_sam_limit_probe_429_only_double_stop_no_link_burns"
         )
 
     state = load_probe_state()
@@ -258,7 +265,8 @@ def run_sam_limit_probe(
         {
             "day": budget.budget_day_key(),
             "started_at": state.get("started_at") or _utc(),
-            "soft_cap": soft_cap,
+            "soft_cap": effective_soft_cap,
+            "soft_cap_ignored": ignore_soft,
             "reserve": 100,
             "total_pool": 1000,
             "hard_stop": False,
@@ -418,14 +426,18 @@ def run_sam_limit_probe(
         return "continue"
 
     for target in targets:
-        if successes >= soft_cap:
+        if successes >= effective_soft_cap:
             state.update(
                 {
                     "soft_cap_reached": True,
                     "successes": successes,
                     "attempts": attempts,
                     "stopped_at": _utc(),
-                    "note": "Reached 900 successful downloads — 100 of 1000 held in reserve.",
+                    "note": (
+                        "Reached soft-cap successes — reserve held."
+                        if not ignore_soft
+                        else "Discovery soft-cap (elevated) reached."
+                    ),
                 }
             )
             save_probe_state(state)
@@ -579,10 +591,14 @@ def run_sam_limit_probe(
         "successes": successes,
         "attempts": attempts,
         "errors_by_class": state.get("errors_by_class"),
-        "soft_cap": soft_cap,
+        "soft_cap": effective_soft_cap,
+        "soft_cap_ignored": ignore_soft,
         "log": log[-40:],
         "pdf": budget.pdf_snapshot(),
         "denver_day": budget.budget_day_key(),
         "state_path": str(_probe_state_path()),
-        "note": "Only HTTP 429 counts toward limit hard-stop. Links never call download.",
+        "note": (
+            "Only HTTP 429 counts toward limit hard-stop. Links never call download."
+            + (" Soft-cap ignored tonight." if ignore_soft else "")
+        ),
     }

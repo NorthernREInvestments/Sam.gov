@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-05 — Ignore 900 soft-cap tonight; probe on production until 429
+
+- Owner: `SAM_PDF_IGNORE_SOFT_CAP=1` — internal 900 ledger no longer blocks file downloads; spend still recorded.
+- Limit discovery runs on **production** (`sam-limit-probe`): download files until two consecutive HTTP **429**s, then hard-stop + timestamp.
+- Soft-cap 900/100 reserve resumes when the ignore flag is cleared after limit is known.
+- Build: `20261205-sam-ignore-softcap-probe`.
+
 ## 2026-12-05 — SAM 429-only limit tracking + cache-first links
 
 - Owner protocol: job `sam-limit-probe --owner-authorized`.

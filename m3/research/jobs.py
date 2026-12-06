@@ -3843,8 +3843,8 @@ def main(argv: list[str] | None = None) -> int:
     p_sam_probe.add_argument(
         "--limit",
         type=int,
-        default=50,
-        help="Max notices to attempt (default 50). Soft-cap successes still 900.",
+        default=200,
+        help="Max notices to attempt (default 200). Soft-cap ignored when SAM_PDF_IGNORE_SOFT_CAP=1.",
     )
     p_sam_probe.add_argument(
         "--no-rebaseline",
