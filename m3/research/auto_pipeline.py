@@ -1412,6 +1412,26 @@ def decide_next_action(opp: Opportunity) -> str:
         }:
             return ACTION_PACKAGE
 
+    # OpenAI dual-pass resume: docs already on disk and the row is explicitly
+    # queued for coverage. Do not force-replay free value/historical first —
+    # that starved the OpenAI lane (decide→value_research while dual outstanding).
+    dual_early = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    state_early = pipeline_state(opp)
+    dual_queued = bool(
+        raw.get("queued_for_openai_resume")
+        or dual_early.get("queued_for_budget")
+        or dual_early.get("budget_resume_at")
+        or ACTION_DUAL_PASS in set(state_early.get("outstanding") or [])
+        or str(state_early.get("next_action") or "") == ACTION_DUAL_PASS
+    )
+    if (
+        dual_queued
+        and ACTION_DUAL_PASS not in done
+        and not _dual_review_complete(dual_early)
+        and not _no_analyzable_local_package(raw)
+    ):
+        return ACTION_DUAL_PASS
+
     if ACTION_VALUE not in done:
         return ACTION_VALUE
     if ACTION_HISTORICAL not in done:
