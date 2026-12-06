@@ -827,6 +827,7 @@ def _run_post_acquisition_auto_pipeline(
                 run_parallel_doc_capture_batch,
                 run_parallel_free_research_batch,
                 scrub_boolean_quantities,
+                scrub_funnel_non_product_duals,
             )
             # Single-cohort gravity: release idle/parked members, admit into free
             # slots only — do not open a fresh 144 while the active set is full.
@@ -863,6 +864,13 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["bool_qty_cleared"] = int(bool_qty.get("cleared") or 0)
             except Exception as _bq_exc:  # noqa: BLE001
                 phase_timings["bool_qty_error"] = f"{type(_bq_exc).__name__}"[:60]
+            try:
+                non_prod = scrub_funnel_non_product_duals(adb, limit=200, commit=True)
+                phase_timings["funnel_non_product_released"] = int(
+                    non_prod.get("released") or 0
+                )
+            except Exception as _np_exc:  # noqa: BLE001
+                phase_timings["funnel_non_product_error"] = f"{type(_np_exc).__name__}"[:60]
             # Daily OpenAI reset: clear sticky dual-pass pauses so $10k+ product
             # packages with local PDFs can finish instead of sitting queued forever.
             try:

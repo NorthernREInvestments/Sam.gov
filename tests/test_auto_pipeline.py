@@ -968,6 +968,37 @@ def test_blast_booth_installation_blocks_worth():
     assert promise.get("promising") is False
 
 
+def test_decide_hard_stops_custodial_before_dual():
+    """Mis-tagged product_supply services must not enter OpenAI dual-pass."""
+    from m3.research.auto_pipeline import (
+        ACTION_DOC_CAPTURE,
+        ACTION_DONE,
+        ACTION_DUAL_PASS,
+        ACTION_PACKAGE,
+        decide_next_action,
+    )
+
+    opp = _opp(
+        title="Custodial Services at Aviano Air Base, Italy",
+        requirement_class="product_supply",
+        raw_evidence={
+            "auto_pipeline": {
+                "completed": [ACTION_DOC_CAPTURE, ACTION_PACKAGE],
+                "outstanding": [ACTION_DUAL_PASS],
+                "next_action": ACTION_DUAL_PASS,
+            },
+            "commercial_promise": {"promising": True},
+            "doc_research": {"eligible": True},
+            "package_retrieval": {"downloaded_count": 3},
+            "funnel_member": {"active": True},
+        },
+    )
+    opp.requirement_class = "product_supply"
+    assert decide_next_action(opp) == ACTION_DONE
+    assert (_raw := opp.raw_evidence).get("funnel_eliminated") is True
+    assert (_raw.get("doc_capture") or {}).get("status") == "skipped_not_product_or_out_of_scope"
+
+
 def test_bulk_reopen_empty_dual_pass_for_docs(monkeypatch):
     from m3.research import auto_pipeline as ap
 

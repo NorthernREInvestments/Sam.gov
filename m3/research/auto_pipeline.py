@@ -981,7 +981,7 @@ def worth_reviewing_prerequisites(opp: Opportunity) -> dict[str, bool]:
 _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"(?i)\b("
     r"janitorial|custodial|lodging|billeting|renovation|renovations|"
-    r"roof replacement|fire truck rental|equipment rental|lease of|"
+    r"roof(?:ing)?\s+replacement|roof\s+replacement|fire truck rental|equipment rental|lease of|"
     r"alarm installation|fume hood(?:\s+alarm)?\s+installation|"
     r"tree pruning|pruning services|cleaning services|general cleaning|"
     r"carpet deep cleaning|vocational training|service contract|"
@@ -994,11 +994,20 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"\brental\b|"
     # Civil works / food / space-ops — mis-tagged product_supply was starving
     # OpenAI dual-pass focus (road/LEO/meat ahead of welders/GPUs).
-    r"road\s+reconstruction|bridge\s+repair|highway\s+repair|erfo\b|"
+    r"road\s+(?:reconstruction|paving)|bridge\s+repair|highway\s+repair|erfo\b|"
     r"wallkill|subsistence|chewing\s+tobacco|meat\s+and|"
     r"low\s+earth\s+orbit|\bleo\b\s+destin|commercial\s+crew|"
     r"timber\s+sale|forest(?:ry)?\s+(?:prep|preparation)|chippewa\s+nf|"
     r"call\s+center|vehicle\s+insurance|repaint\s+exterior|"
+    # Funnel dual pollution 2026-12-06: services/construction mis-tagged product_supply
+    r"support\s+services|professional\s+services|cloud\s+support|"
+    r"marketplace\s+for\s+acquisition|\bMAPS\b|"
+    r"barracks|wastewater|water\s+treatment\s+plant\s+operators?|"
+    r"trash\s+removal|refuse\s+removal|\be-?911\b|911\s+evolution|"
+    r"\binsurance\b|\boverhaul\b|flush\s+tank|haul\s+systems?|"
+    r"lie-?down\s+zone|contractor\s+lie-?down|"
+    r"bread\s+requirement|\bcafe\b|life\s+and\s+ad\s*(?:and|&)\s*d|"
+    r"commercial\s+corridor|printing:\s*title\s+forms|"
     # Not a firm product buy — park after docs, do not keep hunting qty.
     r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
     r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
@@ -1624,6 +1633,34 @@ def decide_next_action(opp: Opportunity) -> str:
         base_eligible = promising
     # Docs already ran above; this gate only blocks expensive dual-pass.
     if not (promising or base_eligible):
+        return ACTION_DONE
+
+    # Hard stop before OpenAI: service/construction titles must not burn dual
+    # budget even when mis-tagged product_supply / base_eligible (funnel 2026-12-06
+    # was ~80% custodial/roof/MAPS/janitorial sitting on dual_pass_review).
+    title_block = _title_non_product_blocker(opp)
+    scope_blocks = _scope_and_license_blockers(opp)
+    if title_block or scope_blocks:
+        raw["funnel_eliminated"] = True
+        raw["worth_reviewing_commercial"] = False
+        raw["worth_reviewing_blockers"] = list(
+            dict.fromkeys(
+                list(raw.get("worth_reviewing_blockers") or [])
+                + ([title_block] if title_block else [])
+                + list(scope_blocks)
+            )
+        )
+        dc = dict(raw.get("doc_capture") or {}) if isinstance(raw.get("doc_capture"), dict) else {}
+        dc["status"] = "skipped_not_product_or_out_of_scope"
+        dc["at"] = _utc()
+        raw["doc_capture"] = dc
+        opp.raw_evidence = raw
+        try:
+            from m3.research.funnel_cohort import release_from_funnel
+
+            release_from_funnel(opp, reason="hard_eliminated_non_product")
+        except Exception:
+            pass
         return ACTION_DONE
 
     if ACTION_DUAL_PASS not in done:
@@ -2479,6 +2516,98 @@ def scrub_boolean_quantities(
         "cleared": cleared,
         "samples": samples,
         "note": "Boolean quantity pollution cleared.",
+    }
+
+
+def scrub_funnel_non_product_duals(
+    db: Session,
+    *,
+    limit: int | None = 200,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Release funnel seats held by service/construction duals mis-tagged product_supply.
+
+    OpenAI focus was burning wall-clock on custodial/roof/MAPS/janitorial rows
+    while real product duals waited (owner audit 2026-12-06).
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from m3.research.funnel_cohort import release_from_funnel
+
+    scanned = 0
+    released = 0
+    samples: list[dict[str, Any]] = []
+    cap = int(limit) if limit is not None and int(limit) > 0 else None
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .yield_per(100)
+    )
+    for opp in rows:
+        raw = _raw(opp)
+        fm = raw.get("funnel_member") if isinstance(raw.get("funnel_member"), dict) else {}
+        if not fm.get("active"):
+            continue
+        pipe = raw.get(PIPELINE_KEY) if isinstance(raw.get(PIPELINE_KEY), dict) else {}
+        na = str(pipe.get("next_action") or "")
+        if na not in {ACTION_DUAL_PASS, ACTION_WORTH_GATE, ACTION_QUOTE_WORTHY, ""}:
+            # Still scrub active dual-path members; also catch dual outstanding.
+            outstanding = set(pipe.get("outstanding") or [])
+            if ACTION_DUAL_PASS not in outstanding and na != ACTION_DUAL_PASS:
+                continue
+        scanned += 1
+        title_block = _title_non_product_blocker(opp)
+        scope_blocks = _scope_and_license_blockers(opp)
+        if not title_block and not scope_blocks:
+            continue
+        raw = dict(raw)
+        raw["funnel_eliminated"] = True
+        raw["worth_reviewing_commercial"] = False
+        raw["worth_reviewing_blockers"] = list(
+            dict.fromkeys(
+                list(raw.get("worth_reviewing_blockers") or [])
+                + ([title_block] if title_block else [])
+                + list(scope_blocks)
+            )
+        )
+        dc = dict(raw.get("doc_capture") or {}) if isinstance(raw.get("doc_capture"), dict) else {}
+        dc["status"] = "skipped_not_product_or_out_of_scope"
+        dc["at"] = _utc()
+        raw["doc_capture"] = dc
+        state = dict(pipe)
+        state["next_action"] = ACTION_DONE
+        state["outstanding"] = []
+        completed = list(state.get("completed") or [])
+        if ACTION_DONE not in completed:
+            completed.append(ACTION_DONE)
+        state["completed"] = completed
+        raw[PIPELINE_KEY] = state
+        opp.raw_evidence = raw
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        release_from_funnel(opp, reason="hard_eliminated_non_product")
+        db.add(opp)
+        released += 1
+        if len(samples) < 15:
+            samples.append(
+                {
+                    "sol": opp.solicitation_number,
+                    "title": (opp.title or "")[:80],
+                    "block": title_block or (scope_blocks[0] if scope_blocks else None),
+                }
+            )
+        if cap is not None and released >= cap:
+            break
+    if commit and released:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "released": released,
+        "samples": samples,
+        "note": "Non-product funnel duals hard-eliminated.",
     }
 
 

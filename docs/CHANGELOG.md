@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Funnel: hard-kill non-product dual seats
+
+- ~80% of funnel dual seats were custodial/roof/MAPS/janitorial mis-tagged `product_supply`.
+- `decide_next_action` now hard-eliminates title/scope blockers before OpenAI dual.
+- Drain scrub `scrub_funnel_non_product_duals` releases those seats every cycle.
+- Expanded non-biddable title regex (support services, paving, barracks, overhaul, etc.). Build: `20261206-funnel-product`.
+
 ## 2026-12-06 — Worth hygiene: size standards, ceilings, installation
 
 - Never treat NAICS/SBA size-standard dollars as contract value (blast booth $12.5M false ballpark).
