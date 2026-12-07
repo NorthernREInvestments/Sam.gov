@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Portal fail-fast + 5s drain
+
+- External portal fetch: instant same-call retry; second miss (or prior
+  `external_portal_fetch_failed`) releases the funnel seat instead of
+  re-chewing dead NECO URLs every drain.
+- Drain interval set to 5s (idle between cycles only — long drains still dominate).
+  Build: `20261206-failfast-portal`.
+
 ## 2026-12-06 — Free-path max throughput
 
 - Doc/free worker ceiling raised 64→96; DB pool env-tunable (default 40+40).

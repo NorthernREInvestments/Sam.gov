@@ -2311,10 +2311,20 @@ def apply_external_portal_evidence(
         if built:
             link_list.append({"url": built, "portal": "www.neco.navy.mil", "synthesized": True})
 
+    prior_dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    prior_portal_failed = str(prior_dc.get("status") or "") == "external_portal_fetch_failed"
+    prior_fail_count = int(prior_dc.get("portal_fail_count") or 0)
+
     research = research_external_portal_links(
         link_list,
         solicitation_number=str(opp.solicitation_number or "") or None,
     )
+    # Fail → instant same-call retry (no drain-interval wait). Second miss ejects seat.
+    if not bool(research.get("ok")):
+        research = research_external_portal_links(
+            link_list,
+            solicitation_number=str(opp.solicitation_number or "") or None,
+        )
     result = research.get("result") if isinstance(research.get("result"), dict) else {}
     evidence = str(result.get("evidence_text") or "")
     qty = result.get("quantity")
@@ -2502,6 +2512,34 @@ def apply_external_portal_evidence(
             "shipment_payment": result.get("shipment_payment"),
             "source": "neco_portal_html",
         }
+    if research_ok:
+        capture["portal_fail_count"] = 0
+    else:
+        fail_count = prior_fail_count + 1
+        capture["portal_fail_count"] = fail_count
+        # Already failed before (or this is the post-instant-retry miss): free the
+        # funnel seat instead of re-chewing dead NECO/portal URLs every drain.
+        if prior_portal_failed or fail_count >= 2:
+            capture["portal_exhausted"] = True
+            capture["portal_exhausted_at"] = _utc()
+            raw["doc_capture"] = capture
+            opp.raw_evidence = raw
+            try:
+                from m3.research.funnel_cohort import release_from_funnel
+
+                release_from_funnel(opp, reason="portal_fetch_exhausted")
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "action": ACTION_DOC_CAPTURE,
+                "status": capture["status"],
+                "released_funnel": True,
+                "portal_fail_count": fail_count,
+                "sam_api_credits_used": 0,
+                "portal": research,
+            }
+
     raw["doc_capture"] = capture
     opp.raw_evidence = raw
 
