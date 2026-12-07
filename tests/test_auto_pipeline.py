@@ -1403,12 +1403,14 @@ def test_doc_capture_terminal_when_no_attachments_confirmed():
     assert opp.raw_evidence["doc_capture"]["status"] == "researched_no_attachments"
 
 
-def test_auto_pipeline_drain_skips_weekend(monkeypatch):
+def test_auto_pipeline_drain_skips_weekend_only_when_opted_in(monkeypatch):
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     from m3.research import nextbid_schedule as sched
 
+    monkeypatch.setenv("M3_ACQUISITION_WEEKDAYS_ONLY", "true")
+    monkeypatch.setenv("M3_FUNNEL_DRAIN_ALL_DAYS", "0")
     monkeypatch.setattr(
         sched,
         "local_now",
@@ -1416,6 +1418,19 @@ def test_auto_pipeline_drain_skips_weekend(monkeypatch):
     )
     out = sched.run_auto_pipeline_drain(force=False)
     assert out.get("skipped") == "weekend"
+
+
+def test_auto_pipeline_drain_weekend_gate_open_by_default(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from m3.research.schedule_policy import funnel_drain_all_days, is_acquisition_weekday
+
+    monkeypatch.delenv("M3_ACQUISITION_WEEKDAYS_ONLY", raising=False)
+    monkeypatch.delenv("M3_FUNNEL_DRAIN_ALL_DAYS", raising=False)
+    sat = datetime(2026, 11, 28, 10, 0, tzinfo=ZoneInfo("America/Denver"))
+    # Same predicate run_auto_pipeline_drain uses before skipping.
+    assert funnel_drain_all_days() or is_acquisition_weekday(sat)
 
 
 def test_virgin_dual_does_not_jump_ahead_of_free_value():

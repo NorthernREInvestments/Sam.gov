@@ -1238,8 +1238,8 @@ def auto_pipeline_scheduler_status() -> dict[str, Any]:
 def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     """Funnel drain: advance enqueued UI-ready opportunities between discovery slots.
 
-    Runs every interval, all 7 days when M3_FUNNEL_DRAIN_ALL_DAYS is on
-    (owner rule: deadlines don't pause on weekends); otherwise Mon–Fri.
+    Runs every interval, 7 days by default (owner rule: deadlines don't pause).
+    Mon–Fri only if M3_FUNNEL_DRAIN_ALL_DAYS=0 or acquisition weekdays-only mode.
     Daily budgets remain hard caps, so all-days draining never raises
     total spend — it only spends the same capped budget sooner.
     """

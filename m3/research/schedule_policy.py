@@ -1,8 +1,13 @@
 """Canonical acquisition schedule policy (times + limits).
 
-Free portals: weekdays only, twice daily (default 08:00 and 15:00 America/Denver).
-SAM.gov federal: weekdays only, three times daily (default 05:00, 12:00, 17:00).
-Paid portals (NextBid): weekdays only, once daily at 08:00 local, capped by API call limits.
+Owner rule (2026-12-06): run **7 days a week** unless manually turned off
+(`SCHEDULER_ENABLED` / `FREE_SCHEDULER_ENABLED` / `SAM_SCHEDULER_ENABLED` /
+NextBid emergency lock). Opt back into Mon–Fri-only with
+`M3_ACQUISITION_WEEKDAYS_ONLY=true`.
+
+Free portals: twice daily (default 08:00 and 15:00 America/Denver).
+SAM.gov federal: three times daily (default 05:00, 12:00, 17:00).
+Paid portals (NextBid): once daily at 08:00 local when unlocked, capped by API limits.
 
 Does not enable the scheduler — only defines when runs are due.
 """
@@ -22,26 +27,40 @@ DEFAULT_PAID_TIME = "08:00"
 DEFAULT_TZ = "America/Denver"
 
 
+def acquisition_weekdays_only() -> bool:
+    """True only when owner opts into Mon–Fri acquisition (legacy)."""
+    raw = (os.getenv("M3_ACQUISITION_WEEKDAYS_ONLY") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def is_acquisition_weekday(now_local: datetime) -> bool:
-    """Mon–Fri only. Saturday/Sunday never auto-pull."""
+    """Whether acquisition slots may fire on this local calendar day.
+
+    Default: every day. With ``M3_ACQUISITION_WEEKDAYS_ONLY``, Mon–Fri only.
+    """
+    if not acquisition_weekdays_only():
+        return True
     return now_local.weekday() < 5  # 0=Mon … 4=Fri
 
 
 def funnel_drain_all_days() -> bool:
-    """Owner rule (2026-12-03): the funnel drain works 7 days — deadlines
-    don't pause on weekends. Discovery *pulls* stay weekday-slotted; the
-    drain only advances what's already in the pool, and every daily
-    budget (SAM calls, OpenAI $) remains a hard cap regardless of hour,
-    so all-days draining shifts timing, never total spend."""
+    """Funnel drain runs 7 days by default (deadlines don't pause on weekends).
+
+    Set ``M3_FUNNEL_DRAIN_ALL_DAYS=0`` only to force Mon–Fri drain. Daily
+    budgets (SAM / OpenAI) remain hard caps regardless of day.
+    """
     raw = (os.getenv("M3_FUNNEL_DRAIN_ALL_DAYS") or "").strip().lower()
     if raw:
         return raw in {"1", "true", "yes", "on"}
-    try:
-        from m3.config import get_settings
+    if acquisition_weekdays_only():
+        try:
+            from m3.config import get_settings
 
-        return bool(getattr(get_settings(), "m3_funnel_drain_all_days", False))
-    except Exception:
-        return False
+            return bool(getattr(get_settings(), "m3_funnel_drain_all_days", False))
+        except Exception:
+            return False
+    # Default on: 7-day drain unless weekdays-only mode is opted in.
+    return True
 
 
 def _parse_hhmm(token: str) -> tuple[int, int] | None:
@@ -164,7 +183,7 @@ def due_free_slots(
     now_local: datetime,
     already_ran: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Which free slots are due now and not yet completed today (weekdays only)."""
+    """Which free slots are due now and not yet completed today."""
     return _due_slots_for(free_refresh_slots(), now_local=now_local, already_ran=already_ran)
 
 
@@ -173,7 +192,7 @@ def due_sam_slots(
     now_local: datetime,
     already_ran: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Which SAM.gov slots are due now and not yet completed today (weekdays only)."""
+    """Which SAM.gov slots are due now and not yet completed today."""
     return _due_slots_for(sam_refresh_slots(), now_local=now_local, already_ran=already_ran)
 
 
@@ -215,7 +234,7 @@ def next_slot_after(
     *,
     now_local: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Next weekday slot after now (later today or next acquisition day)."""
+    """Next acquisition-day slot after now (later today or next allowed day)."""
     now = now_local or local_now()
     if not slots:
         return None
@@ -287,10 +306,12 @@ def schedule_summary() -> dict[str, Any]:
     sam = sam_refresh_slots()
     paid_h, paid_m = paid_refresh_slot()
     now = local_now()
+    weekdays_only = acquisition_weekdays_only()
     return {
         "timezone": schedule_timezone(),
-        "weekdays_only": True,
-        "acquisition_days": "Mon-Fri",
+        "weekdays_only": weekdays_only,
+        "acquisition_days": "Mon-Fri" if weekdays_only else "all 7 days",
+        "funnel_drain_all_days": funnel_drain_all_days(),
         "free_refresh_times": [f"{h:02d}:{m:02d}" for h, m in free],
         "sam_refresh_times": [f"{h:02d}:{m:02d}" for h, m in sam],
         "paid_refresh_time": f"{paid_h:02d}:{paid_m:02d}",

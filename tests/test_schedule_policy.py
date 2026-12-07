@@ -20,6 +20,9 @@ from m3.research.schedule_policy import (
 
 
 def test_funnel_drain_all_days_env(monkeypatch):
+    monkeypatch.delenv("M3_ACQUISITION_WEEKDAYS_ONLY", raising=False)
+    monkeypatch.delenv("M3_FUNNEL_DRAIN_ALL_DAYS", raising=False)
+    assert funnel_drain_all_days() is True  # default 7-day
     monkeypatch.setenv("M3_FUNNEL_DRAIN_ALL_DAYS", "1")
     assert funnel_drain_all_days() is True
     monkeypatch.setenv("M3_FUNNEL_DRAIN_ALL_DAYS", "0")
@@ -135,29 +138,41 @@ def test_scheduler_blocked_still(monkeypatch):
     assert res.get("ok") is False
 
 
-def test_weekdays_only_skips_saturday_sunday(monkeypatch):
+def test_default_runs_saturday_sunday(monkeypatch):
+    monkeypatch.delenv("M3_ACQUISITION_WEEKDAYS_ONLY", raising=False)
     monkeypatch.setenv("SAM_REFRESH_TIMES", "05:00,12:00,17:00")
-    sat = datetime(2026, 11, 28, 15, 5, tzinfo=ZoneInfo("America/Denver"))
+    sat = datetime(2026, 11, 28, 17, 5, tzinfo=ZoneInfo("America/Denver"))
     sun = datetime(2026, 11, 29, 15, 5, tzinfo=ZoneInfo("America/Denver"))
     fri = datetime(2026, 11, 27, 17, 5, tzinfo=ZoneInfo("America/Denver"))
     assert is_acquisition_weekday(fri) is True
+    assert is_acquisition_weekday(sat) is True
+    assert is_acquisition_weekday(sun) is True
+    assert len(due_free_slots(now_local=sat, already_ran=set())) == 2
+    assert len(due_sam_slots(now_local=sat, already_ran=set())) == 3
+    assert paid_due(now_local=sat, last_run_day=None)["due"] is True
+    assert paid_due(now_local=sat, last_run_day=None)["skipped_weekend"] is False
+
+
+def test_weekdays_only_opt_in_skips_weekend(monkeypatch):
+    monkeypatch.setenv("M3_ACQUISITION_WEEKDAYS_ONLY", "true")
+    monkeypatch.setenv("SAM_REFRESH_TIMES", "05:00,12:00,17:00")
+    sat = datetime(2026, 11, 28, 15, 5, tzinfo=ZoneInfo("America/Denver"))
+    fri = datetime(2026, 11, 27, 17, 5, tzinfo=ZoneInfo("America/Denver"))
     assert is_acquisition_weekday(sat) is False
-    assert is_acquisition_weekday(sun) is False
     assert due_free_slots(now_local=sat, already_ran=set()) == []
     assert due_sam_slots(now_local=sat, already_ran=set()) == []
-    assert paid_due(now_local=sat, last_run_day=None)["due"] is False
     assert paid_due(now_local=sat, last_run_day=None)["skipped_weekend"] is True
     assert paid_due(now_local=fri, last_run_day=None)["due"] is True
-    assert len(due_free_slots(now_local=fri, already_ran=set())) == 2
-    assert len(due_sam_slots(now_local=fri, already_ran=set())) == 3
 
 
-def test_schedule_summary_weekdays_flag(monkeypatch):
+def test_schedule_summary_seven_day_default(monkeypatch):
+    monkeypatch.delenv("M3_ACQUISITION_WEEKDAYS_ONLY", raising=False)
     monkeypatch.setenv("FREE_REFRESH_TIMES", "08:00,15:00")
     monkeypatch.setenv("SAM_REFRESH_TIMES", "05:00,12:00,17:00")
     s = schedule_summary()
-    assert s["weekdays_only"] is True
-    assert s["acquisition_days"] == "Mon-Fri"
+    assert s["weekdays_only"] is False
+    assert s["acquisition_days"] == "all 7 days"
+    assert s["funnel_drain_all_days"] is True
 
 
 def test_next_slot_after_skips_past():

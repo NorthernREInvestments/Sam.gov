@@ -19,7 +19,7 @@
 | Free state/local | **08:00**, **15:00** | No bundled SAM; OpenAI on after deterministic screen (within budget) |
 | SAM.gov federal | **05:00**, **12:00**, **17:00** | `read_docs=false`; broad paged sweep (no NAICS gate, no per-slot cap); OpenAI triage within budget |
 | NextBid paid | 08:00 (locked) | Emergency stop ON; not started |
-| Weekend | Disabled | |
+| Weekend | **On** (7-day default) | Opt out only with `M3_ACQUISITION_WEEKDAYS_ONLY=true` |
 
 SAM search usage is bounded **only** by the daily SAM API budget (`SAM_DAILY_API_BUDGET` / `SAM_API_CALL_LIMIT`); each slot pages through all active notices in the posted window (1,000/call) until SAM is exhausted or that budget runs out. Same-day pages re-read from the paid store — never re-bought.
 

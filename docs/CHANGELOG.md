@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Seven-day operations default
+
+- Acquisition + funnel drain run **all 7 days** unless manually disabled
+  (`SCHEDULER_*` / NextBid lock) or opted into
+  `M3_ACQUISITION_WEEKDAYS_ONLY=true`. Funnel drain defaults on for weekends.
+  Build: `20261206-seven-day-ops`.
+
 ## 2026-12-06 — Audit gate heal (false Worth blockers)
 
 - Award basis: extract comparative/best-value + LPTA + “make a single award”;
