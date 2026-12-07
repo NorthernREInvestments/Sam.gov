@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Verified unit-price gate
+
+- Invented commercial benches (`BENCH-*`, `*benchmark*`, unsourced
+  `commercial_or_manufacturer_price`) no longer count as usable hist unit $
+  and cannot stamp Worth. Worth stamp also rejects hist-derived value when no
+  verified award/catalog/buyer source remains.
+  Build: `20261206-verified-unit-gate`.
+
 ## 2026-12-06 — Value-gap auto-requeue
 
 - When Worth fails for missing verified unit/award/catalog $, seats requeue to

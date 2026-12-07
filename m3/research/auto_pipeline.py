@@ -192,12 +192,63 @@ def _sane_hist_unit_price(raw: Any) -> float | None:
     return price
 
 
+_FAKE_UNIT_SOURCE_RE = re.compile(
+    r"(?i)\b(bench|benchmark|invented|placeholder|synthetic)\b"
+)
+_UNSOURCED_COMMERCIAL_LABELS = {
+    "commercial_or_manufacturer_price",
+    "commercial_benchmark",
+    "market_benchmark_prior_dotd_estimate",
+    "market_benchmark",
+}
+
+
+def _award_verified_unit_source(a: dict[str, Any]) -> bool:
+    """True only when an award may drive usable hist unit $ / Worth.
+
+    Invented commercial benches (BENCH-* ids, *benchmark* sources, commercial
+    labels without an http source_url) must never clear value or Worth.
+    Verified channels: USAspending/FPDS/catalog/buyer with sane unit $.
+    """
+    if not isinstance(a, dict):
+        return False
+    if _sane_hist_unit_price(a.get("unit_price")) is None:
+        return False
+    award_id = str(a.get("award_id") or a.get("piid") or "").upper()
+    if award_id.startswith("BENCH") or "-BENCH" in award_id or award_id.endswith("BENCH"):
+        return False
+    source = str(a.get("source") or "").strip().lower()
+    url = str(a.get("source_url") or "").strip()
+    blob = f"{source} {url} {a.get('evidence_class') or ''}".lower()
+    if _FAKE_UNIT_SOURCE_RE.search(blob):
+        return False
+    if source in _UNSOURCED_COMMERCIAL_LABELS and not url.startswith("http"):
+        return False
+    if any(
+        tok in blob
+        for tok in (
+            "usaspending",
+            "catalog",
+            "fpds",
+            "sam.gov",
+            "buyer_published",
+            "scientificsales",
+            "kubota",
+            "store.dex.com",
+        )
+    ):
+        return True
+    if url.startswith("http"):
+        return True
+    return False
+
+
 def _count_usable_hist_unit_prices(awards: list[dict[str, Any]] | None) -> int:
     n = 0
     for a in awards or []:
         if not isinstance(a, dict):
             continue
-        if _sane_hist_unit_price(a.get("unit_price")) is None:
+        if not _award_verified_unit_source(a):
             continue
         if (
             a.get("unit_price_derived")
@@ -469,14 +520,12 @@ def _line_item_value_estimates(
     hist = hist or {}
     awards: list[tuple[dict[str, Any], float]] = []
     for a in hist.get("awards") or []:
-        up = a.get("unit_price")
-        if up in (None, "", "UNKNOWN"):
+        if not isinstance(a, dict) or not _award_verified_unit_source(a):
             continue
         if str(a.get("relevance") or "").upper() in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}:
             continue
-        try:
-            price = float(str(up).replace(",", "").replace("$", ""))
-        except Exception:
+        price = _sane_hist_unit_price(a.get("unit_price"))
+        if price is None:
             continue
         awards.append((a, price))
     profile = hist.get("pricing_profile") or {}
@@ -677,7 +726,7 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
                 a
                 for a in hist.get("awards") or []
                 if isinstance(a, dict)
-                and _sane_hist_unit_price(a.get("unit_price")) is not None
+                and _award_verified_unit_source(a)
                 and str(a.get("relevance") or "").upper()
                 not in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}
             ]
@@ -1067,15 +1116,16 @@ def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
 
     Exact/NSN/MPN hits without a usable unit $ must NOT clear Worth. Those seats
     requeue for verified pricing instead of promoting on title-similar awards.
+    Invented commercial benches never count.
     """
     for a in hist.get("awards") or []:
         if not isinstance(a, dict):
             continue
+        if not _award_verified_unit_source(a):
+            continue
         cls = str(a.get("match_class") or a.get("match_type") or "").upper()
         rel = str(a.get("relevance") or "").upper()
         if "MARKET_CONTEXT" in cls or "GENERAL_MARKET" in cls or rel == "MARKET_CONTEXT_ONLY":
-            continue
-        if _sane_hist_unit_price(a.get("unit_price")) is None:
             continue
         # Prefer product-relevant matches; still allow sane unit $ from hist profile.
         if any(
@@ -1559,6 +1609,37 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
         if "value_unproven_above_worth_floor" not in blockers:
             blockers.append("value_unproven_above_worth_floor")
         decision["blockers"] = blockers
+    # Hard stop: value built only from invented commercial benches.
+    if decision.get("worth_reviewing"):
+        hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+        awards = [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
+        vsrc = str(value.get("source") or "").lower()
+        needs_verified_hist = any(
+            tok in vsrc
+            for tok in (
+                "historical_unit",
+                "line_items_x_historical",
+                "qty_x_historical",
+                "historical_or_commercial",
+            )
+        )
+        catalog = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
+        has_catalog = any(
+            isinstance(m, dict)
+            and m.get("published_price") not in (None, "")
+            and str(m.get("source_url") or "").startswith("http")
+            for m in (catalog.get("catalog_matches") or [])
+        )
+        has_verified_award = any(_award_verified_unit_source(a) for a in awards)
+        buyer_ok = "buyer_published" in vsrc or "committed_award" in vsrc or str(value.get("class") or "") == "verified_current_committed"
+        if needs_verified_hist and not has_verified_award and not has_catalog and not buyer_ok:
+            decision = dict(decision)
+            decision["worth_reviewing"] = False
+            decision["promising"] = False
+            blockers = list(decision.get("blockers") or [])
+            if "value_unproven_above_worth_floor" not in blockers:
+                blockers.append("value_unproven_above_worth_floor")
+            decision["blockers"] = blockers
     raw["worth_reviewing_commercial"] = bool(decision["worth_reviewing"])
     raw["worth_reviewing_reasons"] = decision.get("reasons") or []
     raw["worth_reviewing_blockers"] = decision.get("blockers") or []
