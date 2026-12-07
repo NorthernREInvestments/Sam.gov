@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Value-gap auto-requeue
+
+- When Worth fails for missing verified unit/award/catalog $, seats requeue to
+  `historical_pricing` + `supplier_research` (cap 3) instead of idling or
+  inventing commercial benches. Audit value-holds clear on requeue.
+- Bulk helper `requeue_value_gap_holds` for held demotes.
+  Build: `20261206-value-requeue`.
+
 ## 2026-12-06 — Portal fail-fast (no re-admit)
 
 - External portal fetch: instant same-call retry; second miss releases the

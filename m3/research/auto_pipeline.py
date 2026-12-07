@@ -1610,6 +1610,187 @@ def request_historical_refresh(opp: Opportunity, *, reason: str) -> bool:
     return True
 
 
+_VALUE_GAP_BLOCKERS = frozenset(
+    {
+        "value_unproven_above_worth_floor",
+        "insufficient_commercial_evidence",
+        "value_not_above_threshold",
+        "value_sources_incomplete",
+    }
+)
+_VALUE_GAP_HOLD_PREFIXES = (
+    "audit_demote_unverified_commercial_bench",
+    "audit_demote_value_unknown",
+    "audit_demote_unverified",
+)
+_VALUE_PRICING_REQUEUE_MAX = 3
+
+
+def _has_value_gap(blockers: list[Any] | None, raw: dict[str, Any] | None = None) -> bool:
+    """True when Worth is blocked only because verified unit/$ evidence is missing."""
+    bl = [str(b) for b in (blockers or [])]
+    if any(b in _VALUE_GAP_BLOCKERS for b in bl):
+        return True
+    if any(b.startswith("value_unproven") or b.startswith("value_not_") for b in bl):
+        return True
+    raw = raw or {}
+    hold_reason = str(raw.get("owner_worth_hold_reason") or "")
+    if any(hold_reason.startswith(p) for p in _VALUE_GAP_HOLD_PREFIXES):
+        return True
+    value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+    if (
+        str(value.get("class") or "") == "value_unknown"
+        and bool(raw.get("documents_read") or _dual_review_complete(raw.get("dual_pass") or {}))
+        and not value.get("amount")
+    ):
+        return True
+    return False
+
+
+def requeue_for_verified_pricing(
+    opp: Opportunity, *, reason: str = "value_gap_need_verified_unit_price"
+) -> dict[str, Any]:
+    """Send dual-complete / value-gap seats back to hist + supplier for real $.
+
+    Owner rule: never invent commercial benches. When Worth fails for missing
+    verified unit/award/catalog price, strip value/hist/supplier/worth completions,
+    clear audit value-holds, request historical refresh, and point next_action at
+    historical_pricing so the drain keeps working the seat.
+    """
+    raw = _raw(opp)
+    prior = int(raw.get("value_pricing_requeue_count") or 0)
+    if prior >= _VALUE_PRICING_REQUEUE_MAX:
+        raw["value_pricing_requeue_exhausted"] = True
+        raw["value_pricing_requeue_exhausted_at"] = _utc()
+        opp.raw_evidence = raw
+        return {"ok": False, "requeued": False, "reason": "requeue_cap", "count": prior}
+
+    hold_reason = str(raw.get("owner_worth_hold_reason") or "")
+    if raw.get("owner_worth_hold") and any(
+        hold_reason.startswith(p) for p in _VALUE_GAP_HOLD_PREFIXES
+    ):
+        raw["owner_worth_hold"] = False
+        raw["owner_worth_hold_cleared_at"] = _utc()
+        raw["owner_worth_hold_cleared_reason"] = reason
+        raw.pop("owner_worth_hold_reason", None)
+
+    raw["worth_reviewing_commercial"] = False
+    raw["owner_pursuit_review"] = False
+    raw["value_pricing_requeue_count"] = prior + 1
+    raw["value_pricing_requeue"] = {
+        "at": _utc(),
+        "reason": reason,
+        "count": prior + 1,
+    }
+    raw["historical_refresh"] = {"requested_at": _utc(), "reason": reason}
+    # Force supplier catalog pass again — list prices are a valid verified channel.
+    raw["supplier_pricing_refresh"] = {"requested_at": _utc(), "reason": reason}
+    opp.raw_evidence = raw
+
+    state = pipeline_state(opp)
+    drop = {
+        ACTION_VALUE,
+        ACTION_HISTORICAL,
+        ACTION_SUPPLIER,
+        ACTION_PRELIM_FINANCIAL,
+        ACTION_WORTH_GATE,
+        ACTION_QUOTE_WORTHY,
+        ACTION_SOURCING,
+    }
+    state["completed"] = [c for c in (state.get("completed") or []) if c not in drop]
+    outstanding = [a for a in (state.get("outstanding") or []) if a not in drop]
+    for need in (ACTION_HISTORICAL, ACTION_SUPPLIER, ACTION_VALUE, ACTION_WORTH_GATE):
+        if need not in outstanding:
+            outstanding.append(need)
+    state["outstanding"] = outstanding
+    state["next_action"] = ACTION_HISTORICAL
+    state["blocked_reason"] = None
+    save_pipeline_state(opp, state)
+
+    try:
+        from m3.research.funnel_cohort import admit_to_funnel, is_funnel_member
+
+        if not is_funnel_member(opp):
+            admit_to_funnel(opp, reason="value_pricing_requeue")
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "requeued": True,
+        "reason": reason,
+        "count": prior + 1,
+        "next_action": ACTION_HISTORICAL,
+    }
+
+
+def requeue_value_gap_holds(
+    db: Session,
+    *,
+    limit: int | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Bulk: audit value-holds / value-unproven duals → hist+supplier requeue."""
+    from m3.provenance import ACTIVE_OPP_STATUSES
+    from sqlalchemy.orm.attributes import flag_modified
+
+    scanned = 0
+    requeued = 0
+    skipped_cap = 0
+    samples: list[dict[str, Any]] = []
+    cap = int(limit) if limit is not None and int(limit) > 0 else None
+    for opp in (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+        .yield_per(200)
+    ):
+        raw = _raw(opp)
+        hold_reason = str(raw.get("owner_worth_hold_reason") or "")
+        held = bool(raw.get("owner_worth_hold")) and any(
+            hold_reason.startswith(p) for p in _VALUE_GAP_HOLD_PREFIXES
+        )
+        wr_blockers = list(raw.get("worth_reviewing_blockers") or [])
+        promise = raw.get("commercial_promise") if isinstance(raw.get("commercial_promise"), dict) else {}
+        blockers = list(wr_blockers) + list(promise.get("blockers") or [])
+        dual_ok = _dual_review_complete(
+            raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        ) or bool(raw.get("documents_read"))
+        if not held and not (dual_ok and _has_value_gap(blockers, raw)):
+            continue
+        if raw.get("worth_reviewing_commercial") and not held:
+            continue
+        scanned += 1
+        res = requeue_for_verified_pricing(opp, reason="bulk_value_gap_requeue")
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        if res.get("requeued"):
+            requeued += 1
+            if len(samples) < 20:
+                samples.append(
+                    {
+                        "sol": opp.solicitation_number,
+                        "count": res.get("count"),
+                        "hold": hold_reason or None,
+                    }
+                )
+        else:
+            skipped_cap += 1
+        if cap is not None and scanned >= cap:
+            break
+    if commit and (requeued or skipped_cap):
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "requeued": requeued,
+        "skipped_cap": skipped_cap,
+        "samples": samples,
+    }
+
+
 def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
     """True when doc stage finished with no local bytes OpenAI can read."""
     cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
@@ -1794,7 +1975,13 @@ def decide_next_action(opp: Opportunity) -> str:
             apply_worth_reviewing_flag(opp)
             raw = _raw(opp)
         else:
-            # Docs downloaded + OpenAI-read, but final gate failed: no owner queue.
+            # Value gap after docs: send back for verified hist/catalog $ — do not idle.
+            if _has_value_gap(list(late.get("blockers") or []), raw):
+                rq = requeue_for_verified_pricing(
+                    opp, reason="worth_gate_value_unproven_auto"
+                )
+                if rq.get("requeued"):
+                    return ACTION_HISTORICAL
             return ACTION_DONE
     if ACTION_QUOTE_WORTHY not in done:
         return ACTION_QUOTE_WORTHY
@@ -7452,6 +7639,30 @@ def advance_one(
                 raw.pop("worth_reviewing_at", None)
             opp.raw_evidence = raw
             result = {"ok": True, "action": ACTION_WORTH_GATE, "decision": decision}
+            # Value gap at the commercial gate → hist/catalog requeue, not soft idle.
+            if not decision.get("promising") and _has_value_gap(
+                list(decision.get("blockers") or []), raw
+            ):
+                rq = requeue_for_verified_pricing(
+                    opp, reason="commercial_promise_value_gap_auto"
+                )
+                result["value_pricing_requeue"] = rq
+                if rq.get("requeued"):
+                    # Keep worth_gate incomplete so hist/supplier/value re-run.
+                    state["completed"] = [
+                        c for c in (state.get("completed") or []) if c != ACTION_WORTH_GATE
+                    ]
+                    state["next_action"] = ACTION_HISTORICAL
+                    save_pipeline_state(opp, state)
+                    db.add(opp)
+                    _release_legacy_busy()
+                    return {
+                        "ok": True,
+                        "opportunity_id": str(opp.id),
+                        "action": ACTION_HISTORICAL,
+                        "advanced": True,
+                        "result": result,
+                    }
         elif action == ACTION_DOC_CAPTURE:
             result = _step_doc_capture(db, opp)
             if result.get("queued"):
