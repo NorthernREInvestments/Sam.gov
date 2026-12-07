@@ -7677,6 +7677,15 @@ def advance_one(
 
     # Legacy ladder owns the row until the step returns (or TTL expires).
     raw = _raw(opp)
+    # Free reuse of already-paid NextBid bodies (no metered calls).
+    try:
+        from m3.research.nextbid_offline_promote import hydrate_opportunity_from_paid_store
+
+        if not isinstance(raw.get("paid_nextbid_reuse"), dict):
+            hydrate_opportunity_from_paid_store(opp)
+            raw = _raw(opp)
+    except Exception:
+        pass
     raw_case = raw.get("case") if isinstance(raw.get("case"), dict) else {}
     raw_case = dict(raw_case)
     raw_case["busy"] = "legacy"

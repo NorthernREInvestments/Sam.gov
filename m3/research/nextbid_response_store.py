@@ -268,6 +268,136 @@ def store_stats() -> dict[str, Any]:
     return {"paid_response_files": n, "root": str(store_root())}
 
 
+def _opportunity_from_paid_body(body: Any) -> dict[str, Any] | None:
+    if not isinstance(body, dict):
+        return None
+    opp = body.get("opportunity") if isinstance(body.get("opportunity"), dict) else body
+    return opp if isinstance(opp, dict) else None
+
+
+def load_paid_rows_for_nb_id(nb_id: str) -> list[dict[str, Any]]:
+    """Load all durable paid rows indexed under an nb_id (free disk read)."""
+    if not nb_id:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    idx = store_root() / "by_nb_id" / f"{nb_id}.jsonl"
+    request_ids: list[str] = []
+    if idx.exists():
+        for line in idx.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                meta = json.loads(line)
+            except Exception:
+                continue
+            rid = str(meta.get("request_id") or "").strip()
+            if rid:
+                request_ids.append(rid)
+    for rid in request_ids:
+        if rid in seen:
+            continue
+        seen.add(rid)
+        row = load_by_request_id(rid)
+        if row:
+            out.append(row)
+    # Fallback: scan by_request for this nb_id when index is thin.
+    if not out:
+        for path in (store_root() / "by_request").glob("*.json"):
+            try:
+                row = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if str(row.get("nb_id") or "") == str(nb_id):
+                out.append(row)
+    return out
+
+
+def iter_paid_get_opportunity() -> list[dict[str, Any]]:
+    """All stored get_opportunity bodies (already paid — never re-buy)."""
+    out: list[dict[str, Any]] = []
+    root = store_root() / "by_request"
+    if not root.exists():
+        return out
+    for path in root.glob("*.json"):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if str(row.get("endpoint") or "") != "get_opportunity":
+            continue
+        if row.get("status_code") and int(row["status_code"]) >= 400:
+            continue
+        opp = _opportunity_from_paid_body(row.get("body"))
+        if not opp:
+            continue
+        out.append(
+            {
+                "request_id": row.get("request_id"),
+                "nb_id": row.get("nb_id") or opp.get("nb_id"),
+                "endpoint": "get_opportunity",
+                "retrieved_at": row.get("retrieved_at"),
+                "opportunity": opp,
+                "body": row.get("body"),
+            }
+        )
+    return out
+
+
+def lookup_paid_get_opportunity(
+    *,
+    nb_id: str | None = None,
+    solicitation_number: str | None = None,
+) -> dict[str, Any] | None:
+    """Find a paid get_opportunity body by nb_id or solicitation_number."""
+    sol_norm = " ".join(str(solicitation_number or "").split()).strip().lower()
+    nb_norm = str(nb_id or "").strip()
+    if nb_norm:
+        for row in load_paid_rows_for_nb_id(nb_norm):
+            if str(row.get("endpoint") or "") != "get_opportunity":
+                continue
+            opp = _opportunity_from_paid_body(row.get("body"))
+            if opp:
+                return {
+                    "nb_id": row.get("nb_id") or opp.get("nb_id") or nb_norm,
+                    "opportunity": opp,
+                    "request_id": row.get("request_id"),
+                    "retrieved_at": row.get("retrieved_at"),
+                }
+    if not sol_norm:
+        return None
+    for hit in iter_paid_get_opportunity():
+        opp = hit.get("opportunity") or {}
+        cand = " ".join(str(opp.get("solicitation_number") or "").split()).strip().lower()
+        if cand and cand == sol_norm:
+            return hit
+    return None
+
+
+def rebuild_solicitation_index() -> dict[str, Any]:
+    """Write solicitation_number → nb_id index for free cross-walk lookups."""
+    index: dict[str, list[dict[str, str]]] = {}
+    for hit in iter_paid_get_opportunity():
+        opp = hit.get("opportunity") or {}
+        sol = str(opp.get("solicitation_number") or "").strip()
+        nb = str(hit.get("nb_id") or "").strip()
+        if not sol or not nb:
+            continue
+        key = " ".join(sol.split()).lower()
+        index.setdefault(key, []).append(
+            {
+                "solicitation_number": sol,
+                "nb_id": nb,
+                "source": str(opp.get("source") or ""),
+                "request_id": str(hit.get("request_id") or ""),
+            }
+        )
+    path = store_root() / "index" / "by_solicitation.json"
+    _atomic_write_json(path, {"at": _utc(), "count": len(index), "by_solicitation": index})
+    return {"ok": True, "solicitation_keys": len(index), "path": str(path)}
+
+
 def merge_thicker(existing: Any, incoming: Any) -> Any:
     """Never overwrite complete information with a short summary."""
     if existing is None:

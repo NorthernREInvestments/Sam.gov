@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Paid NextBid → free funnel reuse
+
+- Offline promote: already-paid NextBid packages + `get_opportunity` bodies enter
+  the shared free auto-pipeline (same checks as SAM). Emergency lock stays on;
+  zero new metered NextBid calls.
+- Free ladder hydrates matching seats from `nextbid_paid_responses` by nb_id /
+  solicitation. Job: `nextbid-offline-promote`.
+  Build: `20261206-paid-nextbid-free-reuse`.
+
 ## 2026-12-06 — Verified unit-price gate
 
 - Invented commercial benches (`BENCH-*`, `*benchmark*`, unsourced

@@ -3886,6 +3886,25 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("controlled-source-reset")
     sub.add_parser("nextbid-product-class-audit")
     sub.add_parser("pipeline-repair")
+    p_nb_promote = sub.add_parser(
+        "nextbid-offline-promote",
+        help=(
+            "Promote already-kept NextBid packages into Opportunities and enqueue "
+            "the free auto-pipeline (no metered NextBid/OpenAI). OpenAI stays for "
+            "the normal Worth/dual-pass lane later — same as current SAM free checks."
+        ),
+    )
+    p_nb_promote.add_argument("--limit", type=int, default=None)
+    p_nb_promote.add_argument(
+        "--include-linked",
+        action="store_true",
+        help="Also re-link packages that already have opportunity_id",
+    )
+    p_nb_promote.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Count eligible packages without writing Opportunities",
+    )
     p_offline = sub.add_parser(
         "offline-full-text-reprocess",
         help="Ordered body-first analysis over stored solicitation_full_text (zero API)",
@@ -4199,6 +4218,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("nextbid-complete-discovery")
     sub.add_parser("nextbid-full-inventory-audit")
     sub.add_parser("nextbid-value-audit")
+    p_nb_off = sub.add_parser(
+        "nextbid-offline-promote",
+        help=(
+            "Offline only: promote already-paid NextBid packages/details into the "
+            "shared free funnel (SAM-style auto checks). Never unlocks NextBid."
+        ),
+    )
+    p_nb_off.add_argument("--dry-run", action="store_true")
+    p_nb_off.add_argument("--package-limit", type=int, default=2000)
+    p_nb_off.add_argument("--paid-detail-limit", type=int, default=500)
     sub.add_parser("nextbid-repair-002r")
     sub.add_parser("nextbid-repair-002r1")
     sub.add_parser("nextbid-repair-002r2")
@@ -5115,6 +5144,21 @@ def main(argv: list[str] | None = None) -> int:
             result = run_offline_value_audit(db)
             assert acquisition_locked(), "value audit must not unlock acquisition"
             print(json.dumps({"ok": True, "nextbid_value_audit": result}, default=str), flush=True)
+        elif args.cmd == "nextbid-offline-promote":
+            from m3.research.nextbid_controller import acquisition_locked
+            from m3.research.nextbid_offline_promote import (
+                promote_paid_nextbid_into_free_funnel,
+            )
+
+            assert acquisition_locked(), "offline promote requires NextBid emergency lock"
+            result = promote_paid_nextbid_into_free_funnel(
+                db,
+                package_limit=int(getattr(args, "package_limit", 2000) or 2000),
+                paid_detail_limit=int(getattr(args, "paid_detail_limit", 500) or 500),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            assert acquisition_locked(), "offline promote must not unlock acquisition"
+            print(json.dumps(result, indent=2, default=str), flush=True)
         elif args.cmd == "nextbid-full-inventory-audit":
             from m3.research.nextbid_full_inventory_audit import run_full_inventory_audit
             from m3.research.nextbid_controller import acquisition_locked
@@ -6074,6 +6118,22 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 flush=True,
             )
+        elif args.cmd == "nextbid-offline-promote":
+            from m3.research.nextbid_killswitch import emergency_stop_status
+            from m3.research.nextbid_offline_promote import promote_kept_nextbid_packages
+
+            kill_before = emergency_stop_status()
+            result = promote_kept_nextbid_packages(
+                db,
+                limit=getattr(args, "limit", None),
+                only_unlinked=not bool(getattr(args, "include_linked", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            kill_after = emergency_stop_status()
+            result["killswitch_before"] = kill_before
+            result["killswitch_after"] = kill_after
+            result["metered_nextbid_this_job"] = 0
+            print(json.dumps({"ok": bool(result.get("ok")), "nextbid_offline_promote": result}, default=str), flush=True)
         elif args.cmd == "pipeline-repair":
             from m3.research.nextbid_pipeline_repair import run_pipeline_repair
 
