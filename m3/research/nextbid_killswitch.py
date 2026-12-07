@@ -38,6 +38,12 @@ def clear_emergency_stop(*, owner_authorized: bool = False) -> dict[str, Any]:
     path = _flag_path()
     if path.exists():
         path.unlink()
+    try:
+        from m3.research.nextbid_controller import reset_metered_error_streak
+
+        reset_metered_error_streak()
+    except Exception:
+        pass
     return {"ok": True, "engaged": False}
 
 

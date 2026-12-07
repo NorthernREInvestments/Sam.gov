@@ -26,7 +26,7 @@ from typing import Any
 import httpx
 
 from m3.config import get_settings
-from m3.research.nextbid_killswitch import emergency_stop_status
+from m3.research.nextbid_killswitch import engage_emergency_stop, emergency_stop_status
 
 # Permanent SOP: every metered NextBid spend must carry an approved acquisition decision.
 _acquisition_decision_ctx: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
@@ -97,6 +97,11 @@ _lock = threading.RLock()
 _sem = threading.Semaphore(MAX_CONCURRENCY)
 _clients: threading.local = threading.local()
 
+# Owner rule 2026-12-07: two consecutive metered failures → hard stop + audit.
+BACK_TO_BACK_ERROR_LIMIT = 2
+_error_streak: int = 0
+_error_streak_events: list[dict[str, Any]] = []
+
 
 class NextBidControllerError(RuntimeError):
     pass
@@ -112,6 +117,79 @@ class NextBidUnauthorized(NextBidControllerError):
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _error_audit_path() -> Path:
+    root = get_settings().data_root() / "nextbid_checkpoints"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / "NEXTBID_BACK_TO_BACK_ERROR_AUDIT.json"
+
+
+def reset_metered_error_streak() -> None:
+    """Clear consecutive-error streak (call after a successful metered response)."""
+    global _error_streak, _error_streak_events
+    with _lock:
+        _error_streak = 0
+        _error_streak_events = []
+
+
+def metered_error_streak_status() -> dict[str, Any]:
+    with _lock:
+        return {
+            "streak": int(_error_streak),
+            "limit": BACK_TO_BACK_ERROR_LIMIT,
+            "events": list(_error_streak_events),
+        }
+
+
+def _trip_back_to_back_error_stop(event: dict[str, Any]) -> dict[str, Any]:
+    """Engage emergency stop, persist audit, pause scheduler. Owner must re-authorize."""
+    global _error_streak, _error_streak_events
+    with _lock:
+        _error_streak = int(_error_streak) + 1
+        row = {
+            **dict(event),
+            "at": _utc(),
+            "streak_after": int(_error_streak),
+        }
+        _error_streak_events = (list(_error_streak_events) + [row])[-8:]
+        streak = int(_error_streak)
+        events = list(_error_streak_events)
+
+    if streak < BACK_TO_BACK_ERROR_LIMIT:
+        return {"tripped": False, "streak": streak, "limit": BACK_TO_BACK_ERROR_LIMIT}
+
+    audit = {
+        "tripped": True,
+        "reason": "back_to_back_metered_errors",
+        "limit": BACK_TO_BACK_ERROR_LIMIT,
+        "streak": streak,
+        "events": events,
+        "tripped_at": _utc(),
+        "action": "emergency_stop_engaged",
+        "resume_requires_owner_authorization": True,
+        "owner_note": (
+            "Two consecutive NextBid metered failures. Acquisition locked. "
+            "Audit before any unlock."
+        ),
+    }
+    try:
+        _error_audit_path().write_text(json.dumps(audit, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+    kill = engage_emergency_stop(reason="back_to_back_metered_errors")
+    audit["killswitch"] = kill
+    try:
+        from m3.research.nextbid_schedule import pause_scheduler
+
+        audit["scheduler"] = pause_scheduler(reason="back_to_back_metered_errors")
+    except Exception as exc:
+        audit["scheduler_pause_error"] = f"{type(exc).__name__}:{exc}"[:160]
+    try:
+        _error_audit_path().write_text(json.dumps(audit, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+    return audit
 
 
 def _ledger_dir() -> Path:
@@ -875,6 +953,21 @@ def metered_request(
                         ) + 1
                         save_budget_state(st)
                     last_err = type(exc).__name__
+                    trip = _trip_back_to_back_error_stop(
+                        {
+                            "kind": "http_transport_error",
+                            "error": type(exc).__name__,
+                            "endpoint": endpoint,
+                            "path": path,
+                            "nb_id": nb_id,
+                            "attempt": attempt,
+                            "job_id": job_id,
+                        }
+                    )
+                    if trip.get("tripped"):
+                        raise NextBidControllerError(
+                            "back_to_back_metered_errors:emergency_stop_engaged"
+                        ) from exc
                     # Do not auto-retry uncertain network outcomes (prevents uncontrolled burn)
                     break
 
@@ -962,6 +1055,22 @@ def metered_request(
                     ) + 1
                     save_budget_state(st)
                 last_err = f"http_{resp.status_code}"
+                trip = _trip_back_to_back_error_stop(
+                    {
+                        "kind": "http_retryable_error",
+                        "status": resp.status_code,
+                        "endpoint": endpoint,
+                        "path": path,
+                        "nb_id": nb_id,
+                        "attempt": attempt,
+                        "job_id": job_id,
+                        "body_excerpt": (raw_text or "")[:500],
+                    }
+                )
+                if trip.get("tripped"):
+                    raise NextBidControllerError(
+                        "back_to_back_metered_errors:emergency_stop_engaged"
+                    )
                 continue
             if resp.status_code == 402:
                 _commit(reservation, endpoint=endpoint, ok=True, meta={"status": 402, "nb_id": nb_id})
@@ -971,7 +1080,49 @@ def metered_request(
                         st.get("local_metered_since_reconcile") or 0
                     ) + 1
                     save_budget_state(st)
+                _trip_back_to_back_error_stop(
+                    {
+                        "kind": "provider_quota_402",
+                        "status": 402,
+                        "endpoint": endpoint,
+                        "path": path,
+                        "nb_id": nb_id,
+                        "job_id": job_id,
+                    }
+                )
                 raise NextBidBudgetExhausted("provider_quota_exhausted_402")
+
+            if resp.status_code >= 400:
+                _commit(
+                    reservation,
+                    endpoint=endpoint,
+                    ok=True,
+                    meta={"status": resp.status_code, "nb_id": nb_id, "client_error": True},
+                )
+                with _lock:
+                    st = load_budget_state()
+                    st["local_metered_since_reconcile"] = int(
+                        st.get("local_metered_since_reconcile") or 0
+                    ) + 1
+                    save_budget_state(st)
+                last_err = f"http_{resp.status_code}"
+                trip = _trip_back_to_back_error_stop(
+                    {
+                        "kind": "http_client_error",
+                        "status": resp.status_code,
+                        "endpoint": endpoint,
+                        "path": path,
+                        "nb_id": nb_id,
+                        "attempt": attempt,
+                        "job_id": job_id,
+                        "body_excerpt": (raw_text or "")[:500],
+                    }
+                )
+                if trip.get("tripped"):
+                    raise NextBidControllerError(
+                        "back_to_back_metered_errors:emergency_stop_engaged"
+                    )
+                raise NextBidControllerError(f"request_failed:{endpoint}:{last_err}")
 
             data = body_for_store if isinstance(body_for_store, dict) else {"ok": True, "data": body_for_store}
 
@@ -993,6 +1144,8 @@ def metered_request(
                     st.get("local_metered_since_reconcile") or 0
                 ) + 1
                 save_budget_state(st)
+
+            reset_metered_error_streak()
 
             if isinstance(data, dict):
                 data.setdefault("ok", resp.status_code < 400)

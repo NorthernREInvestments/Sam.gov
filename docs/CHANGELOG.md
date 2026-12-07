@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-07 — NextBid back-to-back error hard stop
+
+- Two consecutive metered NextBid failures (transport / 429 / 5xx / other 4xx)
+  engage emergency stop, pause the scheduler, and write
+  `NEXTBID_BACK_TO_BACK_ERROR_AUDIT.json` for owner review before any unlock.
+- Success clears the streak. Owner killswitch clear also resets it.
+
 ## 2026-12-06 — Paid NextBid → free funnel reuse
 
 - Offline promote: already-paid NextBid packages + `get_opportunity` bodies enter
@@ -413,6 +420,12 @@ Concise running log of material product changes. Prefer updating this file over 
 - SAM/portal attachments saved as `.bin` are sniffed as DOCX/XLSX/PDF from bytes; package acquire/retry re-extracts stored unsupported blobs without re-buying.
 - Detail “Why fields may be missing” drops stale reasons once a field is verified (e.g. deadline already on the opportunity).
 - City/state backfill from dual-pass `shipping_delivery.destination` when the listing left geo blank.
+
+## 2026-12-06 — NextBid kept packages enter SAM-style free funnel
+
+- Offline `nextbid-offline-promote`: promote already-kept NextBid packages (+ paid detail reuse) into Opportunities, link `package.opportunity_id`, enqueue auto-pipeline.
+- Same path as current SAM free checks: free drain only; OpenAI reserved for Worth / dual-pass later. NextBid emergency lock stays on (0 metered calls).
+- Production promote: **455** packages linked, **477** NextBid seats in `researching`; 21 skipped (services/construction/past deadline). Enrich budget parser hardened against comma-only matches.
 
 ## 2026-12-05 — Purge Phase 1 harness users from production team list
 
