@@ -69,6 +69,9 @@ def normalize_award_type(raw: str | None) -> str:
         "multiple_award": "multiple_award",
         "multi_award": "multiple_award",
         "basis_for_award_stated": "basis_for_award_stated",
+        "comparative_best_value": "comparative_best_value",
+        "comparative_evaluation": "comparative_best_value",
+        "best_value": "comparative_best_value",
         "indefinite_delivery": "indefinite_delivery",
         "indefinite_delivery_indefinite_quantity": "indefinite_delivery",
         "idiq": "indefinite_delivery",
@@ -81,6 +84,10 @@ def normalize_award_type(raw: str | None) -> str:
         return "per_line_item"
     if "lpta" in key or "lowest_price" in key or "low_price_technically" in key:
         return "lowest_price_technically_acceptable"
+    if "comparative" in key or "best_value" in key:
+        return "comparative_best_value"
+    if "single_award" in key or "make_a_single_award" in key:
+        return "single_award"
     if "idiq" in key or "indefinite_delivery" in key:
         return "indefinite_delivery"
     if "multiple_award" in key or "multi_award" in key:
@@ -578,7 +585,51 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         "multiple_award",
         "indefinite_delivery",
         "basis_for_award_stated",
+        "comparative_best_value",
     }
+    # Dual often leaves type=unknown while evidence/package already states LPTA /
+    # comparative best-value (Kubota dump trucks). Heal from evidence + package text.
+    if award_type not in _KNOWN_AWARD:
+        evidence_blob = " ".join(
+            str(x)
+            for x in (
+                (award or {}).get("evidence"),
+                (award or {}).get("type"),
+                (award or {}).get("notes"),
+            )
+            if x
+        )
+        healed = normalize_award_type(evidence_blob) if evidence_blob else "unknown"
+        try:
+            from m3.research.buying_profile_extract import extract_award_basis
+
+            if healed == "unknown" and evidence_blob:
+                det = extract_award_basis(evidence_blob)
+                if det:
+                    healed = normalize_award_type(det.get("type"))
+            if healed == "unknown":
+                # Package excerpt beats stale "no terminology" dual evidence.
+                try:
+                    from m3.research.auto_pipeline import _package_excerpt_blob
+
+                    pkg_blob = _package_excerpt_blob(opp) or ""
+                except Exception:
+                    pkg_blob = ""
+                if pkg_blob.strip():
+                    det = extract_award_basis(pkg_blob)
+                    if det:
+                        healed = normalize_award_type(det.get("type"))
+                        if healed in _KNOWN_AWARD and isinstance(dual, dict):
+                            dual["award_basis"] = {
+                                **dict(award or {}),
+                                **det,
+                                "type": healed,
+                                "healed_from": "package_excerpt",
+                            }
+        except Exception:
+            pass
+        if healed in _KNOWN_AWARD:
+            award_type = healed
     if award_type in _KNOWN_AWARD:
         checks["award_basis"] = {"status": "pass", "type": award_type}
     else:

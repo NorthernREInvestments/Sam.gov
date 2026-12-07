@@ -256,6 +256,8 @@ def test_award_type_aliases_are_not_extraction_failures():
     assert normalize_award_type("Indefinite Delivery/Indefinite Quantity") == (
         "indefinite_delivery"
     )
+    assert normalize_award_type("comparative_evaluation") == "comparative_best_value"
+    assert normalize_award_type("best_value") == "comparative_best_value"
     dual = {
         **_PROFILE,
         "award_basis": {

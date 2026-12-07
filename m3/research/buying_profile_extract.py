@@ -79,10 +79,29 @@ _ALL_OR_NONE = re.compile(
     r"not be awarded by (line|individual) items?|"
     r"only one award will be made|"
     r"award will be made (to|as) a single|"
+    r"(?:intends?\s+to\s+|will\s+)?make\s+a\s+single\s+award|"
     r"complete (equipment )?package and will not be awarded|"
     r"must (bid|provide|offer) (on )?all (items|lines|CLINS|quantities)|"
     r"bidders must provide all equipment and quantities|"
     r"offers?\s+must\s+be\s+submitted\s+for\s+the\s+total\s+quantity"
+    r")"
+)
+# FAR Part 12 comparative / best-value (Kubota 36C24827Q0169 false-unknown 2026-12-06).
+_COMPARATIVE_BEST_VALUE = re.compile(
+    r"(?i)("
+    r"comparative\s+evaluation|"
+    r"basis\s+for\s+award[^\.]{0,160}best\s+value|"
+    r"best\s+value\s+after\s+a\s+comparison|"
+    r"make\s+award\s+using\s+a\s+comparative\s+evaluation|"
+    r"evaluated\s+merits\s+of\s+all\s+offers"
+    r")"
+)
+_LPTA = re.compile(
+    r"(?i)("
+    r"lowest\s+price\s+technically\s+acceptable|"
+    r"low\s+price\s+technically\s+acceptable|"
+    r"\bLPTA\b|"
+    r"basis\s+for\s+award\s+is\s+lowest\s+price"
     r")"
 )
 _PER_LINE = re.compile(
@@ -214,9 +233,11 @@ def extract_award_basis(text: str) -> dict[str, Any] | None:
     body = _normalize_wraps(text or "")
     if not body.strip():
         return None
-    # Prefer explicit all-or-none / per-line before generic lump-sum.
+    # Prefer explicit all-or-none / per-line / LPTA / comparative before lump-sum.
     for rx, kind in (
         (_ALL_OR_NONE, "all_or_none"),
+        (_LPTA, "lowest_price_technically_acceptable"),
+        (_COMPARATIVE_BEST_VALUE, "comparative_best_value"),
         (_PER_LINE, "per_line_item"),
         (_LOT, "lot_or_group"),
         (_SINGLE_TOTAL, "single_total_price"),

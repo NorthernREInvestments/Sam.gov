@@ -178,12 +178,26 @@ def _current_solicitation_quantity(opp: Opportunity) -> float | None:
     return parse_title_quantity(opp.display_title or raw.get("display_title"))
 
 
+# Absurd "unit prices" from bad MPN hits (Kubota dump trucks ← $149M ship repair).
+_ABSURD_UNIT_PRICE_USD = 500_000.0
+
+
+def _sane_hist_unit_price(raw: Any) -> float | None:
+    try:
+        price = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if price <= 0 or price >= _ABSURD_UNIT_PRICE_USD:
+        return None
+    return price
+
+
 def _count_usable_hist_unit_prices(awards: list[dict[str, Any]] | None) -> int:
     n = 0
     for a in awards or []:
         if not isinstance(a, dict):
             continue
-        if a.get("unit_price") in (None, "", "null", "UNKNOWN"):
+        if _sane_hist_unit_price(a.get("unit_price")) is None:
             continue
         if (
             a.get("unit_price_derived")
@@ -646,7 +660,9 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
         )
         profile = hist.get("pricing_profile") or {}
-        unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
+        unit = _sane_hist_unit_price(
+            profile.get("representative_unit_price") or profile.get("median_unit_price")
+        )
         if unit is not None:
             unit_source = "historical_awarded_unit_price"
         if unit is None:
@@ -656,12 +672,13 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             usable_awards = [
                 a
                 for a in hist.get("awards") or []
-                if a.get("unit_price") not in (None, "", "UNKNOWN")
+                if isinstance(a, dict)
+                and _sane_hist_unit_price(a.get("unit_price")) is not None
                 and str(a.get("relevance") or "").upper()
                 not in {"MARKET_CONTEXT_ONLY", "IRRELEVANT"}
             ]
             adj = age_adjusted_unit_average(usable_awards)
-            if adj:
+            if adj and _sane_hist_unit_price(adj.get("average_unit_price")) is not None:
                 unit = float(adj["average_unit_price"])
                 unit_source = "historical_awarded_unit_price"
 
@@ -1043,8 +1060,15 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
 
 def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
     """True only for usable unit prices or product-relevant awards — not market noise."""
-    if int(hist.get("usable_unit_prices") or 0) > 0:
+    sane_prices = 0
+    for a in hist.get("awards") or []:
+        if not isinstance(a, dict):
+            continue
+        if _sane_hist_unit_price(a.get("unit_price")) is not None:
+            sane_prices += 1
+    if sane_prices > 0:
         return True
+    # Stamped usable_unit_prices alone is not enough — may count absurd outliers.
     for a in hist.get("awards") or []:
         if not isinstance(a, dict):
             continue
@@ -1052,8 +1076,11 @@ def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
         rel = str(a.get("relevance") or "").upper()
         if "MARKET_CONTEXT" in cls or "GENERAL_MARKET" in cls or rel == "MARKET_CONTEXT_ONLY":
             continue
-        if a.get("unit_price") not in (None, "", 0, 0.0):
+        if _sane_hist_unit_price(a.get("unit_price")) is not None:
             return True
+        if a.get("unit_price") not in (None, "", 0, 0.0):
+            # Absurd unit price — ignore as worth evidence.
+            continue
         if any(
             tok in cls
             for tok in (
@@ -1340,6 +1367,10 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
         if gate.get("ok"):
             threshold_ok = True
             reasons.append(f"value_{vclass}")
+        elif value.get("below_threshold_unconfirmed") or value.get("estimate_partial"):
+            # WAPA-style incomplete schedules: do not treat understated $ as a
+            # hard below-floor reject (owner audit 2026-12-06).
+            reasons.append("value_partial_below_floor_unconfirmed")
         else:
             blockers.append("value_not_above_threshold")
     elif vclass == "potentially_above_insufficient":

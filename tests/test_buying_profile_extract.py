@@ -122,3 +122,20 @@ def test_award_audit_samples_recover_basis():
         award = extract_award_basis(text)
         assert award is not None, text
         assert award["type"] == expected, (text, award)
+
+
+def test_comparative_best_value_and_lpta_extract():
+    kubota = (
+        "E.4 EVALUATION CRITERIA (Comparative Evaluation – FAR Part 12) "
+        "1. Basis for Award In accordance with FAR Part 12, the Government will "
+        "issue a Request for Offers (RFO) and will make award using a comparative "
+        "evaluation of quotations/offers. The Government intends to make a single "
+        "award to the offeror whose quotation is determined to provide the best "
+        "value after a comparison of the evaluated merits of all offers."
+    )
+    award = extract_award_basis(kubota)
+    assert award is not None
+    assert award["type"] in {"comparative_best_value", "all_or_none", "single_award"}
+
+    wapa = "BASIS FOR AWARD IS LOWEST PRICE TECHNICALLY ACCEPTABLE."
+    assert extract_award_basis(wapa)["type"] == "lowest_price_technically_acceptable"

@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Audit gate heal (false Worth blockers)
+
+- Award basis: extract comparative/best-value + LPTA + “make a single award”;
+  heal unknown dual types from package text (Kubota was false-blocked).
+- Value: incomplete/partial below-$10k estimates are not hard rejects (WAPA);
+  reject absurd hist unit prices (≥$500k) that polluted dump-truck totals (~$299M).
+  Build: `20261206-audit-gate-heal`.
+
 ## 2026-12-06 — Autonomous catch-up (shortlist root causes)
 
 - Kill regex: bare `custom` no longer hard-eliminates (cones “custom stenciling”);

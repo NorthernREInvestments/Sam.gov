@@ -357,6 +357,52 @@ def test_docs_verified_firm_qty_demand_is_worth_reviewing():
     assert d["worth_reviewing"] is True
 
 
+def test_partial_below_floor_is_not_hard_value_reject():
+    """Incomplete schedules under $10k stay unconfirmed — not value_not_above_threshold."""
+    from m3.research.auto_pipeline import evaluate_commercial_promise
+
+    opp = _opp(
+        quantity="100",
+        raw_evidence={
+            "value_research": {
+                "class": "supported_preliminary_estimate",
+                "amount": 1535.1,
+                "estimate_partial": True,
+                "below_threshold_unconfirmed": True,
+                "gate": {"ok": False, "reason": "committed_award_below_threshold"},
+                "at": "2026-12-06T00:00:00+00:00",
+            },
+            "supplier_research": {"match_count": 1},
+            "historical_research": {"usable_unit_prices": 0, "awards": []},
+        },
+    )
+    c = evaluate_commercial_promise(opp)
+    assert "value_not_above_threshold" not in (c.get("blockers") or [])
+    assert "value_partial_below_floor_unconfirmed" in (c.get("reasons") or [])
+
+
+def test_absurd_hist_unit_price_is_not_worth_evidence():
+    from m3.research.auto_pipeline import _historical_usable_for_worth, _sane_hist_unit_price
+
+    assert _sane_hist_unit_price(149_752_069) is None
+    assert _sane_hist_unit_price(12_500) == 12_500.0
+    assert (
+        _historical_usable_for_worth(
+            {
+                "usable_unit_prices": 1,
+                "awards": [
+                    {
+                        "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+                        "unit_price": 149_752_069,
+                        "description": "USS BOXER FY27 SRA",
+                    }
+                ],
+            }
+        )
+        is False
+    )
+
+
 def test_complete_buying_profile_alone_is_not_worth_without_value_floor():
     """Buying profile enables Sam structure; Worth still needs $10k+ value proof."""
     from m3.research.auto_pipeline import evaluate_commercial_promise
