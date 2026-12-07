@@ -1414,15 +1414,20 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
         blockers.append("confirmed_below_financing_threshold")
 
     threshold_ok = False
+    known_below_floor = False
     if vclass in {"verified_current_committed", "supported_preliminary_estimate"}:
         gate = value.get("gate") or meets_initial_committed_award_threshold(amount)
         if gate.get("ok"):
             threshold_ok = True
             reasons.append(f"value_{vclass}")
-        elif value.get("below_threshold_unconfirmed") or value.get("estimate_partial"):
-            # WAPA-style incomplete schedules: do not treat understated $ as a
-            # hard below-floor reject (owner audit 2026-12-06).
-            reasons.append("value_partial_below_floor_unconfirmed")
+        elif amount is not None and float(amount) > 0 and not gate.get("ok"):
+            # Known dollar amount under the $10k floor is a hard Worth reject.
+            # Partial/incomplete schedules may still be retained elsewhere, but
+            # they must not promote via docs/hist alternate paths.
+            known_below_floor = True
+            blockers.append("value_not_above_threshold")
+            if value.get("below_threshold_unconfirmed") or value.get("estimate_partial"):
+                reasons.append("value_partial_below_floor_unconfirmed")
         else:
             blockers.append("value_not_above_threshold")
     elif vclass == "potentially_above_insufficient":
@@ -1449,7 +1454,7 @@ def evaluate_commercial_promise(opp: Opportunity) -> dict[str, Any]:
     if (suppliers.get("match_count") or 0) > 0 or suppliers.get("catalog_matches"):
         reasons.append("supplier_leads_present")
 
-    if blockers:
+    if blockers or known_below_floor:
         promising = False
     elif threshold_ok:
         promising = True

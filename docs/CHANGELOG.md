@@ -8,7 +8,9 @@ Concise running log of material product changes. Prefer updating this file over 
   `commercial_or_manufacturer_price`) no longer count as usable hist unit $
   and cannot stamp Worth. Worth stamp also rejects hist-derived value when no
   verified award/catalog/buyer source remains.
-  Build: `20261206-verified-unit-gate`.
+- Known amounts under the $10k floor cannot promote via docs/hist alternate
+  paths (`value_partial_below_floor_unconfirmed` no longer bypasses).
+  Build: `20261206-verified-unit-gate-v2`.
 
 ## 2026-12-06 — Value-gap auto-requeue
 
