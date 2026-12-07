@@ -596,15 +596,19 @@ def _gather_published_estimates(opp: Opportunity, raw: dict[str, Any]) -> list[d
 
     out: list[dict[str, Any]] = []
     if opp.estimated_value_min is not None or opp.estimated_value_max is not None:
-        out.append(
-            {
-                "amount_min": float(opp.estimated_value_min or opp.estimated_value_max),
-                "amount_max": float(opp.estimated_value_max or opp.estimated_value_min),
-                "kind": "buyer_published_estimate",
-                "source": str(opp.value_estimate_method or "published_estimate"),
-                "evidence": str(opp.value_evidence or "")[:220],
-            }
-        )
+        amt_min = float(opp.estimated_value_min or opp.estimated_value_max)
+        amt_max = float(opp.estimated_value_max or opp.estimated_value_min)
+        # Drop polluted auto mirrors (e.g. Kubota $299M from bad hist MPN).
+        if amt_min < _ABSURD_UNIT_PRICE_USD * 20 and amt_max < _ABSURD_UNIT_PRICE_USD * 20:
+            out.append(
+                {
+                    "amount_min": amt_min,
+                    "amount_max": amt_max,
+                    "kind": "buyer_published_estimate",
+                    "source": str(opp.value_estimate_method or "published_estimate"),
+                    "evidence": str(opp.value_evidence or "")[:220],
+                }
+            )
     for key in ("published_estimates",):
         for est in raw.get(key) or []:
             if isinstance(est, dict) and est.get("amount_min") is not None:
