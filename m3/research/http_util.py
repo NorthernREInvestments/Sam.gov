@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -168,6 +169,136 @@ def fetch_json(url: str, *, timeout: float | None = None) -> tuple[int, str, obj
         return status, final, json.loads(text)
     except json.JSONDecodeError:
         return status, final, None
+
+
+def probe_public_url(url: str, *, timeout: float | None = None) -> dict[str, Any]:
+    """Cheap link check before any paid attachment spend (SAM-style gate).
+
+    Prefer HEAD; fall back to a tiny ranged GET. Never treats login HTML or
+    portal shells as downloadable files.
+    """
+    from m3.research.perf import timed
+
+    settings = get_settings()
+    out: dict[str, Any] = {
+        "ok": False,
+        "downloadable": False,
+        "status": None,
+        "final_url": None,
+        "content_type": None,
+        "content_length": None,
+        "reason": None,
+        "url": url,
+    }
+    try:
+        safe = validate_public_https_url(url)
+    except Exception as exc:
+        out["reason"] = f"url_invalid:{type(exc).__name__}"
+        return out
+
+    t = float(timeout or min(8.0, float(settings.research_timeout_seconds or 15)))
+    path = (urlparse(safe).path or "").lower()
+    fileish = path.endswith(
+        (".pdf", ".docx", ".doc", ".xlsx", ".xls", ".zip", ".csv", ".txt", ".pptx")
+    )
+    with timed("http_probe_public_url"):
+        client = _shared_client(t)
+        status = 0
+        final = safe
+        ctype = ""
+        clen: int | None = None
+        try:
+            resp = client.head(safe, follow_redirects=True)
+            status = int(resp.status_code or 0)
+            final = str(resp.url)
+            validate_public_https_url(final)
+            ctype = str(resp.headers.get("content-type") or "")
+            try:
+                clen = int(resp.headers.get("content-length") or 0) or None
+            except Exception:
+                clen = None
+            # Some hosts reject HEAD — cheap GET with Range.
+            if status in {405, 501} or (status >= 400 and fileish):
+                resp = client.get(
+                    safe,
+                    headers={"Range": "bytes=0-0"},
+                    follow_redirects=True,
+                )
+                status = int(resp.status_code or 0)
+                final = str(resp.url)
+                validate_public_https_url(final)
+                ctype = str(resp.headers.get("content-type") or ctype)
+                try:
+                    clen = int(resp.headers.get("content-length") or 0) or clen
+                except Exception:
+                    pass
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            out["reason"] = f"probe_error:{type(exc).__name__}"
+            return out
+
+    out["status"] = status
+    out["final_url"] = final
+    out["content_type"] = ctype
+    out["content_length"] = clen
+    host = (urlparse(final).hostname or "").lower()
+    ctype_l = ctype.lower()
+    if status in {401, 403}:
+        out["reason"] = "access_restricted"
+        return out
+    if status == 404:
+        out["reason"] = "missing"
+        return out
+    if status == 429:
+        out["reason"] = "rate_limited"
+        return out
+    if status >= 500:
+        out["reason"] = f"server_{status}"
+        return out
+    if status >= 400:
+        out["reason"] = f"http_{status}"
+        return out
+    if any(
+        h in host
+        for h in (
+            "planetbids.com",
+            "procure.opengov.com",
+            "vendors.planetbids",
+            "bonfirehub.com",
+            "publicpurchase.com",
+        )
+    ) and not fileish and "pdf" not in ctype_l:
+        out["reason"] = "external_portal_link"
+        return out
+    if "text/html" in ctype_l and not fileish:
+        out["reason"] = "html_page_not_file"
+        return out
+    if fileish or any(
+        x in ctype_l
+        for x in (
+            "application/pdf",
+            "application/octet-stream",
+            "application/zip",
+            "application/msword",
+            "officedocument",
+            "spreadsheet",
+        )
+    ):
+        out["ok"] = True
+        out["downloadable"] = True
+        out["reason"] = "probe_ok_file"
+        return out
+    # Unknown but 2xx — allow fetch attempt only when path looks like a file.
+    if fileish:
+        out["ok"] = True
+        out["downloadable"] = True
+        out["reason"] = "probe_ok_file_ext"
+        return out
+    out["reason"] = "not_downloadable_link"
+    return out
 
 
 def fetch_bytes(

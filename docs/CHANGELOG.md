@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-07 — NextBid SAM-style attachment gate
+
+- Probe solicitation/attachment links cheaply before any paid NextBid doc spend.
+- Free gov / inventory URLs must be exhausted first; type=link and portals are
+  skipped (same class as SAM `skipped_link`). Paid `get_document_download` only
+  for real sha256 after free path; returned download URLs are probed too.
+- Two consecutive bad paid URLs stop further spend on that opportunity.
+
 ## 2026-12-07 — NextBid back-to-back error hard stop
 
 - Two consecutive metered NextBid failures (transport / 429 / 5xx / other 4xx)

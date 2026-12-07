@@ -19,7 +19,7 @@ from m3.config import get_settings
 from m3.research.classify import classify_batch
 from m3.research.commercial_criteria import STAGE_C, evaluate_procurement_pipeline
 from m3.research.extract_fields import enrich_item_from_text
-from m3.research.http_util import fetch_bytes, fetch_text
+from m3.research.http_util import fetch_bytes, fetch_text, probe_public_url
 from m3.research.nextbid_client import (
     NextBidClient,
     NextBidConfigError,
@@ -456,72 +456,104 @@ def enrich_with_detail(
 def try_original_gov_documents(item: dict[str, Any]) -> dict[str, Any]:
     """Download from original government URLs when possible (no NextBid call).
 
-    Bounded: prefer real file attachments; avoid hammering portal login shells.
+    SAM-aligned: probe every link cheaply BEFORE a full fetch. Skip
+    external/portal/login shells — never treat them as attachment spend.
     """
     urls: list[str] = []
     for c in item.get("attachment_candidates") or []:
         if isinstance(c, dict) and c.get("url"):
-            urls.append(c["url"])
+            urls.append(str(c["url"]))
     # Listing source_url last — often an HTML portal page, not a solicitation PDF
     if item.get("source_url_original"):
-        urls.append(item["source_url_original"])
+        urls.append(str(item["source_url_original"]))
+    if item.get("official_url"):
+        urls.append(str(item["official_url"]))
 
-    # Prefer direct document URLs first
     def _is_file(u: str) -> bool:
         return urlparse(u).path.lower().endswith(
             (".pdf", ".docx", ".xlsx", ".xls", ".doc", ".zip", ".csv", ".txt")
         )
 
-    urls = sorted(dict.fromkeys(urls), key=lambda u: (0 if _is_file(u) else 1, u))
+    urls = sorted(dict.fromkeys(u for u in urls if u), key=lambda u: (0 if _is_file(u) else 1, u))
     saved = 0
     texts: list[str] = []
     failures: list[str] = []
+    skipped_links: list[dict[str, Any]] = []
+    probes: list[dict[str, Any]] = []
     # Hard cap per opportunity to keep fleet acquisition bounded
-    for u in urls[:4]:
+    for u in urls[:6]:
         path = urlparse(u).path.lower()
         host = (urlparse(u).hostname or "").lower()
         try:
-            if _is_file(u):
-                status, final, content, ctype = fetch_bytes(u, timeout=12)
-                if status < 400 and content and len(content) > 200:
-                    saved += 1
-                    item.setdefault("gov_downloaded", []).append(
-                        {"url": final or u, "bytes": len(content), "content_type": ctype}
-                    )
-                    # Light text extraction for pdf/xlsx happens later in package engine;
-                    # here keep raw marker only unless plain text
-                    if path.endswith((".txt", ".csv")):
-                        try:
-                            texts.append(content.decode("utf-8", errors="ignore")[:20000])
-                        except Exception:
-                            pass
-                else:
-                    failures.append(f"bytes:{status}")
-            else:
-                # Skip known authenticated vendor portals for HTML shell fetches
-                if any(
-                    h in host
-                    for h in (
-                        "planetbids.com",
-                        "procure.opengov.com",
-                        "vendors.planetbids",
-                        "bonfirehub.com",
-                        "publicpurchase.com",
-                    )
+            probe = probe_public_url(u, timeout=8)
+            probes.append(
+                {
+                    "url": u[:160],
+                    "status": probe.get("status"),
+                    "reason": probe.get("reason"),
+                    "downloadable": probe.get("downloadable"),
+                    "content_type": probe.get("content_type"),
+                }
+            )
+            if not probe.get("downloadable"):
+                skipped_links.append(
+                    {
+                        "url": u[:160],
+                        "reason": probe.get("reason") or "not_downloadable_link",
+                        "status": probe.get("status"),
+                    }
+                )
+                failures.append(f"skipped_link:{probe.get('reason')}")
+                # HTML solicitation pages may still carry useful synopsis text —
+                # only when probe says html_page (not login/portal/restricted).
+                if probe.get("reason") == "html_page_not_file" and "login" not in (
+                    probe.get("reason") or ""
                 ):
-                    failures.append("portal_html_skipped_prefer_files_or_nextbid")
-                    continue
-                status, final, html = fetch_text(u, timeout=10)
-                if status >= 400 or not html:
-                    failures.append(f"html:{status}")
-                    continue
-                low = html[:4000].lower()
-                if any(m in low for m in ("sign in", "log in", "login", "create an account")) and len(html) < 12000:
-                    failures.append("login_shell")
-                    continue
-                texts.append(re.sub(r"<[^>]+>", " ", html)[:20000])
+                    if any(
+                        h in host
+                        for h in (
+                            "planetbids.com",
+                            "procure.opengov.com",
+                            "vendors.planetbids",
+                            "bonfirehub.com",
+                            "publicpurchase.com",
+                        )
+                    ):
+                        continue
+                    status, final, html = fetch_text(u, timeout=10)
+                    if status < 400 and html:
+                        low = html[:4000].lower()
+                        if any(
+                            m in low for m in ("sign in", "log in", "login", "create an account")
+                        ) and len(html) < 12000:
+                            failures.append("login_shell")
+                            continue
+                        texts.append(re.sub(r"<[^>]+>", " ", html)[:20000])
+                        saved += 1
+                        item.setdefault("gov_downloaded", []).append(
+                            {"url": final or u, "html_bytes": len(html), "via": "html_synopsis"}
+                        )
+                continue
+
+            # Probe said downloadable file — full fetch.
+            status, final, content, ctype = fetch_bytes(u, timeout=12)
+            if status < 400 and content and len(content) > 200:
                 saved += 1
-                item.setdefault("gov_downloaded", []).append({"url": final or u, "html_bytes": len(html)})
+                item.setdefault("gov_downloaded", []).append(
+                    {
+                        "url": final or u,
+                        "bytes": len(content),
+                        "content_type": ctype,
+                        "via": "probed_file",
+                    }
+                )
+                if path.endswith((".txt", ".csv")):
+                    try:
+                        texts.append(content.decode("utf-8", errors="ignore")[:20000])
+                    except Exception:
+                        pass
+            else:
+                failures.append(f"bytes:{status}")
         except Exception as exc:
             failures.append(type(exc).__name__)
     if texts:
@@ -529,15 +561,32 @@ def try_original_gov_documents(item: dict[str, Any]) -> dict[str, Any]:
         item["document_text"] = ((item.get("document_text") or "") + "\n" + blob)[:100000]
         item = enrich_item_from_text(item, blob, source="original_government_html")
     item["gov_doc_saved_calls"] = saved
-    item["gov_doc_failures"] = failures[:10]
+    item["gov_doc_failures"] = failures[:12]
+    item["gov_doc_skipped_links"] = skipped_links[:12]
+    item["gov_doc_probes"] = probes[:12]
+    item["gov_doc_attempted"] = True
+    item["gov_free_urls_exhausted"] = True
     return item
 
 
 def maybe_nextbid_documents(client: NextBidClient, item: dict[str, Any]) -> dict[str, Any]:
-    """Use NextBid document/file endpoints only when original gov acquisition insufficient."""
+    """Metered NextBid docs ONLY after free link probe/fetch — SAM-style.
+
+    Order:
+    1. Exhaust free solicitation / attachment links (probe first).
+    2. ``list_documents`` inventory (metered).
+    3. Probe/fetch any free URLs from that inventory.
+    4. Pay ``get_document_download`` only for real sha256 with no working free URL.
+    5. ``list_files`` / ``read_file`` only if still insufficient; never document0.
+    """
     nb_id = item.get("nb_id")
     if not nb_id:
         return item
+
+    # 1) Free path must run before any attachment credit.
+    if not item.get("gov_doc_attempted"):
+        item = try_original_gov_documents(item)
+
     has_text = len(str(item.get("document_text") or "")) > 400
     has_gov = bool(item.get("gov_downloaded"))
     if has_text and has_gov:
@@ -546,15 +595,21 @@ def maybe_nextbid_documents(client: NextBidClient, item: dict[str, Any]) -> dict
     if not client.budget.can_spend("documents", 1):
         item["nextbid_docs_skipped"] = "budget"
         return item
+
+    from m3.research.document_fetch_plan import (
+        build_document_fetch_plan,
+        entry_sha,
+        entry_url,
+        is_document0_sidecar,
+    )
+
+    # 2) Inventory only (metered).
     try:
         docs = client.list_documents(nb_id)
     except NextBidQuotaError:
         item["nextbid_docs_error"] = "quota"
         return item
     item["nextbid_document_list"] = docs.get("documents") or docs.get("results") or docs
-    # Prefer real sha256 attachments via get_document_download — never burn credits
-    # on NextBid document0 .json/.md sidecars (blocked in client.read_file anyway).
-    from m3.research.document_fetch_plan import build_document_fetch_plan, is_document0_sidecar
 
     doc_rows = item.get("nextbid_document_list")
     entries: list[dict] = []
@@ -565,9 +620,86 @@ def maybe_nextbid_documents(client: NextBidClient, item: dict[str, Any]) -> dict
             val = doc_rows.get(key)
             if isinstance(val, list):
                 entries.extend(x for x in val if isinstance(x, dict))
-    plan = build_document_fetch_plan(nb_id=nb_id, entries=entries)
+
+    # 3) Free URLs from inventory — probe + fetch before any paid download.
+    free_plan = build_document_fetch_plan(
+        nb_id=nb_id, entries=entries, free_urls_exhausted=False
+    )
+    item["nextbid_doc_plan_pre_free"] = {
+        k: free_plan.get(k)
+        for k in (
+            "free_url_first",
+            "paid_download_blocked_until_free_exhausted",
+            "do_not_spend_credits_on",
+            "classified",
+        )
+    }
+    free_fetched = 0
+    for entry in (free_plan.get("free_url_entries") or [])[:4]:
+        u = entry_url(entry)
+        if not u.startswith("http"):
+            continue
+        probe = probe_public_url(u, timeout=8)
+        item.setdefault("nextbid_inventory_probes", []).append(
+            {
+                "url": u[:160],
+                "status": probe.get("status"),
+                "reason": probe.get("reason"),
+                "downloadable": probe.get("downloadable"),
+            }
+        )
+        if not probe.get("downloadable"):
+            item.setdefault("gov_doc_skipped_links", []).append(
+                {
+                    "url": u[:160],
+                    "reason": probe.get("reason") or "inventory_link_not_downloadable",
+                    "status": probe.get("status"),
+                }
+            )
+            continue
+        try:
+            status, final, content, ctype = fetch_bytes(u, timeout=12)
+        except Exception as exc:
+            item.setdefault("gov_doc_failures", []).append(f"inv_bytes:{type(exc).__name__}")
+            continue
+        if status < 400 and content and len(content) > 200:
+            free_fetched += 1
+            item.setdefault("gov_downloaded", []).append(
+                {
+                    "url": final or u,
+                    "bytes": len(content),
+                    "content_type": ctype,
+                    "via": "nextbid_inventory_free_url",
+                }
+            )
+    if free_fetched:
+        item["gov_inventory_free_fetched"] = free_fetched
+    # Prefer free bytes when we already have usable package material.
+    if free_fetched and len(str(item.get("document_text") or "")) > 400:
+        item["nextbid_docs_skipped"] = "free_inventory_urls_sufficient"
+        return item
+    if free_fetched and bool(item.get("gov_downloaded")) and len(str(item.get("document_text") or "")) <= 400:
+        # Free files landed (binary) — do not burn paid text sidecars unless no sha path.
+        item["nextbid_prefer_free_bytes"] = True
+
+    # 4) Paid sha downloads only after free exhaustion — real attachments only.
+    plan = build_document_fetch_plan(
+        nb_id=nb_id, entries=entries, free_urls_exhausted=True, max_paid_credits=2
+    )
+    item["nextbid_doc_plan"] = {
+        k: plan.get(k)
+        for k in (
+            "paid_download_targets",
+            "do_not_spend_credits_on",
+            "targets_for_download",
+            "classified",
+            "max_paid_credits_planned",
+        )
+    }
+    paid_ok = 0
+    paid_fail = 0
     for target in plan.get("targets_for_download") or []:
-        sha = str(target.get("sha256") or target.get("hash") or "").strip()
+        sha = entry_sha(target)
         if not sha or not client.budget.can_spend("documents", 1):
             break
         try:
@@ -576,13 +708,54 @@ def maybe_nextbid_documents(client: NextBidClient, item: dict[str, Any]) -> dict
             break
         url = str(((dl.get("download") or {}) if isinstance(dl, dict) else {}).get("url") or "")
         if not url:
+            paid_fail += 1
+            item.setdefault("nextbid_paid_download_failures", []).append(
+                {"sha256": sha[:16], "reason": "missing_download_url"}
+            )
             continue
-        item.setdefault("nextbid_download_urls", []).append({"sha256": sha[:16], "url": url[:160]})
+        # Probe the returned URL before treating it as usable (no second NextBid call).
+        probe = probe_public_url(url, timeout=8)
+        item.setdefault("nextbid_paid_url_probes", []).append(
+            {
+                "sha256": sha[:16],
+                "status": probe.get("status"),
+                "reason": probe.get("reason"),
+                "downloadable": probe.get("downloadable"),
+            }
+        )
+        if not probe.get("downloadable"):
+            paid_fail += 1
+            item.setdefault("nextbid_paid_download_failures", []).append(
+                {
+                    "sha256": sha[:16],
+                    "reason": probe.get("reason") or "paid_url_not_downloadable",
+                    "status": probe.get("status"),
+                }
+            )
+            # Back-to-back bad paid URLs — stop burning this opportunity.
+            if paid_fail >= 2:
+                item["nextbid_docs_stopped"] = "back_to_back_bad_paid_urls"
+                break
+            continue
+        item.setdefault("nextbid_download_urls", []).append(
+            {"sha256": sha[:16], "url": url[:160], "probed": True}
+        )
         item.setdefault("nextbid_files_read", []).append(f"get_document_download:{sha[:16]}")
+        paid_ok += 1
         break
 
+    has_text = len(str(item.get("document_text") or "")) > 400
+    has_gov = bool(item.get("gov_downloaded")) or paid_ok > 0
+    if has_text and has_gov:
+        return item
+    # Free/paid file bytes already in hand — do not burn sidecar read_file credits.
+    if free_fetched or paid_ok or item.get("nextbid_prefer_free_bytes"):
+        item["nextbid_files_skipped"] = "free_or_paid_bytes_no_sidecar_spend"
+        return item
     if not client.budget.can_spend("documents", 1):
         return item
+
+    # 5) list_files / read_file — last resort; never document0.
     try:
         files = client.list_files(nb_id)
     except NextBidQuotaError:
@@ -590,7 +763,6 @@ def maybe_nextbid_documents(client: NextBidClient, item: dict[str, Any]) -> dict
         return item
     file_rows = files.get("files") or files.get("results") or []
     item["nextbid_files"] = file_rows if isinstance(file_rows, list) else []
-    # Only non-document0 requirement/normalized text paths — document0 is hard-blocked.
     targets = []
     for f in item["nextbid_files"]:
         if not isinstance(f, dict):
