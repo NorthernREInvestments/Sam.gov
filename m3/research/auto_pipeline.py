@@ -5130,16 +5130,16 @@ def bulk_reopen_false_research_completions(
 def doc_capture_worker_count() -> int:
     """Concurrent document workers — owner-scaled via ``M3_DOC_CAPTURE_WORKERS``.
 
-    Default 24 (was 96). Higher fan-out starved the shared DB pool / UI when
-    workers held transactions across HTTP. Cap 64. SAM 429 + OpenAI ceilings
-    remain the spend stops.
+    Default 24. Free-sprint ceiling 96 (needs ``M3_DB_POOL_SIZE`` /
+    ``M3_DB_MAX_OVERFLOW`` large enough — ~80 pooled conns). Past ~96 starved
+    Postgres/UI. SAM 429 + OpenAI ceilings remain the spend stops.
     """
     raw = (os.getenv("M3_DOC_CAPTURE_WORKERS") or "24").strip()
     try:
         n = int(float(raw))
     except ValueError:
         n = 24
-    return max(1, min(64, n))
+    return max(1, min(96, n))
 
 
 def funnel_batch_capacity() -> int:
@@ -5526,7 +5526,7 @@ def run_parallel_doc_capture_batch(
     )
     # Portal lane is free HTTP — keep a solid parallel pool even if PDF workers are huge.
     if lane_key == "portal_links" and max_workers is None:
-        workers = max(16, min(64, workers))
+        workers = max(16, min(96, workers))
     db = SessionLocal()
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []

@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-06 — Free-path max throughput
+
+- Doc/free worker ceiling raised 64→96; DB pool env-tunable (default 40+40).
+- Prod free sprint: workers 80, drain interval 15s, wall 1200s, funnel ~480.
+  Build: `20261206-free-max-throughput`.
+
 ## 2026-12-06 — Seven-day operations default
 
 - Acquisition + funnel drain run **all 7 days** unless manually disabled

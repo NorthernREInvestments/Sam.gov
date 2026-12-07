@@ -24,14 +24,26 @@ def get_engine():
         url = get_settings().resolved_database_url()
         if not url:
             raise RuntimeError("DATABASE_URL is required")
-        # Drain + UI share one process. Keep pool modest and kill idle-in-txn
-        # just above STEP_TIMEOUT_DOC_SEC (~75s): 30s was too short (SSL storm);
-        # 5m was too long (dozens of held conns starved /healthz + UI).
+        # Drain + UI share one process. Pool must cover parallel free/doc workers
+        # (env-tunable). Kill idle-in-txn just above STEP_TIMEOUT_DOC_SEC (~75s):
+        # 30s was too short (SSL storm); 5m starved /healthz + UI.
+        import os
+
+        def _pool_int(name: str, default: int, *, lo: int, hi: int) -> int:
+            raw = (os.getenv(name) or "").strip()
+            try:
+                n = int(float(raw)) if raw else default
+            except ValueError:
+                n = default
+            return max(lo, min(hi, n))
+
+        pool_size = _pool_int("M3_DB_POOL_SIZE", 40, lo=5, hi=80)
+        max_overflow = _pool_int("M3_DB_MAX_OVERFLOW", 40, lo=0, hi=80)
         _engine = create_engine(
             url,
             pool_pre_ping=True,
-            pool_size=15,
-            max_overflow=25,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
             pool_recycle=180,
             pool_timeout=10,
             connect_args={
