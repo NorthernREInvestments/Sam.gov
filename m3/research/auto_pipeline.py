@@ -1063,16 +1063,11 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
 
 
 def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
-    """True only for usable unit prices or product-relevant awards — not market noise."""
-    sane_prices = 0
-    for a in hist.get("awards") or []:
-        if not isinstance(a, dict):
-            continue
-        if _sane_hist_unit_price(a.get("unit_price")) is not None:
-            sane_prices += 1
-    if sane_prices > 0:
-        return True
-    # Stamped usable_unit_prices alone is not enough — may count absurd outliers.
+    """True only with a sane verified unit price — not match-class noise alone.
+
+    Exact/NSN/MPN hits without a usable unit $ must NOT clear Worth. Those seats
+    requeue for verified pricing instead of promoting on title-similar awards.
+    """
     for a in hist.get("awards") or []:
         if not isinstance(a, dict):
             continue
@@ -1080,11 +1075,9 @@ def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
         rel = str(a.get("relevance") or "").upper()
         if "MARKET_CONTEXT" in cls or "GENERAL_MARKET" in cls or rel == "MARKET_CONTEXT_ONLY":
             continue
-        if _sane_hist_unit_price(a.get("unit_price")) is not None:
-            return True
-        if a.get("unit_price") not in (None, "", 0, 0.0):
-            # Absurd unit price — ignore as worth evidence.
+        if _sane_hist_unit_price(a.get("unit_price")) is None:
             continue
+        # Prefer product-relevant matches; still allow sane unit $ from hist profile.
         if any(
             tok in cls
             for tok in (
@@ -1094,8 +1087,13 @@ def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
                 "PRODUCT_MATCH",
                 "EXACT",
                 "NEAR_EXACT",
+                "COMPARABLE",
+                "VERIFIED",
             )
-        ):
+        ) or a.get("quantity_verified") or a.get("unit_price_derived"):
+            return True
+        # Sane unit price with verified qty source counts even without fancy class.
+        if a.get("quantity_verified") or str(a.get("quantity_source") or "").strip():
             return True
     return False
 
@@ -1545,6 +1543,21 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
         blockers = list(decision.get("blockers") or [])
         if "owner_worth_hold" not in blockers:
             blockers.append("owner_worth_hold")
+        decision["blockers"] = blockers
+    # Hard stop: never stamp Worth on value_unknown / missing amount.
+    value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+    if decision.get("worth_reviewing") and (
+        not value.get("amount")
+        or str(value.get("class") or "") == "value_unknown"
+        or decision.get("value_amount") in (None, "")
+        or str(decision.get("value_class") or "") == "value_unknown"
+    ):
+        decision = dict(decision)
+        decision["worth_reviewing"] = False
+        decision["promising"] = False
+        blockers = list(decision.get("blockers") or [])
+        if "value_unproven_above_worth_floor" not in blockers:
+            blockers.append("value_unproven_above_worth_floor")
         decision["blockers"] = blockers
     raw["worth_reviewing_commercial"] = bool(decision["worth_reviewing"])
     raw["worth_reviewing_reasons"] = decision.get("reasons") or []

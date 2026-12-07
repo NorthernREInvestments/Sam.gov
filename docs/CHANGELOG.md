@@ -8,7 +8,9 @@ Concise running log of material product changes. Prefer updating this file over 
   `historical_pricing` + `supplier_research` (cap 3) instead of idling or
   inventing commercial benches. Audit value-holds clear on requeue.
 - Bulk helper `requeue_value_gap_holds` for held demotes.
-  Build: `20261206-value-requeue`.
+- Hist “exact match” without a sane unit $ no longer clears Worth; never stamp
+  Worth on `value_unknown` / missing amount.
+  Build: `20261206-value-requeue-v2`.
 
 ## 2026-12-06 — Portal fail-fast (no re-admit)
 
