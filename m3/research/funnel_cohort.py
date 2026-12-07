@@ -512,6 +512,10 @@ def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool
             raw = _raw(opp)
             if raw.get("parked"):
                 continue
+            # Dead portal fetches must not re-occupy seats until another doc path works.
+            dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            if dc.get("portal_exhausted") or str(dc.get("status") or "") == "external_portal_fetch_failed":
+                continue
             req = (opp.requirement_class or "").lower()
             if req in {"services", "service", "construction"}:
                 continue
