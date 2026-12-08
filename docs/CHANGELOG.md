@@ -10,6 +10,9 @@ Concise running log of material product changes. Prefer updating this file over 
 - Wider deadline-ordered scan for the SAM files pool.
 - Doc lanes no longer truncate batches to funnel capacity (~12–500 seats);
   that cap still applies to research/OpenAI waves only.
+- `sam_files` SQL-excludes known portal/link markers and scans a wider
+  deadline window so never-tried downloadable attachments are not starved
+  by soonest-deadline portal rows.
 
 ## 2026-12-07 — SAM PDF lane ignores full funnel cohort
 

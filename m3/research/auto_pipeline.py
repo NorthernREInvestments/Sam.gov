@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from m3.models import Opportunity, Task, User
@@ -5872,7 +5872,7 @@ def run_parallel_doc_capture_batch(
     try:
         # Prefer true retrieval backlog over terminal rows that still show
         # next_action=doc_capture (those used to monopolize deadline-ordered slots).
-        pending_rows = (
+        _pending_q = (
             db.query(Opportunity)
             .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
             .filter(
@@ -5880,28 +5880,67 @@ def run_parallel_doc_capture_batch(
                     {"doc_capture": {"status": "queued_retrieval_pending"}}
                 )
             )
-            .order_by(Opportunity.deadline_at.asc().nulls_last())
-            .limit(max(1, int(limit)) * 3)
-            .all()
         )
-        # Wider scan for sam_files so soonest never-tried rows are in the pool
-        # (limit*2 was too small once early-deadline terminals dominated).
-        _fb_mult = 8 if lane_key == "sam_files" else 2
-        fallback_rows = (
-            db.query(Opportunity)
-            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
-            .filter(
-                or_(
-                    Opportunity.raw_evidence.contains(
-                        {"auto_pipeline": {"next_action": ACTION_DOC_CAPTURE}}
+        if lane_key == "sam_files":
+            _pending_q = _pending_q.filter(
+                and_(
+                    ~Opportunity.raw_evidence.contains(
+                        {"package_retrieval": {"external_portal_required": True}}
                     ),
-                    Opportunity.raw_evidence.contains(
-                        {"auto_pipeline": {"next_action": ACTION_PACKAGE}}
+                    ~Opportunity.raw_evidence.contains(
+                        {"package_retrieval": {"external_portal_only": True}}
+                    ),
+                    ~Opportunity.raw_evidence.contains(
+                        {
+                            "doc_capture": {
+                                "failure_reason": "attachments_hosted_on_external_portal"
+                            }
+                        }
                     ),
                 )
             )
-            .order_by(Opportunity.deadline_at.asc().nulls_last())
-            .limit(max(1, int(limit)) * _fb_mult)
+        pending_rows = (
+            _pending_q.order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(max(1, int(limit)) * 3)
+            .all()
+        )
+        # sam_files: soonest-deadline backlog is dominated by portal/link rows.
+        # Exclude known portal markers in SQL and scan wide so never-tried
+        # downloadable attachments still get PDF credits (owner A+B).
+        _fb_mult = 40 if lane_key == "sam_files" else 2
+        _fb_q = db.query(Opportunity).filter(
+            Opportunity.status.in_(["saved", "pursuing", "researching"])
+        ).filter(
+            or_(
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": ACTION_DOC_CAPTURE}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": ACTION_PACKAGE}}
+                ),
+            )
+        )
+        if lane_key == "sam_files":
+            _fb_q = _fb_q.filter(
+                and_(
+                    ~Opportunity.raw_evidence.contains(
+                        {"package_retrieval": {"external_portal_required": True}}
+                    ),
+                    ~Opportunity.raw_evidence.contains(
+                        {"package_retrieval": {"external_portal_only": True}}
+                    ),
+                    ~Opportunity.raw_evidence.contains(
+                        {
+                            "doc_capture": {
+                                "failure_reason": "attachments_hosted_on_external_portal"
+                            }
+                        }
+                    ),
+                )
+            )
+        fallback_rows = (
+            _fb_q.order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(min(12000, max(1, int(limit)) * _fb_mult))
             .all()
         )
         # Older portal HTML-only terminals never chased on-page attachments —
