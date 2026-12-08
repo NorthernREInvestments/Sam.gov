@@ -2,6 +2,40 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-07 — December NextBid 200/day + OpenAI b2b + fit→funnel
+
+- Owner December 2026 daily NextBid ceiling: **200** credits/day (baseline 100
+  after Dec 31). Durable override + env; job still ≤50; daily slot still ≤5/≤10/0 docs.
+- STAGE_C acquisition fits auto-promote into Opportunities + auto-pipeline.
+- OpenAI: two consecutive API failures pause paid research (audit + owner clear).
+
+## 2026-12-07 — NextBid free-first (SAM-style) daily allotment
+
+- Daily NextBid slot: ≤5 search + ≤10 detail; **0** paid doc credits.
+- Per opportunity: probe/fetch original gov links **before** `get_opportunity`;
+  skip paid detail when free text/docs already suffice.
+- Prefer free boards/SAM for volume; NextBid only for thin gaps.
+- Discovery uses owner filter only (`open` + `commodities` + non-federal,
+  deadline sort) — no shotgun keyword queries. Pre-detail skip: sole-source,
+  services/construction/lease, and titles with no product hint.
+- Fail-closed detail pool: no `listings`/`expired` fallback; RFI/sources-sought
+  → non-solicitation; `listing_title_hard_reject` + huge-package gate before
+  `get_opportunity`.
+
+## 2026-12-07 — NextBid scheduled run SOP decision + fresh discovery
+
+- Daily acquisition binds an owner-authorized SOP acquisition decision so metered
+  search/detail are not blocked by `paid_nextbid_blocked_no_approved_acquisition_decision`.
+- Refreshes discovery query completion each run (stale checkpoint had been skipping
+  all searches). Detail prefers still-open deadlines; worker threads re-bind the
+  decision (ContextVar does not cross the pool).
+
+## 2026-12-07 — SAM PDF credits: soonest deadline first
+
+- Parallel SAM file doc lane ranks by attempt class, then soonest `deadline_at`,
+  then hist/high-value/funnel soft boosts. Near closes no longer lose PDF budget
+  to farther funnel/high-value rows.
+
 ## 2026-12-07 — NextBid SAM-style attachment gate
 
 - Probe solicitation/attachment links cheaply before any paid NextBid doc spend.

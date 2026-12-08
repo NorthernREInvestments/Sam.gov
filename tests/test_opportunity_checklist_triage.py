@@ -115,6 +115,12 @@ def test_non_competitive_listing_filter():
     )
     assert listing_skip_before_detail_reason("Pest Control Services for Transit Vehicles")
     assert not is_competitive_listing_candidate("Pest Control Services for Transit Vehicles")
+    # Efficiency: vague / construction / lease titles must not buy get_opportunity.
+    assert listing_skip_before_detail_reason("Annual Support Agreement FY27")
+    assert listing_skip_before_detail_reason("Road Reconstruction Phase 2")
+    assert listing_skip_before_detail_reason("Lease of Office Space - Kenai")
+    assert is_competitive_listing_candidate("Janitorial Supplies and Trash Bags")
+    assert is_competitive_listing_candidate("Two (2) New/Unused 2026 Hybrid pick up")
 
 
 def test_title_override_skips_sole_source():

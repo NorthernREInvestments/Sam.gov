@@ -67,6 +67,65 @@ LABEL_OPEN_STATUS_UNVERIFIED = "OPEN_STATUS_UNVERIFIED"
 LABEL_EXPIRED_HISTORICAL = "expired_historical"
 
 
+def listing_title_hard_reject(title: str, summary: str = "") -> str | None:
+    """Cheap pre-detail reject for titles we will not bid/win (no API spend).
+
+    Aligns with confirmed service/construction kills in evaluate_procurement_pipeline
+    plus RFI / sources-sought / lease shells. Used by NextBid acquire before
+    get_opportunity so credits only hit competitive product buys.
+    """
+    blob = f"{title or ''} {summary or ''}".strip()
+    if not blob:
+        return "empty_title"
+    if re.search(
+        r"(?i)\b(forecast|award\s*notice|sources\s*sought|\brfi\b|"
+        r"pre[- ]?solicitation|industry\s+day|request\s+for\s+information)\b",
+        blob,
+    ):
+        return "non_solicitation_notice"
+    product_supply_signal = bool(
+        re.search(
+            r"(?i)\b("
+            r"equipment|suppl(?:y|ies)|materials?|goods|commodit(?:y|ies)|"
+            r"vehicles?|trucks?|trailers?|generators?|pumps?|furniture|"
+            r"appliances?|tools?\b|furnish(?:ing)?|purchase\s+of"
+            r")\b",
+            blob,
+        )
+    )
+    if re.search(
+        r"(?i)\b("
+        r"pest\s+control\s+services?|professional\s+services?|consulting\s+services?|"
+        r"janitorial\s+services?|staffing\s+services?|maintenance\s+services?|"
+        r"repair\s+services?|cleaning\s+services?|managed\s+services?"
+        r")\b",
+        blob,
+    ) and not product_supply_signal:
+        return "confirmed_service_title"
+    if re.search(
+        r"(?i)\b("
+        r"construction(?:\s+services?)?|site\s+grading|erosion\s+control|"
+        r"demolition|paving|renovation|roofing|design[\s-]?build|"
+        r"road\s+reconstruction|bridge\s+repair|highway\s+repair"
+        r")\b",
+        blob,
+    ) and not product_supply_signal:
+        return "confirmed_construction_title"
+    if re.search(r"(?i)\b(lease\s+of|rental\s+of|equipment\s+rental|land\s+lease)\b", blob) and not product_supply_signal:
+        return "lease_or_rental_title"
+    if IT_MARKERS.search(blob) and not IT_HARDWARE_MARKERS.search(blob) and not product_supply_signal:
+        return "software_only_title"
+    try:
+        from m3.research.product_discovery_config import excluded_scope_reason
+
+        scope = excluded_scope_reason(blob)
+        if scope:
+            return f"excluded_scope:{scope}"
+    except Exception:
+        pass
+    return None
+
+
 def parse_deadline_utc(value: Any) -> datetime | None:
     """Parse an authoritative deadline into timezone-aware UTC. Never invents."""
     if value is None:

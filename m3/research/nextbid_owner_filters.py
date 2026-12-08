@@ -36,13 +36,14 @@ NON_COMPETITIVE_LISTING_RE = re.compile(
     r")\b"
 )
 
-# Obvious service / labor titles — skip before paying for get_opportunity.
+# Obvious service / labor / construction / lease titles — skip before get_opportunity.
 # Keep narrow enough not to kill "Passenger Van", "Switch Vehicles", "Furniture".
 SERVICE_LISTING_RE = re.compile(
     r"(?i)("
     r"\bservices\b|"
     r"\bstaffing\b|"
-    r"\bjanitorial\b|"
+    r"\bjanitorial\s+services\b|"
+    r"\bcustodial\s+services\b|"
     r"\bconsulting\b|"
     r"\bhelicopter\s+transport\b|"
     r"\btransport\s+services\b|"
@@ -54,8 +55,27 @@ SERVICE_LISTING_RE = re.compile(
     r"\btraining\s+services\b|"
     r"\bmaintenance\s+services\b|"
     r"\brepair\s+services\b|"
-    r"\binstallation\s+services\b"
+    r"\binstallation\s+services\b|"
+    r"\bsupport\s+services\b|"
+    r"\bcleaning\s+services\b|"
+    r"\brenovation|\broofing\b|\bpaving\b|\bdemolition\b|"
+    r"\bconstruction\b|\bdesign[\s-]?build\b|"
+    r"\blease\s+of\b|\brental\s+of\b|\bequipment\s+rental\b|"
+    r"\bsoftware\s+license\b|\bsaas\b|"
+    r"\binsurance\b|\bcall\s+center\b"
     r")"
+)
+
+# Must see a goods/supply signal before spending get_opportunity (unknown ≠ product).
+PRODUCT_LISTING_HINT_RE = re.compile(
+    r"(?i)\b("
+    r"suppl(?:y|ies)|equipment|furniture|appliance|generator|pump|trailer|"
+    r"golf\s*cart|ppe|glove|respirator|mower|tractor|signage|\bsigns?\b|"
+    r"hardware|plumbing|electrical|hvac|medical|office\s+suppl|tools?\b|"
+    r"materials?\b|commodit|vehicle|truck|van|pick[\s-]?up|parts?\b|uniforms?|"
+    r"extinguisher|first\s+aid|paper\s+products?|fuel\b|diesel|gasoline|"
+    r"janitorial|custodial"
+    r")\b"
 )
 
 
@@ -90,10 +110,22 @@ def listing_service_title_reason(title: str, *, notice_type: str | None = None) 
     return None
 
 
+def listing_missing_product_hint_reason(title: str, *, notice_type: str | None = None) -> str | None:
+    """Skip vague titles with no goods/supply signal — do not pay to find out."""
+    blob = f"{title or ''} {notice_type or ''}".strip()
+    if not blob:
+        return "missing_product_hint:empty_title"
+    if PRODUCT_LISTING_HINT_RE.search(blob):
+        return None
+    return "missing_product_hint"
+
+
 def listing_skip_before_detail_reason(title: str, *, notice_type: str | None = None) -> str | None:
-    """Single pre-get_opportunity gate: non-competitive OR obvious service title."""
-    return listing_non_competitive_reason(title, notice_type=notice_type) or listing_service_title_reason(
-        title, notice_type=notice_type
+    """Pre-get_opportunity gate: non-competitive, service/construction, or no product hint."""
+    return (
+        listing_non_competitive_reason(title, notice_type=notice_type)
+        or listing_service_title_reason(title, notice_type=notice_type)
+        or listing_missing_product_hint_reason(title, notice_type=notice_type)
     )
 
 

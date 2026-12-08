@@ -299,17 +299,27 @@ def enrich_opportunity_fields(item: dict[str, Any]) -> dict[str, Any]:
         )
         bm = _BUDGET.search(blob)
         if bm:
-            amount = float(bm.group(1).replace(",", ""))
+            raw_amt = (bm.group(1) or "").replace(",", "").strip()
             unit = (bm.group(2) or "").lower()
-            if unit in {"k", "thousand"}:
-                amount *= 1_000
-            elif unit in {"m", "million"}:
-                amount *= 1_000_000
-            # Plausibility guard: solicitation numbers, FSC codes, NSN digits
-            # and years are not budgets. Require a $ marker, a k/m suffix,
-            # or a five-figure scale, and never under $100.
-            if amount < 100 or ("$" not in bm.group(0) and not unit and amount < 10_000):
+            # Comma-only matches ([\d,]+) must not become float("").
+            if not raw_amt or not any(ch.isdigit() for ch in raw_amt):
                 bm = None
+            else:
+                try:
+                    amount = float(raw_amt)
+                except ValueError:
+                    bm = None
+                    amount = 0.0
+            if bm:
+                if unit in {"k", "thousand"}:
+                    amount *= 1_000
+                elif unit in {"m", "million"}:
+                    amount *= 1_000_000
+                # Plausibility guard: solicitation numbers, FSC codes, NSN digits
+                # and years are not budgets. Require a $ marker, a k/m suffix,
+                # or a five-figure scale, and never under $100.
+                if amount < 100 or ("$" not in bm.group(0) and not unit and amount < 10_000):
+                    bm = None
         if bm:
             out["estimated_value_min"] = amount
             out["estimated_value_max"] = amount

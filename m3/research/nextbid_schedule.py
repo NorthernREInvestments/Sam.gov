@@ -167,16 +167,19 @@ def run_scheduled_acquisition(*, force: bool = False) -> dict[str, Any]:
     daily_cap = max(1, int(settings.nextbid_daily_call_limit))
     job_cap = max(1, int(settings.nextbid_job_call_limit))
     max_calls = min(daily_cap, job_cap)
-    max_discovery = min(int(settings.nextbid_budget_discovery), max(1, max_calls // 2))
-    max_detail = min(int(settings.nextbid_budget_detail), max(0, max_calls - max_discovery))
+    # Owner free-first (SAM-style): keep NextBid search/detail tiny.
+    # Free boards + SAM + original gov URLs do the heavy lifting; NextBid fills gaps.
+    max_discovery = min(5, int(settings.nextbid_budget_discovery), max(1, max_calls // 10))
+    max_detail = min(10, int(settings.nextbid_budget_detail), max(0, max_calls - max_discovery))
 
     from m3.research.nextbid_acquire import run_nextbid_acquisition
 
     result = run_nextbid_acquisition(
         max_discovery_calls=max_discovery,
         max_detail=max_detail,
-        detail_workers=min(4, int(settings.nextbid_max_concurrency or 4)),
+        detail_workers=min(2, int(settings.nextbid_max_concurrency or 4)),
         checkpoint_name="nextbid_acquire_v1",
+        max_doc_candidates=0,  # never burn paid NextBid doc credits on the daily slot
     )
     _last_run_at = time.time()
     _last_paid_run_day = due_info["day"]

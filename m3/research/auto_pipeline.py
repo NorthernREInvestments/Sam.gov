@@ -6014,6 +6014,11 @@ def run_parallel_doc_capture_batch(
                 dl_rank = (dl - datetime.now(timezone.utc)).total_seconds()
             else:
                 dl_rank = 1e12
+            # SAM PDF lane (owner): attempt class → soonest deadline → soft boosts.
+            # Funnel/high-value must not leapfrog nearer closes for paid SAM credits.
+            # Portal lane keeps member/hist ahead of deadline (free HTML).
+            if lane_key == "sam_files":
+                return (attempt_rank, dl_rank, hist_docs, high, member_rank)
             return (member_rank, hist_docs, attempt_rank, high, dl_rank)
 
         def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:

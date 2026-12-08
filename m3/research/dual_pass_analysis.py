@@ -489,6 +489,14 @@ def _call_openai_json(
     s = gs()
     if not s.openai_enabled or not (s.openai_api_key or "").strip():
         return {"ok": False, "error": "openai_disabled", "usage": {}, "cost_usd": 0.0}
+    try:
+        from m3.research.openai_error_guard import openai_spend_blocked
+
+        blocked, why = openai_spend_blocked()
+        if blocked:
+            return {"ok": False, "error": why, "usage": {}, "cost_usd": 0.0}
+    except Exception:
+        pass
     model = model or s.openai_default_model or "gpt-4o-mini"
     pass_name = "pass1" if "pass1" in objective else ("pass2" if "pass2" in objective else objective)
     cache_key = None
@@ -559,6 +567,17 @@ def _call_openai_json(
     except Exception as exc:
         if reservation is not None and db is not None:
             release_reservation(db, reservation, reason=f"api_error:{type(exc).__name__}")
+        try:
+            from m3.research.openai_error_guard import record_openai_api_failure
+
+            record_openai_api_failure(
+                {
+                    "objective": str(objective or "")[:80],
+                    "error": f"{type(exc).__name__}:{exc}"[:200],
+                }
+            )
+        except Exception:
+            pass
         return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "usage": {}, "cost_usd": 0.0}
     usage = _extract_usage(resp)
     text = _output_text(resp) or ""
@@ -583,6 +602,12 @@ def _call_openai_json(
             response_id=getattr(resp, "id", None),
             meta=meta,
         )
+    try:
+        from m3.research.openai_error_guard import record_openai_success
+
+        record_openai_success()
+    except Exception:
+        pass
     if (
         use_cache
         and cache_key

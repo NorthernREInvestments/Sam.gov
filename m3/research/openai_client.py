@@ -46,6 +46,14 @@ def openai_ready() -> tuple[bool, str]:
         return False, "paid_research_enabled=false"
     if not (s.openai_api_key or "").strip():
         return False, "OPENAI_API_KEY missing"
+    try:
+        from m3.research.openai_error_guard import openai_spend_blocked
+
+        blocked, why = openai_spend_blocked()
+        if blocked:
+            return False, why
+    except Exception:
+        pass
     return True, "ok"
 
 
@@ -372,9 +380,23 @@ def analyze_quantity_text(
                 "content_hash": ch,
             },
         )
+        try:
+            from m3.research.openai_error_guard import record_openai_success
+
+            record_openai_success()
+        except Exception:
+            pass
         return result
     except Exception as exc:
         release_reservation(db, reservation, reason=f"{type(exc).__name__}:{exc}")
+        try:
+            from m3.research.openai_error_guard import record_openai_api_failure
+
+            record_openai_api_failure(
+                {"objective": "quantity_extraction", "error": f"{type(exc).__name__}:{exc}"[:200]}
+            )
+        except Exception:
+            pass
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:400], "paid": False}
 
 
@@ -541,6 +563,12 @@ def analyze_quantity_batch(
                             "content_hash": w.get("content_hash"),
                         },
                     )
+        try:
+            from m3.research.openai_error_guard import record_openai_success
+
+            record_openai_success()
+        except Exception:
+            pass
         return {
             "ok": True,
             "paid": True,
@@ -554,6 +582,17 @@ def analyze_quantity_batch(
         }
     except Exception as exc:
         release_reservation(db, reservation, reason=f"{type(exc).__name__}:{exc}")
+        try:
+            from m3.research.openai_error_guard import record_openai_api_failure
+
+            record_openai_api_failure(
+                {
+                    "objective": "quantity_extraction_batch",
+                    "error": f"{type(exc).__name__}:{exc}"[:200],
+                }
+            )
+        except Exception:
+            pass
         return {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}"[:400],
@@ -686,6 +725,14 @@ def web_research(
         }
     except Exception as exc:
         release_reservation(db, reservation, reason=f"{type(exc).__name__}:{exc}")
+        try:
+            from m3.research.openai_error_guard import record_openai_api_failure
+
+            record_openai_api_failure(
+                {"objective": "web_research", "error": f"{type(exc).__name__}:{exc}"[:200]}
+            )
+        except Exception:
+            pass
         return {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}"[:400],

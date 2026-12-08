@@ -291,6 +291,9 @@ def promote_kept_nextbid_packages(
             if item.get("document_text"):
                 evidence["package_text_preview"] = str(item["document_text"])[:4000]
 
+            qty = item.get("quantity")
+            if qty is not None and str(qty).strip() == "":
+                qty = None
             save_item = {
                 "external_key": item["external_key"],
                 "title": item.get("title"),
@@ -301,7 +304,7 @@ def promote_kept_nextbid_packages(
                 "official_url": item.get("official_url"),
                 "source_key": item.get("source_key"),
                 "requirement_class": item.get("requirement_class") or "unknown_mixed",
-                "quantity": item.get("quantity"),
+                "quantity": qty,
                 "procurement_type": item.get("procurement_type"),
                 "documents_available": item.get("documents_available") or "unknown",
                 "estimated_value_unknown": True,
@@ -701,3 +704,184 @@ def promote_paid_nextbid_into_free_funnel(
         "index": index_stats,
         "at": _utc(),
     }
+
+
+def promote_verified_fits_to_funnel(
+    db: Session,
+    fits: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Write STAGE_C acquisition fits into Opportunities + enqueue auto-pipeline.
+
+    Safe while NextBid is unlocked (no metered calls). Used right after a
+    budgeted acquire so quality-gated product buys enter the shared funnel.
+    """
+    from m3.research.auto_pipeline import enqueue_auto_pipeline
+    from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
+    from m3.research.opportunity_ui_ready import (
+        enrich_deadline_from_evidence,
+        opportunity_ui_ready,
+    )
+    from m3.services import save_opportunity
+
+    owner = (
+        db.query(User)
+        .filter(User.is_primary_owner.is_(True), User.is_active.is_(True))
+        .order_by(User.created_at.asc())
+        .first()
+    )
+    if owner is None:
+        owner = db.query(User).filter(User.is_active.is_(True)).order_by(User.created_at.asc()).first()
+    if owner is None:
+        return {"ok": False, "error": "no_active_user", "seen": 0}
+
+    stats: dict[str, Any] = {
+        "ok": True,
+        "seen": len(fits or []),
+        "created": 0,
+        "updated": 0,
+        "enqueued": 0,
+        "skipped": 0,
+        "skip_reasons": [],
+        "errors": [],
+        "samples": [],
+        "at": _utc(),
+    }
+    for fit in fits or []:
+        if not isinstance(fit, dict):
+            stats["skipped"] += 1
+            continue
+        nb = str(fit.get("nb_id") or "").strip()
+        title = str(fit.get("title") or "").strip()
+        if not nb or not title:
+            stats["skipped"] += 1
+            if len(stats["skip_reasons"]) < 20:
+                stats["skip_reasons"].append("missing_nb_or_title")
+            continue
+        if re_search_cancel(title):
+            stats["skipped"] += 1
+            if len(stats["skip_reasons"]) < 20:
+                stats["skip_reasons"].append(f"{nb}:cancelled_title")
+            continue
+
+        ek = f"nextbid:{nb}"
+        evidence_in = fit.get("evidence") if isinstance(fit.get("evidence"), dict) else {}
+        item = {
+            "external_key": ek,
+            "title": title,
+            "solicitation_number": fit.get("solicitation_number"),
+            "buyer_name": fit.get("agency"),
+            "deadline_at": fit.get("deadline_at"),
+            "official_url": fit.get("official_url") or evidence_in.get("source_url"),
+            "source_key": "nextbid",
+            "requirement_class": fit.get("requirement_class") or "product_supply",
+            "quantity": fit.get("quantity"),
+            "documents_available": "yes" if evidence_in.get("gov_docs") else "unknown",
+            "estimated_value_unknown": True,
+            "nb_id": nb,
+        }
+        enriched = enrich_deadline_from_evidence(item)
+        past = past_deadline_scrap_reason(enriched)
+        if past:
+            stats["skipped"] += 1
+            if len(stats["skip_reasons"]) < 20:
+                stats["skip_reasons"].append(f"{nb}:{past}")
+            continue
+        ok, reasons = opportunity_ui_ready(
+            {
+                **enriched,
+                "display_title": enriched.get("title"),
+                "estimated_value_unknown": True,
+                "requirement_class": enriched.get("requirement_class") or "product_supply",
+            }
+        )
+        evidence = {
+            "nextbid_live_fit_promote": True,
+            "nb_id": nb,
+            "procurement_stage": fit.get("stage") or "VERIFIED_M3_PROCUREMENT_FIT",
+            "quantity_evidence": fit.get("quantity_evidence") or evidence_in.get("quantity_evidence"),
+            "pipeline_reasons": evidence_in.get("pipeline_reasons"),
+            "record_type_evidence": evidence_in.get("record_type_evidence"),
+            "gov_docs": evidence_in.get("gov_docs"),
+            "source_name": fit.get("source") or "nextbid",
+            "scheduled_acquisition_no_openai": True,
+            "needs_owner_openai": True,
+            "research_queue": not ok,
+            "ui_ready_fail": reasons if not ok else [],
+            "match_reason": "nextbid_stage_c_fit_promote",
+            "quantity_unit": fit.get("quantity_unit"),
+            "quantity_semantic": fit.get("quantity_semantic"),
+        }
+        if dry_run:
+            stats["created"] += 1
+            continue
+        try:
+            existed = (
+                db.query(Opportunity)
+                .filter(Opportunity.external_key == ek)
+                .one_or_none()
+            )
+            sol = str(item.get("solicitation_number") or "").strip()
+            if existed is None and sol:
+                existed = (
+                    db.query(Opportunity)
+                    .filter(Opportunity.solicitation_number == sol)
+                    .order_by(Opportunity.updated_at.desc())
+                    .first()
+                )
+            save_item = {
+                "external_key": ek if existed is None else (existed.external_key or ek),
+                "title": item.get("title"),
+                "solicitation_number": item.get("solicitation_number"),
+                "buyer_name": item.get("buyer_name"),
+                "deadline_at": enriched.get("deadline_at"),
+                "official_url": item.get("official_url"),
+                "source_key": existed.source_key if existed is not None else "nextbid",
+                "requirement_class": item.get("requirement_class") or "product_supply",
+                "quantity": item.get("quantity"),
+                "documents_available": item.get("documents_available"),
+                "estimated_value_unknown": True,
+                "evidence": evidence,
+            }
+            opp = save_opportunity(db, save_item, owner, data_origin="operator")
+            ev = dict(opp.raw_evidence or {}) if isinstance(opp.raw_evidence, dict) else {}
+            ev.update({k: v for k, v in evidence.items() if v is not None})
+            try:
+                hydrate_opportunity_from_paid_store(opp)
+            except Exception:
+                pass
+            opp.raw_evidence = ev
+            if not ok and (opp.status or "").lower() in {
+                "",
+                "open",
+                "active",
+                "saved",
+                "researching",
+            }:
+                opp.status = "researching"
+            elif (opp.status or "").lower() in {"", "researching", "open", "active"}:
+                opp.status = "saved"
+            db.add(opp)
+            enqueue_auto_pipeline(opp, reason="nextbid_stage_c_fit_promote")
+            db.commit()
+            if existed is None:
+                stats["created"] += 1
+            else:
+                stats["updated"] += 1
+            stats["enqueued"] += 1
+            if len(stats["samples"]) < 8:
+                stats["samples"].append(
+                    {
+                        "nb_id": nb,
+                        "opp_id": str(opp.id),
+                        "title": (opp.title or "")[:120],
+                        "status": opp.status,
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            stats["errors"].append(f"{nb}:{type(exc).__name__}:{str(exc)[:140]}")
+            if len(stats["errors"]) >= 25:
+                break
+    return stats

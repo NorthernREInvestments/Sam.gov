@@ -66,12 +66,41 @@ def approved_test_acquisition_decision(
         "test_harness": True,
     }
 
+
+def approved_scheduled_acquisition_decision(
+    *,
+    max_additional_calls: int,
+    note: str = "owner_authorized_scheduled_daily_acquisition",
+) -> dict[str, Any]:
+    """SOP decision for the owner-unlocked daily NextBid acquisition slot.
+
+    Metered reserve requires an approved decision in context. Scheduled runs are
+    already gated by killswitch + owner_authorization + daily/job ceilings —
+    this binds that owner unlock to the per-call SOP hard gate.
+    """
+    return {
+        "approved": True,
+        "spend": True,
+        "proposed_endpoint": "search",
+        "authorization_status": "approved",
+        "verified_cost_credits": 1,
+        "max_additional_calls": max(1, int(max_additional_calls)),
+        "deny_reasons": [],
+        "note": note,
+        "scenario": "owner_authorized_scheduled_acquisition",
+        "at": _utc(),
+    }
+
 BASE_URL = "https://api.nextbid.us/v1"
 MAX_CONCURRENCY = 4
-OWNER_HARD_DAILY_CEILING = 100  # Owner directive: never more than 100 credits/day system-wide
+# Baseline hard ceiling. December 2026 owner raise → 200/day (see owner_hard_daily_ceiling).
+OWNER_HARD_DAILY_CEILING_BASELINE = 100
+OWNER_HARD_DAILY_CEILING_DECEMBER_2026 = 200
+OWNER_HARD_DAILY_CEILING = OWNER_HARD_DAILY_CEILING_DECEMBER_2026  # display/default; use owner_hard_daily_ceiling()
 DEFAULT_JOB_LIMIT = 50
 DEFAULT_MONTHLY_RESERVE = 1000
-OWNER_HARD_TEST_CEILING = 100  # Build 002K authorized test max
+OWNER_HARD_TEST_CEILING_BASELINE = 100
+OWNER_HARD_TEST_CEILING = OWNER_HARD_DAILY_CEILING_DECEMBER_2026  # keep test bucket from blocking Dec daily
 OWNER_HARD_BUILD_002M_CEILING = 300  # One-time discovery backfill only
 BUILD_002M_SCOPE = "build_002m_discovery_backfill"
 BUILD_002K_SCOPE = "build_002k_bounded_test"
@@ -192,6 +221,77 @@ def _trip_back_to_back_error_stop(event: dict[str, Any]) -> dict[str, Any]:
     return audit
 
 
+def _owner_daily_override_path() -> Path:
+    root = get_settings().data_root() / "nextbid_checkpoints"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / "OWNER_NEXTBID_DAILY_LIMIT.json"
+
+
+def write_owner_daily_limit_override(
+    *,
+    daily: int,
+    until_local_date: str,
+    note: str = "owner_december_daily_200",
+) -> dict[str, Any]:
+    """Durable owner daily credit ceiling (survives process restart; no redeploy needed)."""
+    payload = {
+        "daily": int(daily),
+        "until_local_date": str(until_local_date),
+        "note": note,
+        "written_at": _utc(),
+        "active": True,
+    }
+    _owner_daily_override_path().write_text(
+        json.dumps(payload, indent=2), encoding="utf-8"
+    )
+    return payload
+
+
+def load_owner_daily_limit_override() -> dict[str, Any] | None:
+    path = _owner_daily_override_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def owner_hard_daily_ceiling() -> int:
+    """Owner hard daily NextBid credit ceiling (Denver calendar).
+
+    December 2026: 200 credits/day. Other months: baseline 100.
+    Durable OWNER_NEXTBID_DAILY_LIMIT.json can raise/lower within the hard max.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        local = datetime.now(ZoneInfo("America/Denver"))
+    except Exception:
+        local = datetime.now(timezone.utc)
+    if local.year == 2026 and local.month == 12:
+        hard = int(OWNER_HARD_DAILY_CEILING_DECEMBER_2026)
+    else:
+        hard = int(OWNER_HARD_DAILY_CEILING_BASELINE)
+
+    ov = load_owner_daily_limit_override()
+    if ov and ov.get("active"):
+        until = str(ov.get("until_local_date") or "")
+        try:
+            # Inclusive through until_local_date (YYYY-MM-DD)
+            if until and local.date().isoformat() <= until:
+                return min(hard, max(1, int(ov.get("daily") or hard)))
+        except Exception:
+            pass
+    return hard
+
+
+def owner_hard_test_ceiling() -> int:
+    """Test/campaign bucket ceiling — tracks daily so it cannot silently cap below daily."""
+    return int(owner_hard_daily_ceiling())
+
+
 def _ledger_dir() -> Path:
     p = get_settings().data_root() / "nextbid_ledger"
     p.mkdir(parents=True, exist_ok=True)
@@ -304,6 +404,8 @@ def revoke_owner_authorization() -> None:
 def _limits() -> dict[str, int]:
     settings = get_settings()
     auth = owner_authorization()
+    hard_daily = owner_hard_daily_ceiling()
+    hard_test = owner_hard_test_ceiling()
     reserve = int(getattr(settings, "nextbid_budget_reserve", DEFAULT_MONTHLY_RESERVE) or DEFAULT_MONTHLY_RESERVE)
     job = min(
         int(getattr(settings, "nextbid_job_call_limit", DEFAULT_JOB_LIMIT) or DEFAULT_JOB_LIMIT),
@@ -326,22 +428,22 @@ def _limits() -> dict[str, int]:
             "job": job,
             "monthly_reserve": reserve,
             "test": test_cap,
-            "owner_hard_daily_ceiling": OWNER_HARD_DAILY_CEILING,
-            "owner_hard_test_ceiling": OWNER_HARD_TEST_CEILING,
+            "owner_hard_daily_ceiling": hard_daily,
+            "owner_hard_test_ceiling": hard_test,
             "owner_hard_build_002m_ceiling": OWNER_HARD_BUILD_002M_CEILING,
             "scope": BUILD_002M_SCOPE,
             "allowed_endpoints": sorted(BUILD_002M_ALLOWED_ENDPOINTS),
         }
 
-    # Build 002Q controlled production: campaign ≤1646 but daily≤100 and job≤50 still bind
+    # Build 002Q controlled production: campaign ≤1646 but daily + job still bind
     if auth and auth.get("authorized") and auth.get("scope") == BUILD_002Q_SCOPE:
         campaign = min(
             OWNER_HARD_BUILD_002Q_CAMPAIGN,
             int(auth.get("test_call_cap") or OWNER_HARD_BUILD_002Q_CAMPAIGN),
         )
         daily = min(
-            OWNER_HARD_DAILY_CEILING,
-            int(getattr(settings, "nextbid_daily_call_limit", 100) or 100),
+            hard_daily,
+            int(getattr(settings, "nextbid_daily_call_limit", hard_daily) or hard_daily),
         )
         return {
             "daily": daily,
@@ -351,8 +453,8 @@ def _limits() -> dict[str, int]:
             "listing_cap": OWNER_HARD_BUILD_002Q_LISTING,
             "detail_cap": OWNER_HARD_BUILD_002Q_DETAIL,
             "campaign_cap": OWNER_HARD_BUILD_002Q_CAMPAIGN,
-            "owner_hard_daily_ceiling": OWNER_HARD_DAILY_CEILING,
-            "owner_hard_test_ceiling": OWNER_HARD_TEST_CEILING,
+            "owner_hard_daily_ceiling": hard_daily,
+            "owner_hard_test_ceiling": hard_test,
             "scope": BUILD_002Q_SCOPE,
             "allowed_endpoints": sorted(BUILD_002Q_ALLOWED_ENDPOINTS),
         }
@@ -367,26 +469,39 @@ def _limits() -> dict[str, int]:
             "job": min(job, cap),
             "monthly_reserve": reserve,
             "test": cap,
-            "owner_hard_daily_ceiling": OWNER_HARD_DAILY_CEILING,
-            "owner_hard_test_ceiling": OWNER_HARD_TEST_CEILING,
+            "owner_hard_daily_ceiling": hard_daily,
+            "owner_hard_test_ceiling": hard_test,
             "scope": DOC_RECOVERY_SCOPE,
             "allowed_endpoints": sorted(
                 set(auth.get("allowed_endpoints") or DOC_RECOVERY_ALLOWED_ENDPOINTS)
             ),
         }
 
-    daily = min(int(getattr(settings, "nextbid_daily_call_limit", 100) or 100), OWNER_HARD_DAILY_CEILING)
+    configured = int(getattr(settings, "nextbid_daily_call_limit", hard_daily) or hard_daily)
+    # Durable owner override (e.g. Dec 200) wins over stale process env until redeploy.
+    ov = load_owner_daily_limit_override()
+    if ov and ov.get("active"):
+        try:
+            from zoneinfo import ZoneInfo
+
+            local = datetime.now(ZoneInfo("America/Denver"))
+            until = str(ov.get("until_local_date") or "")
+            if until and local.date().isoformat() <= until:
+                configured = max(configured, int(ov.get("daily") or configured))
+        except Exception:
+            pass
+    daily = min(configured, hard_daily)
     job = min(job, daily)
-    test_cap = OWNER_HARD_TEST_CEILING
+    test_cap = hard_test
     if auth and auth.get("test_call_cap") is not None:
-        test_cap = min(OWNER_HARD_TEST_CEILING, int(auth["test_call_cap"]))
+        test_cap = min(hard_test, int(auth["test_call_cap"]))
     return {
         "daily": daily,
         "job": job,
         "monthly_reserve": reserve,
         "test": test_cap,
-        "owner_hard_daily_ceiling": OWNER_HARD_DAILY_CEILING,
-        "owner_hard_test_ceiling": OWNER_HARD_TEST_CEILING,
+        "owner_hard_daily_ceiling": hard_daily,
+        "owner_hard_test_ceiling": hard_test,
         "scope": (auth or {}).get("scope"),
         "allowed_endpoints": None,
     }

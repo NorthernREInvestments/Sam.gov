@@ -92,7 +92,8 @@ class Settings(BaseSettings):
     nextbid_hard_stop_remaining: int = 1000
     nextbid_schedule_minutes: int = 180
     # Hard enforceable ceilings (controller clamps daily ≤ 100)
-    nextbid_daily_call_limit: int = 100
+    # December 2026 owner: 200 credits/day. Hard ceiling also date-gated in controller.
+    nextbid_daily_call_limit: int = 200
     nextbid_job_call_limit: int = 50
     nextbid_max_concurrency: int = 4
     # Free-portal weekday auto-pulls (NextBid still gated separately)

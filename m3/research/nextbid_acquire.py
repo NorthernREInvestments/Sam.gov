@@ -27,6 +27,7 @@ from m3.research.nextbid_client import (
     load_checkpoint,
     save_checkpoint,
 )
+from m3.research.nextbid_controller import NextBidControllerError
 PRIORITY_SOURCES = (
     "opengov",
     "bonfire",
@@ -147,13 +148,16 @@ def _normalize_listing(row: dict[str, Any]) -> dict[str, Any]:
         geo_state = str(states[0]).upper()[:2]
 
     notice = str(row.get("notice_type") or "")
-    # Forecast / award notices are not active solicitations
+    # Forecast / award / RFI / sources sought / industry day — not bid-ready solicitations
     record_type = "INDIVIDUAL_SOLICITATION"
     verified = True
-    if re.search(r"(?i)\b(forecast|sources\s*sought|award\s*notice|pre[- ]?solicitation)\b", notice + " " + title):
-        if re.search(r"(?i)\b(forecast|award\s*notice)\b", notice + " " + title):
-            record_type = "NON_SOLICITATION"
-            verified = False
+    if re.search(
+        r"(?i)\b(forecast|award\s*notice|sources\s*sought|\brfi\b|"
+        r"pre[- ]?solicitation|industry\s+day|request\s+for\s+information)\b",
+        notice + " " + title,
+    ):
+        record_type = "NON_SOLICITATION"
+        verified = False
 
     item = {
         "external_key": _key("nextbid", nb_id or source_url or title),
@@ -218,23 +222,65 @@ def _is_priority_candidate(item: dict[str, Any]) -> bool:
     src = (item.get("nextbid_source") or "").lower()
     if src in EXCLUDED_SOURCES:
         return False
-    if src in PRIORITY_SOURCES:
+    # Owner non-federal portals only for paid NextBid intake.
+    from m3.research.nextbid_owner_filters import OWNER_NON_FEDERAL_SOURCES
+
+    allowed = {s.strip() for s in OWNER_NON_FEDERAL_SOURCES.split(",") if s.strip()}
+    if src in allowed:
         return True
-    # Allow other non-federal if present
-    return src not in EXCLUDED_SOURCES and bool(src)
+    if src in PRIORITY_SOURCES and src != "instantmarkets":
+        return True
+    return False
+
+
+def _pre_detail_free_gate(item: dict[str, Any]) -> tuple[bool, str]:
+    """Return (ok_to_pay_detail, skip_reason). Fail closed for non-winnable listings."""
+    from m3.research.commercial_criteria import listing_title_hard_reject
+
+    if item.get("record_type") == "NON_SOLICITATION":
+        return False, "non_solicitation"
+    status = str(item.get("solicitation_status") or "").lower()
+    if status in {"closed", "cancelled", "canceled", "historical_award", "expired"}:
+        return False, f"status:{status or 'closed'}"
+    title = str(item.get("title") or "")
+    summary = str(item.get("summary") or item.get("description") or "")
+    hard = listing_title_hard_reject(title, summary)
+    if hard:
+        return False, hard
+    if not _looks_productish(item):
+        return False, "not_productish"
+    # Huge attachment shells without a product qty signal — don't buy detail.
+    try:
+        att = int(item.get("attachment_count_hint") or 0)
+    except Exception:
+        att = 0
+    if att >= 25 and not re.search(r"(?i)\b(\d+|qty|quantity|each|ea\.|units?)\b", title):
+        return False, "huge_package_listing"
+    return True, ""
 
 
 def _looks_productish(item: dict[str, Any]) -> bool:
-    blob = f"{item.get('title') or ''} {item.get('summary') or ''} {' '.join(item.get('tradelines') or [])}"
+    """True only for competitive product-ish listings worth a paid detail credit.
+
+    Fail closed: unknowns do not earn get_opportunity credits.
+    """
+    from m3.research.nextbid_owner_filters import listing_skip_before_detail_reason
+
+    if item.get("record_type") == "NON_SOLICITATION":
+        return False
+    title = str(item.get("title") or "")
+    notice = str(item.get("notice_type") or item.get("opp_kind") or "")
+    if listing_skip_before_detail_reason(title, notice_type=notice):
+        return False
+    blob = f"{title} {item.get('summary') or ''} {' '.join(item.get('tradelines') or [])}"
     if SERVICE_ONLY_RE.search(blob) and not PRODUCT_HINT_RE.search(blob):
         return False
     if PRODUCT_HINT_RE.search(blob):
         return True
     tls = {str(t).lower() for t in (item.get("tradelines") or [])}
-    if "commodities" in tls:
+    if "commodities" in tls and PRODUCT_HINT_RE.search(title or blob):
         return True
-    # UNKNOWN classification is not proof of incompatibility — keep for detail
-    return True
+    return False
 
 
 def discover_opportunities(
@@ -243,46 +289,32 @@ def discover_opportunities(
     max_discovery_calls: int | None = None,
     page_size: int = 25,
     checkpoint_name: str = "nextbid_acquire_v1",
+    refresh_queries: bool = False,
 ) -> dict[str, Any]:
     """Paged keyword/tradeline discovery across priority state/local sources."""
     ck = load_checkpoint(checkpoint_name)
     state = ck.get("state") or {}
     seen_ids: set[str] = set(state.get("seen_nb_ids") or [])
     items_by_id: dict[str, dict] = {i["nb_id"]: i for i in (state.get("listings") or []) if i.get("nb_id")}
-    completed_queries: set[str] = set(state.get("completed_queries") or [])
+    # Daily scheduled runs must not skip every query forever just because a
+    # prior campaign marked them complete — that yielded 0 discovery_calls.
+    completed_queries: set[str] = set() if refresh_queries else set(state.get("completed_queries") or [])
     errors: list[str] = []
     discovery_calls = 0
     duplicates = 0
 
+    from m3.research.nextbid_owner_filters import owner_product_search_params
+
     queries: list[dict[str, Any]] = []
-    # Broad commodities tradeline by source groups
-    for src_group in (
-        "opengov,bonfire,planetbids",
-        "calprocure,publicpurchase,instantmarkets",
-    ):
+    # Owner efficiency path: ONE filter shape (open + commodities + non-federal),
+    # soonest deadline first. Each page is one credit — no shotgun keyword burn.
+    max_pages = max(1, int(max_discovery_calls or 5))
+    for page in range(1, max_pages + 1):
+        params = owner_product_search_params(page=page, page_size=page_size, sort="deadline")
         queries.append(
             {
-                "label": f"tradeline:commodities:{src_group}",
-                "params": {
-                    "tradelines": "commodities",
-                    "sources": src_group,
-                    "open": "true",
-                    "page_size": page_size,
-                    "sort": "deadline",
-                },
-            }
-        )
-    for q in PRODUCT_QUERIES:
-        queries.append(
-            {
-                "label": f"q:{q}",
-                "params": {
-                    "q": q,
-                    "sources": ",".join(PRIORITY_SOURCES),
-                    "open": "true",
-                    "page_size": page_size,
-                    "sort": "relevance",
-                },
+                "label": f"owner_commodities:deadline:p{page}",
+                "params": params,
             }
         )
 
@@ -305,19 +337,33 @@ def discover_opportunities(
                 errors.append("discovery_budget_stop")
                 break
             params = dict(qspec["params"])
-            params["page"] = page
+            if label.startswith("owner_commodities:"):
+                # One credit = exactly the page in owner_product_search_params.
+                page = int(params.get("page") or page)
+            else:
+                params["page"] = page
             try:
                 res = client.search(params)
             except NextBidQuotaError as exc:
                 errors.append(f"quota:{exc}")
+                break
+            except NextBidControllerError as exc:
+                # Transport / 4xx after spend — record and continue other queries.
+                # Do not abort the whole daily allotment on one ReadTimeout.
+                discovery_calls += 1
+                errors.append(f"{label}:page{page}:{type(exc).__name__}:{exc}"[:220])
                 break
             discovery_calls += 1
             if not res.get("ok", True) and res.get("error"):
                 errors.append(f"{label}:page{page}:{res.get('error')}")
                 break
             total_pages = int(res.get("total_pages") or 1)
-            # Cap pages per query to protect budget (intelligent breadth over depth)
-            hard_page_cap = 8 if label.startswith("tradeline:") else 3
+            if label.startswith("owner_commodities:"):
+                hard_page_cap = 1
+            elif label.startswith("tradeline:"):
+                hard_page_cap = 8
+            else:
+                hard_page_cap = 3
             total_pages = min(total_pages, hard_page_cap)
             for row in res.get("results") or []:
                 if not isinstance(row, dict):
@@ -335,8 +381,13 @@ def discover_opportunities(
                 item = _normalize_listing(row)
                 if not _is_priority_candidate(item):
                     continue
+                # Drop obvious non-bids before they enter the detail pool (same credit).
+                if not _looks_productish(item):
+                    continue
                 items_by_id[nb_id] = item
             page += 1
+            if label.startswith("owner_commodities:"):
+                break
 
         completed_queries.add(label)
         state = {
@@ -411,6 +462,9 @@ def enrich_with_detail(
         detail = client.get_opportunity(nb_id)
     except NextBidQuotaError:
         item["nextbid_detail_error"] = "quota"
+        return item
+    except NextBidControllerError as exc:
+        item["nextbid_detail_error"] = f"{type(exc).__name__}:{exc}"[:200]
         return item
     if not detail.get("ok", True) and detail.get("error"):
         item["nextbid_detail_error"] = detail.get("error")
@@ -858,10 +912,22 @@ def run_nextbid_acquisition(
     }
     from m3.research.nextbid_killswitch import emergency_stop_status
 
+    from m3.research.nextbid_controller import (
+        approved_scheduled_acquisition_decision,
+        owner_authorization,
+        reset_acquisition_decision,
+        set_acquisition_decision,
+    )
+
     kill = emergency_stop_status()
     if not kill.get("metered_calls_allowed"):
         report["error"] = "emergency_stop"
         report["killswitch"] = kill
+        report["resume_requires_owner_authorization"] = True
+        return report
+    auth = owner_authorization()
+    if not auth or not auth.get("authorized"):
+        report["error"] = "owner_authorization_required"
         report["resume_requires_owner_authorization"] = True
         return report
     try:
@@ -871,6 +937,47 @@ def run_nextbid_acquisition(
         report["requires_secure_configuration"] = True
         return report
 
+    # SOP: metered reserve requires approved acquisition decision in context.
+    # 2026-12-07 failure mode: unlocked scheduler ran with 0 discovery_calls and
+    # 25/25 detail blocked by paid_nextbid_blocked_no_approved_acquisition_decision.
+    decision = approved_scheduled_acquisition_decision(
+        max_additional_calls=int(
+            auth.get("max_additional_calls") or settings.nextbid_job_call_limit or 50
+        ),
+        note=str(auth.get("note") or "owner_authorized_scheduled_daily_acquisition"),
+    )
+    decision_token = set_acquisition_decision(decision)
+    report["acquisition_decision"] = {
+        "approved": True,
+        "note": decision.get("note"),
+        "max_additional_calls": decision.get("max_additional_calls"),
+    }
+    try:
+        return _run_nextbid_acquisition_after_auth(
+            client,
+            settings=settings,
+            report=report,
+            max_discovery_calls=max_discovery_calls,
+            max_detail=max_detail,
+            max_doc_candidates=max_doc_candidates,
+            checkpoint_name=checkpoint_name,
+            detail_workers=detail_workers,
+        )
+    finally:
+        reset_acquisition_decision(decision_token)
+
+
+def _run_nextbid_acquisition_after_auth(
+    client: NextBidClient,
+    *,
+    settings: Any,
+    report: dict[str, Any],
+    max_discovery_calls: int | None,
+    max_detail: int | None,
+    max_doc_candidates: int | None,
+    checkpoint_name: str,
+    detail_workers: int,
+) -> dict[str, Any]:
     usage_before = client.usage()
     report["usage_before"] = {
         "remaining": client.budget.account_remaining,
@@ -881,12 +988,13 @@ def run_nextbid_acquisition(
         else usage_before.get("plan"),
     }
 
-    # Discovery
+    # Discovery — refresh query completion so daily slot actually searches again
     disc = discover_opportunities(
         client,
         max_discovery_calls=max_discovery_calls,
         page_size=min(25, settings.nextbid_page_size),
         checkpoint_name=checkpoint_name,
+        refresh_queries=True,
     )
     report["discovery"] = {
         "discovered": disc["discovered"],
@@ -895,15 +1003,49 @@ def run_nextbid_acquisition(
         "discovery_calls": disc["discovery_calls"],
         "completed_queries": disc["completed_queries"],
         "errors": disc["errors"],
+        "refresh_queries": True,
     }
 
-    candidates = disc["productish"] or disc["listings"]
-    # Prefer productish with deadline soon / with docs
+    # Never fall back to unfiltered listings — that re-admits noise for paid detail.
+    candidates = list(disc.get("productish") or [])
+    now = datetime.now(timezone.utc)
+
+    def _deadline_open(it: dict) -> bool:
+        raw_dl = it.get("deadline_at")
+        if not raw_dl:
+            return False  # no deadline → do not spend get_opportunity
+        try:
+            dl = datetime.fromisoformat(str(raw_dl).replace("Z", "+00:00"))
+            if dl.tzinfo is None:
+                dl = dl.replace(tzinfo=timezone.utc)
+            return dl >= now
+        except Exception:
+            return False
+
+    gated: list[dict[str, Any]] = []
+    gate_skips: dict[str, int] = {}
+    for it in candidates:
+        ok, reason = _pre_detail_free_gate(it)
+        if not ok:
+            gate_skips[reason] = gate_skips.get(reason, 0) + 1
+            continue
+        if not _deadline_open(it):
+            gate_skips["deadline_not_open"] = gate_skips.get("deadline_not_open", 0) + 1
+            continue
+        gated.append(it)
+    report["detail_pool"] = {
+        "productish": len(candidates),
+        "after_free_gate": len(gated),
+        "gate_skips": gate_skips,
+    }
+    candidates = gated
+
+    # Prefer soonest deadline, then docs present, then priority source
     def _score(it: dict) -> tuple:
-        src = 0 if (it.get("nextbid_source") or "") in PRIORITY_SOURCES else 1
         docs = 0 if int(it.get("document_count_hint") or 0) > 0 else 1
+        src = 0 if (it.get("nextbid_source") or "") in PRIORITY_SOURCES else 1
         dl = str(it.get("deadline_at") or "9999")
-        return (src, docs, dl)
+        return (dl, docs, src)
 
     candidates = sorted(candidates, key=_score)
     if max_detail is not None:
@@ -917,43 +1059,81 @@ def run_nextbid_acquisition(
     nextbid_doc_reads = 0
     calls_saved_cache = 0
     nextbid_doc_candidates_used = 0
-    # Cap NextBid document spends so discovery/detail remain primary
-    max_nb_doc_opps = int(max_doc_candidates) if max_doc_candidates is not None else min(
-        250, max(50, len(candidates) // 3)
+    # Owner free-first (SAM-style): default ZERO paid NextBid doc credits.
+    # Pass max_doc_candidates>0 only for explicit owner doc-recovery jobs.
+    max_nb_doc_opps = int(max_doc_candidates) if max_doc_candidates is not None else 0
+
+    from m3.research.nextbid_controller import (
+        current_acquisition_decision,
+        reset_acquisition_decision,
+        set_acquisition_decision,
     )
+
+    # Capture parent SOP decision — ThreadPool workers do not inherit ContextVar.
+    worker_decision = current_acquisition_decision()
+
+    def _free_enough(row: dict) -> bool:
+        return len(str(row.get("document_text") or "")) >= 400 or bool(row.get("gov_downloaded"))
 
     def _work(it: dict) -> dict:
         nonlocal detail_errors, gov_docs, nextbid_doc_reads, calls_saved_cache, nextbid_doc_candidates_used
-        row = dict(it)
-        if row.get("nextbid_detail_fetched"):
-            with lock:
-                calls_saved_cache += 1
-        else:
-            row = enrich_with_detail(client, row)
-            if row.get("nextbid_detail_error"):
+        token = set_acquisition_decision(worker_decision) if worker_decision else None
+        try:
+            row = dict(it)
+            ok_pay, skip_reason = _pre_detail_free_gate(row)
+            if not ok_pay:
+                row["nextbid_detail_skipped"] = skip_reason
+                return row
+
+            # 1) Free gov / portal links from the listing BEFORE any paid detail.
+            row = try_original_gov_documents(row)
+            if row.get("gov_downloaded"):
                 with lock:
-                    detail_errors += 1
-        row = try_original_gov_documents(row)
-        if row.get("gov_downloaded"):
-            with lock:
-                gov_docs += len(row["gov_downloaded"])
-        # Only spend NextBid doc calls for promising rows missing text, within cap
-        need_docs = _looks_productish(row) and len(str(row.get("document_text") or "")) < 400
-        spend = False
-        if need_docs:
-            with lock:
-                if nextbid_doc_candidates_used < max_nb_doc_opps and client.budget.can_spend("documents", 2):
-                    nextbid_doc_candidates_used += 1
-                    spend = True
-        if spend:
-            before = len(row.get("nextbid_files_read") or [])
-            row = maybe_nextbid_documents(client, row)
-            after = len(row.get("nextbid_files_read") or [])
-            with lock:
-                nextbid_doc_reads += max(0, after - before)
-        elif need_docs:
-            row["nextbid_docs_skipped"] = "doc_candidate_cap"
-        return row
+                    gov_docs += len(row["gov_downloaded"])
+
+            # 2) Paid get_opportunity only if free path still thin.
+            if row.get("nextbid_detail_fetched"):
+                with lock:
+                    calls_saved_cache += 1
+            elif _free_enough(row):
+                row["nextbid_detail_skipped"] = "free_gov_sufficient"
+            else:
+                row = enrich_with_detail(client, row)
+                if row.get("nextbid_detail_error"):
+                    with lock:
+                        detail_errors += 1
+                # After detail, retry free URLs discovered on the opportunity.
+                row = try_original_gov_documents(row)
+                if row.get("gov_downloaded"):
+                    with lock:
+                        gov_docs += len(row["gov_downloaded"])
+
+            # 3) Paid NextBid docs only when explicitly budgeted and still needed.
+            need_docs = _looks_productish(row) and len(str(row.get("document_text") or "")) < 400
+            spend = False
+            if need_docs and max_nb_doc_opps > 0:
+                with lock:
+                    if nextbid_doc_candidates_used < max_nb_doc_opps and client.budget.can_spend(
+                        "documents", 2
+                    ):
+                        nextbid_doc_candidates_used += 1
+                        spend = True
+            if spend:
+                before = len(row.get("nextbid_files_read") or [])
+                row = maybe_nextbid_documents(client, row)
+                after = len(row.get("nextbid_files_read") or [])
+                with lock:
+                    nextbid_doc_reads += max(0, after - before)
+            elif need_docs:
+                row["nextbid_docs_skipped"] = (
+                    "free_first_no_paid_doc_budget"
+                    if max_nb_doc_opps <= 0
+                    else "doc_candidate_cap"
+                )
+            return row
+        finally:
+            if token is not None:
+                reset_acquisition_decision(token)
 
     workers = max(1, min(detail_workers, 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1123,6 +1303,24 @@ def run_nextbid_acquisition(
     scrubbed = json.loads(json.dumps(report, default=str))
     out_path.write_text(json.dumps(scrubbed, indent=2), encoding="utf-8")
     report["artifact"] = str(out_path)
+
+    # Gate → funnel: STAGE_C fits become Opportunities immediately (no metered calls).
+    if fits:
+        try:
+            from m3.db import SessionLocal
+            from m3.research.nextbid_offline_promote import promote_verified_fits_to_funnel
+
+            pdb = SessionLocal()
+            try:
+                promo = promote_verified_fits_to_funnel(pdb, fits)
+                report["funnel_promote"] = promo
+            finally:
+                pdb.close()
+        except Exception as exc:  # noqa: BLE001
+            report["funnel_promote"] = {
+                "ok": False,
+                "error": f"{type(exc).__name__}:{str(exc)[:180]}",
+            }
     return report
 
 
