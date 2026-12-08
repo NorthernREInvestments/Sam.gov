@@ -393,32 +393,73 @@ def _supervisor_main() -> None:
         _spawn(name, fn)
 
     while not stop.is_set():
-        if until and datetime.now(timezone.utc) >= until:
-            _log("SUPERVISOR_UNTIL_REACHED")
-            break
-        alive = [n for n, t in threads.items() if t.is_alive()]
-        # Respawn any dead lane (wrapper should keep them alive; belt-and-suspenders).
-        for name, fn in lane_defs:
-            t = threads.get(name)
-            if t is None or not t.is_alive():
-                _log(f"lane_respawn name={name}")
-                _spawn(name, fn)
-        _write_status(
-            {
-                "running": True,
-                "kind": "in_app_parallel_lanes",
-                "until": until.isoformat() if until else None,
-                "pid": os.getpid(),
-                "alive": alive,
-                "soft": os.getenv("SAM_PDF_IGNORE_SOFT_CAP"),
-                "pdf_credits": _pdf_credits_available(),
-            }
-        )
+        try:
+            if until and datetime.now(timezone.utc) >= until:
+                _log("SUPERVISOR_UNTIL_REACHED")
+                break
+            alive = [n for n, t in threads.items() if t.is_alive()]
+            # Respawn any dead lane (wrapper should keep them alive; belt-and-suspenders).
+            for name, fn in lane_defs:
+                t = threads.get(name)
+                if t is None or not t.is_alive():
+                    _log(f"lane_respawn name={name}")
+                    _spawn(name, fn)
+            try:
+                pdf_ok = _pdf_credits_available()
+            except Exception:
+                pdf_ok = None
+            _write_status(
+                {
+                    "running": True,
+                    "kind": "in_app_parallel_lanes",
+                    "until": until.isoformat() if until else None,
+                    "pid": os.getpid(),
+                    "alive": alive,
+                    "soft": os.getenv("SAM_PDF_IGNORE_SOFT_CAP"),
+                    "pdf_credits": pdf_ok,
+                }
+            )
+        except Exception:
+            _log(f"supervisor_tick_err {traceback.format_exc()[:800]}")
         time.sleep(30)
 
     stop.set()
     _log("SUPERVISOR_STOP")
     _write_status({"running": False, "kind": "in_app_parallel_lanes", "pid": os.getpid()})
+
+
+def _claim_supervisor_lock() -> bool:
+    """Single active supervisor per volume — refuse if another live PID holds it."""
+    _ensure_dir()
+    lock_path = LOG_DIR / "supervisor.lock"
+    my_pid = os.getpid()
+    try:
+        if lock_path.exists():
+            raw = (lock_path.read_text(encoding="utf-8") or "").strip()
+            if raw.isdigit():
+                other = int(raw)
+                if other != my_pid:
+                    try:
+                        os.kill(other, 0)
+                        # Other process alive — only steal if heartbeat is stale.
+                        if STATUS.exists():
+                            import json as _json
+
+                            st = _json.loads(STATUS.read_text(encoding="utf-8"))
+                            updated = str(st.get("updated_at") or "")
+                            if updated:
+                                ts = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+                                age = (datetime.now(timezone.utc) - ts).total_seconds()
+                                if age < HEARTBEAT_STALE_SEC and int(st.get("pid") or 0) == other:
+                                    _log(f"start_skipped lock_held pid={other} age={age:.0f}s")
+                                    return False
+                    except OSError:
+                        pass  # other dead — claim
+        lock_path.write_text(str(my_pid), encoding="utf-8")
+        return True
+    except Exception as exc:
+        _log(f"lock_err {type(exc).__name__}:{exc}"[:160])
+        return True  # fail open so boot still tries
 
 
 def start_parallel_lanes(*, force: bool = False) -> bool:
@@ -430,6 +471,10 @@ def start_parallel_lanes(*, force: bool = False) -> bool:
     with _lock:
         if _started and _supervisor and _supervisor.is_alive():
             return False
+        if not force and not _claim_supervisor_lock():
+            return False
+        if force:
+            _claim_supervisor_lock()
         _stop.clear()
         _supervisor = threading.Thread(
             target=_supervisor_main, name="parallel-lanes-supervisor", daemon=True
