@@ -2,15 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
-## 2026-12-08 — Parallel lanes in-app (no orphan overnight PID)
+## 2026-12-08 — Account every doc + never sit idle
 
-- Root cause: detached `/data/ops_overnight` SSH subprocess was SIGKILL'd ~40m
-  in (no clean stop) — Railway recycle/memory reclaim orphans die and stay dead.
-- Fix: `m3/research/parallel_lanes.py` supervised classify/funnel/NextBid/PDF
-  threads inside the app process; auto-start from `app.py` boot; dead lanes
-  respawn; heartbeat under `/data/ops_overnight/status.json`.
-- NextBid discovery still skips durable-cached search pages / prefers uncached
-  detail so daily burns spend NEW credits.
+- `doc_capture.resource_class` = files|links|empty on every classify stamp;
+  limbo rows (classified but neither lane flag) get local retag + re-classify.
+- Parallel lanes: accounting snapshot in heartbeat, idle recovery, outer
+  60s watchdog force-restarts if heartbeat goes stale.
+- In-app supervised classify/funnel/NextBid/PDF (no orphan overnight PID);
+  NextBid discovery skips durable-cached pages / prefers uncached detail.
 
 ## 2026-12-07 — Always-moving live cadence (API pauses NEW only)
 

@@ -111,9 +111,9 @@ def _lane_wrapper(name: str, stop: threading.Event, fn: Callable[[], None]) -> N
 
 
 def _classify_loop(stop: threading.Event) -> None:
-    from m3.db import SessionLocal
-    from sqlalchemy import text
     from m3.research.auto_pipeline import (
+        accounting_doc_capture_snapshot,
+        retag_classified_limbo_batch,
         run_free_resource_classify_batch,
         run_parallel_doc_capture_batch,
     )
@@ -122,34 +122,31 @@ def _classify_loop(stop: threading.Event) -> None:
     while not stop.is_set():
         n += 1
         try:
+            # Every cycle: locally re-tag classified limbo so nothing sits unaccounted.
+            if n == 1 or n % 3 == 0:
+                rt = retag_classified_limbo_batch(limit=800)
+                _log(
+                    f"retag#{n} empty={rt.get('empty')} files={rt.get('files')} "
+                    f"links={rt.get('links')} cand={rt.get('candidates')}"
+                )
             c = run_free_resource_classify_batch(limit=200, max_workers=20)
             p = run_parallel_doc_capture_batch(
                 limit=80, max_workers=20, max_steps_per_opp=2, lane="portal_links"
             )
             if n % 5 == 0:
-                db = SessionLocal()
-                try:
-                    u = db.execute(
-                        text(
-                            """
-select count(*) from opportunities where deadline_at>now()
-  and coalesce(status,'') in ('saved','pursuing','researching')
-  and coalesce(raw_evidence->'doc_capture'->>'classified_at','')=''
-  and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
-  and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
-"""
-                        )
-                    ).scalar()
-                finally:
-                    db.close()
+                snap = accounting_doc_capture_snapshot()
                 _log(
                     f"classify#{n} files={c.get('files')} links={c.get('links')} "
-                    f"fail={c.get('fail')} portal_adv={p.get('advanced_steps')} untagged={u}"
+                    f"empty={c.get('empty')} fail={c.get('fail')} "
+                    f"portal_adv={p.get('advanced_steps')} "
+                    f"never={snap.get('never_classified')} limbo={snap.get('classified_limbo')} "
+                    f"rc_files={snap.get('resource_files')} rc_links={snap.get('resource_links')} "
+                    f"rc_empty={snap.get('resource_empty')}"
                 )
             else:
                 _log(
                     f"classify#{n} files={c.get('files')} links={c.get('links')} "
-                    f"portal_adv={p.get('advanced_steps')}"
+                    f"empty={c.get('empty')} portal_adv={p.get('advanced_steps')}"
                 )
         except Exception as exc:
             _log(f"classify_err {type(exc).__name__}:{exc}"[:240])
@@ -392,6 +389,12 @@ def _supervisor_main() -> None:
     for name, fn in lane_defs:
         _spawn(name, fn)
 
+    last_progress: dict[str, Any] = {
+        "never_classified": None,
+        "classified_limbo": None,
+        "pdf_used": None,
+        "idle_ticks": 0,
+    }
     while not stop.is_set():
         try:
             if until and datetime.now(timezone.utc) >= until:
@@ -408,6 +411,59 @@ def _supervisor_main() -> None:
                 pdf_ok = _pdf_credits_available()
             except Exception:
                 pdf_ok = None
+            accounting = None
+            try:
+                from m3.research.auto_pipeline import accounting_doc_capture_snapshot
+                from m3.research import sam_budget as sb
+
+                accounting = accounting_doc_capture_snapshot()
+                pdf_used = int(sb.used_today(sb.KIND_PDF) or 0)
+                never = int((accounting or {}).get("never_classified") or 0)
+                limbo = int((accounting or {}).get("classified_limbo") or 0)
+                moved = False
+                if last_progress["never_classified"] is not None and never < int(
+                    last_progress["never_classified"]
+                ):
+                    moved = True
+                if last_progress["classified_limbo"] is not None and limbo < int(
+                    last_progress["classified_limbo"]
+                ):
+                    moved = True
+                if last_progress["pdf_used"] is not None and pdf_used > int(
+                    last_progress["pdf_used"]
+                ):
+                    moved = True
+                # Work remains but nothing moved → count idle; force lane respawn.
+                work_left = never > 0 or limbo > 0 or bool(pdf_ok)
+                if work_left and not moved and last_progress["never_classified"] is not None:
+                    last_progress["idle_ticks"] = int(last_progress["idle_ticks"] or 0) + 1
+                else:
+                    last_progress["idle_ticks"] = 0
+                last_progress["never_classified"] = never
+                last_progress["classified_limbo"] = limbo
+                last_progress["pdf_used"] = pdf_used
+                # ~3 minutes idle with backlog: retag limbo + respawn only *dead* lanes.
+                # Do not double-spawn live threads (that forks competing classify loops).
+                if int(last_progress["idle_ticks"] or 0) >= 6:
+                    _log(
+                        f"IDLE_RECOVER never={never} limbo={limbo} pdf_ok={pdf_ok} "
+                        f"ticks={last_progress['idle_ticks']}"
+                    )
+                    try:
+                        from m3.research.auto_pipeline import retag_classified_limbo_batch
+
+                        rt = retag_classified_limbo_batch(limit=1000)
+                        _log(f"IDLE_RECOVER_retag {rt}")
+                    except Exception as rt_exc:
+                        _log(f"IDLE_RECOVER_retag_err {type(rt_exc).__name__}")
+                    for name, fn in lane_defs:
+                        t = threads.get(name)
+                        if t is None or not t.is_alive():
+                            _log(f"idle_respawn_dead name={name}")
+                            _spawn(name, fn)
+                    last_progress["idle_ticks"] = 0
+            except Exception as acc_exc:
+                _log(f"accounting_tick_err {type(acc_exc).__name__}:{acc_exc}"[:200])
             _write_status(
                 {
                     "running": True,
@@ -417,6 +473,8 @@ def _supervisor_main() -> None:
                     "alive": alive,
                     "soft": os.getenv("SAM_PDF_IGNORE_SOFT_CAP"),
                     "pdf_credits": pdf_ok,
+                    "accounting": accounting,
+                    "idle_ticks": last_progress.get("idle_ticks"),
                 }
             )
         except Exception:
@@ -500,3 +558,60 @@ def parallel_lanes_status() -> dict[str, Any]:
     except Exception:
         pass
     return out
+
+
+def heartbeat_age_sec() -> float | None:
+    try:
+        if not STATUS.exists():
+            return None
+        st = json.loads(STATUS.read_text(encoding="utf-8"))
+        updated = str(st.get("updated_at") or "")
+        if not updated:
+            return None
+        ts = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - ts).total_seconds()
+    except Exception:
+        return None
+
+
+def ensure_parallel_lanes_alive() -> dict[str, Any]:
+    """Watchdog: if heartbeat is stale or supervisor dead, force-restart.
+
+    Safe to call from app boot and a recurring watchdog thread. Never sits idle
+    while work remains — owner hard rule 2026-12-08.
+    """
+    age = heartbeat_age_sec()
+    st = parallel_lanes_status()
+    alive = bool(st.get("supervisor_alive"))
+    stale = age is None or age > HEARTBEAT_STALE_SEC
+    action = "ok"
+    if (not alive) or stale:
+        # Steal lock if prior holder is gone / heartbeat stale.
+        started = start_parallel_lanes(force=True)
+        action = "force_started" if started else "start_attempted"
+        _log(f"ensure_alive action={action} age={age} was_alive={alive}")
+    return {"action": action, "age_sec": age, "supervisor_alive": alive, "status": st}
+
+
+_watchdog_started = False
+
+
+def start_parallel_lanes_watchdog() -> bool:
+    """Outer watchdog thread: every 60s ensure lanes are alive (survives supervisor death)."""
+    global _watchdog_started
+    with _lock:
+        if _watchdog_started:
+            return False
+        _watchdog_started = True
+
+    def _loop() -> None:
+        while True:
+            try:
+                ensure_parallel_lanes_alive()
+            except Exception:
+                _log(f"watchdog_err {traceback.format_exc()[:500]}")
+            time.sleep(60)
+
+    threading.Thread(target=_loop, name="parallel-lanes-watchdog", daemon=True).start()
+    _log("watchdog_started")
+    return True

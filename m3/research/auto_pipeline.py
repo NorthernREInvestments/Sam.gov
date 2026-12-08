@@ -5650,6 +5650,8 @@ def _advance_doc_opp_isolated(
             _ceil = _sb.pdf_daily_budget()
             _remain = _sb.remaining_today(_sb.KIND_PDF, ceiling=_ceil)
             # PDF ceiling blocks SAM file downloads only — never free portal/HTML.
+            # Soft-cap ignore (midnight burn) still allows sam_files via can_spend;
+            # when soft-ignore is off and remain=0, skip so drain does not hang.
             if (
                 (not _sb.pdf_soft_cap_ignored())
                 and _remain <= 0
@@ -6443,6 +6445,7 @@ def stamp_doc_capture_from_inventory(
             inv.get("pending_files") or inv.get("files") or []
         )
         cap["link_only"] = False
+        cap["no_downloadable_files"] = False
         if not st:
             cap["status"] = "queued_retrieval_pending"
         kind = "files"
@@ -6450,6 +6453,7 @@ def stamp_doc_capture_from_inventory(
         cap["link_only"] = True
         cap["has_pending_files"] = False
         cap["pending_file_count"] = 0
+        cap["no_downloadable_files"] = False
         cap["external_portal_only"] = True
         # Do NOT mark researched_external_portal — portal lane still owes HTML.
         if links:
@@ -6462,10 +6466,13 @@ def stamp_doc_capture_from_inventory(
         cap["has_pending_files"] = False
         cap["pending_file_count"] = 0
         cap["link_only"] = False
+        # Explicit empty tag so accounting never treats these as "unclassified".
+        cap["no_downloadable_files"] = True
         if not st:
             cap["status"] = "researched_no_attachments"
             cap["failure_reason"] = "sam_or_portal_listed_no_downloadable_attachments"
         kind = "empty"
+    cap["resource_class"] = kind  # files | links | empty — mandatory accounting stamp
     cap["classified_at"] = _utc()
     cap["classified_from_cache"] = bool(inv.get("from_cache"))
     raw["doc_capture"] = cap
@@ -6477,6 +6484,163 @@ def stamp_doc_capture_from_inventory(
     except Exception:
         pass
     return {"kind": kind, "pending_file_count": cap.get("pending_file_count"), "links": len(links)}
+
+
+def accounting_doc_capture_snapshot(db: Any | None = None) -> dict[str, Any]:
+    """Owner accounting: every open opp must land in exactly one resource bucket."""
+    from sqlalchemy import text as _sql_text
+
+    owns = db is None
+    if owns:
+        from m3.db import SessionLocal
+
+        db = SessionLocal()
+    try:
+        row = db.execute(
+            _sql_text(
+                """
+                select
+                  count(*) filter (where deadline_at > now()) as open_total,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'resource_class','') = 'files'
+                  ) as resource_files,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'resource_class','') = 'links'
+                  ) as resource_links,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'resource_class','') = 'empty'
+                  ) as resource_empty,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'link_only','') in ('true','1')
+                  ) as link_only,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') in ('true','1')
+                  ) as has_files,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'classified_at','') <> ''
+                  ) as classified,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(status,'') in ('saved','pursuing','researching')
+                      and coalesce(raw_evidence->'doc_capture'->>'classified_at','') = ''
+                      and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
+                      and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
+                  ) as never_classified,
+                  count(*) filter (
+                    where deadline_at > now()
+                      and coalesce(raw_evidence->'doc_capture'->>'classified_at','') <> ''
+                      and coalesce(raw_evidence->'doc_capture'->>'resource_class','') = ''
+                      and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
+                      and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
+                  ) as classified_limbo
+                from opportunities
+                """
+            )
+        ).mappings().one()
+        out = dict(row)
+        out["accounted"] = int(out.get("resource_files") or 0) + int(
+            out.get("resource_links") or 0
+        ) + int(out.get("resource_empty") or 0)
+        # Legacy flags still count toward accounted until resource_class backfill finishes.
+        out["legacy_tagged"] = int(out.get("link_only") or 0) + int(out.get("has_files") or 0)
+        return out
+    finally:
+        if owns:
+            db.close()
+
+
+def retag_classified_limbo_batch(*, limit: int = 500) -> dict[str, Any]:
+    """Locally stamp resource_class on classified rows stuck with both lane flags false.
+
+    No network — uses existing doc_capture status / evidence so empty limbo is
+    accounted for immediately; inventory re-classify still runs for unknowns.
+    """
+    from m3.db import SessionLocal
+    from sqlalchemy import text as _sql_text
+    from sqlalchemy.orm.attributes import flag_modified
+
+    db = SessionLocal()
+    stamped = {"empty": 0, "files": 0, "links": 0, "skipped": 0}
+    ids: list[str] = []
+    try:
+        rows = db.execute(
+            _sql_text(
+                """
+                select id::text
+                from opportunities
+                where deadline_at > now()
+                  and coalesce(raw_evidence->'doc_capture'->>'classified_at','') <> ''
+                  and coalesce(raw_evidence->'doc_capture'->>'resource_class','') = ''
+                  and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
+                  and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
+                order by deadline_at asc nulls last
+                limit :lim
+                """
+            ),
+            {"lim": max(1, int(limit))},
+        ).fetchall()
+        ids = [str(r[0]) for r in rows if r and r[0]]
+        for oid in ids:
+            opp = db.get(Opportunity, UUID(oid))
+            if opp is None:
+                stamped["skipped"] += 1
+                continue
+            raw = _raw(opp)
+            cap = dict(raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {})
+            st = str(cap.get("status") or "")
+            if st == "queued_retrieval_pending" or cap.get("pending_file_count"):
+                cap["has_pending_files"] = True
+                cap["link_only"] = False
+                cap["no_downloadable_files"] = False
+                cap["resource_class"] = "files"
+                stamped["files"] += 1
+            elif (
+                cap.get("external_portal_only")
+                or cap.get("external_attachment_links")
+                or st.startswith("researched_external_portal")
+            ):
+                cap["link_only"] = True
+                cap["has_pending_files"] = False
+                cap["no_downloadable_files"] = False
+                cap["resource_class"] = "links"
+                stamped["links"] += 1
+            else:
+                cap["link_only"] = False
+                cap["has_pending_files"] = False
+                cap["no_downloadable_files"] = True
+                cap["resource_class"] = "empty"
+                if not st:
+                    cap["status"] = "researched_no_attachments"
+                stamped["empty"] += 1
+            cap["retagged_at"] = _utc()
+            raw["doc_capture"] = cap
+            opp.raw_evidence = raw
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], **stamped}
+    finally:
+        db.close()
+    print(
+        f"retag_classified_limbo empty={stamped['empty']} files={stamped['files']} "
+        f"links={stamped['links']} skipped={stamped['skipped']}",
+        flush=True,
+    )
+    return {"ok": True, "candidates": len(ids), **stamped}
 
 
 def run_free_resource_classify_batch(
@@ -6500,7 +6664,8 @@ def run_free_resource_classify_batch(
     try:
         from sqlalchemy import text as _sql_text
 
-        # Untagged open product/doc backlog — not limited to the soonest-N ORM scan.
+        # Never-classified first, then classified-but-missing resource_class
+        # (empty limbo: classified_at set but neither link_only nor has_files).
         rows = db.execute(
             _sql_text(
                 """
@@ -6509,12 +6674,19 @@ def run_free_resource_classify_batch(
                 where deadline_at > now()
                   and coalesce(status,'') in ('saved','pursuing','researching')
                   and coalesce(requirement_class,'') not in ('services','service','construction')
-                  and coalesce(raw_evidence->'doc_capture'->>'classified_at','') = ''
-                  and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
-                  and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
                   and coalesce(raw_evidence->'auto_pipeline'->>'next_action','doc_capture')
                       in ('doc_capture','package_retrieval','dual_pass_review','')
-                order by deadline_at asc nulls last
+                  and (
+                    coalesce(raw_evidence->'doc_capture'->>'classified_at','') = ''
+                    or (
+                      coalesce(raw_evidence->'doc_capture'->>'resource_class','') = ''
+                      and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
+                      and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
+                    )
+                  )
+                order by
+                  case when coalesce(raw_evidence->'doc_capture'->>'classified_at','') = '' then 0 else 1 end,
+                  deadline_at asc nulls last
                 limit :lim
                 """
             ),

@@ -372,11 +372,19 @@ def _startup() -> None:
             )
             # Supervised classify/funnel/NextBid/PDF lanes — in-process so a
             # Railway recycle cannot orphan a detached overnight PID (2026-12-08).
+            # Outer watchdog restarts them if the heartbeat goes stale (never sit idle).
             try:
-                from m3.research.parallel_lanes import start_parallel_lanes
+                from m3.research.parallel_lanes import (
+                    start_parallel_lanes,
+                    start_parallel_lanes_watchdog,
+                )
 
                 started_lanes = start_parallel_lanes()
-                print(f"startup parallel_lanes started={started_lanes}", flush=True)
+                started_wd = start_parallel_lanes_watchdog()
+                print(
+                    f"startup parallel_lanes started={started_lanes} watchdog={started_wd}",
+                    flush=True,
+                )
             except Exception as lane_exc:
                 print(
                     f"startup parallel_lanes failed: {type(lane_exc).__name__}:{lane_exc}",
