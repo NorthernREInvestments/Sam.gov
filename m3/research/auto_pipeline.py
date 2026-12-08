@@ -6520,18 +6520,23 @@ def run_free_resource_classify_batch(
             if req in {"services", "service", "construction"}:
                 continue
             raw = _raw(opp)
+            # Prefer doc/package backlog, but also classify untagged never-tried
+            # rows even if next_action is empty/stale — goal is split the ~7k.
             pipe = raw.get(PIPELINE_KEY) if isinstance(raw.get(PIPELINE_KEY), dict) else {}
             na = str(pipe.get("next_action") or "")
-            if na and na not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ""}:
-                continue
             cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
-            if cap.get("has_pending_files") or cap.get("link_only"):
+            if cap.get("has_pending_files") or cap.get("link_only") or cap.get("classified_at"):
                 continue
-            if cap.get("classified_at") and str(cap.get("status") or "") not in {
+            if na and na not in {
+                ACTION_DOC_CAPTURE,
+                ACTION_PACKAGE,
+                ACTION_DUAL_PASS,
                 "",
-                "queued_retrieval_pending",
             }:
-                continue
+                # Still allow classify when docs are clearly unfinished.
+                st = str(cap.get("status") or "")
+                if st and st not in {"", "queued_retrieval_pending"}:
+                    continue
             if not _notice_id_from_opp(opp):
                 continue
             ids.append(str(opp.id))

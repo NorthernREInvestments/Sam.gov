@@ -326,11 +326,22 @@ def maybe_authorize_daily_openai_five_pm(
         }
 
     day_key = now.date().isoformat()
+    # Owner skip: first window starts the next Denver calendar day after ship
+    # (tonight free exhaust uninterrupted). Set M3_OPENAI_5PM_START_DATE=YYYY-MM-DD.
+    start_date = (os.getenv("M3_OPENAI_5PM_START_DATE") or "2026-12-08").strip()
+    if start_date and day_key < start_date:
+        return {
+            "ok": True,
+            "action": "before_start_date",
+            "window_day": day_key,
+            "starts": start_date,
+        }
     existing = load_temporary_daily_budget(db) or {}
     if (
         existing.get("active")
         and not existing.get("reverted")
         and str(existing.get("window_day") or "") == day_key
+        and existing.get("reason") == "daily_openai_5pm_window"
     ):
         # Keep paid aligned while the window is live.
         policy = ensure_budget_policy(db, apply_temporary=False)
@@ -350,6 +361,13 @@ def maybe_authorize_daily_openai_five_pm(
         and existing.get("reason") == "daily_openai_5pm_window"
     ):
         return {"ok": True, "action": "already_used_today", "window_day": day_key}
+    # Do not hijack an unrelated temporary bump that is already active.
+    if existing.get("active") and not existing.get("reverted"):
+        return {
+            "ok": True,
+            "action": "other_temp_active",
+            "reason": existing.get("reason"),
+        }
 
     try:
         out = authorize_temporary_daily_budget(
