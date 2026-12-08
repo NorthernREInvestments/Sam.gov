@@ -15,6 +15,7 @@ Concise running log of material product changes. Prefer updating this file over 
   by soonest-deadline portal rows.
 - Hard file-only PDF gate: spend only when inventory proves downloadable
   SAM files. Link-only / unlisted rows never enter the PDF lane.
+- Exhausted PDF budget no longer blocks free portal/HTML doc capture.
 
 ## 2026-12-07 — SAM PDF lane ignores full funnel cohort
 

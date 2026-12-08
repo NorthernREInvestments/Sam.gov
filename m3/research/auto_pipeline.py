@@ -5649,7 +5649,12 @@ def _advance_doc_opp_isolated(
 
             _ceil = _sb.pdf_daily_budget()
             _remain = _sb.remaining_today(_sb.KIND_PDF, ceiling=_ceil)
-            if (not _sb.pdf_soft_cap_ignored()) and _remain <= 0:
+            # PDF ceiling blocks SAM file downloads only — never free portal/HTML.
+            if (
+                (not _sb.pdf_soft_cap_ignored())
+                and _remain <= 0
+                and not _is_portal_link_row(raw0)
+            ):
                 return {
                     "ok": True,
                     "advanced": False,
