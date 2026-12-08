@@ -6498,50 +6498,29 @@ def run_free_resource_classify_batch(
     db = SessionLocal()
     ids: list[str] = []
     try:
-        from datetime import datetime as _dt
+        from sqlalchemy import text as _sql_text
 
-        now = _dt.now(timezone.utc)
-        rows = (
-            db.query(Opportunity)
-            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
-            .filter(
-                or_(Opportunity.deadline_at.is_(None), Opportunity.deadline_at > now)
-            )
-            .order_by(Opportunity.deadline_at.asc().nulls_last())
-            .limit(max(200, int(limit) * 8))
-            .all()
-        )
-        for opp in rows:
-            if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
-                stop_at_monotonic
-            ):
-                break
-            req = (opp.requirement_class or "").lower()
-            if req in {"services", "service", "construction"}:
-                continue
-            raw = _raw(opp)
-            # Prefer doc/package backlog, but also classify untagged never-tried
-            # rows even if next_action is empty/stale — goal is split the ~7k.
-            pipe = raw.get(PIPELINE_KEY) if isinstance(raw.get(PIPELINE_KEY), dict) else {}
-            na = str(pipe.get("next_action") or "")
-            cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
-            if cap.get("has_pending_files") or cap.get("link_only") or cap.get("classified_at"):
-                continue
-            if na and na not in {
-                ACTION_DOC_CAPTURE,
-                ACTION_PACKAGE,
-                ACTION_DUAL_PASS,
-                "",
-            }:
-                # Still allow classify when docs are clearly unfinished.
-                st = str(cap.get("status") or "")
-                if st and st not in {"", "queued_retrieval_pending"}:
-                    continue
-            if not _notice_id_from_opp(opp):
-                continue
-            ids.append(str(opp.id))
-            if len(ids) >= max(1, int(limit)):
-                break
+        # Untagged open product/doc backlog — not limited to the soonest-N ORM scan.
+        rows = db.execute(
+            _sql_text(
+                """
+                select id::text
+                from opportunities
+                where deadline_at > now()
+                  and coalesce(status,'') in ('saved','pursuing','researching')
+                  and coalesce(requirement_class,'') not in ('services','service','construction')
+                  and coalesce(raw_evidence->'doc_capture'->>'classified_at','') = ''
+                  and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
+                  and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
+                  and coalesce(raw_evidence->'auto_pipeline'->>'next_action','doc_capture')
+                      in ('doc_capture','package_retrieval','dual_pass_review','')
+                order by deadline_at asc nulls last
+                limit :lim
+                """
+            ),
+            {"lim": max(1, int(limit))},
+        ).fetchall()
+        ids = [str(r[0]) for r in rows if r and r[0]]
     finally:
         db.close()
 
