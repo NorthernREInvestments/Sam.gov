@@ -304,12 +304,29 @@ def discover_opportunities(
     duplicates = 0
 
     from m3.research.nextbid_owner_filters import owner_product_search_params
+    from m3.research.nextbid_response_store import lookup_cached_response
 
     queries: list[dict[str, Any]] = []
     # Owner efficiency path: ONE filter shape (open + commodities + non-federal),
     # soonest deadline first. Each page is one credit — no shotgun keyword burn.
+    # Resume past already-paid search pages so burns actually spend NEW credits
+    # instead of replaying durable/cache hits on pages 1..N forever.
     max_pages = max(1, int(max_discovery_calls or 5))
-    for page in range(1, max_pages + 1):
+    start_page = max(1, int(state.get("owner_deadline_next_page") or 1))
+    # Fast-forward over durable-store hits without burning wall-clock on cache replay.
+    probe_page = start_page
+    skipped_cached_pages = 0
+    while probe_page < start_page + 400:
+        probe_params = owner_product_search_params(
+            page=probe_page, page_size=page_size, sort="deadline"
+        )
+        if lookup_cached_response("GET", "/opportunities", probe_params):
+            skipped_cached_pages += 1
+            probe_page += 1
+            continue
+        break
+    start_page = probe_page
+    for page in range(start_page, start_page + max_pages):
         params = owner_product_search_params(page=page, page_size=page_size, sort="deadline")
         queries.append(
             {
@@ -390,6 +407,12 @@ def discover_opportunities(
                 break
 
         completed_queries.add(label)
+        # Advance owner deadline cursor past the highest page we just touched.
+        try:
+            touched = int((qspec.get("params") or {}).get("page") or 0)
+        except Exception:
+            touched = 0
+        next_page = max(int(state.get("owner_deadline_next_page") or 1), touched + 1, start_page)
         state = {
             "seen_nb_ids": sorted(seen_ids),
             "listings": list(items_by_id.values()),
@@ -398,6 +421,8 @@ def discover_opportunities(
             "duplicates_skipped": duplicates,
             "errors": errors[-50:],
             "budget": client.budget.snapshot(),
+            "owner_deadline_next_page": next_page,
+            "owner_deadline_skipped_cached_pages": skipped_cached_pages,
         }
         save_checkpoint(state, checkpoint_name)
 
@@ -413,6 +438,8 @@ def discover_opportunities(
         "completed_queries": sorted(completed_queries),
         "errors": errors,
         "budget": client.budget.snapshot(),
+        "owner_deadline_next_page": int(state.get("owner_deadline_next_page") or start_page),
+        "owner_deadline_skipped_cached_pages": skipped_cached_pages,
     }
 
 
@@ -1004,6 +1031,10 @@ def _run_nextbid_acquisition_after_auth(
         "completed_queries": disc["completed_queries"],
         "errors": disc["errors"],
         "refresh_queries": True,
+        "owner_deadline_next_page": disc.get("owner_deadline_next_page"),
+        "owner_deadline_skipped_cached_pages": disc.get(
+            "owner_deadline_skipped_cached_pages"
+        ),
     }
 
     # Never fall back to unfiltered listings — that re-admits noise for paid detail.
@@ -1040,16 +1071,34 @@ def _run_nextbid_acquisition_after_auth(
     }
     candidates = gated
 
-    # Prefer soonest deadline, then docs present, then priority source
+    # Prefer never-paid detail responses first so job budget buys NEW info.
+    from m3.research.nextbid_response_store import lookup_cached_response as _lookup_detail
+
+    def _detail_already_paid(it: dict) -> bool:
+        nb = str(it.get("nb_id") or "")
+        if not nb:
+            return True
+        return bool(_lookup_detail("GET", f"/opportunities/{nb}", {}, nb_id=nb))
+
+    # Prefer soonest deadline among uncached, then docs present, then priority source
     def _score(it: dict) -> tuple:
+        cached = 1 if _detail_already_paid(it) else 0
         docs = 0 if int(it.get("document_count_hint") or 0) > 0 else 1
         src = 0 if (it.get("nextbid_source") or "") in PRIORITY_SOURCES else 1
         dl = str(it.get("deadline_at") or "9999")
-        return (dl, docs, src)
+        return (cached, dl, docs, src)
 
     candidates = sorted(candidates, key=_score)
+    uncached_n = sum(1 for it in candidates if not _detail_already_paid(it))
+    report["detail_pool"]["uncached_detail"] = uncached_n
+    report["detail_pool"]["cached_detail"] = max(0, len(candidates) - uncached_n)
     if max_detail is not None:
-        candidates = candidates[: max_detail]
+        # If we have uncached rows, do not waste the job slot replaying paid cache.
+        fresh = [it for it in candidates if not _detail_already_paid(it)]
+        if fresh:
+            candidates = fresh[: max_detail]
+        else:
+            candidates = candidates[: max_detail]
 
     # Detail + gov docs + optional nextbid docs
     enriched: list[dict[str, Any]] = []

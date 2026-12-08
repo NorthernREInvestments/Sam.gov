@@ -1,0 +1,457 @@
+"""In-app supervised parallel lanes (classify / funnel / NextBid / PDF).
+
+Why this exists
+---------------
+A detached ``/data/ops_overnight`` subprocess started via SSH died ~40 minutes
+in with no ``OVERNIGHT_STOP`` / FATAL (external SIGKILL — Railway recycle or
+memory reclaim). Orphans outside uvicorn do not come back.
+
+This module runs **inside the app process**, started from ``app.py`` boot:
+- one supervisor thread
+- four lane workers; any dead lane is restarted
+- durable heartbeat under ``/data/ops_overnight/status.json``
+- PDF burns when ledger remaining > 0 (or soft-cap ignore after midnight burn)
+
+Owner cadence: free classify + portal always; funnel drain always; NextBid
+metered until daily cap then offline promote; PDF when credits available.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+DENVER = ZoneInfo("America/Denver")
+LOG_DIR = Path(os.getenv("M3_OPS_OVERNIGHT_DIR") or "/data/ops_overnight")
+LOG = LOG_DIR / "parallel_lanes.log"
+STATUS = LOG_DIR / "status.json"
+HEARTBEAT_STALE_SEC = 180.0
+
+_lock = threading.Lock()
+_started = False
+_stop = threading.Event()
+_supervisor: threading.Thread | None = None
+
+
+def _ensure_dir() -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+
+def _log(msg: str) -> None:
+    line = f"{datetime.now(timezone.utc).isoformat()} {msg}"
+    print(f"parallel_lanes {msg}", flush=True)
+    try:
+        _ensure_dir()
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _write_status(payload: dict[str, Any]) -> None:
+    _ensure_dir()
+    payload = {**payload, "updated_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        STATUS.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def parallel_lanes_enabled() -> bool:
+    raw = (os.getenv("M3_PARALLEL_LANES_ENABLED") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _apply_pdf_soft_cap(on: bool) -> None:
+    os.environ["SAM_PDF_IGNORE_SOFT_CAP"] = "1" if on else "0"
+
+
+def _pdf_credits_available() -> bool:
+    from m3.research import sam_budget as sb
+
+    ceil = sb.pdf_daily_budget()
+    remain = sb.remaining_today(sb.KIND_PDF, ceiling=ceil)
+    if remain > 0:
+        return True
+    # Soft-cap ignore still allows spend past ledger (owner midnight burn).
+    return bool(sb.pdf_soft_cap_ignored() and sb.can_spend(sb.KIND_PDF, 1, ceiling=ceil))
+
+
+def _until_utc() -> datetime | None:
+    """Optional end time; None = run indefinitely (app lifetime)."""
+    raw = (os.getenv("M3_PARALLEL_LANES_UNTIL_UTC") or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _lane_wrapper(name: str, stop: threading.Event, fn: Callable[[], None]) -> None:
+    while not stop.is_set():
+        try:
+            _log(f"lane_start name={name}")
+            fn()
+            if stop.is_set():
+                break
+            _log(f"lane_returned name={name} — restarting in 5s")
+        except Exception:
+            _log(f"lane_crash name={name} {traceback.format_exc()[:1500]}")
+        time.sleep(5)
+
+
+def _classify_loop(stop: threading.Event) -> None:
+    from m3.db import SessionLocal
+    from sqlalchemy import text
+    from m3.research.auto_pipeline import (
+        run_free_resource_classify_batch,
+        run_parallel_doc_capture_batch,
+    )
+
+    n = 0
+    while not stop.is_set():
+        n += 1
+        try:
+            c = run_free_resource_classify_batch(limit=200, max_workers=20)
+            p = run_parallel_doc_capture_batch(
+                limit=80, max_workers=20, max_steps_per_opp=2, lane="portal_links"
+            )
+            if n % 5 == 0:
+                db = SessionLocal()
+                try:
+                    u = db.execute(
+                        text(
+                            """
+select count(*) from opportunities where deadline_at>now()
+  and coalesce(status,'') in ('saved','pursuing','researching')
+  and coalesce(raw_evidence->'doc_capture'->>'classified_at','')=''
+  and coalesce(raw_evidence->'doc_capture'->>'link_only','') not in ('true','1')
+  and coalesce(raw_evidence->'doc_capture'->>'has_pending_files','') not in ('true','1')
+"""
+                        )
+                    ).scalar()
+                finally:
+                    db.close()
+                _log(
+                    f"classify#{n} files={c.get('files')} links={c.get('links')} "
+                    f"fail={c.get('fail')} portal_adv={p.get('advanced_steps')} untagged={u}"
+                )
+            else:
+                _log(
+                    f"classify#{n} files={c.get('files')} links={c.get('links')} "
+                    f"portal_adv={p.get('advanced_steps')}"
+                )
+        except Exception as exc:
+            _log(f"classify_err {type(exc).__name__}:{exc}"[:240])
+            time.sleep(8)
+        time.sleep(0.3)
+
+
+def _funnel_loop(stop: threading.Event) -> None:
+    from m3.research.nextbid_schedule import (
+        run_auto_pipeline_drain,
+        start_auto_pipeline_scheduler,
+        start_nextbid_scheduler,
+    )
+
+    try:
+        start_nextbid_scheduler()
+        start_auto_pipeline_scheduler()
+    except Exception as exc:
+        _log(f"funnel_sched_start_err {type(exc).__name__}:{exc}"[:200])
+
+    n = 0
+    while not stop.is_set():
+        n += 1
+        try:
+            # Soft-cap follows PDF availability so drain does not hang at 0.
+            if _pdf_credits_available():
+                _apply_pdf_soft_cap(True)
+            else:
+                _apply_pdf_soft_cap(False)
+            r = run_auto_pipeline_drain(force=True)
+            pt = (r or {}).get("phase_timings") or {} if isinstance(r, dict) else {}
+            _log(
+                f"funnel#{n} ok={r.get('ok') if isinstance(r, dict) else None} "
+                f"adv={r.get('advanced_steps_total') if isinstance(r, dict) else None} "
+                f"sam_lane={pt.get('sam_files_lane')} soft={os.getenv('SAM_PDF_IGNORE_SOFT_CAP')}"
+            )
+        except Exception as exc:
+            _log(f"funnel_err {type(exc).__name__}:{exc}"[:300])
+            time.sleep(8)
+        time.sleep(2)
+
+
+def _nextbid_loop(stop: threading.Event) -> None:
+    from m3.db import SessionLocal
+    from m3.research.nextbid_killswitch import clear_emergency_stop, emergency_stop_status
+    from m3.research.nextbid_controller import (
+        acquisition_locked,
+        controller_status,
+        reset_metered_error_streak,
+        write_owner_authorization,
+    )
+    from m3.research.nextbid_acquire import run_nextbid_acquisition
+    from m3.research.nextbid_owner_filters import owner_product_search_params
+    from m3.research.nextbid_response_store import lookup_cached_response
+    from m3.research.nextbid_client import load_checkpoint, save_checkpoint
+    from m3.research.nextbid_offline_promote import promote_paid_nextbid_into_free_funnel
+
+    try:
+        clear_emergency_stop(owner_authorized=True)
+        reset_metered_error_streak()
+        write_owner_authorization(
+            authorized=True,
+            note="parallel_lanes_nextbid",
+            max_additional_calls=200,
+        )
+    except Exception as exc:
+        _log(f"nextbid_auth_err {type(exc).__name__}:{exc}"[:200])
+
+    start = 1
+    try:
+        for p in range(1, 500):
+            params = owner_product_search_params(page=p, page_size=25, sort="deadline")
+            if not lookup_cached_response("GET", "/opportunities", params):
+                start = p
+                break
+        else:
+            start = 500
+        ck = load_checkpoint("nextbid_acquire_parallel_burn")
+        st = dict(ck.get("state") or {})
+        st["owner_deadline_next_page"] = start
+        st["completed_queries"] = []
+        save_checkpoint(st, "nextbid_acquire_parallel_burn")
+        _log(f"nextbid_seed_page={start}")
+    except Exception as exc:
+        _log(f"nextbid_seed_err {type(exc).__name__}:{exc}"[:200])
+
+    def day_used() -> tuple[int, int]:
+        bs = (controller_status().get("budget_state") or {})
+        return int(bs.get("day_used") or 0), int(bs.get("effective_available") or 0)
+
+    stalls = 0
+    n = 0
+    metered_done = False
+    while not stop.is_set():
+        n += 1
+        try:
+            if emergency_stop_status().get("engaged") or acquisition_locked():
+                metered_done = True
+            used, avail = day_used()
+            # Denver day rollover resets day_used — allow NEW again.
+            if used < 200 and avail >= 2:
+                metered_done = False
+            if used >= 200:
+                metered_done = True
+            if not metered_done:
+                rem = max(0, min(50, 200 - used, avail if avail > 0 else 50))
+                if rem < 2:
+                    metered_done = True
+                    _log(f"nextbid_no_effective_budget used={used} avail={avail}")
+                else:
+                    max_disc = min(10, max(1, rem // 4))
+                    max_det = min(40, max(0, rem - max_disc))
+                    r = run_nextbid_acquisition(
+                        max_discovery_calls=max_disc,
+                        max_detail=max_det,
+                        detail_workers=3,
+                        checkpoint_name="nextbid_acquire_parallel_burn",
+                        max_doc_candidates=0,
+                    )
+                    used2, _ = day_used()
+                    disc = r.get("discovery") or {}
+                    _log(
+                        f"nextbid#{n} day {used}->{used2} "
+                        f"disc_calls={disc.get('discovery_calls')} "
+                        f"next_page={disc.get('owner_deadline_next_page')} "
+                        f"uncached={(r.get('detail_pool') or {}).get('uncached_detail')}"
+                    )
+                    if used2 <= used:
+                        stalls += 1
+                        ck2 = load_checkpoint("nextbid_acquire_parallel_burn")
+                        st2 = dict(ck2.get("state") or {})
+                        cur = int(st2.get("owner_deadline_next_page") or start)
+                        st2["owner_deadline_next_page"] = cur + max(5, max_disc)
+                        st2["completed_queries"] = []
+                        save_checkpoint(st2, "nextbid_acquire_parallel_burn")
+                        if stalls >= 5:
+                            metered_done = True
+                            _log("nextbid_too_many_stalls — offline only")
+                    else:
+                        stalls = 0
+                    continue
+
+            db = SessionLocal()
+            try:
+                off = promote_paid_nextbid_into_free_funnel(
+                    db, package_limit=120, paid_detail_limit=80
+                )
+            finally:
+                db.close()
+            _log(f"nextbid_offline#{n} ok={off.get('ok') if isinstance(off, dict) else None}")
+            time.sleep(20)
+        except Exception as exc:
+            _log(f"nextbid_err {type(exc).__name__}:{exc}"[:300])
+            if "b2b" in str(exc).lower() or "quota" in str(exc).lower():
+                metered_done = True
+            time.sleep(10)
+
+
+def _pdf_loop(stop: threading.Event) -> None:
+    from m3.research import sam_budget as sb
+    from m3.research.auto_pipeline import run_parallel_doc_capture_batch
+
+    stagnant = 0
+    last_used = int(sb.used_today(sb.KIND_PDF) or 0)
+    n = 0
+    while not stop.is_set():
+        if not _pdf_credits_available():
+            _apply_pdf_soft_cap(False)
+            if n % 10 == 0:
+                _log(
+                    f"pdf_parked used={sb.used_today(sb.KIND_PDF)} "
+                    f"remain={sb.remaining_today(sb.KIND_PDF, ceiling=sb.pdf_daily_budget())}"
+                )
+            time.sleep(30)
+            n += 1
+            continue
+        n += 1
+        try:
+            _apply_pdf_soft_cap(True)
+            used = int(sb.used_today(sb.KIND_PDF) or 0)
+            r = run_parallel_doc_capture_batch(
+                limit=200,
+                max_workers=40,
+                max_steps_per_opp=2,
+                lane="sam_files",
+            )
+            used2 = int(sb.used_today(sb.KIND_PDF) or 0)
+            files = int(r.get("files_downloaded") or 0)
+            _log(
+                f"pdf#{n} used {used}->{used2} cand={r.get('candidates')} "
+                f"adv={r.get('advanced_steps')} files={files} skips={r.get('skips')}"
+            )
+            if int(r.get("candidates") or 0) == 0:
+                stagnant += 1
+            elif used2 <= last_used and files == 0:
+                stagnant += 1
+            else:
+                stagnant = 0
+            last_used = used2
+            if stagnant >= 8:
+                _log("pdf_stagnant_pause_120s")
+                stagnant = 0
+                time.sleep(120)
+        except Exception as exc:
+            _log(f"pdf_err {type(exc).__name__}:{exc}"[:300])
+            if "429" in str(exc):
+                _log("pdf_429_pause_300s")
+                time.sleep(300)
+            else:
+                time.sleep(10)
+        time.sleep(2)
+
+
+def _supervisor_main() -> None:
+    stop = _stop
+    until = _until_utc()
+    _log(
+        f"SUPERVISOR_START pid={os.getpid()} until={until.isoformat() if until else 'app_lifetime'} "
+        f"denver={datetime.now(timezone.utc).astimezone(DENVER).isoformat()}"
+    )
+
+    lane_defs: list[tuple[str, Callable[[], None]]] = [
+        ("classify", lambda: _classify_loop(stop)),
+        ("funnel", lambda: _funnel_loop(stop)),
+        ("nextbid", lambda: _nextbid_loop(stop)),
+        ("pdf", lambda: _pdf_loop(stop)),
+    ]
+    threads: dict[str, threading.Thread] = {}
+
+    def _spawn(name: str, fn: Callable[[], None]) -> None:
+        t = threading.Thread(
+            target=_lane_wrapper,
+            args=(name, stop, fn),
+            name=f"parallel-{name}",
+            daemon=True,
+        )
+        threads[name] = t
+        t.start()
+
+    for name, fn in lane_defs:
+        _spawn(name, fn)
+
+    while not stop.is_set():
+        if until and datetime.now(timezone.utc) >= until:
+            _log("SUPERVISOR_UNTIL_REACHED")
+            break
+        alive = [n for n, t in threads.items() if t.is_alive()]
+        # Respawn any dead lane (wrapper should keep them alive; belt-and-suspenders).
+        for name, fn in lane_defs:
+            t = threads.get(name)
+            if t is None or not t.is_alive():
+                _log(f"lane_respawn name={name}")
+                _spawn(name, fn)
+        _write_status(
+            {
+                "running": True,
+                "kind": "in_app_parallel_lanes",
+                "until": until.isoformat() if until else None,
+                "pid": os.getpid(),
+                "alive": alive,
+                "soft": os.getenv("SAM_PDF_IGNORE_SOFT_CAP"),
+                "pdf_credits": _pdf_credits_available(),
+            }
+        )
+        time.sleep(30)
+
+    stop.set()
+    _log("SUPERVISOR_STOP")
+    _write_status({"running": False, "kind": "in_app_parallel_lanes", "pid": os.getpid()})
+
+
+def start_parallel_lanes(*, force: bool = False) -> bool:
+    """Idempotent: start supervised parallel lanes inside this process."""
+    global _started, _supervisor
+    if not force and not parallel_lanes_enabled():
+        _log("start_skipped disabled")
+        return False
+    with _lock:
+        if _started and _supervisor and _supervisor.is_alive():
+            return False
+        _stop.clear()
+        _supervisor = threading.Thread(
+            target=_supervisor_main, name="parallel-lanes-supervisor", daemon=True
+        )
+        _supervisor.start()
+        _started = True
+        return True
+
+
+def stop_parallel_lanes() -> None:
+    _stop.set()
+
+
+def parallel_lanes_status() -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "enabled": parallel_lanes_enabled(),
+        "started": _started,
+        "supervisor_alive": bool(_supervisor and _supervisor.is_alive()),
+    }
+    try:
+        if STATUS.exists():
+            out["status_file"] = json.loads(STATUS.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return out

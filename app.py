@@ -370,6 +370,18 @@ def _startup() -> None:
                 f"quality_audit={started_audit}",
                 flush=True,
             )
+            # Supervised classify/funnel/NextBid/PDF lanes — in-process so a
+            # Railway recycle cannot orphan a detached overnight PID (2026-12-08).
+            try:
+                from m3.research.parallel_lanes import start_parallel_lanes
+
+                started_lanes = start_parallel_lanes()
+                print(f"startup parallel_lanes started={started_lanes}", flush=True)
+            except Exception as lane_exc:
+                print(
+                    f"startup parallel_lanes failed: {type(lane_exc).__name__}:{lane_exc}",
+                    flush=True,
+                )
         except Exception as exc:
             print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
 
