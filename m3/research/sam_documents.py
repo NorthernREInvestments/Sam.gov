@@ -276,6 +276,43 @@ def cached_resource_inventory(notice_id: str) -> dict[str, Any] | None:
     return inv
 
 
+def classify_notice_inventory(notice_id: str, *, allow_network: bool = True) -> dict[str, Any]:
+    """Free classify: cache first, else public list_resources (no PDF credit).
+
+    Returns inventory dict with ok/from_cache/error. Never downloads files.
+    """
+    nid = str(notice_id or "").strip()
+    if not nid:
+        return {"ok": False, "error": "missing_notice_id"}
+    inv = cached_resource_inventory(nid)
+    if isinstance(inv, dict) and inv.get("ok"):
+        return inv
+    if not allow_network:
+        return {"ok": False, "error": "no_cache", "from_cache": False}
+    try:
+        listed = list_resources(nid)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}:{exc}"[:160],
+            "from_cache": False,
+        }
+    if not listed.get("ok"):
+        return {
+            "ok": False,
+            "error": str(listed.get("skipped") or listed.get("reason") or "list_failed")[:160],
+            "status_code": listed.get("status_code"),
+            "from_cache": False,
+        }
+    out = inventory_from_resources(
+        list(listed.get("resources") or []), notice_id=nid
+    )
+    out["ok"] = True
+    out["from_cache"] = False
+    out["listed"] = True
+    return out
+
+
 def external_links_from_stored_item(item: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Collect portal URLs already on the stored solicitation / pipeline item."""
     if not isinstance(item, dict):

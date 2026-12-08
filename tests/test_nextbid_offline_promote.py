@@ -14,13 +14,14 @@ from m3.research.nextbid_offline_promote import (
 )
 
 
-def test_assert_offline_safe_blocks_when_metered_allowed():
+def test_assert_offline_safe_allows_when_metered_allowed():
+    """Already-paid promote must run even while NextBid NEW calls are unlocked."""
     with patch(
         "m3.research.nextbid_offline_promote.emergency_stop_status",
         return_value={"metered_calls_allowed": True, "engaged": False},
     ):
-        with pytest.raises(RuntimeError, match="metered NextBid"):
-            _assert_offline_safe()
+        st = _assert_offline_safe()
+        assert st["metered_calls_allowed"] is True
 
 
 def test_assert_offline_safe_ok_when_locked():

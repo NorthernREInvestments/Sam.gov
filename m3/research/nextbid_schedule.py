@@ -827,6 +827,7 @@ def _run_post_acquisition_auto_pipeline(
                 bulk_reopen_false_research_completions,
                 doc_capture_worker_count,
                 reopen_fake_dual_pass_completions,
+                run_free_resource_classify_batch,
                 run_parallel_doc_capture_batch,
                 run_parallel_free_research_batch,
                 scrub_boolean_quantities,
@@ -1005,17 +1006,59 @@ def _run_post_acquisition_auto_pipeline(
             except Exception:
                 pass
 
+            # Free classify never-tried → link_only vs has_pending_files (no PDF).
+            if _time.monotonic() < free_stop_at - 5:
+                _watchdog_beat("free_classify")
+                t_cls = _time.monotonic()
+                try:
+                    classify = run_free_resource_classify_batch(
+                        limit=max(60, min(120, portal_limit)),
+                        max_workers=max(8, min(16, portal_workers)),
+                        stop_at_monotonic=free_stop_at,
+                    )
+                    phase_timings["free_classify_sec"] = round(
+                        _time.monotonic() - t_cls, 2
+                    )
+                    phase_timings["free_classify_files"] = int(classify.get("files") or 0)
+                    phase_timings["free_classify_links"] = int(classify.get("links") or 0)
+                    phase_timings["free_classify_fail"] = int(classify.get("fail") or 0)
+                except Exception as _cls_exc:  # noqa: BLE001
+                    phase_timings["free_classify_error"] = (
+                        f"{type(_cls_exc).__name__}:{_cls_exc}"[:120]
+                    )
+
+            # NEW PDF only when spend allowed; portal/links always move.
+            pdf_lane_ok = True
+            try:
+                from m3.research import sam_budget as _sb_pdf
+
+                if (not _sb_pdf.pdf_soft_cap_ignored()) and _sb_pdf.remaining_today(
+                    _sb_pdf.KIND_PDF, ceiling=_sb_pdf.pdf_daily_budget()
+                ) <= 0:
+                    pdf_lane_ok = False
+            except Exception:
+                pdf_lane_ok = True
+            phase_timings["sam_files_lane"] = "run" if pdf_lane_ok else "parked_pdf_budget"
+
             _watchdog_beat("parallel_docs_and_openai")
             t_docs = _time.monotonic()
-            lane_n = 3 if allow_openai else 2
-            with ThreadPoolExecutor(max_workers=lane_n) as _lane_pool:
-                fut_sam = _lane_pool.submit(
-                    run_parallel_doc_capture_batch,
-                    limit=doc_limit,
-                    max_workers=doc_workers,
-                    max_steps_per_opp=2,
-                    stop_at_monotonic=free_stop_at,
-                    lane="sam_files",
+            lane_n = 1  # portal always
+            if pdf_lane_ok:
+                lane_n += 1
+            if allow_openai:
+                lane_n += 1
+            with ThreadPoolExecutor(max_workers=max(1, lane_n)) as _lane_pool:
+                fut_sam = (
+                    _lane_pool.submit(
+                        run_parallel_doc_capture_batch,
+                        limit=doc_limit,
+                        max_workers=doc_workers,
+                        max_steps_per_opp=2,
+                        stop_at_monotonic=free_stop_at,
+                        lane="sam_files",
+                    )
+                    if pdf_lane_ok
+                    else None
                 )
                 fut_portal = _lane_pool.submit(
                     run_parallel_doc_capture_batch,
@@ -1028,7 +1071,18 @@ def _run_post_acquisition_auto_pipeline(
                 fut_openai = (
                     _lane_pool.submit(_openai_lane_worker) if allow_openai else None
                 )
-                parallel_docs = fut_sam.result()
+                parallel_docs = (
+                    fut_sam.result()
+                    if fut_sam is not None
+                    else {
+                        "ok": True,
+                        "lane": "sam_files",
+                        "skipped": "pdf_budget",
+                        "candidates": 0,
+                        "advanced_steps": 0,
+                        "files_downloaded": 0,
+                    }
+                )
                 parallel_portal = fut_portal.result()
                 # Docs finished — keep free commercial going while OpenAI may still run.
                 if _time.monotonic() < free_stop_at - 5:
@@ -1052,6 +1106,37 @@ def _run_post_acquisition_auto_pipeline(
                         f"adv={phase_timings['parallel_free_advanced']}",
                     )
                     adb = _revive_drain_session(adb)
+                # Already-paid NextBid → funnel (zero metered) — never waits on API cap.
+                if _time.monotonic() < free_stop_at - 3:
+                    try:
+                        from m3.research.nextbid_offline_promote import (
+                            promote_paid_nextbid_into_free_funnel,
+                        )
+
+                        _watchdog_beat("paid_store_promote")
+                        t_pay = _time.monotonic()
+                        paid_promo = promote_paid_nextbid_into_free_funnel(
+                            adb,
+                            package_limit=80,
+                            paid_detail_limit=40,
+                            dry_run=False,
+                        )
+                        phase_timings["paid_store_promote_sec"] = round(
+                            _time.monotonic() - t_pay, 2
+                        )
+                        _pkg = paid_promo.get("packages") or {}
+                        _det = paid_promo.get("paid_details") or {}
+                        phase_timings["paid_store_promoted"] = int(
+                            _pkg.get("promoted") or _pkg.get("created") or 0
+                        ) + int(_det.get("created") or 0) + int(
+                            _det.get("enqueued") or 0
+                        )
+                        adb = _revive_drain_session(adb)
+                    except Exception as _pay_exc:  # noqa: BLE001
+                        phase_timings["paid_store_error"] = (
+                            f"{type(_pay_exc).__name__}:{_pay_exc}"[:120]
+                        )
+                        adb = _revive_drain_session(adb)
                 # Worth path + free general on main session (no OpenAI — lane owns AI).
                 if _time.monotonic() < free_stop_at - 5:
                     adb = _revive_drain_session(adb)
@@ -1289,13 +1374,22 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         encoding="utf-8",
     )
     print(f"auto_pipeline_drain starting forced={force} at={started_at}", flush=True)
-    # Same-day owner budget bumps auto-revert here (e.g. $2 until 17:00 local → $1).
+    # Daily OpenAI $1@17:00 Denver window; then enforce expiry → $0 / paid off.
     try:
-        from m3.research.budget import enforce_temporary_daily_budget_window
+        from m3.research.budget import (
+            enforce_temporary_daily_budget_window,
+            maybe_authorize_daily_openai_five_pm,
+            spending_snapshot,
+        )
         from m3.db import SessionLocal as _BudgetSession
 
         _bdb = _BudgetSession()
         try:
+            oai_win = maybe_authorize_daily_openai_five_pm(_bdb)
+            print(
+                f"auto_pipeline_drain openai_window action={oai_win.get('action')}",
+                flush=True,
+            )
             enforce_temporary_daily_budget_window(_bdb)
         finally:
             _bdb.close()
@@ -1362,11 +1456,31 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     drain_gen = start_drain_cycle()
     _watchdog_beat("drain_start", f"forced={force} generation={drain_gen}")
     try:
+        allow_oai = True
+        try:
+            from m3.research.budget import spending_snapshot as _spend_snap
+            from m3.db import SessionLocal as _SnapSession
+
+            _sdb = _SnapSession()
+            try:
+                _snap = _spend_snap(_sdb)
+                allow_oai = bool(_snap.get("paid_research_enabled")) and float(
+                    _snap.get("today_remaining_usd") or 0
+                ) >= 0.05
+            finally:
+                _sdb.close()
+        except Exception:
+            allow_oai = False
         result = _run_post_acquisition_auto_pipeline(
-            rounds=3, limit=300, max_steps_per_opp=8, allow_openai=True, focus_limit=80
+            rounds=3,
+            limit=300,
+            max_steps_per_opp=8,
+            allow_openai=allow_oai,
+            focus_limit=80,
         )
         if isinstance(result, dict):
             result["drain_generation"] = drain_gen
+            result["allow_openai"] = allow_oai
     finally:
         _watchdog_idle()
         release_run_lock("auto_pipeline")

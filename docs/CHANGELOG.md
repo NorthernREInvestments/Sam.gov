@@ -2,6 +2,19 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-07 — Always-moving live cadence (API pauses NEW only)
+
+- Free classify lane: public SAM list stamps `link_only` vs `has_pending_files`
+  so portal never waits on PDF and PDF only sees known files.
+- Drain always runs portal + free commercial + already-paid NextBid promote;
+  parks `sam_files` when PDF remain=0 (unless soft-cap ignore); OpenAI lane
+  only when paid + remaining ≥ $0.05.
+- Offline NextBid promote no longer blocked while metered NextBid is unlocked
+  (zero metered calls; paid=kept store only).
+- Daily OpenAI window: at 17:00 America/Denver authorize $1 until 23:59, then
+  revert to $0 / paid off. Free/docs never wait on OpenAI.
+- Live/production only — no local-only funnel execution.
+
 ## 2026-12-07 — SAM PDF lane prefers never-tried attachments
 
 - `sam_files` no longer pads batches with already-terminal doc_capture rows.

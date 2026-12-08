@@ -33,14 +33,12 @@ def _utc() -> str:
 
 
 def _assert_offline_safe() -> dict[str, Any]:
-    """Refuse to run unless NextBid metered calls remain forbidden."""
-    st = emergency_stop_status()
-    if st.get("metered_calls_allowed"):
-        raise RuntimeError(
-            "nextbid_offline_promote refuses to run while metered NextBid calls "
-            "are allowed — engage emergency stop / keep NEXTBID_ENABLED=false first"
-        )
-    return st
+    """Offline promote is always allowed — it must never call metered_request.
+
+    Cap/killswitch only pause *new* NextBid acquisition. Already-paid packages
+    and durable paid-store bodies keep funneling under lock or unlock.
+    """
+    return emergency_stop_status()
 
 
 def _nb_id_from_package(pkg: SolicitationPackage) -> str:

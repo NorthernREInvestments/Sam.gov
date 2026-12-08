@@ -6424,6 +6424,207 @@ def run_parallel_doc_capture_batch(
     }
 
 
+def stamp_doc_capture_from_inventory(
+    opp: Opportunity, inv: dict[str, Any], *, commit: bool = False
+) -> dict[str, Any]:
+    """Persist free list classification onto doc_capture (no PDF, no portal HTML yet)."""
+    raw = _raw(opp)
+    cap = dict(raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {})
+    st = str(cap.get("status") or "")
+    links = [
+        l
+        for l in (inv.get("external_links") or [])
+        if isinstance(l, dict) and str(l.get("url") or "").startswith("http")
+    ]
+    kind = "empty"
+    if inv.get("has_pending_files") or inv.get("pending_files") or inv.get("files"):
+        cap["has_pending_files"] = True
+        cap["pending_file_count"] = len(
+            inv.get("pending_files") or inv.get("files") or []
+        )
+        cap["link_only"] = False
+        if not st:
+            cap["status"] = "queued_retrieval_pending"
+        kind = "files"
+    elif inv.get("link_only") or links:
+        cap["link_only"] = True
+        cap["has_pending_files"] = False
+        cap["pending_file_count"] = 0
+        cap["external_portal_only"] = True
+        # Do NOT mark researched_external_portal — portal lane still owes HTML.
+        if links:
+            cap["external_attachment_links"] = links
+            raw["external_attachment_links"] = links
+        if not st:
+            cap["failure_reason"] = "attachments_hosted_on_external_portal"
+        kind = "links"
+    else:
+        cap["has_pending_files"] = False
+        cap["pending_file_count"] = 0
+        cap["link_only"] = False
+        if not st:
+            cap["status"] = "researched_no_attachments"
+            cap["failure_reason"] = "sam_or_portal_listed_no_downloadable_attachments"
+        kind = "empty"
+    cap["classified_at"] = _utc()
+    cap["classified_from_cache"] = bool(inv.get("from_cache"))
+    raw["doc_capture"] = cap
+    opp.raw_evidence = raw
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
+    return {"kind": kind, "pending_file_count": cap.get("pending_file_count"), "links": len(links)}
+
+
+def run_free_resource_classify_batch(
+    *,
+    limit: int = 80,
+    max_workers: int = 12,
+    stop_at_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Free SAM list → stamp link_only vs has_pending_files (no PDF downloads).
+
+    Splits the never-tried backlog so portal_links never waits on PDF budget and
+    sam_files only sees known downloadable files.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from m3.db import SessionLocal
+    from m3.research.sam_documents import classify_notice_inventory
+
+    db = SessionLocal()
+    ids: list[str] = []
+    try:
+        from datetime import datetime as _dt
+
+        now = _dt.now(timezone.utc)
+        rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .filter(
+                or_(Opportunity.deadline_at.is_(None), Opportunity.deadline_at > now)
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(max(200, int(limit) * 8))
+            .all()
+        )
+        for opp in rows:
+            if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
+                stop_at_monotonic
+            ):
+                break
+            req = (opp.requirement_class or "").lower()
+            if req in {"services", "service", "construction"}:
+                continue
+            raw = _raw(opp)
+            pipe = raw.get(PIPELINE_KEY) if isinstance(raw.get(PIPELINE_KEY), dict) else {}
+            na = str(pipe.get("next_action") or "")
+            if na and na not in {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ""}:
+                continue
+            cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            if cap.get("has_pending_files") or cap.get("link_only"):
+                continue
+            if cap.get("classified_at") and str(cap.get("status") or "") not in {
+                "",
+                "queued_retrieval_pending",
+            }:
+                continue
+            if not _notice_id_from_opp(opp):
+                continue
+            ids.append(str(opp.id))
+            if len(ids) >= max(1, int(limit)):
+                break
+    finally:
+        db.close()
+
+    if not ids:
+        return {
+            "ok": True,
+            "candidates": 0,
+            "listed": 0,
+            "files": 0,
+            "links": 0,
+            "empty": 0,
+            "fail": 0,
+            "elapsed_sec": 0.0,
+        }
+
+    workers = max(1, min(32, int(max_workers)))
+    listed = files = links = empty = fail = 0
+    t0 = _time_mod.monotonic()
+
+    def _one(oid: str) -> dict[str, Any]:
+        if stop_at_monotonic is not None and _time_mod.monotonic() >= float(
+            stop_at_monotonic
+        ):
+            return {"ok": False, "skipped": "wall"}
+        sdb = SessionLocal()
+        try:
+            opp = sdb.get(Opportunity, UUID(oid))
+            if opp is None:
+                return {"ok": False, "error": "missing"}
+            notice_id = _notice_id_from_opp(opp)
+            if not notice_id:
+                return {"ok": False, "error": "no_notice"}
+            inv = classify_notice_inventory(notice_id, allow_network=True)
+            if not inv.get("ok"):
+                return {"ok": False, "error": inv.get("error") or "classify_failed"}
+            stamped = stamp_doc_capture_from_inventory(opp, inv)
+            sdb.add(opp)
+            sdb.commit()
+            return {"ok": True, "kind": stamped.get("kind"), "listed": not inv.get("from_cache")}
+        except Exception as exc:  # noqa: BLE001
+            try:
+                sdb.rollback()
+            except Exception:
+                pass
+            return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:160]}
+        finally:
+            sdb.close()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(_one, oid): oid for oid in ids}
+        for fut in as_completed(futs):
+            try:
+                res = fut.result()
+            except Exception:
+                fail += 1
+                continue
+            if not res.get("ok"):
+                fail += 1
+                continue
+            if res.get("listed"):
+                listed += 1
+            kind = str(res.get("kind") or "")
+            if kind == "files":
+                files += 1
+            elif kind == "links":
+                links += 1
+            else:
+                empty += 1
+
+    elapsed = round(_time_mod.monotonic() - t0, 2)
+    print(
+        f"free_resource_classify workers={workers} candidates={len(ids)} "
+        f"listed={listed} files={files} links={links} empty={empty} fail={fail} "
+        f"elapsed={elapsed}s",
+        flush=True,
+    )
+    return {
+        "ok": True,
+        "candidates": len(ids),
+        "listed": listed,
+        "files": files,
+        "links": links,
+        "empty": empty,
+        "fail": fail,
+        "elapsed_sec": elapsed,
+    }
+
+
 def run_parallel_free_research_batch(
     *,
     limit: int = 40,

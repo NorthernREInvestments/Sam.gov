@@ -236,11 +236,17 @@ def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
         # Still inside the window — keep policy aligned to the authorized bump.
         policy = db.query(ResearchBudgetPolicy).order_by(ResearchBudgetPolicy.updated_at.desc()).first()
         target = float(data.get("daily_usd") or 2.0)
+        dirty = False
         if policy and abs(float(policy.daily_budget_usd or 0) - target) > 0.001:
             policy.daily_budget_usd = target
             policy.per_user_daily_budget_usd = float(
                 data.get("per_user_daily_usd") or target
             )
+            dirty = True
+        if policy and data.get("disable_paid_on_revert") and not policy.paid_research_enabled:
+            policy.paid_research_enabled = True
+            dirty = True
+        if policy and dirty:
             db.add(policy)
             db.commit()
         return {
@@ -258,6 +264,9 @@ def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
         policy.per_user_daily_budget_usd = float(
             data.get("baseline_per_user_daily_usd") or baseline
         )
+        # Daily $1@5pm window uses baseline 0 — turn paid off when the window ends.
+        if baseline <= 0.001 or data.get("disable_paid_on_revert"):
+            policy.paid_research_enabled = False
         policy.updated_at = datetime.now(timezone.utc)
         db.add(policy)
     data["active"] = False
@@ -282,8 +291,96 @@ def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
         "ok": True,
         "action": "reverted_to_baseline",
         "daily_budget_usd": baseline,
+        "paid_research_enabled": bool(policy.paid_research_enabled) if policy else None,
         "reverted_at": data["reverted_at"],
     }
+
+
+def maybe_authorize_daily_openai_five_pm(
+    db: Session,
+    *,
+    daily_usd: float = 1.0,
+    window_start_hhmm: str = "17:00",
+    until_local_hhmm: str = "23:59",
+) -> dict[str, Any]:
+    """Standing cadence: at/after 17:00 Denver, enable $1 OpenAI until 23:59.
+
+    Baseline reverts to $0 and paid_research_enabled=false. Free/docs work never
+    waits on this window. Safe to call every drain — no-ops before 17:00 or if
+    today's window was already used.
+    """
+    from m3.research.schedule_policy import local_now
+
+    now = local_now()
+    try:
+        sh, sm = (window_start_hhmm or "17:00").split(":", 1)
+        start = now.replace(hour=int(sh), minute=int(sm), second=0, microsecond=0)
+    except Exception:
+        start = now.replace(hour=17, minute=0, second=0, microsecond=0)
+    if now < start:
+        return {
+            "ok": True,
+            "action": "before_window",
+            "local": now.isoformat(),
+            "starts": start.isoformat(),
+        }
+
+    day_key = now.date().isoformat()
+    existing = load_temporary_daily_budget(db) or {}
+    if (
+        existing.get("active")
+        and not existing.get("reverted")
+        and str(existing.get("window_day") or "") == day_key
+    ):
+        # Keep paid aligned while the window is live.
+        policy = ensure_budget_policy(db, apply_temporary=False)
+        if not policy.paid_research_enabled:
+            policy.paid_research_enabled = True
+            db.add(policy)
+            db.commit()
+        return {
+            "ok": True,
+            "action": "already_active",
+            "window_day": day_key,
+            "until_local": existing.get("until_local"),
+        }
+    if (
+        str(existing.get("window_day") or "") == day_key
+        and existing.get("reverted")
+        and existing.get("reason") == "daily_openai_5pm_window"
+    ):
+        return {"ok": True, "action": "already_used_today", "window_day": day_key}
+
+    try:
+        out = authorize_temporary_daily_budget(
+            db,
+            daily_usd=float(daily_usd),
+            until_local_hhmm=until_local_hhmm,
+            baseline_daily_usd=0.0,
+            reason="daily_openai_5pm_window",
+        )
+    except ValueError as exc:
+        return {"ok": False, "action": "authorize_failed", "error": str(exc)[:160]}
+
+    # Stamp window day + disable paid on revert; enable paid for the window.
+    data = load_temporary_daily_budget(db) or {}
+    data["window_day"] = day_key
+    data["disable_paid_on_revert"] = True
+    data["baseline_daily_usd"] = 0.0
+    data["baseline_per_user_daily_usd"] = 0.0
+    _write_temporary_daily_budget_file(data)
+    _persist_temporary_daily_budget_db(db, data)
+
+    policy = ensure_budget_policy(db, apply_temporary=False)
+    policy.paid_research_enabled = True
+    policy.daily_budget_usd = float(daily_usd)
+    policy.per_user_daily_budget_usd = float(daily_usd)
+    db.add(policy)
+    db.commit()
+    out["action"] = "authorized"
+    out["window_day"] = day_key
+    out["paid_research_enabled"] = True
+    return out
 
 
 def default_policy_dict() -> dict[str, Any]:

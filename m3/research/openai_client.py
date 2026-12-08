@@ -42,10 +42,25 @@ def openai_ready() -> tuple[bool, str]:
     s = get_settings()
     if not s.openai_enabled:
         return False, "openai_enabled=false"
-    if not s.paid_research_enabled:
-        return False, "paid_research_enabled=false"
     if not (s.openai_api_key or "").strip():
         return False, "OPENAI_API_KEY missing"
+    # Paid gate: env OR live DB policy (daily 5pm window enables policy without
+    # requiring a Railway env flip mid-day).
+    paid = bool(s.paid_research_enabled)
+    if not paid:
+        try:
+            from m3.db import SessionLocal
+
+            _db = SessionLocal()
+            try:
+                pol = ensure_budget_policy(_db)
+                paid = bool(pol.paid_research_enabled)
+            finally:
+                _db.close()
+        except Exception:
+            paid = False
+    if not paid:
+        return False, "paid_research_enabled=false"
     try:
         from m3.research.openai_error_guard import openai_spend_blocked
 
