@@ -13,6 +13,8 @@ Concise running log of material product changes. Prefer updating this file over 
 - `sam_files` SQL-excludes known portal/link markers and scans a wider
   deadline window so never-tried downloadable attachments are not starved
   by soonest-deadline portal rows.
+- Hard file-only PDF gate: spend only when inventory proves downloadable
+  SAM files. Link-only / unlisted rows never enter the PDF lane.
 
 ## 2026-12-07 — SAM PDF lane ignores full funnel cohort
 

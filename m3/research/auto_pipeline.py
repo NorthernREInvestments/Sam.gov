@@ -5805,18 +5805,76 @@ def _is_portal_link_row(raw: dict[str, Any]) -> bool:
     """True when this opp is known link-only / external-portal (no SAM file pull)."""
     cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
     pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
-    if pr.get("external_portal_required") or pr.get("external_portal_only"):
+    if pr.get("external_portal_required") or pr.get("external_portal_only") or pr.get("link_only"):
+        return True
+    if cap.get("link_only") or cap.get("external_portal_only"):
         return True
     reason = str(cap.get("failure_reason") or cap.get("reason") or "")
     if reason in {
         "attachments_hosted_on_external_portal",
         "no_extractable_text",
+        "type_link",
+        "link_not_downloadable",
+        "sam_or_portal_listed_no_downloadable_attachments",
     }:
         return True
     st = str(cap.get("status") or "")
     if "external_portal" in st:
         return True
     return False
+
+
+def _known_downloadable_sam_files(
+    opp: Opportunity | None, raw: dict[str, Any]
+) -> bool | None:
+    """PDF-lane evidence check.
+
+    True  = known downloadable SAM file(s) still owed
+    False = known link-only / no files (must not spend PDF)
+    None  = not inventoried yet (list is free; do not guess with PDF)
+    """
+    if _is_portal_link_row(raw):
+        return False
+    cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    for blob in (cap, pr):
+        try:
+            pending_n = int(blob.get("pending_file_count") or blob.get("pending_files_count") or 0)
+        except Exception:
+            pending_n = 0
+        if pending_n > 0 or blob.get("has_pending_files"):
+            return True
+        files = blob.get("pending_files") or blob.get("files") or blob.get("downloadable_files")
+        if isinstance(files, list) and files:
+            return True
+        if blob.get("link_only"):
+            return False
+    # On-disk public resource listing (free) — authoritative when present.
+    try:
+        from m3.research.sam_documents import cached_resource_inventory
+
+        notice_id = _notice_id_from_opp(opp) if opp is not None else None
+        if notice_id:
+            inv = cached_resource_inventory(str(notice_id))
+            if isinstance(inv, dict) and inv.get("ok"):
+                if inv.get("link_only") or (
+                    not (inv.get("files") or inv.get("pending_files"))
+                    and inv.get("external_links")
+                ):
+                    return False
+                if inv.get("has_pending_files") or inv.get("pending_files") or inv.get("files"):
+                    return True
+                # Listed successfully with neither files nor links.
+                return False
+    except Exception:
+        pass
+    return None
+
+
+def _sam_files_lane_eligible(opp: Opportunity, raw: dict[str, Any]) -> bool:
+    """Owner rule: PDF credits only for known downloadable files — never links."""
+    evidence = _known_downloadable_sam_files(opp, raw)
+    return evidence is True
 
 
 def run_parallel_doc_capture_batch(
@@ -6086,8 +6144,11 @@ def run_parallel_doc_capture_batch(
                 cap = raw_o.get("doc_capture") if isinstance(raw_o.get("doc_capture"), dict) else {}
                 st = str((cap or {}).get("status") or "")
                 portal = _is_portal_link_row(raw_o)
-                if lane_key == "sam_files" and portal:
-                    continue
+                if lane_key == "sam_files":
+                    # Hard rule: PDF allotment only for known downloadable files.
+                    # Link-only / unlisted rows go portal lane or free list — never PDF.
+                    if portal or not _sam_files_lane_eligible(opp, raw_o):
+                        continue
                 if lane_key == "portal_links" and not portal:
                     # Portal lane only clears known link-only / external-portal rows.
                     if st not in {"queued_retrieval_pending"} and "external_portal" not in st:
