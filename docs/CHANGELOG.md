@@ -16,6 +16,8 @@ Concise running log of material product changes. Prefer updating this file over 
 - Hard file-only PDF gate: spend only when inventory proves downloadable
   SAM files. Link-only / unlisted rows never enter the PDF lane.
 - Exhausted PDF budget no longer blocks free portal/HTML doc capture.
+- PDF daily ledger meters successful file keeps (and 429 pressure) only —
+  link/400/404 failures no longer consume the allotment after a mistaken call.
 
 ## 2026-12-07 — SAM PDF lane ignores full funnel cohort
 

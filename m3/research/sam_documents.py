@@ -593,18 +593,6 @@ def download_resource_file(
             resp = client.get(url, headers={"Accept": "*/*"})
             content = resp.content or b""
             err_msg = policy.parse_error_message(content if resp.status_code >= 400 else b"")
-            budget.record_spend(
-                budget.KIND_PDF,
-                1,
-                meta={
-                    "notice_id": notice_id,
-                    "resource_id": resource_id,
-                    "status": resp.status_code,
-                    "bytes": len(content),
-                    "auth_mode": "public_unkeyed",
-                    "error_message": err_msg[:160] if err_msg else None,
-                },
-            )
             policy.bump("download_attempts", notice_id=notice_id)
             if resp.status_code >= 400 or not content:
                 cls = policy.classify_http_failure(
@@ -629,6 +617,23 @@ def download_resource_file(
                     policy.bump("skipped_link", notice_id=notice_id)
                 elif cls.get("counts_as_api_limit"):
                     policy.bump("rate_limited", notice_id=notice_id)
+                # Daily PDF allotment is for kept files. Do not burn it on
+                # permanent non-file responses (link/400/404). Still meter
+                # hard API-limit pressure (429) so we stop before SAM locks us.
+                if cls.get("counts_as_api_limit"):
+                    budget.record_spend(
+                        budget.KIND_PDF,
+                        1,
+                        meta={
+                            "notice_id": notice_id,
+                            "resource_id": resource_id,
+                            "status": resp.status_code,
+                            "bytes": len(content),
+                            "auth_mode": "public_unkeyed",
+                            "error_message": err_msg[:160] if err_msg else None,
+                            "meter_reason": str(cls.get("reason") or "api_limit"),
+                        },
+                    )
                 return {
                     "ok": False,
                     "status_code": resp.status_code,
@@ -640,6 +645,18 @@ def download_resource_file(
                     "correctable_auth": cls.get("correctable_auth"),
                     "budget_pdf": budget.pdf_snapshot(),
                 }
+            # Success only — durable original before any parse/use.
+            budget.record_spend(
+                budget.KIND_PDF,
+                1,
+                meta={
+                    "notice_id": notice_id,
+                    "resource_id": resource_id,
+                    "status": resp.status_code,
+                    "bytes": len(content),
+                    "auth_mode": "public_unkeyed",
+                },
+            )
             # Durable original before any parse/use
             digest = hashlib.sha256(content).hexdigest()[:16]
             safe_name = (filename or f"{resource_id}.bin").replace("/", "_").replace("\\", "_")[
