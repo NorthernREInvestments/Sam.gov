@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-07 — SAM PDF lane prefers never-tried attachments
+
+- `sam_files` no longer pads batches with already-terminal doc_capture rows.
+  Remaining PDF credits go to queued/never-tried product solicitations
+  (soonest deadline), not wasted “already_terminal” skips.
+- Wider deadline-ordered scan for the SAM files pool.
+
 ## 2026-12-07 — SAM PDF lane ignores full funnel cohort
 
 - `sam_files` / `portal_links` doc-capture no longer skip non-members when the

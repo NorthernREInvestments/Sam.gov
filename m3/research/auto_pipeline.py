@@ -5884,6 +5884,9 @@ def run_parallel_doc_capture_batch(
             .limit(max(1, int(limit)) * 3)
             .all()
         )
+        # Wider scan for sam_files so soonest never-tried rows are in the pool
+        # (limit*2 was too small once early-deadline terminals dominated).
+        _fb_mult = 8 if lane_key == "sam_files" else 2
         fallback_rows = (
             db.query(Opportunity)
             .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
@@ -5898,7 +5901,7 @@ def run_parallel_doc_capture_batch(
                 )
             )
             .order_by(Opportunity.deadline_at.asc().nulls_last())
-            .limit(max(1, int(limit)) * 2)
+            .limit(max(1, int(limit)) * _fb_mult)
             .all()
         )
         # Older portal HTML-only terminals never chased on-page attachments —
@@ -6081,8 +6084,11 @@ def run_parallel_doc_capture_batch(
                 except Exception:
                     pass
                 # Prefer rows that are not already known portal/empty terminals.
+                # Never-tried (empty status) must still get SAM PDF attempts — do not
+                # treat missing package bytes as "already finished empty."
                 if (
                     lane_key != "portal_links"
+                    and st
                     and _no_analyzable_local_package(raw_o)
                     and not allow_terminal
                 ):
@@ -6093,6 +6099,9 @@ def run_parallel_doc_capture_batch(
         # Strict priority: real retrieval backlog first. Terminal clearers only fill remainder.
         # (A joint sort previously let early-deadline terminals starve pending downloads.)
         # Portal lane: Additional-Documents debt first (free), then queued, then other terminals.
+        # SAM files lane (owner 2026-12-07): never pad with already-terminal rows while
+        # PDF credits remain — that wasted the nightly burn on "already_terminal" skips
+        # while thousands of never-tried solicitations still needed attachments.
         ids: list[str] = []
         if lane_key == "portal_links" and portal_addl_rows:
             ids = _take(
@@ -6111,9 +6120,10 @@ def run_parallel_doc_capture_batch(
             )
         if len(ids) < max(1, int(limit)):
             seen = set(ids)
+            # sam_files: only never-finished retrieval work. portal_links may clear terminals.
             extra = _take(
                 [o for o in fallback_rows if str(o.id) not in seen],
-                allow_terminal=True,
+                allow_terminal=(lane_key == "portal_links"),
                 budget=max(1, int(limit)) - len(ids),
             )
             ids.extend(extra)
