@@ -8,6 +8,8 @@ Concise running log of material product changes. Prefer updating this file over 
   Remaining PDF credits go to queued/never-tried product solicitations
   (soonest deadline), not wasted “already_terminal” skips.
 - Wider deadline-ordered scan for the SAM files pool.
+- Doc lanes no longer truncate batches to funnel capacity (~12–500 seats);
+  that cap still applies to research/OpenAI waves only.
 
 ## 2026-12-07 — SAM PDF lane ignores full funnel cohort
 

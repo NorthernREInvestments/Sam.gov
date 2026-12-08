@@ -6195,13 +6195,17 @@ def run_parallel_doc_capture_batch(
     from concurrent.futures import as_completed
 
     results: list[dict[str, Any]] = []
-    # Cap batch to funnel capacity (worker depth × 6) — one cohort, not a refresh wave.
-    try:
-        from m3.research.funnel_cohort import funnel_capacity as _fcap
+    # Doc lanes burn daily PDF / free portal allotments across the backlog.
+    # Funnel capacity still caps research/OpenAI waves — not attachment capture.
+    if lane_key in {"sam_files", "portal_links"}:
+        _batch_cap = max(1, int(limit))
+    else:
+        try:
+            from m3.research.funnel_cohort import funnel_capacity as _fcap
 
-        _batch_cap = int(_fcap())
-    except Exception:
-        _batch_cap = workers * 6
+            _batch_cap = int(_fcap())
+        except Exception:
+            _batch_cap = workers * 6
     ids = ids[: max(1, min(len(ids), _batch_cap))]
     pool = ThreadPoolExecutor(max_workers=workers)
     futs = {pool.submit(_one_safe, oid): oid for oid in ids}
