@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-07 — SAM PDF lane ignores full funnel cohort
+
+- `sam_files` / `portal_links` doc-capture no longer skip non-members when the
+  500-seat funnel is full. Daily PDF credits rank soonest-deadline product rows
+  across the backlog so the 900 allotment can actually be spent.
+- Note: SAM `type=link` attachments are still not sent to the PDF download API
+  (SAM returns 400); those go through the free portal HTML lane instead.
+
 ## 2026-12-07 — December NextBid 200/day + OpenAI b2b + fit→funnel
 
 - Owner December 2026 daily NextBid ceiling: **200** credits/day (baseline 100

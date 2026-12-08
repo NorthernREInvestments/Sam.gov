@@ -6030,8 +6030,11 @@ def run_parallel_doc_capture_batch(
                 req = (opp.requirement_class or "").lower()
                 if req in {"services", "service", "construction"}:
                     continue
-                # Cohort full → only work members (gap-fill happens in sync_funnel_cohort).
-                if cohort_full:
+                # Owner 2026-12-07: SAM PDF + free portal doc lanes must burn the
+                # daily allotment across the product backlog (soonest deadline),
+                # not stall when the 500-seat Worth funnel is full. Cohort still
+                # gates OpenAI / deep research — not attachment capture.
+                if cohort_full and lane_key not in {"sam_files", "portal_links"}:
                     try:
                         if str(opp.id) not in member_ids and not is_funnel_member(opp):
                             continue
