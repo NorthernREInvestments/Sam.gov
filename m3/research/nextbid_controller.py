@@ -310,11 +310,41 @@ def _auth_path() -> Path:
     return _ledger_dir() / "owner_authorization.json"
 
 
+def _budget_day_key() -> str:
+    """Denver operational day — never UTC date.today() on Railway."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("America/Denver")).date().isoformat()
+    except Exception:
+        return str(date.today())
+
+
+def _rollover_budget_day_if_needed(state: dict[str, Any]) -> dict[str, Any]:
+    """Roll day_used on Denver midnight. Unscoped ops also reset test_used daily.
+
+    Campaign scopes (002M/002Q/doc recovery) keep lifetime test_used.
+    """
+    today = _budget_day_key()
+    if state.get("day") == today:
+        return state
+    state["day"] = today
+    state["day_used"] = 0
+    state["day_reserved"] = 0
+    auth = owner_authorization() or {}
+    scope = auth.get("scope")
+    if not scope:
+        # Unscoped daily ops: test_used must not permanently zero effective_available.
+        state["test_used"] = 0
+        state["test_reserved"] = 0
+    return state
+
+
 def load_budget_state() -> dict[str, Any]:
     path = _state_path()
     if not path.exists():
         return {
-            "day": str(date.today()),
+            "day": _budget_day_key(),
             "day_used": 0,
             "month_used_local": 0,
             "jobs": {},
@@ -327,7 +357,7 @@ def load_budget_state() -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {
-            "day": str(date.today()),
+            "day": _budget_day_key(),
             "day_used": 0,
             "month_used_local": 0,
             "jobs": {},
@@ -553,12 +583,8 @@ def _endpoint_allowed(endpoint: str) -> bool:
 
 def controller_status() -> dict[str, Any]:
     with _lock:
-        state = load_budget_state()
-        today = str(date.today())
-        if state.get("day") != today:
-            state["day"] = today
-            state["day_used"] = 0
-            # Do not reset test_used across days unless new auth — keep until revoked
+        state = _rollover_budget_day_if_needed(load_budget_state())
+        save_budget_state(state)
         limits = _limits()
         day_used = int(state.get("day_used") or 0)
         test_used = int(state.get("test_used") or 0)
@@ -701,11 +727,7 @@ def _reserve(job_id: str, units: int = 1, *, endpoint: str | None = None) -> dic
         raise NextBidControllerError("invalid_units")
     limits = _limits()
     with _lock:
-        state = load_budget_state()
-        today = str(date.today())
-        if state.get("day") != today:
-            state["day"] = today
-            state["day_used"] = 0
+        state = _rollover_budget_day_if_needed(load_budget_state())
         rem = state.get("account_remaining")
         used = state.get("account_used")
         allowance = state.get("account_allowance")
@@ -803,11 +825,7 @@ def _commit(reservation: dict[str, Any], *, endpoint: str, ok: bool, meta: dict 
     job_id = reservation["job_id"]
     bucket = reservation.get("bucket")
     with _lock:
-        state = load_budget_state()
-        today = str(date.today())
-        if state.get("day") != today:
-            state["day"] = today
-            state["day_used"] = 0
+        state = _rollover_budget_day_if_needed(load_budget_state())
         jobs = state.setdefault("jobs", {})
         job = jobs.setdefault(job_id, {"used": 0, "reserved": 0})
         job["reserved"] = max(0, int(job.get("reserved", 0)) - units)

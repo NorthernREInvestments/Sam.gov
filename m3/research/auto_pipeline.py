@@ -6724,7 +6724,33 @@ def run_free_resource_classify_batch(
                 return {"ok": False, "error": "missing"}
             notice_id = _notice_id_from_opp(opp)
             if not notice_id:
-                return {"ok": False, "error": "no_notice"}
+                # Permanent account: no SAM notice id → empty resource, stop retry-failing.
+                raw = _raw(opp)
+                cap = dict(
+                    raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+                )
+                cap.update(
+                    {
+                        "classified_at": _utc(),
+                        "resource_class": "empty",
+                        "link_only": False,
+                        "has_pending_files": False,
+                        "no_downloadable_files": True,
+                        "status": "classified_no_sam_notice_id",
+                        "failure_reason": "no_notice_id",
+                    }
+                )
+                raw["doc_capture"] = cap
+                opp.raw_evidence = raw
+                try:
+                    from sqlalchemy.orm.attributes import flag_modified
+
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                sdb.add(opp)
+                sdb.commit()
+                return {"ok": True, "kind": "empty", "listed": False, "no_notice": True}
             inv = classify_notice_inventory(notice_id, allow_network=True)
             if not inv.get("ok"):
                 return {"ok": False, "error": inv.get("error") or "classify_failed"}

@@ -75,15 +75,27 @@ def _apply_pdf_soft_cap(on: bool) -> None:
     os.environ["SAM_PDF_IGNORE_SOFT_CAP"] = "1" if on else "0"
 
 
+# SAM hard pool is 1000/day. Soft ceiling is 900; soft-ignore must never
+# exceed the hard 1000 even when SAM has not 429'd yet.
+_SAM_PDF_HARD_DAILY = 1000
+
+
 def _pdf_credits_available() -> bool:
     from m3.research import sam_budget as sb
 
+    used = int(sb.used_today(sb.KIND_PDF) or 0)
+    if used >= _SAM_PDF_HARD_DAILY:
+        return False
     ceil = sb.pdf_daily_budget()
     remain = sb.remaining_today(sb.KIND_PDF, ceiling=ceil)
     if remain > 0:
         return True
-    # Soft-cap ignore still allows spend past ledger (owner midnight burn).
-    return bool(sb.pdf_soft_cap_ignored() and sb.can_spend(sb.KIND_PDF, 1, ceiling=ceil))
+    # Soft-cap ignore may continue past 900, but never past hard 1000.
+    return bool(
+        sb.pdf_soft_cap_ignored()
+        and used < _SAM_PDF_HARD_DAILY
+        and sb.can_spend(sb.KIND_PDF, 1, ceiling=ceil)
+    )
 
 
 def _until_utc() -> datetime | None:
@@ -171,10 +183,15 @@ def _funnel_loop(stop: threading.Event) -> None:
     while not stop.is_set():
         n += 1
         try:
-            # Soft-cap follows PDF availability so drain does not hang at 0.
-            if _pdf_credits_available():
-                _apply_pdf_soft_cap(True)
-            else:
+            # Soft-cap only between soft ceiling and hard 1000 — never starve
+            # free/OpenAI lanes by leaving soft ignore on after hard stop.
+            try:
+                from m3.research import sam_budget as _sb
+
+                _used = int(_sb.used_today(_sb.KIND_PDF) or 0)
+                _ceil = int(_sb.pdf_daily_budget() or 0)
+                _apply_pdf_soft_cap(_ceil <= _used < _SAM_PDF_HARD_DAILY)
+            except Exception:
                 _apply_pdf_soft_cap(False)
             r = run_auto_pipeline_drain(force=True)
             pt = (r or {}).get("phase_timings") or {} if isinstance(r, dict) else {}
@@ -325,11 +342,18 @@ def _pdf_loop(stop: threading.Event) -> None:
             continue
         n += 1
         try:
-            _apply_pdf_soft_cap(True)
             used = int(sb.used_today(sb.KIND_PDF) or 0)
+            if used >= _SAM_PDF_HARD_DAILY:
+                _apply_pdf_soft_cap(False)
+                _log(f"pdf_hard_stop_1000 used={used}")
+                time.sleep(60)
+                continue
+            # Soft only while under hard 1000; keep workers modest so classify/
+            # funnel/OpenAI are not starved (PDF runs beside — not over — them).
+            _apply_pdf_soft_cap(used >= int(sb.pdf_daily_budget() or 0))
             r = run_parallel_doc_capture_batch(
-                limit=200,
-                max_workers=40,
+                limit=80,
+                max_workers=12,
                 max_steps_per_opp=2,
                 lane="sam_files",
             )
