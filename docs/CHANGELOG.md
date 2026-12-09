@@ -2,6 +2,20 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-09 — Web list-price lookup for value-blocked products
+
+- Owner-authorized (narrow grant `openai_web_price_lookup_authorized`; the
+  general `openai_paid_web_search_authorized` stays off). Repair lane runs
+  `run_web_list_price_batch`: only rows whose sole Worth blocker is unproven
+  value after every free channel came back empty.
+- Runs only while paid OpenAI is open (5 PM Denver window, shared $1/day),
+  max 10 lookups/day, one call per opportunity, retry after 7 days.
+- A price is used only if its source URL is among the search citations and
+  the product is an exact/equivalent match. Full response kept on
+  `raw_evidence.web_list_prices` and the `value_web_price` ResearchRun.
+- Line items match catalog/web prices by exact description before tokens.
+- Gate: "overhaul kit" is a parts buy, not a service.
+
 ## 2026-12-08 — Worth entry time + NEW badge
 
 - `raw_evidence.worth_entered_at` is stamped only when an item enters Worth

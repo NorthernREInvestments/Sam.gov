@@ -536,9 +536,10 @@ def _line_item_value_estimates(
     # published prices matched at the supplier step, and commercial /
     # manufacturer prices recorded in the pricing profile with sources.
     suppliers = raw.get("supplier_research") or {}
+    web_prices = raw.get("web_list_prices") if isinstance(raw.get("web_list_prices"), dict) else {}
     catalog_matches = [
         m
-        for m in (suppliers.get("catalog_matches") or [])
+        for m in list(suppliers.get("catalog_matches") or []) + list(web_prices.get("matches") or [])
         if isinstance(m, dict) and m.get("published_price") not in (None, "")
     ]
     commercial_prices = [
@@ -598,6 +599,12 @@ def _line_item_value_estimates(
                     unit = float(m["published_price"])
                     source = f"catalog_published_price:{m.get('price_basis') or 'list'}"
                     break
+            if unit is None and desc:
+                for m in catalog_matches:
+                    if str(m.get("description") or "") == desc:
+                        unit = float(m["published_price"])
+                        source = f"catalog_published_price:{m.get('price_basis') or 'list'}"
+                        break
             if unit is None:
                 for m in catalog_matches:
                     mtokens = _desc_tokens(m.get("description"))
@@ -6798,6 +6805,200 @@ def apply_worth_for_ready_batch(*, limit: int = 150) -> dict[str, Any]:
             if _raw(opp).get("worth_reviewing_commercial"):
                 out["promoted"] += 1
                 out["ids"].append(oid)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], **out}
+    finally:
+        db.close()
+    return {"ok": True, **out}
+
+
+WEB_PRICE_DAILY_LOOKUPS = 10
+WEB_PRICE_RETRY_DAYS = 7
+_WEB_PRICE_SCHEMA = (
+    '{"items": [{"line": <int>, "unit_price": <number or null>, '
+    '"source_url": "<https url of the page showing the price>", '
+    '"product_match": "exact|equivalent|none", "evidence": "<short quote>"}]}'
+)
+
+
+def _web_price_prompt(opp: Opportunity, lines: list[dict[str, Any]]) -> str:
+    rows = "\n".join(
+        f"{i}. {str(li.get('description') or '')[:160]} | qty {li.get('quantity')}"
+        + (f" | part {li.get('mpn')}" if li.get("mpn") else "")
+        for i, li in enumerate(lines)
+    )
+    return (
+        "Find current publicly listed US prices (manufacturer list price, distributor "
+        "or retailer price, or GSA schedule price) for each product line below, from a "
+        f"federal solicitation titled: {str(opp.title or '')[:140]}\n\n{rows}\n\n"
+        "Rules: only report a price you actually saw on a cited web page; give the unit "
+        "price for one unit in USD; use product_match=exact for the same model, "
+        "equivalent for a directly comparable model, none if you found no price. "
+        "Lines that are documents, plans, data, services or reports get unit_price null."
+    )
+
+
+def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
+    """Owner-authorized paid web search for list prices on value-only blocked rows.
+
+    Targets active rows whose only Worth blocker is unproven value after every
+    free channel came back empty. Each response is kept on the opportunity
+    (``raw_evidence.web_list_prices``) and on its ``ResearchRun`` before use.
+    """
+    from m3.db import SessionLocal
+    from m3.models import ResearchRun
+    from m3.policy.owner_settings import load_owner_settings
+    from m3.research.budget import ensure_budget_policy
+    from m3.research.openai_client import openai_ready, web_research
+    from sqlalchemy import text as _sql_text
+    from sqlalchemy.orm.attributes import flag_modified
+
+    out: dict[str, Any] = {"candidates": 0, "looked_up": 0, "priced": 0, "promoted": 0, "ids": []}
+    if not bool(load_owner_settings().get("openai_web_price_lookup_authorized")):
+        return {"ok": True, "skipped": "paid_web_search_not_authorized", **out}
+    ready, why = openai_ready()
+    if not ready:
+        return {"ok": True, "skipped": why, **out}
+    db = SessionLocal()
+    try:
+        if not ensure_budget_policy(db).paid_research_enabled:
+            return {"ok": True, "skipped": "paid_window_closed", **out}
+        done_today = int(
+            db.execute(
+                _sql_text(
+                    "select count(*) from research_runs where objective = 'value_web_price' "
+                    "and started_at >= date_trunc('day', now())"
+                )
+            ).scalar()
+            or 0
+        )
+        budget_left = max(0, WEB_PRICE_DAILY_LOOKUPS - done_today)
+        if budget_left <= 0:
+            return {"ok": True, "skipped": "daily_lookup_cap", **out}
+        rows = db.execute(
+            _sql_text(
+                """
+                select id::text
+                from opportunities
+                where status in ('saved','pursuing','researching')
+                  and deadline_at > now() + interval '12 hours'
+                  and coalesce((raw_evidence->>'worth_reviewing_commercial')::boolean, false) = false
+                  and coalesce(raw_evidence->'owner_worth_hold'->>'reason', '') = ''
+                  and coalesce((raw_evidence->'dual_pass'->>'complete')::boolean, false) = true
+                  and raw_evidence->'value_research'->>'reason' = 'all_pricing_sources_exhausted'
+                  and jsonb_array_length(coalesce(raw_evidence->'dual_pass'->'line_items', '[]'::jsonb)) > 0
+                  and (
+                    raw_evidence->'web_list_prices'->>'at' is null
+                    or (raw_evidence->'web_list_prices'->>'at')::timestamptz
+                       < now() - make_interval(days => :retry)
+                  )
+                order by deadline_at asc
+                limit 40
+                """
+            ),
+            {"retry": WEB_PRICE_RETRY_DAYS},
+        ).fetchall()
+        for (oid,) in rows:
+            if out["looked_up"] >= min(int(limit), budget_left):
+                break
+            opp = db.get(Opportunity, UUID(oid))
+            if opp is None:
+                continue
+            blockers = set(evaluate_worth_reviewing(opp).get("blockers") or [])
+            if blockers != {"value_unproven_above_worth_floor"}:
+                continue
+            out["candidates"] += 1
+            raw = _raw(opp)
+            lines = [li for li in (raw.get("dual_pass") or {}).get("line_items") or [] if isinstance(li, dict)][:25]
+            run = ResearchRun(
+                objective="value_web_price",
+                params={"opportunity_id": oid, "solicitation": opp.solicitation_number, "lines": len(lines)},
+                status="running",
+            )
+            db.add(run)
+            db.commit()
+            ai = web_research(
+                db,
+                user_id=None,
+                objective="value_web_price",
+                prompt=_web_price_prompt(opp, lines),
+                research_run_id=run.id,
+                json_schema_hint=_WEB_PRICE_SCHEMA,
+                authorization_key="openai_web_price_lookup_authorized",
+            )
+            if not ai.get("paid"):
+                run.status = "failed"
+                run.error = str(ai.get("error") or "not_paid")[:400]
+                run.finished_at = datetime.now(timezone.utc)
+                db.add(run)
+                db.commit()
+                out["stopped"] = ai.get("error")
+                break
+            out["looked_up"] += 1
+            cited = {str(c.get("url") or "") for c in ai.get("citations") or []}
+            matches: list[dict[str, Any]] = []
+            parsed = ai.get("parsed") if isinstance(ai.get("parsed"), dict) else {}
+            for item in parsed.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    idx = int(item.get("line"))
+                    price = float(item.get("unit_price"))
+                except (TypeError, ValueError):
+                    continue
+                url = str(item.get("source_url") or "")
+                if not (0 <= idx < len(lines)) or not (0 < price < _ABSURD_UNIT_PRICE_USD):
+                    continue
+                if str(item.get("product_match") or "") not in {"exact", "equivalent"}:
+                    continue
+                if not url.startswith("http") or not any(url.split("?")[0] in c for c in cited):
+                    continue
+                matches.append(
+                    {
+                        "description": str(lines[idx].get("description") or "")[:160],
+                        "mpn": lines[idx].get("mpn"),
+                        "published_price": round(price, 2),
+                        "source_url": url,
+                        "price_basis": f"web_list_price_{item.get('product_match')}",
+                        "evidence": str(item.get("evidence") or "")[:240],
+                    }
+                )
+            raw = _raw(opp)
+            raw["web_list_prices"] = {
+                "at": _utc(),
+                "ok": bool(ai.get("ok")),
+                "error": ai.get("error"),
+                "research_run_id": str(run.id),
+                "matches": matches,
+                "response_text": ai.get("text"),
+                "citations": ai.get("citations") or [],
+                "estimated_cost_usd": ai.get("estimated_cost_usd"),
+                "note": "Public list prices are a value ballpark, not a supplier quote.",
+            }
+            opp.raw_evidence = raw
+            flag_modified(opp, "raw_evidence")
+            run.status = "completed" if ai.get("ok") else "failed"
+            run.error = None if ai.get("ok") else str(ai.get("error") or "failed")[:400]
+            run.result_count = len(matches)
+            run.result_snapshot = [{"text": ai.get("text"), "citations": ai.get("citations") or [], "matches": matches}]
+            run.estimated_cost_usd = float(ai.get("estimated_cost_usd") or 0)
+            run.finished_at = datetime.now(timezone.utc)
+            db.add_all([opp, run])
+            db.commit()
+            if matches:
+                out["priced"] += 1
+                _step_value_research(opp)
+                apply_worth_reviewing_flag(opp)
+                flag_modified(opp, "raw_evidence")
+                db.add(opp)
+                db.commit()
+                if _raw(opp).get("worth_reviewing_commercial"):
+                    out["promoted"] += 1
+                    out["ids"].append(oid)
     except Exception as exc:  # noqa: BLE001
         try:
             db.rollback()

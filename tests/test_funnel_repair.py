@@ -76,6 +76,50 @@ def test_overhaul_kit_is_a_product_not_a_service():
     assert _NOT_BIDDABLE_PRODUCT_RE.search("Engine overhaul and repair")
 
 
+def test_web_list_price_prices_matching_line_only():
+    from m3.research.auto_pipeline import _line_item_value_estimates
+
+    opp = Opportunity(
+        title="Security Equipment",
+        raw_evidence={
+            "dual_pass": {
+                "complete": True,
+                "line_items": [
+                    {"description": "Evolv Express Dual Lane", "quantity": "5"},
+                    {"description": "Handheld Metal Detectors", "quantity": "10"},
+                ],
+            },
+            "web_list_prices": {
+                "matches": [
+                    {
+                        "description": "Handheld Metal Detectors",
+                        "published_price": 250.0,
+                        "source_url": "https://example.com/wand",
+                        "price_basis": "web_list_price_equivalent",
+                    }
+                ]
+            },
+        },
+    )
+    est = {e["description"]: e for e in _line_item_value_estimates(opp, None)}
+    assert est["Handheld Metal Detectors"]["line_total"] == 2500.0
+    assert est["Handheld Metal Detectors"]["price_source"].startswith("catalog_published_price")
+    assert est["Evolv Express Dual Lane"]["line_total"] is None
+
+
+def test_web_list_price_batch_respects_owner_lock(monkeypatch):
+    from m3.policy import owner_settings
+    from m3.research.auto_pipeline import run_web_list_price_batch
+
+    monkeypatch.setattr(
+        owner_settings,
+        "load_owner_settings",
+        lambda: {"openai_paid_web_search_authorized": True, "openai_web_price_lookup_authorized": False},
+    )
+    out = run_web_list_price_batch(limit=2)
+    assert out["skipped"] == "paid_web_search_not_authorized" and out["looked_up"] == 0
+
+
 def test_repair_lane_is_supervised():
     import inspect
 

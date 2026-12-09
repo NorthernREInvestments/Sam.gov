@@ -179,6 +179,7 @@ def _repair_loop(stop: threading.Event) -> None:
     from m3.research.auto_pipeline import (
         apply_worth_for_ready_batch,
         heal_package_blob_paths_batch,
+        run_web_list_price_batch,
     )
 
     n = 0
@@ -187,10 +188,13 @@ def _repair_loop(stop: threading.Event) -> None:
         try:
             h = heal_package_blob_paths_batch(limit=400)
             w = apply_worth_for_ready_batch(limit=150)
+            p = run_web_list_price_batch(limit=2)
             _log(
                 f"repair#{n} blobs_scanned={h.get('scanned')} healed={h.get('healed')} "
                 f"restored={h.get('restored_missing')} worth_cand={w.get('candidates')} "
-                f"worth_promoted={w.get('promoted')} err={h.get('error') or w.get('error')}"
+                f"worth_promoted={w.get('promoted')} web_price={p.get('looked_up')}/"
+                f"{p.get('priced')}/{p.get('promoted')} web_skip={p.get('skipped') or p.get('stopped')} "
+                f"err={h.get('error') or w.get('error') or p.get('error')}"
             )
         except Exception as exc:
             _log(f"repair_err {type(exc).__name__}:{exc}"[:240])

@@ -43,6 +43,9 @@ def default_owner_settings() -> dict[str, Any]:
         "openai_daily_budget_usd": float(os.getenv("RESEARCH_DAILY_BUDGET_USD") or "1.0"),
         "openai_per_job_budget_usd": float(os.getenv("RESEARCH_PER_JOB_BUDGET_USD") or "0.50"),
         "openai_paid_web_search_authorized": False,
+        # Narrow owner grant: paid web search for product list prices on
+        # value-blocked opportunities only (owner, 2026-12-09).
+        "openai_web_price_lookup_authorized": False,
         "default_search": {
             "jurisdictions": ["federal", "state", "local"],
             "product_only": True,

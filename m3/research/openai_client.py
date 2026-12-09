@@ -627,6 +627,7 @@ def web_research(
     force_search: bool = True,
     job_spent_usd: Decimal = Decimal("0"),
     json_schema_hint: str | None = None,
+    authorization_key: str = "openai_paid_web_search_authorized",
 ) -> dict[str, Any]:
     """Run one budgeted Responses API call with web_search. Returns evidence package."""
     ready, reason = openai_ready()
@@ -640,7 +641,7 @@ def web_research(
     try:
         from m3.policy.owner_settings import load_owner_settings
 
-        if not bool(load_owner_settings().get("openai_paid_web_search_authorized")):
+        if not bool(load_owner_settings().get(authorization_key)):
             return {
                 "ok": False,
                 "error": "paid_web_search_not_authorized",
