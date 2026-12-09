@@ -6842,6 +6842,68 @@ def _web_price_prompt(opp: Opportunity, lines: list[dict[str, Any]]) -> str:
     )
 
 
+# Solicitation / award mirrors: their numbers are other buys, not list prices.
+_WEB_PRICE_NOT_LIST_SITES = re.compile(
+    r"(?i)(^|\.)(sam\.gov|sam\.directory|fedsift\.app|govtribe\.com|highergov\.com|"
+    r"retryvr\.com|govspend\.com|bidnetdirect\.com|usaspending\.gov|fpds\.gov|"
+    r"dibbs\.bsm\.dla\.mil|govwin\.com|bidlink\.net)$"
+)
+
+
+def _url_key(url: str) -> str:
+    return url.split("#", 1)[0].split("?", 1)[0].rstrip("/").lower()
+
+
+def _accept_web_price_items(
+    parsed: dict[str, Any] | None,
+    lines: list[dict[str, Any]],
+    cited_urls: set[str] | None,
+) -> list[dict[str, Any]]:
+    """Keep only prices quoted on a real seller/list page for the same product.
+
+    ``cited_urls=None`` re-checks an already-kept response whose search sources
+    were not captured; the price-in-evidence and site rules still apply.
+    """
+    from urllib.parse import urlparse
+
+    cited = {_url_key(u) for u in (cited_urls or set())}
+    matches: list[dict[str, Any]] = []
+    for item in (parsed or {}).get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            idx = int(item.get("line"))
+            price = float(item.get("unit_price"))
+        except (TypeError, ValueError):
+            continue
+        url = str(item.get("source_url") or "")
+        evidence = str(item.get("evidence") or "")
+        if not (0 <= idx < len(lines)) or not (0 < price < _ABSURD_UNIT_PRICE_USD):
+            continue
+        if str(item.get("product_match") or "") not in {"exact", "equivalent"}:
+            continue
+        host = (urlparse(url).hostname or "").lower()
+        if not url.startswith("http") or not host or _WEB_PRICE_NOT_LIST_SITES.search(host):
+            continue
+        if cited_urls is not None and _url_key(url) not in cited:
+            continue
+        digits = re.sub(r"[^\d]", "", evidence)
+        whole = str(int(price)) if price >= 1 else ""
+        if not whole or whole not in digits:
+            continue
+        matches.append(
+            {
+                "description": str(lines[idx].get("description") or "")[:160],
+                "mpn": lines[idx].get("mpn"),
+                "published_price": round(price, 2),
+                "source_url": url,
+                "price_basis": f"web_list_price_{item.get('product_match')}",
+                "evidence": evidence[:240],
+            }
+        )
+    return matches
+
+
 def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
     """Owner-authorized paid web search for list prices on value-only blocked rows.
 
@@ -6940,33 +7002,8 @@ def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
                 break
             out["looked_up"] += 1
             cited = {str(c.get("url") or "") for c in ai.get("citations") or []}
-            matches: list[dict[str, Any]] = []
             parsed = ai.get("parsed") if isinstance(ai.get("parsed"), dict) else {}
-            for item in parsed.get("items") or []:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    idx = int(item.get("line"))
-                    price = float(item.get("unit_price"))
-                except (TypeError, ValueError):
-                    continue
-                url = str(item.get("source_url") or "")
-                if not (0 <= idx < len(lines)) or not (0 < price < _ABSURD_UNIT_PRICE_USD):
-                    continue
-                if str(item.get("product_match") or "") not in {"exact", "equivalent"}:
-                    continue
-                if not url.startswith("http") or not any(url.split("?")[0] in c for c in cited):
-                    continue
-                matches.append(
-                    {
-                        "description": str(lines[idx].get("description") or "")[:160],
-                        "mpn": lines[idx].get("mpn"),
-                        "published_price": round(price, 2),
-                        "source_url": url,
-                        "price_basis": f"web_list_price_{item.get('product_match')}",
-                        "evidence": str(item.get("evidence") or "")[:240],
-                    }
-                )
+            matches = _accept_web_price_items(parsed, lines, cited)
             raw = _raw(opp)
             raw["web_list_prices"] = {
                 "at": _utc(),

@@ -95,6 +95,15 @@ def _citations(resp: Any) -> list[dict[str, str]]:
     cites: list[dict[str, str]] = []
     seen: set[str] = set()
     for item in getattr(resp, "output", None) or []:
+        # JSON-only answers carry no url_citation annotations; the searched
+        # pages are listed on the web_search_call action instead.
+        action = getattr(item, "action", None) or (item.get("action") if isinstance(item, dict) else None)
+        sources = getattr(action, "sources", None) or (action.get("sources") if isinstance(action, dict) else None)
+        for src in sources or []:
+            url = getattr(src, "url", None) or (src.get("url") if isinstance(src, dict) else None) or ""
+            if url and url not in seen:
+                seen.add(url)
+                cites.append({"url": url, "title": ""})
         content = getattr(item, "content", None)
         if content is None and isinstance(item, dict):
             content = item.get("content")

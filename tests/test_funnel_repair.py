@@ -107,6 +107,25 @@ def test_web_list_price_prices_matching_line_only():
     assert est["Evolv Express Dual Lane"]["line_total"] is None
 
 
+def test_web_price_acceptance_rejects_mirrors_and_mismatched_quotes():
+    from m3.research.auto_pipeline import _accept_web_price_items
+
+    lines = [{"description": "Big Pig Traps", "quantity": "30"}, {"description": "Valve stem fastener", "quantity": "2"},
+             {"description": "Tire machine", "quantity": "1"}]
+    parsed = {"items": [
+        {"line": 0, "unit_price": 5695.0, "source_url": "https://bigpigtrap.com/collections/big-pig-traps",
+         "product_match": "exact", "evidence": "Panel Trap w/HogEye Camera From $5,695.00 USD"},
+        {"line": 1, "unit_price": 8600.0, "source_url": "https://sam.directory/opportunities/48-retainer",
+         "product_match": "exact", "evidence": "Last paid $8,600.00 Jun 17, 2021"},
+        {"line": 2, "unit_price": 9535.0, "source_url": "https://www.autozonepro.com/catalog.pdf#page=3",
+         "product_match": "exact", "evidence": "HOFEEWB765AP $6,539.99"},
+    ]}
+    got = _accept_web_price_items(parsed, lines, None)
+    assert [m["description"] for m in got] == ["Big Pig Traps"]
+    assert _accept_web_price_items(parsed, lines, {"https://other.example/x"}) == []
+    assert len(_accept_web_price_items(parsed, lines, {"https://bigpigtrap.com/collections/big-pig-traps?x=1"})) == 1
+
+
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
     from m3.policy import owner_settings
     from m3.research.auto_pipeline import run_web_list_price_batch
