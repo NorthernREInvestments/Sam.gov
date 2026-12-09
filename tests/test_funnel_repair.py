@@ -69,6 +69,13 @@ def test_worth_entered_display_marks_recent_as_new():
     assert worth_entered_display(None) == (None, False)
 
 
+def test_overhaul_kit_is_a_product_not_a_service():
+    from m3.research.auto_pipeline import _NOT_BIDDABLE_PRODUCT_RE
+
+    assert not _NOT_BIDDABLE_PRODUCT_RE.search("Warping Capstan Overhaul KIT")
+    assert _NOT_BIDDABLE_PRODUCT_RE.search("Engine overhaul and repair")
+
+
 def test_repair_lane_is_supervised():
     import inspect
 

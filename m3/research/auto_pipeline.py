@@ -1074,7 +1074,7 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"marketplace\s+for\s+acquisition|\bMAPS\b|"
     r"barracks|wastewater|water\s+treatment\s+plant\s+operators?|"
     r"trash\s+removal|refuse\s+removal|\be-?911\b|911\s+evolution|"
-    r"\binsurance\b|\boverhaul\b|flush\s+tank|haul\s+systems?|"
+    r"\binsurance\b|\boverhaul\b(?!\s+kits?\b)|flush\s+tank|haul\s+systems?|"
     r"lie-?down\s+zone|contractor\s+lie-?down|"
     r"bread\s+requirement|\bcafe\b|life\s+and\s+ad\s*(?:and|&)\s*d|"
     r"commercial\s+corridor|printing:\s*title\s+forms|"
