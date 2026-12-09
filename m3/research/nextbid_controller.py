@@ -324,10 +324,21 @@ def _rollover_budget_day_if_needed(state: dict[str, Any]) -> dict[str, Any]:
     """Roll day_used on Denver midnight. Unscoped ops also reset test_used daily.
 
     Campaign scopes (002M/002Q/doc recovery) keep lifetime test_used.
+    If a prior UTC ``date.today()`` raced ahead of Denver, snap the label back
+    without wiping counters (avoids a free second daily allotment).
     """
     today = _budget_day_key()
-    if state.get("day") == today:
+    prev = str(state.get("day") or "")
+    if prev == today:
         return state
+    try:
+        prev_d = date.fromisoformat(prev)
+        today_d = date.fromisoformat(today)
+        if prev_d > today_d:
+            state["day"] = today
+            return state
+    except Exception:
+        pass
     state["day"] = today
     state["day_used"] = 0
     state["day_reserved"] = 0
