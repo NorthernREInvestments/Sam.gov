@@ -47,7 +47,13 @@ def get_engine():
             pool_recycle=180,
             pool_timeout=10,
             connect_args={
-                "options": "-c idle_in_transaction_session_timeout=90000 -c statement_timeout=120000"
+                "options": "-c idle_in_transaction_session_timeout=90000 -c statement_timeout=120000",
+                # Railway proxy drops idle SSL sockets silently; without keepalives a
+                # read on a dead socket blocks forever (wedged the budget lock).
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
             },
         )
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, expire_on_commit=False)
