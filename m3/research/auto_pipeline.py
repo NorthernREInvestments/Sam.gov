@@ -607,6 +607,8 @@ def _line_item_value_estimates(
                         break
             if unit is None:
                 for m in catalog_matches:
+                    if str(m.get("price_basis") or "").startswith("web_list_price"):
+                        continue
                     mtokens = _desc_tokens(m.get("description"))
                     if ltokens and (ltokens & mtokens):
                         unit = float(m["published_price"])
@@ -6846,8 +6848,9 @@ def _web_price_prompt(opp: Opportunity, lines: list[dict[str, Any]]) -> str:
 _WEB_PRICE_NOT_LIST_SITES = re.compile(
     r"(?i)(^|\.)(sam\.gov|sam\.directory|fedsift\.app|govtribe\.com|highergov\.com|"
     r"retryvr\.com|govspend\.com|bidnetdirect\.com|usaspending\.gov|fpds\.gov|"
-    r"dibbs\.bsm\.dla\.mil|govwin\.com|bidlink\.net)$"
+    r"dibbs\.bsm\.dla\.mil|govwin\.com|bidlink\.net|bidbanana\.com)$"
 )
+_WEB_PRICE_GUESS_RE = re.compile(r"(?i)\b(typical|typically|based on|estimate[sd]?|approximately|~|range|ranging)\b|~")
 
 
 def _url_key(url: str) -> str:
@@ -6886,6 +6889,8 @@ def _accept_web_price_items(
         if not url.startswith("http") or not host or _WEB_PRICE_NOT_LIST_SITES.search(host):
             continue
         if cited_urls is not None and _url_key(url) not in cited:
+            continue
+        if _WEB_PRICE_GUESS_RE.search(evidence):
             continue
         digits = re.sub(r"[^\d]", "", evidence)
         whole = str(int(price)) if price >= 1 else ""

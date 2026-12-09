@@ -87,6 +87,7 @@ def test_web_list_price_prices_matching_line_only():
                 "line_items": [
                     {"description": "Evolv Express Dual Lane", "quantity": "5"},
                     {"description": "Handheld Metal Detectors", "quantity": "10"},
+                    {"description": "Metal Detectors Training", "quantity": "1"},
                 ],
             },
             "web_list_prices": {
@@ -105,6 +106,7 @@ def test_web_list_price_prices_matching_line_only():
     assert est["Handheld Metal Detectors"]["line_total"] == 2500.0
     assert est["Handheld Metal Detectors"]["price_source"].startswith("catalog_published_price")
     assert est["Evolv Express Dual Lane"]["line_total"] is None
+    assert est["Metal Detectors Training"]["line_total"] is None
 
 
 def test_web_price_acceptance_rejects_mirrors_and_mismatched_quotes():
@@ -122,6 +124,9 @@ def test_web_price_acceptance_rejects_mirrors_and_mismatched_quotes():
     ]}
     got = _accept_web_price_items(parsed, lines, None)
     assert [m["description"] for m in got] == ["Big Pig Traps"]
+    guess = {"items": [{"line": 0, "unit_price": 5000.0, "source_url": "https://shop.example/m",
+                        "product_match": "exact", "evidence": "Based on typical monitors (~$5,000-$10,000 each)"}]}
+    assert _accept_web_price_items(guess, lines, None) == []
     assert _accept_web_price_items(parsed, lines, {"https://other.example/x"}) == []
     assert len(_accept_web_price_items(parsed, lines, {"https://bigpigtrap.com/collections/big-pig-traps?x=1"})) == 1
 
