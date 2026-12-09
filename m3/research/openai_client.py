@@ -675,6 +675,9 @@ def web_research(
         )
     except BudgetDenied as e:
         return {"ok": False, "error": e.reason, "paid": False, "budget_denied": True, "items": [], "citations": []}
+    # Web search can outlast idle_in_transaction_session_timeout (90s); never
+    # hold a transaction open across the HTTP call or the spend commit dies.
+    db.commit()
 
     settings = get_settings()
     try:
