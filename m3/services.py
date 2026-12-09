@@ -168,6 +168,44 @@ def save_opportunity(
                 continue  # never downgrade operator provenance
             if k == "status":
                 continue  # preserve lifecycle status on re-save
+            if k == "raw_evidence":
+                # Promote/re-save must never wipe research progress (doc/dual/
+                # value/auto_pipeline). Merge listing evidence onto existing.
+                prior = (
+                    dict(existing.raw_evidence)
+                    if isinstance(existing.raw_evidence, dict)
+                    else {}
+                )
+                incoming = v if isinstance(v, dict) else {}
+                merged = {**prior, **incoming}
+                # Keep structured research blobs from prior when incoming omits them.
+                for preserve_key in (
+                    "auto_pipeline",
+                    "doc_capture",
+                    "package_retrieval",
+                    "dual_pass",
+                    "value_research",
+                    "commercial_promise",
+                    "historical_pricing",
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "case",
+                    "worth_reviewing_commercial",
+                    "worth_reviewing_at",
+                    "worth_reviewing_blockers",
+                    "owner_pursuit_review",
+                    "paid_nextbid_reuse",
+                    "notice_id",
+                    "sam_notice_id",
+                ):
+                    if preserve_key in prior and (
+                        preserve_key not in incoming
+                        or incoming.get(preserve_key) in (None, "", {}, [])
+                    ):
+                        merged[preserve_key] = prior[preserve_key]
+                setattr(existing, k, merged)
+                continue
             setattr(existing, k, v)
         db.add(existing)
         record_audit(

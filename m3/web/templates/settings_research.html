@@ -94,6 +94,38 @@
     });
   })();
   </script>
+  {% if sam_sheet_import and sam_sheet_import.status in ['queued','running'] %}
+  <div class="flash ok" id="sam-sheet-live" style="margin-top:1rem" data-sam-import-poll>
+    Import <strong>{{ sam_sheet_import.status }}</strong>
+    {% if sam_sheet_import.file %} · {{ sam_sheet_import.file }}{% endif %}
+    — {{ sam_sheet_import.message or 'Running on Railway (safe to close this tab).' }}
+  </div>
+  <script>
+  (function () {
+    var el = document.querySelector('[data-sam-import-poll]');
+    if (!el) return;
+    var n = 0;
+    var t = setInterval(function () {
+      n += 1;
+      fetch('/settings/research/sam-sheet/status', {credentials: 'same-origin'})
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          var s = (d && d.import) || {};
+          if (!s.status) return;
+          el.innerHTML = 'Import <strong>' + s.status + '</strong>'
+            + (s.file ? ' · ' + s.file : '')
+            + ' — ' + (s.message || '');
+          if (s.status === 'done' || s.status === 'error') {
+            clearInterval(t);
+            if (s.status === 'done') location.reload();
+          }
+        })
+        .catch(function () {});
+      if (n > 120) clearInterval(t);
+    }, 5000);
+  })();
+  </script>
+  {% endif %}
   {% if sam_sheet_last %}
   <dl class="kv" style="margin-top:1rem">
     <dt>Last import</dt><dd>{{ sam_sheet_last.imported_at }} · {{ sam_sheet_last.file }}</dd>

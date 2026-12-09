@@ -67,6 +67,12 @@ def _write_status(payload: dict[str, Any]) -> None:
 
 
 def parallel_lanes_enabled() -> bool:
+    # Durable pause on volume — survives SSH stop that only hits a one-off process.
+    try:
+        if (LOG_DIR / "PAUSE").exists():
+            return False
+    except Exception:
+        pass
     raw = (os.getenv("M3_PARALLEL_LANES_ENABLED") or "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
 
@@ -141,9 +147,11 @@ def _classify_loop(stop: threading.Event) -> None:
                     f"retag#{n} empty={rt.get('empty')} files={rt.get('files')} "
                     f"links={rt.get('links')} cand={rt.get('candidates')}"
                 )
-            c = run_free_resource_classify_batch(limit=200, max_workers=20)
+            # Keep worker depth modest — 20+ concurrent sessions held open across
+            # SAM HTTP starved the web pool and hung login (2026-12-08).
+            c = run_free_resource_classify_batch(limit=80, max_workers=6)
             p = run_parallel_doc_capture_batch(
-                limit=80, max_workers=20, max_steps_per_opp=2, lane="portal_links"
+                limit=40, max_workers=6, max_steps_per_opp=2, lane="portal_links"
             )
             if n % 5 == 0:
                 snap = accounting_doc_capture_snapshot()
@@ -164,6 +172,29 @@ def _classify_loop(stop: threading.Event) -> None:
             _log(f"classify_err {type(exc).__name__}:{exc}"[:240])
             time.sleep(8)
         time.sleep(0.3)
+
+
+def _repair_loop(stop: threading.Event) -> None:
+    """Self-heal what used to need an operator SSH session: blob paths and Worth stamps."""
+    from m3.research.auto_pipeline import (
+        apply_worth_for_ready_batch,
+        heal_package_blob_paths_batch,
+    )
+
+    n = 0
+    while not stop.is_set():
+        n += 1
+        try:
+            h = heal_package_blob_paths_batch(limit=400)
+            w = apply_worth_for_ready_batch(limit=150)
+            _log(
+                f"repair#{n} blobs_scanned={h.get('scanned')} healed={h.get('healed')} "
+                f"restored={h.get('restored_missing')} worth_cand={w.get('candidates')} "
+                f"worth_promoted={w.get('promoted')} err={h.get('error') or w.get('error')}"
+            )
+        except Exception as exc:
+            _log(f"repair_err {type(exc).__name__}:{exc}"[:240])
+        stop.wait(180)
 
 
 def _funnel_loop(stop: threading.Event) -> None:
@@ -352,8 +383,8 @@ def _pdf_loop(stop: threading.Event) -> None:
             # funnel/OpenAI are not starved (PDF runs beside — not over — them).
             _apply_pdf_soft_cap(used >= int(sb.pdf_daily_budget() or 0))
             r = run_parallel_doc_capture_batch(
-                limit=80,
-                max_workers=12,
+                limit=40,
+                max_workers=6,
                 max_steps_per_opp=2,
                 lane="sam_files",
             )
@@ -397,6 +428,7 @@ def _supervisor_main() -> None:
         ("funnel", lambda: _funnel_loop(stop)),
         ("nextbid", lambda: _nextbid_loop(stop)),
         ("pdf", lambda: _pdf_loop(stop)),
+        ("repair", lambda: _repair_loop(stop)),
     ]
     threads: dict[str, threading.Thread] = {}
 
@@ -604,6 +636,9 @@ def ensure_parallel_lanes_alive() -> dict[str, Any]:
     Safe to call from app boot and a recurring watchdog thread. Never sits idle
     while work remains — owner hard rule 2026-12-08.
     """
+    if not parallel_lanes_enabled():
+        _log("ensure_alive skipped disabled")
+        return {"action": "disabled", "age_sec": heartbeat_age_sec(), "supervisor_alive": False}
     age = heartbeat_age_sec()
     st = parallel_lanes_status()
     alive = bool(st.get("supervisor_alive"))

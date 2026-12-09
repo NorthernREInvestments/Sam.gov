@@ -624,11 +624,21 @@ def _is_active(row: dict[str, Any], inv: dict[str, str]) -> bool:
     return _cell(row, inv, "active_flag").lower() in {"yes", "true", "1", "y", "active"}
 
 
-def dedupe_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """One record per Notice ID. Amendments/repeats keep the latest posting.
+def _exact_title_key(title: Any) -> str:
+    """Owner rule: duplicate only when every word matches 100% (exact title).
 
-    Cross-import duplicates are handled downstream by the external_key
-    upsert in promote (an existing record is updated, never duplicated).
+    Normalize only surrounding/repeated whitespace so copy/paste padding does
+    not create a false miss — never fuzzy, never case-fold, never stem.
+    """
+    return re.sub(r"\s+", " ", str(title or "").strip())
+
+
+def dedupe_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """One record per Notice ID, then exact-title collapse (100% word match).
+
+    Amendments/repeats keep the latest posting. Cross-import duplicates are
+    handled downstream by the external_key upsert in promote (an existing
+    record is updated, never duplicated).
     """
     by_key: dict[str, dict[str, Any]] = {}
     removed = 0
@@ -645,7 +655,32 @@ def dedupe_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int
         new_posted = _parse_date(it.get("posted_at")) or datetime.min.replace(tzinfo=timezone.utc)
         if new_posted >= prev_posted:
             by_key[key] = it
-    return list(by_key.values()), removed
+
+    # Second pass: identical titles (all words 100%) collapse only when the
+    # solicitation number also matches (or one side lacks Sol#). Different
+    # Sol# with the same short title (e.g. many "53--GASKET" RFQs) stay.
+    by_title: dict[str, dict[str, Any]] = {}
+    title_removed = 0
+    for it in by_key.values():
+        tkey = _exact_title_key(it.get("title"))
+        sol = str(it.get("solicitation_number") or "").strip()
+        if not tkey or tkey.lower() == "untitled":
+            by_title[f"__noidx__:{it.get('external_key')}"] = it
+            continue
+        # Bucket by exact title + sol so distinct contracts are not merged.
+        bucket = f"{tkey}||{sol}" if sol else tkey
+        prev = by_title.get(bucket)
+        if prev is None:
+            by_title[bucket] = it
+            continue
+        title_removed += 1
+        prev_posted = _parse_date(prev.get("posted_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        new_posted = _parse_date(it.get("posted_at")) or datetime.min.replace(tzinfo=timezone.utc)
+        prev_nid = bool(prev.get("notice_id"))
+        new_nid = bool(it.get("notice_id"))
+        if (new_nid and not prev_nid) or (new_nid == prev_nid and new_posted >= prev_posted):
+            by_title[bucket] = it
+    return list(by_title.values()), removed + title_removed
 
 
 def rank_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -797,6 +832,16 @@ def run_sheet_import_file(
         if shortlist
         else {"kept_count": 0, "trashed_count": 0, "steps": []}
     )
+    # After promote: surface Notice IDs on raw_evidence + drop exact-title DB dupes.
+    # Never fail the import if hygiene cannot reach the DB (unit tests / offline).
+    try:
+        hygiene = apply_post_import_hygiene(shortlist)
+    except Exception as exc:  # noqa: BLE001
+        hygiene = {
+            "notice_ids_synced": 0,
+            "exact_title_duplicates_archived": 0,
+            "hygiene_error": f"{type(exc).__name__}:{exc}"[:200],
+        }
     save_solicitation_fingerprints(merged_fps, file_sha=content_sha)
     summary = {
         "ok": True,
@@ -820,6 +865,8 @@ def run_sheet_import_file(
         "steps": pipeline.get("steps"),
         "sam_search_calls_used": 0,
         "mapping": mapping,
+        "notice_ids_synced": hygiene.get("notice_ids_synced"),
+        "exact_title_duplicates_archived": hygiene.get("exact_title_duplicates_archived"),
     }
     last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     return summary
@@ -835,3 +882,315 @@ def run_sheet_import(
     """Bytes-based import for small files (kept for tests/callers)."""
     saved = save_upload(content, filename)
     return run_sheet_import_file(saved, filename, mapping_override=mapping_override, max_new=max_new)
+
+
+# ---------------------------------------------------------------- background import (never-stop)
+# Owner rule: sheet import must not depend on the browser tab, laptop, or a
+# long-held HTTP request. File lands on the Railway volume; a daemon thread
+# finishes screening even if the tab closes. Research lanes keep running.
+
+_import_worker_lock = None  # lazy threading.Lock
+_import_worker_started = False
+
+
+def import_jobs_dir() -> Path:
+    p = sheet_store_dir() / "jobs"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def import_status_path() -> Path:
+    return sheet_store_dir() / "import_status.json"
+
+
+def load_import_status() -> dict[str, Any] | None:
+    path = import_status_path()
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _write_import_status(payload: dict[str, Any]) -> None:
+    import_status_path().write_text(
+        json.dumps(payload, indent=2, default=str),
+        encoding="utf-8",
+    )
+
+
+def enqueue_sheet_import(
+    stored_filename: str,
+    *,
+    mapping_override: dict[str, str] | None = None,
+    max_new: int | None = None,
+) -> dict[str, Any]:
+    """Queue a durable import job on the volume and ensure the worker is up."""
+    import threading
+    import uuid as _uuid
+
+    inbox = sheet_store_dir() / "inbox"
+    path = inbox / Path(stored_filename).name
+    if not path.exists():
+        raise FileNotFoundError(f"sheet_missing:{stored_filename}")
+    job_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + _uuid.uuid4().hex[:8]
+    job = {
+        "id": job_id,
+        "status": "queued",
+        "queued_at": datetime.now(timezone.utc).isoformat(),
+        "stored_file": path.name,
+        "mapping_override": mapping_override or {},
+        "max_new": max_new,
+    }
+    job_path = import_jobs_dir() / f"{job_id}.json"
+    job_path.write_text(json.dumps(job, indent=2, default=str), encoding="utf-8")
+    _write_import_status(
+        {
+            "status": "queued",
+            "job_id": job_id,
+            "file": path.name,
+            "queued_at": job["queued_at"],
+            "message": "Import queued on Railway — safe to close this tab.",
+        }
+    )
+    start_sheet_import_worker()
+    return {"ok": True, "job_id": job_id, "file": path.name, "status": "queued"}
+
+
+def _run_one_import_job(job_path: Path) -> None:
+    try:
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _write_import_status(
+            {
+                "status": "error",
+                "error": f"job_unreadable:{type(exc).__name__}:{exc}"[:200],
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        job_path.rename(job_path.with_suffix(".bad"))
+        return
+    job["status"] = "running"
+    job["started_at"] = datetime.now(timezone.utc).isoformat()
+    job_path.write_text(json.dumps(job, indent=2, default=str), encoding="utf-8")
+    _write_import_status(
+        {
+            "status": "running",
+            "job_id": job.get("id"),
+            "file": job.get("stored_file"),
+            "started_at": job["started_at"],
+            "message": "Scanning and screening on Railway (tab can be closed).",
+        }
+    )
+    inbox = sheet_store_dir() / "inbox"
+    path = inbox / Path(str(job.get("stored_file") or "")).name
+    try:
+        if not path.exists():
+            raise FileNotFoundError(f"sheet_missing:{path.name}")
+        summary = run_sheet_import_file(
+            path,
+            path.name,
+            mapping_override=job.get("mapping_override") or None,
+            max_new=job.get("max_new"),
+        )
+        job["status"] = "done"
+        job["finished_at"] = datetime.now(timezone.utc).isoformat()
+        job["summary"] = {
+            k: summary.get(k)
+            for k in (
+                "ok",
+                "rows_in_file",
+                "shortlisted",
+                "kept_count",
+                "trashed_count",
+                "duplicates_removed",
+                "identical_file_skipped",
+            )
+        }
+        job_path.write_text(json.dumps(job, indent=2, default=str), encoding="utf-8")
+        done = job_path.with_suffix(".done.json")
+        job_path.rename(done)
+        _write_import_status(
+            {
+                "status": "done",
+                "job_id": job.get("id"),
+                "file": job.get("stored_file"),
+                "finished_at": job["finished_at"],
+                "summary": job["summary"],
+                "message": "Import finished.",
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        job["status"] = "error"
+        job["finished_at"] = datetime.now(timezone.utc).isoformat()
+        job["error"] = f"{type(exc).__name__}:{exc}"[:400]
+        job_path.write_text(json.dumps(job, indent=2, default=str), encoding="utf-8")
+        err = job_path.with_suffix(".error.json")
+        try:
+            job_path.rename(err)
+        except Exception:
+            pass
+        _write_import_status(
+            {
+                "status": "error",
+                "job_id": job.get("id"),
+                "file": job.get("stored_file"),
+                "finished_at": job["finished_at"],
+                "error": job["error"],
+                "message": "Import failed — job left on volume for retry.",
+            }
+        )
+
+
+def start_sheet_import_worker() -> bool:
+    """Idempotent in-process worker — survives browser close; dies only with the app."""
+    import threading
+    import time as _time
+
+    global _import_worker_lock, _import_worker_started
+    if _import_worker_lock is None:
+        _import_worker_lock = threading.Lock()
+    with _import_worker_lock:
+        if _import_worker_started:
+            return False
+        _import_worker_started = True
+
+    def _loop() -> None:
+        while True:
+            try:
+                jobs = sorted(
+                    j
+                    for j in import_jobs_dir().iterdir()
+                    if j.is_file()
+                    and j.suffix == ".json"
+                    and not j.name.endswith((".done.json", ".error.json", ".bad.json"))
+                )
+                for job_path in jobs:
+                    _run_one_import_job(job_path)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    _write_import_status(
+                        {
+                            "status": "worker_error",
+                            "error": f"{type(exc).__name__}:{exc}"[:200],
+                            "at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                except Exception:
+                    pass
+            _time.sleep(3)
+
+    threading.Thread(target=_loop, name="sam-sheet-import-worker", daemon=True).start()
+    return True
+
+
+def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Sync Notice IDs onto raw_evidence and archive exact-title duplicates.
+
+    Owner rule: delete duplicates only when titles match ALL words 100%.
+    Prefer keeping the row with a SAM notice id / worth flag / newest update.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from m3.db import SessionLocal
+    from m3.models import Opportunity
+    from m3.provenance import ACTIVE_OPP_STATUSES
+
+    synced = 0
+    archived = 0
+    db = SessionLocal()
+    try:
+        # 1) Backfill notice_id/sam_notice_id from sam:{hex} external_key.
+        for opp in (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+            .yield_per(400)
+        ):
+            ek = str(opp.external_key or "")
+            if not ek.lower().startswith("sam:") or len(ek) <= 4:
+                continue
+            nid = ek.split(":", 1)[1].strip()
+            if not nid or not _HEX32_RE.fullmatch(nid):
+                continue
+            raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+            raw = dict(raw)
+            changed = False
+            if str(raw.get("notice_id") or "").strip() != nid:
+                raw["notice_id"] = nid
+                changed = True
+            if str(raw.get("sam_notice_id") or "").strip() != nid:
+                raw["sam_notice_id"] = nid
+                changed = True
+            if changed:
+                opp.raw_evidence = raw
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(opp)
+                synced += 1
+            if synced and synced % 200 == 0:
+                db.commit()
+        db.commit()
+
+        # 2) Exact-title duplicates (100% word match) — archive extras.
+        # Keep one per exact title; prefer worth → has notice → researched → newest.
+        by_title: dict[str, list[Opportunity]] = {}
+        for opp in (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
+            .yield_per(400)
+        ):
+            tkey = _exact_title_key(opp.title)
+            if not tkey or tkey.lower() == "untitled":
+                continue
+            by_title.setdefault(tkey, []).append(opp)
+
+        def _keep_score(o: Opportunity) -> tuple:
+            raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+            worth = 1 if (raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")) else 0
+            has_nid = 1 if (
+                str(raw.get("notice_id") or raw.get("sam_notice_id") or "").strip()
+                or str(o.external_key or "").lower().startswith("sam:")
+            ) else 0
+            doc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            researched = 1 if str(doc.get("status") or "").startswith("researched") else 0
+            updated = o.updated_at.timestamp() if o.updated_at else 0.0
+            return (worth, has_nid, researched, updated)
+
+        for _title, group in by_title.items():
+            if len(group) < 2:
+                continue
+            # Only collapse when rows share solicitation OR notice identity —
+            # identical short titles on different contracts stay.
+            buckets: dict[str, list[Opportunity]] = {}
+            for o in group:
+                raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+                nid = str(raw.get("notice_id") or raw.get("sam_notice_id") or "").strip()
+                if not nid and str(o.external_key or "").lower().startswith("sam:"):
+                    nid = str(o.external_key).split(":", 1)[1].strip()
+                sol = str(o.solicitation_number or "").strip()
+                ident = f"nid:{nid}" if nid else (f"sol:{sol}" if sol else "")
+                if not ident:
+                    continue
+                buckets.setdefault(ident, []).append(o)
+            for _ident, rows in buckets.items():
+                if len(rows) < 2:
+                    continue
+                rows_sorted = sorted(rows, key=_keep_score, reverse=True)
+                for dup in rows_sorted[1:]:
+                    note = (dup.notes or "").strip()
+                    tag = "SCRAPPED:exact_title_duplicate"
+                    if tag not in note:
+                        dup.notes = (note + "\n" + tag).strip() if note else tag
+                    dup.status = "archived"
+                    db.add(dup)
+                    archived += 1
+        db.commit()
+    finally:
+        db.close()
+    return {
+        "notice_ids_synced": synced,
+        "exact_title_duplicates_archived": archived,
+    }

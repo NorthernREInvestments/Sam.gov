@@ -2,6 +2,53 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-08 — In-app repair lane (no operator SSH needed)
+
+- New `repair` parallel lane (every 3 min): pages through package docs with
+  host-local / `missing_blob` paths and re-points them at bytes that exist on
+  `/data`; stamps Worth on dual-complete valued rows whose gate already passes
+  (owner holds and value hard-stops still enforced).
+- Historical pricing falls back to the line-item NSN when dual only recorded
+  it on a line.
+
+## 2026-12-08 — Worth path: blob path heal + promote no-wipe
+
+- Dual-pass resolves Windows laptop `storage_path` values onto
+  `/data/package_blobs` (was treating present PDFs as missing blobs and
+  reopening doc_capture forever).
+- `save_opportunity` merges `raw_evidence` on re-promote so sheet/import
+  updates no longer wipe doc/dual/value/auto_pipeline progress.
+- Four-phase falls through to legacy dual/worth_gate when coverage is
+  incomplete or dual reopened — stops monopolizing the ladder.
+- Package step re-pulls SAM when `downloaded_count>0` but no real bytes
+  exist on `/data` (phantom package rows were skipping the API forever).
+
+## 2026-12-08 — Never-stop sheet import (tab-safe)
+
+- SAM sheet Confirm→Import queues a durable job on `/data/sam_sheet/jobs`
+  and returns immediately; in-app worker finishes screening if the tab/laptop
+  closes. Status at `/settings/research/sam-sheet/status`.
+- Permanent rule: uploads must not pause research or require redeploy;
+  Railway in-app runners are the only overnight authority.
+
+## 2026-12-08 — Login unblock: stop idle-in-transaction stampede
+
+- Classify workers release DB before SAM HTTP (was flooding Postgres with
+  idle-in-transaction and starving login after sign-in).
+- Parallel lane worker depth capped (6) so web requests keep pool headroom.
+- `/healthz` is cheap again; detail moved to `/healthz/detail`.
+- Watchdog respects `M3_PARALLEL_LANES_ENABLED=0` (no force-restart when paused).
+
+## 2026-12-08 — SAM Notice ID on rows + exact-title dedupe
+
+- Sheet import + promote now persist `notice_id` / `sam_notice_id` on
+  `raw_evidence` (not only inside `external_key`), so UI never shows a blank
+  Sam Notice ID for federal SAM rows.
+- Upload dedupe: Notice ID first, then exact title (all words 100%) when Sol#
+  matches — no fuzzy title merges. Post-import hygiene archives DB duplicates
+  the same way.
+- Live backfill synced ~11k notice IDs; archived ~4.4k exact title+Sol# dupes.
+
 ## 2026-12-08 — Account every doc + never sit idle
 
 - `doc_capture.resource_class` = files|links|empty on every classify stamp;

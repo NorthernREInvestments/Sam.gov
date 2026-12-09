@@ -8,7 +8,7 @@
 {% else %}
 <p class="lead">File: <strong>{{ filename }}</strong> · {{ row_count }} rows. Below is how the system reads each column — check the sample values, correct anything wrong, then import. Your corrections are remembered, so tomorrow's upload of the same export should need no changes. Importing uses <strong>0 SAM.gov search calls</strong>.</p>
 {% for w in warnings %}<div class="flash err">{{ w }}</div>{% endfor %}
-<form method="post" action="/settings/research/sam-sheet/import" onsubmit="var b=document.getElementById('sam-import-btn'); b.disabled=true; b.textContent='Importing… server is scanning the file and screening notices (under a minute for the full export). Do not close this tab.';">
+<form method="post" action="/settings/research/sam-sheet/import" onsubmit="var b=document.getElementById('sam-import-btn'); b.disabled=true; b.textContent='Queuing on Railway… you can close this tab after redirect.';">
   <input type="hidden" name="stored_file" value="{{ stored_file }}">
   <div class="table-wrap panel">
   <table>
@@ -33,7 +33,7 @@
     </tbody>
   </table>
   </div>
-  <p class="muted">* Notice ID, Title, and Response deadline matter most: Notice ID keys every later API investigation call, and undated notices can't be promoted as active. Duplicates are merged automatically (one record per Notice ID; records already in the system are updated, never duplicated). Leave the max at 0 to take everything the file offers.</p>
+  <p class="muted">* Notice ID, Title, and Response deadline matter most: Notice ID keys every later API investigation call, and undated notices can't be promoted as active. Duplicates are merged automatically (one record per Notice ID, then exact title match — all words 100%; records already in the system are updated, never duplicated). Leave the max at 0 to take everything the file offers.</p>
   <div class="form-grid cols-2 panel">
     <label class="field"><span>Max notices to send into research (0 = no limit)</span><input type="number" name="max_new" value="0" min="0"></label>
     <div class="form-actions"><button type="submit" id="sam-import-btn">Confirm mapping &amp; import</button></div>

@@ -52,8 +52,17 @@ def test_ranking_soonest_deadline_first():
     assert ranked[0]["solicitation_number"] == "SOL-002"  # Dec 2026 before Jan 2027
 
 
+def _noop_hygiene(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sam_sheet,
+        "apply_post_import_hygiene",
+        lambda *_a, **_k: {"notice_ids_synced": 0, "exact_title_duplicates_archived": 0},
+    )
+
+
 def test_import_uses_zero_search_calls_and_caps_shortlist(tmp_path, monkeypatch):
     monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    _noop_hygiene(monkeypatch)
     (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
     captured = {}
 
@@ -124,6 +133,7 @@ def test_link_column_normalized_to_public_url():
 def test_awarded_rows_become_intel_not_bids(tmp_path, monkeypatch):
     """Awarded notices (winner/amount) are ledgered as intel, never shortlisted."""
     monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    _noop_hygiene(monkeypatch)
     captured = {}
 
     def fake_pipeline(items, **kwargs):
@@ -151,6 +161,7 @@ def test_awarded_rows_become_intel_not_bids(tmp_path, monkeypatch):
 
 def test_identical_file_and_unchanged_solicitation_skip(tmp_path, monkeypatch):
     monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    _noop_hygiene(monkeypatch)
     (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
     captured = {}
 
@@ -215,8 +226,31 @@ def test_dedupe_merges_same_notice_keeping_latest():
     assert kept["title"] == "Amended notice"  # latest posting wins
 
 
+def test_dedupe_exact_title_all_words():
+    csv_text = (
+        "NoticeId,Title,Sol#,PostedDate,ResponseDeadLine,Active\n"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,Exact Same Title Words,SOL-1,12/01/2026,12/30/2999,Yes\n"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,Exact Same Title Words,SOL-1,12/03/2026,12/30/2999,Yes\n"
+        "cccccccccccccccccccccccccccccccc,Different Title Entirely,SOL-3,12/01/2026,12/30/2999,Yes\n"
+        "dddddddddddddddddddddddddddddddd,Exact Same Title Words ,SOL-4,12/02/2026,12/30/2999,Yes\n"
+    )
+    headers, rows = sam_sheet.parse_sheet_bytes(csv_text.encode(), "title_dupes.csv")
+    detected = sam_sheet.detect_mapping(headers, rows)
+    inv = {v["field"]: h for h, v in detected.items() if v["field"]}
+    items = [sam_sheet.row_to_item(r, inv) for r in rows]
+    deduped, removed = sam_sheet.dedupe_items(items)
+    # SOL-1 duplicate collapsed (exact title + same sol); SOL-4 kept (different sol).
+    assert removed == 1 and len(deduped) == 3
+    sols = sorted(i["solicitation_number"] for i in deduped)
+    assert sols == ["SOL-1", "SOL-3", "SOL-4"]
+    kept_same = [i for i in deduped if i["solicitation_number"] == "SOL-1"][0]
+    assert kept_same["title"] == "Exact Same Title Words"
+    assert kept_same["notice_id"] == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"  # newest posting
+
+
 def test_uncapped_import_takes_everything(tmp_path, monkeypatch):
     monkeypatch.setattr(sam_sheet, "sheet_store_dir", lambda: tmp_path)
+    _noop_hygiene(monkeypatch)
     (tmp_path / "inbox").mkdir(parents=True, exist_ok=True)
     captured = {}
 

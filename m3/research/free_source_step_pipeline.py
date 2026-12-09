@@ -1930,6 +1930,14 @@ def promote_kept_to_opportunities(
                 if category:
                     ev["product_category"] = category
                 ev.update(item.get("evidence") or {})
+                # Persist Notice ID on the row (not only inside external_key) so
+                # UI/exports never show a blank Sam Notice ID for SAM keeps.
+                nid = str(it.get("notice_id") or "").strip()
+                if not nid and str(key).lower().startswith("sam:") and len(key) > 4:
+                    nid = key.split(":", 1)[1].strip()
+                if nid:
+                    ev["notice_id"] = nid
+                    ev["sam_notice_id"] = nid
                 # Persist live listing fields used for in-app SAM/amendment change detection.
                 for k in (
                     "modified_at",

@@ -3518,7 +3518,12 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         "buyer_name": opp.buyer_name,
         "agency": opp.buyer_name,
         "quantity": opp.quantity or dual0.get("quantity") or profile.get("quantity"),
-        "nsn": (raw0.get("nsn") or raw0.get("NSN") or dual0.get("nsn")),
+        "nsn": (
+            raw0.get("nsn")
+            or raw0.get("NSN")
+            or dual0.get("nsn")
+            or next((ln.get("nsn") for ln in line_items if ln.get("nsn")), None)
+        ),
         "mpn": _opportunity_mpn(opp),
         "manufacturer": mfr,
         "solicitation_number": opp.solicitation_number,
@@ -4991,7 +4996,29 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
         sam_saved_n = 0
         sam_attempted = False
         sam_external_links: list[dict[str, Any]] = []
-        if (opp.source_key or "") == "sam_gov" and not (pkg.downloaded_count or 0):
+        # Phantom rows (downloaded_count>0 but bytes missing on /data) must
+        # still hit SAM — otherwise dual loops forever on empty packages.
+        _real_pkg_bytes = False
+        try:
+            from pathlib import Path as _Path
+
+            from m3.models import PackageDocument as _PkgDoc
+            from m3.research.package import _resolve_doc_storage_path as _resolve_blob
+
+            for _d in (
+                db.query(_PkgDoc).filter(_PkgDoc.package_id == pkg.id).limit(40).all()
+            ):
+                _resolved = _resolve_blob(_d.storage_path)
+                if _resolved is not None and _resolved.is_file():
+                    _real_pkg_bytes = True
+                    break
+                _sp = str(_d.storage_path or "").replace("\\", "/")
+                if _sp and _Path(_sp).is_file():
+                    _real_pkg_bytes = True
+                    break
+        except Exception:
+            _real_pkg_bytes = bool(pkg.downloaded_count or 0)
+        if (opp.source_key or "") == "sam_gov" and not _real_pkg_bytes:
             # The portal package engine cannot see SAM.gov attachments. Pull
             # them through the SAM document API (PDF-budgeted, bytes kept on
             # the volume first) and register the bytes into the package so
@@ -6643,6 +6670,132 @@ def retag_classified_limbo_batch(*, limit: int = 500) -> dict[str, Any]:
     return {"ok": True, "candidates": len(ids), **stamped}
 
 
+_heal_blob_cursor: dict[str, Any] = {"after_id": None}
+
+
+def heal_package_blob_paths_batch(*, limit: int = 400) -> dict[str, Any]:
+    """Re-point package docs at bytes that exist on this volume.
+
+    Rows written by another host (Windows laptop paths, ``\\data\\...``) or
+    stamped ``missing_blob`` while the content-hash blob is present make dual
+    see an empty package and loop. Only rewrites a path when the file exists;
+    never clears a path.
+    """
+    from pathlib import Path
+
+    from m3.db import SessionLocal
+    from m3.models import PackageDocument
+    from m3.research.package import _resolve_doc_storage_path, content_store_root
+
+    db = SessionLocal()
+    out = {"scanned": 0, "healed": 0, "restored_missing": 0}
+    try:
+        q = db.query(PackageDocument).filter(
+            or_(
+                and_(
+                    PackageDocument.storage_path.isnot(None),
+                    ~PackageDocument.storage_path.like("/data/%"),
+                ),
+                and_(
+                    PackageDocument.download_status == "missing_blob",
+                    PackageDocument.content_hash.isnot(None),
+                ),
+            )
+        )
+        # Unfixable rows stay matched forever; page past them so the rest get a turn.
+        after_id = _heal_blob_cursor.get("after_id")
+        if after_id is not None:
+            q = q.filter(PackageDocument.id > after_id)
+        docs = q.order_by(PackageDocument.id).limit(max(1, int(limit))).all()
+        _heal_blob_cursor["after_id"] = docs[-1].id if len(docs) >= max(1, int(limit)) else None
+        root = content_store_root()
+        for d in docs:
+            out["scanned"] += 1
+            resolved = _resolve_doc_storage_path(d.storage_path)
+            if resolved is None and d.content_hash:
+                ch = str(d.content_hash)
+                sub = root / ch[:2] / ch[2:4]
+                for cand in (sub / ch, *(sub.glob(f"{ch}.*") if sub.is_dir() else ())):
+                    if Path(cand).is_file():
+                        resolved = Path(cand)
+                        break
+            if resolved is None or not resolved.is_file():
+                continue
+            new_path = resolved.as_posix()
+            if d.storage_path != new_path:
+                d.storage_path = new_path
+                out["healed"] += 1
+            if (d.download_status or "") == "missing_blob":
+                d.download_status = "downloaded"
+                out["restored_missing"] += 1
+            db.add(d)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], **out}
+    finally:
+        db.close()
+    return {"ok": True, **out}
+
+
+def apply_worth_for_ready_batch(*, limit: int = 150) -> dict[str, Any]:
+    """Stamp Worth on rows whose gate already passes but were never flagged.
+
+    Dual + value can finish on a path that never re-runs the gate (idle ladder,
+    four-phase return). ``apply_worth_reviewing_flag`` keeps every hard stop
+    (owner hold, value_unknown, unverified historical bench).
+    """
+    from m3.db import SessionLocal
+    from sqlalchemy import text as _sql_text
+    from sqlalchemy.orm.attributes import flag_modified
+
+    db = SessionLocal()
+    out = {"candidates": 0, "promoted": 0, "ids": []}
+    try:
+        rows = db.execute(
+            _sql_text(
+                """
+                select id::text
+                from opportunities
+                where status in ('saved','pursuing','researching')
+                  and deadline_at > now()
+                  and coalesce((raw_evidence->>'worth_reviewing_commercial')::boolean, false) = false
+                  and coalesce(raw_evidence->'owner_worth_hold'->>'reason', '') = ''
+                  and coalesce((raw_evidence->'dual_pass'->>'complete')::boolean, false) = true
+                  and coalesce(raw_evidence->'value_research'->>'class', '') <> 'value_unknown'
+                  and nullif(raw_evidence->'value_research'->>'amount', '') is not null
+                order by deadline_at asc nulls last
+                limit :lim
+                """
+            ),
+            {"lim": max(1, int(limit))},
+        ).fetchall()
+        for (oid,) in rows:
+            out["candidates"] += 1
+            opp = db.get(Opportunity, UUID(oid))
+            if opp is None or not evaluate_worth_reviewing(opp).get("worth_reviewing"):
+                continue
+            apply_worth_reviewing_flag(opp)
+            flag_modified(opp, "raw_evidence")
+            db.add(opp)
+            db.commit()
+            if _raw(opp).get("worth_reviewing_commercial"):
+                out["promoted"] += 1
+                out["ids"].append(oid)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], **out}
+    finally:
+        db.close()
+    return {"ok": True, **out}
+
+
 def run_free_resource_classify_batch(
     *,
     limit: int = 80,
@@ -6751,21 +6904,38 @@ def run_free_resource_classify_batch(
                 sdb.add(opp)
                 sdb.commit()
                 return {"ok": True, "kind": "empty", "listed": False, "no_notice": True}
+            # Release txn BEFORE SAM/network classify — holding get() open across
+            # HTTP was flooding Postgres with idle-in-transaction and starving login.
+            _release_db_txn_before_io(sdb)
+            try:
+                sdb.close()
+            except Exception:
+                pass
+            sdb = None  # type: ignore[assignment]
             inv = classify_notice_inventory(notice_id, allow_network=True)
             if not inv.get("ok"):
                 return {"ok": False, "error": inv.get("error") or "classify_failed"}
-            stamped = stamp_doc_capture_from_inventory(opp, inv)
-            sdb.add(opp)
+            sdb = SessionLocal()
+            opp2 = sdb.get(Opportunity, UUID(oid))
+            if opp2 is None:
+                return {"ok": False, "error": "missing_after_classify"}
+            stamped = stamp_doc_capture_from_inventory(opp2, inv)
+            sdb.add(opp2)
             sdb.commit()
             return {"ok": True, "kind": stamped.get("kind"), "listed": not inv.get("from_cache")}
         except Exception as exc:  # noqa: BLE001
-            try:
-                sdb.rollback()
-            except Exception:
-                pass
+            if sdb is not None:
+                try:
+                    sdb.rollback()
+                except Exception:
+                    pass
             return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:160]}
         finally:
-            sdb.close()
+            if sdb is not None:
+                try:
+                    sdb.close()
+                except Exception:
+                    pass
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = {pool.submit(_one, oid): oid for oid in ids}
@@ -7191,12 +7361,25 @@ def _reopen_doc_pipeline_for_empty_package(
 
 
 def _normalize_storage_path(raw_path: str | None) -> str | None:
-    """Normalize durable blob paths so Windows-style ``\\data\\...`` opens on Linux."""
+    """Resolve durable blob paths across hosts (Windows laptop paths → /data).
+
+    Package rows often store absolute Windows paths from a local agent run.
+    Slash-normalization alone still misses the Railway volume; reuse the
+    package resolver so dual-pass opens ``/data/package_blobs/<hash>...``.
+    """
     if not raw_path:
         return None
     text = str(raw_path).strip()
     if not text:
         return None
+    try:
+        from m3.research.package import _resolve_doc_storage_path
+
+        resolved = _resolve_doc_storage_path(text)
+        if resolved is not None:
+            return resolved.as_posix()
+    except Exception:
+        pass
     return text.replace("\\", "/")
 
 
@@ -7716,10 +7899,47 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
 
     # Stale download stamps with no durable blob → truncated excerpt only.
     # Re-queue docs instead of looping dual with package_prep_truncated.
+    # First heal Windows/host-local storage_path → /data/package_blobs when the
+    # bytes already exist (common after laptop downloads + Railway promote).
     missing_blob = any(
         isinstance(row, dict) and row.get("missing_blob")
         for row in (prep.get("document_rows") or [])
     )
+    if missing_blob:
+        healed = 0
+        try:
+            from m3.models import PackageDocument
+            from m3.research.package import _resolve_doc_storage_path
+
+            for d in (
+                db.query(PackageDocument)
+                .filter(PackageDocument.package_id == pkg.id)
+                .all()
+            ):
+                resolved = _resolve_doc_storage_path(d.storage_path)
+                if resolved is None and d.content_hash:
+                    resolved = _resolve_doc_storage_path(
+                        f"package_blobs/{(d.content_hash or '')[:2]}/{(d.content_hash or '')[2:4]}/{d.content_hash}.pdf"
+                    ) or _resolve_doc_storage_path(str(d.content_hash))
+                if resolved is not None and resolved.is_file():
+                    new_path = resolved.as_posix()
+                    if d.storage_path != new_path:
+                        d.storage_path = new_path
+                        db.add(d)
+                        healed += 1
+            if healed:
+                db.flush()
+                pkg, pages, prep = _load_package_pages(db, opp)
+                missing_blob = any(
+                    isinstance(row, dict) and row.get("missing_blob")
+                    for row in (prep.get("document_rows") or [])
+                )
+                existing["package_prep"] = prep
+                raw_heal = _raw(opp)
+                raw_heal["dual_pass"] = existing
+                opp.raw_evidence = raw_heal
+        except Exception:
+            pass
     if missing_blob and (prep.get("truncated") or int(prep.get("pages_total") or 0) <= 1):
         return _reopen_doc_pipeline_for_empty_package(
             opp, reason="missing_blob_truncated_excerpt"
@@ -8160,23 +8380,49 @@ def advance_one(
         # seats starved OpenAI spend). Fall through to legacy when the ladder
         # still has a real next step.
         ladder_next = decide_next_action(opp)
+        dual_skip = False
+        dual_payload = four.get("dual_pass") if isinstance(four.get("dual_pass"), dict) else {}
+        if dual_payload.get("skipped") or dual_payload.get("reopened"):
+            dual_skip = True
         four_idle = (
             not four.get("advanced")
             or str(four.get("action") or four.get("phase") or "") in {"idle", ACTION_DONE}
             or str(four.get("phase_now") or "") == "idle"
+            or dual_skip
         )
-        if not four_idle or ladder_next in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+        # Never let four-phase monopolize rows that still need dual/worth_gate —
+        # openai_coverage_pending was returning advanced=True forever and
+        # blocking the legacy dual path that actually sets Worth.
+        force_legacy = ladder_next in {
+            ACTION_DUAL_PASS,
+            ACTION_WORTH_GATE,
+            ACTION_VALUE,
+            ACTION_DOC_CAPTURE,
+            ACTION_PACKAGE,
+        } and (
+            dual_skip
+            or ladder_next in {ACTION_DUAL_PASS, ACTION_WORTH_GATE}
+            or str((four.get("dual_pass") or {}).get("reason") or "").startswith("no_extracted")
+        )
+        if force_legacy:
+            four_idle = True
+        if (not four_idle and not force_legacy) or ladder_next in {
+            ACTION_DONE,
+            ACTION_BLOCKED_HUMAN,
+        }:
             return four
         # Clear stale four-phase closed so legacy commercial/dual can run.
         raw_fb = _raw(opp)
         case_fb = raw_fb.get("case") if isinstance(raw_fb.get("case"), dict) else {}
-        if case_fb.get("closed"):
+        if case_fb.get("closed") or force_legacy:
             case_fb = dict(case_fb)
             case_fb.pop("closed", None)
             case_fb["decide_done"] = False
-            if ladder_next == ACTION_DUAL_PASS:
+            if ladder_next == ACTION_DUAL_PASS or force_legacy:
                 case_fb["research_done"] = False
                 case_fb["openai_coverage_pending"] = True
+            case_fb["busy"] = None
+            case_fb.pop("busy_at", None)
             case_fb["legacy_fallback_at"] = _utc()
             case_fb["legacy_fallback_reason"] = f"ladder_next:{ladder_next}"
             raw_fb["case"] = case_fb

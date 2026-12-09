@@ -390,6 +390,17 @@ def _startup() -> None:
                     f"startup parallel_lanes failed: {type(lane_exc).__name__}:{lane_exc}",
                     flush=True,
                 )
+            # Sheet import worker — finishes queued uploads even if the browser is gone.
+            try:
+                from m3.research.sam_sheet import start_sheet_import_worker
+
+                started_sheet = start_sheet_import_worker()
+                print(f"startup sheet_import_worker started={started_sheet}", flush=True)
+            except Exception as sheet_exc:
+                print(
+                    f"startup sheet_import_worker failed: {type(sheet_exc).__name__}:{sheet_exc}",
+                    flush=True,
+                )
         except Exception as exc:
             print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
 
@@ -477,6 +488,13 @@ def _slim_pipe_batch(payload: object) -> dict | None:
 
 @app.get("/healthz")
 def healthz():
+    # Keep this path cheap — heavy status was contending with research threads
+    # and timing out Railway/browser checks while login still worked.
+    return {"ok": True, "build": BUILD_ID}
+
+
+@app.get("/healthz/detail")
+def healthz_detail():
     auto_pipeline = {"started": None}
     try:
         from m3.research.nextbid_schedule import auto_pipeline_scheduler_status
@@ -3807,7 +3825,19 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
         flash = {"message": "Research budget policy updated.", "kind": "ok"}
     if request.query_params.get("sam_sheet") == "ok":
         flash = {"message": "SAM.gov spreadsheet imported — 0 search calls used. Shortlisted notices entered the normal research funnel.", "kind": "ok"}
-    from m3.research.sam_sheet import load_last_import
+    if request.query_params.get("sam_sheet") == "queued":
+        flash = {
+            "message": "SAM.gov import queued on Railway — safe to close this tab. Screening continues on the server.",
+            "kind": "ok",
+        }
+    if request.query_params.get("sam_sheet") == "err":
+        flash = {"message": "Could not queue SAM.gov import — file missing or unreadable. Re-upload and try again.", "kind": "err"}
+    from m3.research.sam_sheet import load_last_import, load_import_status, start_sheet_import_worker
+
+    try:
+        start_sheet_import_worker()
+    except Exception:
+        pass
 
     return TEMPLATES.TemplateResponse(
         "settings_research.html",
@@ -3822,6 +3852,7 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
             flash=flash,
             can_manage_users=True,
             sam_sheet_last=load_last_import(),
+            sam_sheet_import=load_import_status(),
         ),
     )
 
@@ -3896,16 +3927,32 @@ async def sam_sheet_import(
     override = {h: f for h, f in override.items() if f}
     if override:
         sheet.save_mapping_profile(override)
-    from fastapi.concurrency import run_in_threadpool
+    # Never-stop: queue on the Railway volume and return immediately.
+    # Closing the tab / laptop must not kill screening — the in-app worker finishes it.
+    try:
+        sheet.enqueue_sheet_import(
+            path.name,
+            mapping_override=override or None,
+            max_new=(max(1, int(max_new)) if int(max_new or 0) > 0 else None),
+        )
+    except Exception:
+        return RedirectResponse("/settings/research?sam_sheet=err", status_code=303)
+    return RedirectResponse("/settings/research?sam_sheet=queued", status_code=303)
 
-    await run_in_threadpool(
-        sheet.run_sheet_import_file,
-        path,
-        path.name,
-        mapping_override=override or None,
-        max_new=(max(1, int(max_new)) if int(max_new or 0) > 0 else None),
+
+@app.get("/settings/research/sam-sheet/status")
+def sam_sheet_import_status(user: User | None = Depends(current_user)):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.sam_sheet import load_import_status, load_last_import
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "import": load_import_status(),
+            "last_import": load_last_import(),
+        }
     )
-    return RedirectResponse("/settings/research?sam_sheet=ok", status_code=303)
 
 
 @app.post("/settings/research")

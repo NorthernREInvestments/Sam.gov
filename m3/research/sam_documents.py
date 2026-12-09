@@ -892,37 +892,45 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
                     continue
                 seen_ext.add(u)
                 unique_external.append(link)
-            return {
-                **item,
-                "saved_documents": reused_saved,
-                "failed_documents": [],
-                "external_attachment_links": unique_external,
-                "keep_dir": str(dest_dir),
-                "listing_from_cache": True,
-                "skipped_live_sam": True,
-                "note": "Used stored listing/links; reused local sam_keep bytes when present.",
-            }
-        # Pending files remain — build downloadable from cache without re-listing.
-        for f in cached_inv.get("pending_files") or []:
-            meta = f.get("meta") if isinstance(f, dict) else None
-            if isinstance(meta, dict):
-                listed_resources.append(meta)
-                rid = str(f.get("resource_id") or "")
-                if rid:
-                    by_rid[rid] = {
-                        **meta,
-                        "_classification": policy.classify_attachment(meta),
-                    }
-        for f in cached_inv.get("files") or []:
-            meta = f.get("meta") if isinstance(f, dict) else None
-            if isinstance(meta, dict):
-                rid = str(f.get("resource_id") or "")
-                if rid and rid not in by_rid:
-                    by_rid[rid] = {
-                        **meta,
-                        "_classification": policy.classify_attachment(meta),
-                    }
-    else:
+            # Cached "no pending files" with zero local bytes is often stale —
+            # Worth funnel starved when we skipped live list forever. Fall
+            # through to a live list when the gate authorizes docs.
+            if reused_saved or not bool(gate.get("authorized")):
+                return {
+                    **item,
+                    "saved_documents": reused_saved,
+                    "failed_documents": [],
+                    "external_attachment_links": unique_external,
+                    "keep_dir": str(dest_dir),
+                    "listing_from_cache": True,
+                    "skipped_live_sam": True,
+                    "note": "Used stored listing/links; reused local sam_keep bytes when present.",
+                }
+            # Stale empty cache: drop into live list path below.
+            listing_from_cache = False
+            cached_inv = None
+        if cached_inv is not None:
+            # Pending files remain — build downloadable from cache without re-listing.
+            for f in cached_inv.get("pending_files") or []:
+                meta = f.get("meta") if isinstance(f, dict) else None
+                if isinstance(meta, dict):
+                    listed_resources.append(meta)
+                    rid = str(f.get("resource_id") or "")
+                    if rid:
+                        by_rid[rid] = {
+                            **meta,
+                            "_classification": policy.classify_attachment(meta),
+                        }
+            for f in cached_inv.get("files") or []:
+                meta = f.get("meta") if isinstance(f, dict) else None
+                if isinstance(meta, dict):
+                    rid = str(f.get("resource_id") or "")
+                    if rid and rid not in by_rid:
+                        by_rid[rid] = {
+                            **meta,
+                            "_classification": policy.classify_attachment(meta),
+                        }
+    if cached_inv is None:
         # No stored listing — one live list to discover files vs links.
         try:
             listed = list_resources(notice_id)
