@@ -1676,11 +1676,24 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
         }
     if decision.get("research_package"):
         raw["research_package"] = decision["research_package"]
+    # worth_reviewing_at is refreshed on every re-check; worth_entered_at is the
+    # moment this row last joined Worth and only moves on a real transition.
+    history = [h for h in (raw.get("worth_history") or []) if isinstance(h, dict)]
     if decision["worth_reviewing"]:
-        raw["worth_reviewing_at"] = _utc()
+        now = _utc()
+        raw["worth_reviewing_at"] = now
+        if not raw.get("worth_entered_at"):
+            raw["worth_entered_at"] = now
+            history.append({"event": "entered", "at": now})
     else:
         # Keep openai product-fit audit trail; do not leave pursuit queue polluted.
         raw.pop("worth_reviewing_at", None)
+        if raw.pop("worth_entered_at", None):
+            history.append(
+                {"event": "left", "at": _utc(), "blockers": list(decision.get("blockers") or [])[:6]}
+            )
+    if history:
+        raw["worth_history"] = history[-12:]
     opp.raw_evidence = raw
     return decision
 

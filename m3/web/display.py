@@ -83,6 +83,28 @@ def days_remaining(deadline: Any) -> str | int:
         return "Unknown"
 
 
+WORTH_NEW_HOURS = 24
+
+
+def worth_entered_display(entered_at: Any) -> tuple[str | None, bool]:
+    """Owner-local "went into Worth" label plus whether it is still NEW."""
+    if not entered_at:
+        return None, False
+    try:
+        from zoneinfo import ZoneInfo
+
+        dt = datetime.fromisoformat(str(entered_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local = dt.astimezone(ZoneInfo("America/Chicago"))
+        hour = local.hour % 12 or 12
+        label_text = f"{local:%b} {local.day}, {hour}:{local:%M %p} CT"
+        is_new = (datetime.now(timezone.utc) - dt).total_seconds() < WORTH_NEW_HOURS * 3600
+        return label_text, is_new
+    except Exception:
+        return None, False
+
+
 def format_deadline(deadline: Any, tz_label: str | None = None) -> dict[str, str]:
     if not deadline:
         return {

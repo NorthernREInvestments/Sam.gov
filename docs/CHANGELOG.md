@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-08 — Worth entry time + NEW badge
+
+- `raw_evidence.worth_entered_at` is stamped only when an item enters Worth
+  (re-checks no longer move it); cleared on exit. `worth_history` keeps the
+  last 12 entered/left events with exit blockers.
+- Opportunities list shows "In Worth since <date> CT" and a NEW badge for
+  items that entered in the last 24h. Pre-existing Worth rows were backfilled
+  from session logs and flagged `worth_entered_at_estimated` (shown with `~`).
+
 ## 2026-12-08 — In-app repair lane (no operator SSH needed)
 
 - New `repair` parallel lane (every 3 min): pages through package docs with

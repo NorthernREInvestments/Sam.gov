@@ -974,6 +974,12 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             ev.get("pursuit_dismissed_at") and not commercial and not advanced
         )
         row["readiness_stage"] = o.readiness_stage
+        from m3.web.display import worth_entered_display
+
+        row["worth_since"], row["worth_new"] = (
+            worth_entered_display(ev.get("worth_entered_at")) if row["pursuit"] else (None, False)
+        )
+        row["worth_since_estimated"] = bool(ev.get("worth_entered_at_estimated"))
         if priority_filter == "pursuit" and not row["pursuit"]:
             continue
         rows.append(row)

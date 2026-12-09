@@ -40,7 +40,7 @@
   <tbody>
   {% for row in rows %}
     <tr data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}" data-state="{{ row.value_state }}">
-      <td class="title">{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</td>
+      <td class="title">{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.worth_new %} <span class="badge ok">NEW</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}{% if row.worth_since %}<br><span class="muted">In Worth since {% if row.worth_since_estimated %}~{% endif %}{{ row.worth_since }}</span>{% endif %}</td>
       <td>{{ row.display.solicitation_number }}</td>
       <td>{{ row.display.jurisdiction }}</td>
       <td>{{ row.display.buyer }}<br><span class="muted">{{ row.display.city }}, {{ row.display.state }}</span></td>
@@ -59,8 +59,9 @@
 <div class="result-cards">
   {% for row in rows %}
   <article class="result-card" data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}" data-state="{{ row.value_state }}">
-    <h3>{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</h3>
+    <h3>{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.worth_new %} <span class="badge ok">NEW</span>{% endif %}{% if row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</h3>
     <dl class="kv">
+      {% if row.worth_since %}<dt>In Worth since</dt><dd>{% if row.worth_since_estimated %}~{% endif %}{{ row.worth_since }}</dd>{% endif %}
       <dt>Solicitation #</dt><dd>{{ row.display.solicitation_number }}</dd>
       <dt>Level</dt><dd>{{ row.display.jurisdiction }}</dd>
       <dt>Buyer</dt><dd>{{ row.display.buyer }}</dd>
