@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-10 — OpenAI budget (owner-authorized) + web price batch
+
+- Owner authorized $5/day, $150/month; per-job stays $0.50 (large packages resume across jobs).
+- Daily OpenAI window now configurable (`openai_window_daily_usd`, `openai_window_start`); default $5 from 00:00 Denver (was $1 from 17:00), so research runs all day.
+- Web list-price batch: product-only prompt (manufacturer/MPN/NSN), bid/aggregator sites rejected, prior accepted prices kept until re-priced, no state written when no lookup ran.
+
 ## 2026-12-10 — Worth audit: valuation integrity + qualification gate
 
 - Published-estimate extractor rejects regulation citations ("OMB Circular

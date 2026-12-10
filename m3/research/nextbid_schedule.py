@@ -1249,8 +1249,9 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     # to run its free steps end-to-end in a single visit (up to 12 steps)
     # until it hits a genuinely gated step, instead of 4 steps per cycle.
     started_at = datetime.now(timezone.utc).isoformat()
-    # Daily OpenAI $1@17:00 Denver window; then enforce expiry → $0 / paid off.
+    # Daily OpenAI window (config: amount + Denver start); then enforce expiry → $0 / paid off.
     try:
+        from m3.config import get_settings as _gs
         from m3.research.budget import (
             enforce_temporary_daily_budget_window,
             maybe_authorize_daily_openai_five_pm,
@@ -1259,7 +1260,12 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
 
         _bdb = _BudgetSession()
         try:
-            oai_win = maybe_authorize_daily_openai_five_pm(_bdb)
+            _s = _gs()
+            oai_win = maybe_authorize_daily_openai_five_pm(
+                _bdb,
+                daily_usd=float(_s.openai_window_daily_usd),
+                window_start_hhmm=str(_s.openai_window_start or "17:00"),
+            )
             if oai_win.get("action") != "already_active":
                 print(
                     f"auto_pipeline_drain openai_window action={oai_win.get('action')}",

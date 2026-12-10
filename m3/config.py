@@ -63,10 +63,14 @@ class Settings(BaseSettings):
     openai_search_context_size: str = "low"
     # Research budget ceilings (owner-overridable in DB policy; not spending targets)
     # Restored operating defaults after one-time $5 acceptance-test allowance.
-    research_daily_budget_usd: float = 1.0
-    research_monthly_budget_usd: float = 30.0
+    # Owner-authorized 2026-12-10: $5/day, $150/month, $0.50 per job.
+    research_daily_budget_usd: float = 5.0
+    research_monthly_budget_usd: float = 150.0
     research_per_job_budget_usd: float = 0.50
-    research_per_user_daily_budget_usd: float = 1.0
+    research_per_user_daily_budget_usd: float = 5.0
+    # Daily OpenAI window (Denver time): opens at start with this ceiling, closes 23:59.
+    openai_window_daily_usd: float = 5.0
+    openai_window_start: str = "00:00"
     research_max_depth: int = 2
     # Four-phase research (Find / Understand / Research / Decide). Default off
     # so the legacy ladder remains the production path until the owner enables it.
