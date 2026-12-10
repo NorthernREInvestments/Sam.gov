@@ -7430,6 +7430,8 @@ def _hist_review_prompt(opp: Opportunity, lines: list[dict[str, Any]], awards: l
             f"[{_hist_award_key(a)}] winner: {a.get('awardee') or a.get('recipient') or '?'} | date {a.get('award_date') or '?'}"
             f" | buyer {a.get('awarding_agency') or a.get('buyer') or '?'} | total ${a.get('total_award_value') or '?'}"
             f" | qty {a.get('quantity') or '?'} ({a.get('quantity_source') or 'no source'}) | unit ${a.get('unit_price') or '?'}"
+            f" | nsn {a.get('nsn') or a.get('national_stock_number') or '-'}"
+            f" | part {a.get('part_number') or a.get('manufacturer_part_number') or a.get('mpn') or '-'}"
             f" | description: {str(a.get('description') or '')[:400]}"
         )
     return (
