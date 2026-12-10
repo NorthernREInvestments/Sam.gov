@@ -1290,6 +1290,7 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
 
     synced = 0
     archived = 0
+    amendment_linked = 0
     db = SessionLocal()
     try:
         # 1) Backfill notice_id/sam_notice_id from sam:{hex} external_key.
@@ -1382,9 +1383,59 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
                     db.add(dup)
                     archived += 1
         db.commit()
+
+        # 3) Amendments posted as a separate notice (new notice id, same
+        # solicitation #, title may differ): a Worth/held/pursued original is
+        # never archived, so alert it and point it at the newer notice.
+        by_sol: dict[str, list[Any]] = {}
+        for row in db.query(
+            Opportunity.id, Opportunity.solicitation_number, Opportunity.posted_at, Opportunity.deadline_at
+        ).filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES))):
+            sol = re.sub(r"[^A-Z0-9]", "", str(row.solicitation_number or "").upper())
+            if len(sol) >= 6:
+                by_sol.setdefault(sol, []).append(row)
+        for rows in by_sol.values():
+            if len(rows) < 2:
+                continue
+            newest_row = max(rows, key=_posting_version)
+            newest = None
+            for old_row in rows:
+                if old_row.id == newest_row.id or not _posting_version(newest_row) > _posting_version(old_row):
+                    continue
+                old = db.get(Opportunity, old_row.id)
+                if old is None or not _protected_from_dedupe(old):
+                    continue
+                newest = newest or db.get(Opportunity, newest_row.id)
+                oraw = old.raw_evidence if isinstance(old.raw_evidence, dict) else {}
+                if (oraw.get("superseded_by_notice") or {}).get("opportunity_id") == str(newest.id):
+                    continue
+                flag_amendment_alert(
+                    old,
+                    {
+                        "external_key": newest.external_key,
+                        "posted_at": newest.posted_at,
+                        "deadline_at": newest.deadline_at,
+                    },
+                )
+                oraw = dict(old.raw_evidence or {})
+                oraw["superseded_by_notice"] = {
+                    "opportunity_id": str(newest.id),
+                    "external_key": newest.external_key,
+                    "posted_at": str(newest.posted_at),
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+                old.raw_evidence = oraw
+                try:
+                    flag_modified(old, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(old)
+                amendment_linked += 1
+        db.commit()
     finally:
         db.close()
     return {
         "notice_ids_synced": synced,
         "exact_title_duplicates_archived": archived,
+        "protected_rows_amendment_linked": amendment_linked,
     }

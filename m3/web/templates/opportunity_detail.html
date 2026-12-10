@@ -69,7 +69,9 @@
     <dt>Ballpark / modeled sell</dt><dd>{% if research_package.financial_research.estimated_selling_price %}${{ '{:,.0f}'.format(research_package.financial_research.estimated_selling_price) }}{% else %}—{% endif %}</dd>
     <dt>Max landed cost target</dt><dd>{% if research_package.financial_research.max_total_landed_cost %}${{ '{:,.0f}'.format(research_package.financial_research.max_total_landed_cost) }}{% else %}—{% endif %}{% if research_package.financial_research.hypothetical_target_costs %} <span class="muted">(hypothetical until firm quote)</span>{% endif %}</dd>
     <dt>Prior winners</dt><dd>{% if research_package.historical_research.prior_winners %}{{ research_package.historical_research.prior_winners|join(', ') }}{% else %}none identified{% endif %}</dd>
-    <dt>Supplier matches</dt><dd>{{ research_package.supplier_and_product.match_count }}</dd>
+    {% set sp = research_package.supplier_and_product %}
+    {% set sp_names = [] %}{% for m in (sp.matches or []) + (sp.catalog_matches or []) %}{% set nm = (m.supplier_name or m.name or m.vendor or m.company) if m is mapping else none %}{% if nm and nm not in sp_names %}{% set _ = sp_names.append(nm) %}{% endif %}{% endfor %}
+    <dt>Supplier matches</dt><dd>{% if sp_names %}{{ sp_names|join(', ') }}{% elif sp.match_count %}<span class="badge warn">Unverified</span> {{ sp.match_count }} search hit(s) — no supplier names, contacts or prices captured{% else %}0{% endif %}</dd>
   </dl>
 </section>
 {% endif %}
@@ -253,8 +255,19 @@
     <h2>Eligibility</h2>
     <dl class="kv">
       <dt>Set-aside</dt><dd>{{ display.set_aside }}{% if not display.set_aside_verified %} <span class="muted">(unverified)</span>{% endif %}</dd>
-      <dt>M3 eligibility</dt><dd>Not Yet Researched</dd>
+      {% set elig = research_completion.checks.eligibility if research_completion and research_completion.checks else none %}
+      <dt>M3 eligibility</dt><dd>{% if elig %}{% if elig.status == 'pass' %}Eligible{% if elig.required_program %} ({{ elig.required_program|replace('_',' ') }}){% else %} (no set-aside){% endif %}{% else %}<span class="badge warn">Not confirmed</span> — requires {{ elig.required_program|replace('_',' ') }}{% endif %}{% else %}Not Yet Researched{% endif %}</dd>
     </dl>
+    {% set crit = research_completion.checks.mandatory_requirements.critical_requirements if research_completion and research_completion.checks and research_completion.checks.mandatory_requirements else none %}
+    {% if crit %}
+    <h3 style="margin-top:1rem;font-size:1rem">Key requirements found in the documents</h3>
+    <dl class="kv">
+      {% for cat, rows in crit.items() %}
+      <dt>{{ cat|replace('_',' ')|capitalize }}</dt>
+      <dd>{% for r in rows %}<div>“{{ r.text }}”{% if r.page %} <span class="muted">({{ r.page }})</span>{% endif %}</div>{% endfor %}</dd>
+      {% endfor %}
+    </dl>
+    {% endif %}
   </section>
 
   <section>
@@ -351,7 +364,7 @@
     <form method="post" action="{{ research_target }}" class="form-actions" style="margin-bottom:.75rem">
       <button type="submit" class="secondary">Research historical award pricing</button>
     </form>
-    <p class="muted">Optional benchmark via OpenAI web research. Missing history is OK (shows Unknown). Every hit must include match class + why it matches.</p>
+    <p class="muted">Historical award research is a required research step and runs automatically; this button re-runs it. When no matching award exists, the result is recorded as not found with the sources checked. Every hit must include match class + why it matches.</p>
     {% endif %}
     {% if historical_awards %}
     <div class="list">

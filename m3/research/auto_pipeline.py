@@ -224,6 +224,19 @@ def _award_verified_unit_source(a: dict[str, Any]) -> bool:
         return False
     if source in _UNSOURCED_COMMERCIAL_LABELS and not url.startswith("http"):
         return False
+    # A contract total is not a unit price unless the award's quantity was
+    # actually read from the record (assumed "1 unit" does not count).
+    qty_src = str(a.get("quantity_source") or "").lower()
+    if "single_unit" in qty_src or "assumed" in qty_src:
+        return False
+    detail = a.get("award_detail") if isinstance(a.get("award_detail"), dict) else {}
+    total = detail.get("total_obligation") or a.get("total_obligation") or a.get("award_amount")
+    try:
+        total_is_unit = total is not None and abs(float(total) - float(a.get("unit_price"))) < 0.01
+    except (TypeError, ValueError):
+        total_is_unit = False
+    if total_is_unit and not qty_src:
+        return False
     if any(
         tok in blob
         for tok in (
@@ -241,6 +254,22 @@ def _award_verified_unit_source(a: dict[str, Any]) -> bool:
     if url.startswith("http"):
         return True
     return False
+
+
+_UNUSABLE_MATCH_LABELS = {"UNUSABLE", "NO_RELIABLE_MATCH", "MARKET_CONTEXT_ONLY", "IRRELEVANT"}
+
+
+def _profile_unit_price_trusted(hist: dict[str, Any] | None) -> bool:
+    """A profile's representative unit $ counts only if an award behind it is usable."""
+    hist = hist or {}
+    profile = hist.get("pricing_profile") if isinstance(hist.get("pricing_profile"), dict) else {}
+    pool = [a for a in (profile.get("awards") or hist.get("awards") or []) if isinstance(a, dict)]
+    return any(
+        _award_verified_unit_source(a)
+        and str(a.get("relevance") or "").upper() not in _UNUSABLE_MATCH_LABELS
+        and str(a.get("match_class") or "").upper() not in _UNUSABLE_MATCH_LABELS
+        for a in pool
+    )
 
 
 def _count_usable_hist_unit_prices(awards: list[dict[str, Any]] | None) -> int:
@@ -464,6 +493,25 @@ def _manufacturer_public_search_targets(
     return out[:4]
 
 
+# Lines that are never a product purchase: freight, data deliverables, option
+# quantities (not guaranteed buys), and extraction debris like "each"/"00 EA".
+_NON_PRODUCT_LINE_RE = re.compile(
+    r"(?i)\b(shipping|freight|handling|delivery\s+charge|cdrl|contract\s+data\s+requirements?)\b"
+)
+_OPTION_LINE_RE = re.compile(r"(?i)\boption(?:al)?\b")
+_HIST_LINE_MATCH_MIN = 0.5
+
+
+def line_description_is_debris(desc: Any) -> bool:
+    """True when a 'description' is only numbers / units — an extraction error."""
+    text = str(desc or "").strip()
+    if not text:
+        return True
+    words = re.findall(r"[a-z]+", text.lower())
+    unitish = {"each", "ea", "eaches", "lot", "lots", "unit", "units", "pc", "pcs", "set", "sets", "box", "bx", "pk", "pkg", "pr", "qty", "quantity"}
+    return not words or all(w in unitish for w in words)
+
+
 def _line_item_value_estimates(
     opp: Opportunity, hist: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
@@ -496,6 +544,7 @@ def _line_item_value_estimates(
                     "quantity": qty,
                     "mpn": mpn,
                     "uom": "EA",
+                    "synthesized": True,
                 }
             ]
     if not lines:
@@ -529,7 +578,11 @@ def _line_item_value_estimates(
             continue
         awards.append((a, price))
     profile = hist.get("pricing_profile") or {}
-    fallback_unit = profile.get("representative_unit_price") or profile.get("median_unit_price")
+    fallback_unit = (
+        profile.get("representative_unit_price") or profile.get("median_unit_price")
+        if _profile_unit_price_trusted(hist)
+        else None
+    )
     if fallback_unit is None and awards:
         fallback_unit = awards[0][1]
     # Non-historical price sources (owner multi-source valuation): catalog
@@ -554,6 +607,31 @@ def _line_item_value_estimates(
             continue
         desc = str(line.get("description") or "")
         qty = _parse_qty(line.get("quantity"))
+        from m3.research.valuation import classify_quantity_basis
+
+        excluded = None
+        if line_description_is_debris(desc):
+            excluded = "extraction_debris"
+        elif _NON_PRODUCT_LINE_RE.search(desc):
+            excluded = "non_product_line"
+        elif _OPTION_LINE_RE.search(desc):
+            excluded = "option_quantity_not_guaranteed"
+        if excluded:
+            out.append(
+                {
+                    "description": desc[:160],
+                    "quantity": qty,
+                    "quantity_text": str(line.get("quantity") or ""),
+                    "uom": line.get("uom"),
+                    "quantity_basis": "option" if excluded.startswith("option") else "n/a",
+                    "unit_price": None,
+                    "line_total": None,
+                    "max_buy_unit_price": None,
+                    "price_source": None,
+                    "excluded": excluded,
+                }
+            )
+            continue
         unit: float | None = None
         source: str | None = None
         ltokens = _desc_tokens(desc)
@@ -563,7 +641,7 @@ def _line_item_value_estimates(
                 a.get("product") or a.get("description") or a.get("title") or ""
             )
             score = (len(ltokens & atokens) / max(1, len(ltokens))) if ltokens else 0.0
-            if score > 0:
+            if score >= _HIST_LINE_MATCH_MIN:
                 matched.append(a)
         if matched:
             # Average ALL matching historical prices, each escalated to
@@ -626,8 +704,6 @@ def _line_item_value_estimates(
                         f"commercial_price:{c.get('pricing_type') or 'commercial'}"
                     )[:110]
                     break
-        from m3.research.valuation import classify_quantity_basis
-
         out.append(
             {
                 "description": desc[:160],
@@ -643,9 +719,50 @@ def _line_item_value_estimates(
                 if unit and str(source or "").startswith("historical")
                 else None,
                 "price_source": source,
+                "synthesized": bool(line.get("synthesized")),
             }
         )
+    # The same CLIN extracted twice under different wording (item + spec line,
+    # "1 x 10 Big Pig Traps" + "Big Pig Traps") prices identically — count once.
+    seen_priced: dict[tuple[float, float, str], str] = {}
+    for est in out:
+        if est.get("line_total") is None:
+            continue
+        key = (float(est["quantity"] or 0), float(est["unit_price"] or 0), str(est.get("price_source") or ""))
+        if key in seen_priced:
+            est["duplicate_of"] = seen_priced[key]
+            est["line_total"] = None
+            continue
+        seen_priced[key] = est["description"]
     return out
+
+
+# value_estimate_method prefixes written by M3's own value step. Those mirrors
+# are refreshable outputs, never inputs ("buyer published") to the next pass.
+_AUTO_VALUE_METHODS = (
+    "line_items_x_", "qty_x_", "quantity_x_", "buyer_published",
+    "catalog_published_price", "commercial_price", "auto_pipeline",
+    "historical_pricing_profile", "qty_x_historical_or_commercial_unit",
+    "opportunity.committed_award_value",
+)
+
+
+def _is_auto_value_method(method: str | None) -> bool:
+    return str(method or "").startswith(_AUTO_VALUE_METHODS)
+
+
+def _published_estimate_revalidates(est: dict[str, Any]) -> bool:
+    """Stored regex estimates must still pass the current extractor rules."""
+    from m3.research.valuation import extract_published_estimates
+
+    evidence = str(est.get("evidence") or "")
+    if not evidence:
+        return False
+    amt = float(est.get("amount_min") or 0)
+    return any(
+        abs(float(e.get("amount_min") or 0) - amt) < 0.01
+        for e in extract_published_estimates(evidence, source="revalidate")
+    )
 
 
 def _gather_published_estimates(opp: Opportunity, raw: dict[str, Any]) -> list[dict[str, Any]]:
@@ -653,7 +770,9 @@ def _gather_published_estimates(opp: Opportunity, raw: dict[str, Any]) -> list[d
     from m3.research.valuation import extract_published_estimates
 
     out: list[dict[str, Any]] = []
-    if opp.estimated_value_min is not None or opp.estimated_value_max is not None:
+    if (
+        opp.estimated_value_min is not None or opp.estimated_value_max is not None
+    ) and not _is_auto_value_method(opp.value_estimate_method):
         amt_min = float(opp.estimated_value_min or opp.estimated_value_max)
         amt_max = float(opp.estimated_value_max or opp.estimated_value_min)
         # Drop polluted auto mirrors (e.g. Kubota $299M from bad hist MPN).
@@ -667,10 +786,13 @@ def _gather_published_estimates(opp: Opportunity, raw: dict[str, Any]) -> list[d
                     "evidence": str(opp.value_evidence or "")[:220],
                 }
             )
-    for key in ("published_estimates",):
-        for est in raw.get(key) or []:
-            if isinstance(est, dict) and est.get("amount_min") is not None:
-                out.append(est)
+    for est in raw.get("published_estimates") or []:
+        if (
+            isinstance(est, dict)
+            and est.get("amount_min") is not None
+            and _published_estimate_revalidates(est)
+        ):
+            out.append(est)
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     for est in dual.get("published_estimates") or []:
         if isinstance(est, dict) and est.get("amount_min") is not None:
@@ -722,8 +844,10 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
             [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
         )
         profile = hist.get("pricing_profile") or {}
-        unit = _sane_hist_unit_price(
-            profile.get("representative_unit_price") or profile.get("median_unit_price")
+        unit = (
+            _sane_hist_unit_price(profile.get("representative_unit_price") or profile.get("median_unit_price"))
+            if _profile_unit_price_trusted(hist)
+            else None
         )
         if unit is not None:
             unit_source = "historical_awarded_unit_price"
@@ -812,7 +936,13 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
                 unit = float(c.get("unit_price") or c.get("price"))
                 unit_source = "commercial_or_manufacturer_price"
                 break
-    if qty and unit:
+    # Whole-quantity math only when the schedule has no product lines: with lines
+    # present, the header quantity is often a model number or a sum of CLINs.
+    has_purchasing_lines = any(
+        not e.get("excluded") and not e.get("duplicate_of") and not e.get("synthesized")
+        for e in line_estimates
+    )
+    if qty and unit and not has_purchasing_lines:
         signals.append(
             {
                 "kind": "quantity_x_sourced_unit_price",
@@ -943,8 +1073,12 @@ def _value_class_from_evidence(opp: Opportunity, hist: dict[str, Any] | None = N
     }
     result["usable_unit_prices"] = usable
     result["line_item_estimates"] = line_estimates
-    result["estimate_partial"] = len(priced_lines) < len(line_estimates)
-    result["unpriced_line_count"] = len(line_estimates) - len(priced_lines)
+    purchasing_lines = [
+        e for e in line_estimates if not e.get("excluded") and not e.get("duplicate_of")
+    ]
+    result["estimate_partial"] = len(priced_lines) < len(purchasing_lines)
+    result["unpriced_line_count"] = len(purchasing_lines) - len(priced_lines)
+    result["excluded_line_count"] = len(line_estimates) - len(purchasing_lines)
     result["margin_floor"] = float(GROSS_MARGIN_MIN_BEFORE_FINANCING)
     result["published_estimates"] = published
     if qty is not None:
@@ -1647,6 +1781,34 @@ def _standalone_biddable_blocker(opp: Opportunity) -> str | None:
     return "no_standalone_biddable_product:no_product_line_over_10k"
 
 
+_IDIQ_TITLE_RE = re.compile(
+    r"(?i)\b(IDIQ|ID/IQ|indefinite[\s-]+delivery|indefinite[\s-]+quantity|"
+    r"blanket\s+purchase\s+agreement|BPA|basic\s+ordering\s+agreement|requirements\s+contract)\b"
+)
+# FAR 52.216-22 Indefinite Quantity / 52.216-19 Order Limitations appear only in
+# indefinite-quantity contracts.
+_IDIQ_CLAUSE_RE = re.compile(
+    r"(?i)52\.216-22|52\.216-19|indefinite[\s-]+delivery[\s,/-]+indefinite[\s-]+quantity"
+)
+
+
+def _idiq_blocker(opp: Opportunity) -> str | None:
+    """Owner rule (2026-12-10): IDIQ / BPA / ordering agreements are not pursued now."""
+    from m3.research.research_complete import normalize_award_type
+
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
+    if normalize_award_type(award.get("type")) == "indefinite_delivery":
+        return "idiq_not_pursued:award_basis"
+    head = f"{getattr(opp, 'title', '') or ''} {getattr(opp, 'display_title', '') or ''} {raw.get('what_they_want') or ''}"
+    if _IDIQ_TITLE_RE.search(head):
+        return "idiq_not_pursued:listing"
+    if _IDIQ_CLAUSE_RE.search(_package_excerpt_blob(opp) or ""):
+        return "idiq_not_pursued:indefinite_quantity_clause"
+    return None
+
+
 def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     decision = evaluate_worth_reviewing(opp)
     raw = _raw(opp)
@@ -1655,6 +1817,11 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
         decision = dict(decision)
         decision["worth_reviewing"] = False
         decision["blockers"] = list(decision.get("blockers") or []) + [standalone]
+    idiq = _idiq_blocker(opp) if decision.get("worth_reviewing") else None
+    if idiq:
+        decision = dict(decision)
+        decision["worth_reviewing"] = False
+        decision["blockers"] = list(decision.get("blockers") or []) + [idiq]
     # Sticky owner hold (e.g. CDC mobile labs) — never auto-repromote.
     hold = raw.get("owner_worth_hold")
     if isinstance(hold, dict) and hold.get("reason"):
@@ -2115,11 +2282,6 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
     # Mirror supported estimate onto opportunity fields when we have one.
     # Auto-generated mirrors may refresh as better sources land; operator /
     # published figures already on the record are never overwritten.
-    _AUTO_METHODS = (
-        "line_items_x_", "qty_x_", "quantity_x_", "buyer_published",
-        "catalog_published_price", "commercial_price", "auto_pipeline",
-        "historical_pricing_profile", "qty_x_historical_or_commercial_unit",
-    )
     if classification.get("amount") is not None and classification.get("class") in {
         "supported_preliminary_estimate",
         "verified_current_committed",
@@ -2129,8 +2291,9 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
         "potentially_above_insufficient",
     }:
         amt = float(classification["amount"])
-        method = str(opp.value_estimate_method or "")
-        refreshable = opp.estimated_value_min is None or method.startswith(_AUTO_METHODS)
+        refreshable = opp.estimated_value_min is None or _is_auto_value_method(
+            opp.value_estimate_method
+        )
         if refreshable:
             opp.estimated_value_min = amt
             # Keep a published range's high end when the ballpark came from it.
@@ -2143,6 +2306,12 @@ def _step_value_research(opp: Opportunity) -> dict[str, Any]:
             opp.estimated_value_max = float(hi) if hi else amt
             opp.value_estimate_method = str(classification.get("source") or "auto_pipeline")[:128]
         opp.estimated_value_unknown = False
+    elif _is_auto_value_method(opp.value_estimate_method):
+        # Our own earlier mirror lost its support: show unknown, not a stale $.
+        opp.estimated_value_min = None
+        opp.estimated_value_max = None
+        opp.value_estimate_method = None
+        opp.estimated_value_unknown = True
     opp.raw_evidence = raw
     return {"ok": True, "action": ACTION_VALUE, "result": classification}
 
@@ -8363,11 +8532,14 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             or prior.get("shipping_delivery")
             or {},
             "clarifications": result.get("clarifications") or [],
+            "critical_requirements": result.get("critical_requirements") or prior.get("critical_requirements") or {},
             "deterministic_buying_profile": result.get("deterministic_buying_profile"),
             "document_understanding_method": "openai_dual_pass",
             "actual_cost_usd": float(result.get("actual_cost_usd") or 0),
-            "input_tokens": result.get("input_tokens"),
-            "output_tokens": result.get("output_tokens"),
+            # Reused segments bill 0 this run; keep the tokens of the read that paid.
+            "input_tokens": result.get("input_tokens") or prior.get("input_tokens"),
+            "output_tokens": result.get("output_tokens") or prior.get("output_tokens"),
+            "segments_reused": result.get("segments_reused"),
             "model": result.get("model"),
             "analysis_version": result.get("analysis_version"),
             "cache_hits": result.get("cache_hits"),
@@ -8404,11 +8576,15 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             healed_sh["fob"] = fob_h
             healed_sh["freight_paid_by"] = freight_h
             dual_record["shipping_delivery"] = healed_sh
-        usable_lines = [
+        dual_record["line_items"] = [
             it
             for it in (dual_record.get("line_items") or [])
-            if isinstance(it, dict)
-            and str(it.get("description") or "").strip()
+            if isinstance(it, dict) and not line_description_is_debris(it.get("description"))
+        ]
+        usable_lines = [
+            it
+            for it in dual_record["line_items"]
+            if str(it.get("description") or "").strip()
             and str(it.get("quantity") or "").strip()
         ]
         if not usable_lines:
@@ -8463,14 +8639,13 @@ def _step_quote_worthy(db: Session, opp: Opportunity) -> dict[str, Any]:
     sol_complete = bool(pkg.get("ok")) and int(pkg.get("downloaded_count") or 0) > 0
     product_ok = (opp.requirement_class or "product_supply") in {"product_supply", "product", None, ""}
     amount = value.get("amount")
-    gate = meets_initial_committed_award_threshold(amount) if amount is not None else {"ok": False, "unknown": True}
 
     ready = evaluate_readiness(
         product_verified=bool(product_ok),
         solicitation_complete=sol_complete,
         eligibility_verified=None,
         open_live=open_live,
-        committed_award_value=float(amount) if amount is not None and gate.get("ok") else None,
+        committed_award_value=opp.committed_award_value,
         has_firm_supplier_quote=False,
         quote_expired=False,
         availability_confirmed=False,
@@ -8966,7 +9141,7 @@ def reevaluate_after_supplier_cost(
         solicitation_complete=bool(pkg.get("ok")) or bool(opp.official_url),
         eligibility_verified=None,
         open_live=open_live,
-        committed_award_value=float(amount) if amount is not None else None,
+        committed_award_value=opp.committed_award_value,
         has_firm_supplier_quote=firm,
         quote_expired=quote_expired,
         availability_confirmed=firm and classification == "confirmed_cost",

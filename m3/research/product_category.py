@@ -71,9 +71,18 @@ def normalize_product_category(raw: Any) -> str | None:
     return aliases.get(s)
 
 
+_NOUN_FIRST_FUEL_PART_RE = re.compile(
+    r"(?i)\b(?:nozzles?|pumps?|lines?|feedlines?|hoses?|filters?|tanks?|caps?|valves?|injectors?|"
+    r"gauges?|cells?|controls?|assembl(?:y|ies)|kits?|parts?|dispensers?|meters?|probes?|sensors?)"
+    r"\s*,\s*(?:aircraft\s+)?(?:fuel|gasoline|diesel)\b"
+)
+
+
 def guess_product_category(*texts: Any) -> str | None:
     blob = " ".join(str(t or "") for t in texts)
     hit = _guess_category(blob)
+    if hit == "fuel" and _NOUN_FIRST_FUEL_PART_RE.search(blob):
+        hit = None
     if hit:
         return normalize_product_category(hit)
     low = blob.lower()

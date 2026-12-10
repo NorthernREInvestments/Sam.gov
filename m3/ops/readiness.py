@@ -296,7 +296,6 @@ def persist_readiness(db: Session, opportunity, result: dict[str, Any]) -> None:
     }
     if hasattr(opportunity, "financing_checkpoint_status"):
         opportunity.financing_checkpoint_status = result.get("financing_checkpoint_status")
-    if result.get("award_threshold", {}).get("value") is not None:
-        if opportunity.committed_award_value is None:
-            opportunity.committed_award_value = result["award_threshold"].get("value")
+    # committed_award_value is a buyer fact; readiness must never write an
+    # estimate into it (that relabeled ballparks as "verified committed").
     db.add(opportunity)

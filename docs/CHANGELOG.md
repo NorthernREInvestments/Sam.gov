@@ -2,6 +2,36 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-10 — Worth audit: valuation integrity + qualification gate
+
+- Published-estimate extractor rejects regulation citations ("OMB Circular
+  A-130" was read as $130M) and FAR threshold wording ("estimated value that
+  exceeds $700,000"). Stored regex estimates must re-pass the current rules.
+- `committed_award_value` is a buyer fact only: readiness no longer copies
+  M3's own estimate into it, and M3-written value methods are never re-read
+  as "buyer published" inputs. Unsupported values reset to Unknown.
+- Historical unit prices: an award total with an assumed quantity of 1 is not
+  a unit price; a pricing profile counts only if one award behind it is usable;
+  line match needs ≥50% token overlap.
+- Line items: number/unit-only debris, shipping/CDRL lines and option
+  quantities are listed but never valued; identical priced twins count once;
+  whole-quantity × unit math only when no real line schedule exists.
+- Worth gate: IDIQ / BPA / ordering agreements are not pursued (owner rule);
+  restricted set-asides fail eligibility unless listed in
+  `M3_SET_ASIDE_ELIGIBILITY` (default `small_business`); debris lines do not
+  count as extracted.
+- Dual pass records critical requirements from the coverage ledger (samples,
+  first article, production approval, testing, insurance, bonding, set-aside,
+  registrations); shown under Eligibility on the contract page. Reused
+  segments keep the paid read's token counts.
+- Amendments posted as a separate notice (same solicitation #) alert the
+  Worth/held original and link it to the newer notice.
+- Deadlines display in the solicitation's own time zone (noon ET no longer
+  shows as 5:00 PM). Fuel parts (nozzles, pumps, lines) are no longer
+  classified as fuel; category keywords use word boundaries.
+- Contract page: historical research labelled required (not optional);
+  supplier hit counts without names show as unverified.
+
 ## 2026-12-10 — Code cleanup + stall-risk fixes
 
 - Dead code removed (~26.6k lines): 24 unreachable `m3/research` modules

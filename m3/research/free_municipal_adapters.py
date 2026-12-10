@@ -28,8 +28,8 @@ def _key(*parts: str) -> str:
 def _guess_category(title: str) -> str | None:
     t = (title or "").lower()
     mapping = [
-        ("furniture", r"furniture|desk|chair"),
-        ("janitorial", r"janitorial|custodial|cleaning"),
+        ("furniture", r"\bfurniture\b|\bdesks?\b|\bchairs?\b"),
+        ("janitorial", r"\bjanitorial\b|\bcustodial\b|\bcleaning\b"),
         # Test gear before appliances — "Microwave Analyzer" / FieldFox is not a kitchen microwave.
         (
             "test_measurement",
@@ -37,15 +37,22 @@ def _guess_category(title: str) -> str | None:
             r"network\s+analyzer|oscilloscope|signal\s+generator|microwave\s+analyzer|"
             r"\bvna\b|test\s+(?:and\s+)?measurement|electronic\s+test",
         ),
-        ("it_hardware", r"laptop|computer|server|printer"),
-        ("electrical", r"electrical|transformer|conduit|lighting"),
-        ("automotive", r"batter(?:y|ies)|automotive|vehicle|tire"),
-        ("medical", r"medical|glove|pharmaceutical|ultrasonic"),
-        ("safety", r"cone|safety|ppe|guardrail"),
-        ("apparel", r"shirt|pant|uniform|polo"),
-        ("appliances", r"microwave\s+oven|washer|dryer|\bappliances?\b"),
-        ("fuel", r"fuel|gasoline|diesel"),
-        ("building_materials", r"lumber|roofing|insulation|siding|aggregate"),
+        ("it_hardware", r"\blaptops?\b|\bcomputers?\b|\bservers?\b|\bprinters?\b"),
+        ("electrical", r"\belectrical\b|\btransformers?\b|\bconduit\b|\blighting\b"),
+        ("automotive", r"\bbatter(?:y|ies)\b|\bautomotive\b|\bvehicles?\b|\btires?\b"),
+        ("medical", r"\bmedical\b|\bgloves?\b|\bpharmaceuticals?\b|\bultrasonic\b"),
+        ("safety", r"\bcones?\b|\bsafety\b|\bppe\b|\bguardrails?\b"),
+        ("apparel", r"\bshirts?\b|\bpants\b|\buniforms?\b|\bpolos?\b"),
+        ("appliances", r"microwave\s+oven|\bwashers?\b|\bdryers?\b|\bappliances?\b"),
+        # The commodity only — fuel nozzles / pumps / lines are parts, not fuel.
+        (
+            "fuel",
+            r"\b(?:fuel|gasoline|diesel)\b(?!\s*(?:nozzles?|pumps?|lines?|feed\s*lines?|hoses?|"
+            r"filters?|tanks?|caps?|valves?|injectors?|gauges?|cells?|controls?|systems?|"
+            r"assembl(?:y|ies)|kits?|parts?|engines?|generators?|heaters?|trucks?|trailers?|"
+            r"dispensers?|meters?|probes?|sensors?))",
+        ),
+        ("building_materials", r"\blumber\b|\broofing\b|\binsulation\b|\bsiding\b|\baggregates?\b"),
     ]
     for name, pat in mapping:
         if re.search(pat, t, re.I):

@@ -324,3 +324,81 @@ def test_published_estimate_in_documents_beats_quantity_math():
     assert v["amount"] == 90_000.0
     assert v["ballpark"]["kind"] == "buyer_published"
     assert len(v["signals"]) >= 2
+
+
+# --- 2026-12-10 Worth audit regressions ---------------------------------------
+
+
+def test_omb_circular_and_far_thresholds_are_not_budgets():
+    # Coast Guard rows were valued at $130M from "OMB Circular A-130".
+    assert extract_published_estimates(
+        "Office of Management and Budget (OMB) Circular A-130, Managing Federal Information"
+    ) == []
+    # Airlock $700K came from the FAR subcontracting-plan threshold.
+    assert extract_published_estimates("has an estimated value that exceeds $700,000") == []
+    assert extract_published_estimates("if the estimated value is $750,000 or more") == []
+    ok = extract_published_estimates("The estimated contract value is $90,000.")
+    assert ok and ok[0]["amount_min"] == 90_000.0
+
+
+def test_committed_award_value_is_not_reused_as_buyer_fact():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        quantity="10",
+        estimated_value_min=130_000_000.0,
+        estimated_value_max=130_000_000.0,
+        value_estimate_method="buyer_published_budget",
+        value_evidence="e of Management and Budget (OMB) Circular A-130",
+    )
+    v = _value_class_from_evidence(opp, None)
+    assert v["amount"] is None
+    assert v["class"] == "value_unknown"
+
+
+def test_award_total_with_assumed_single_unit_is_not_a_unit_price():
+    from m3.research.auto_pipeline import _award_verified_unit_source
+
+    award = {
+        "source": "usaspending",
+        "source_url": "https://www.usaspending.gov/award/X",
+        "unit_price": 43_900.0,
+        "total_obligation": 43_900.0,
+        "quantity": 1.0,
+        "quantity_source": "award_obligation_single_unit",
+    }
+    assert _award_verified_unit_source(award) is False
+    award["quantity_source"] = "fpds_line_quantity"
+    award["total_obligation"] = 509_460.0
+    award["unit_price"] = 24_260.0
+    assert _award_verified_unit_source(award) is True
+
+
+def test_debris_option_and_duplicate_lines_are_not_valued():
+    from m3.research.auto_pipeline import _value_class_from_evidence
+
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {
+                "line_items": [
+                    {"description": "each", "quantity": "6400000"},
+                    {"description": "1 x 10 Big Pig Traps (BPT)", "quantity": "30"},
+                    {"description": "Big Pig Traps (BPT)", "quantity": "30"},
+                    {"description": "Option Quantity Big Pig Traps", "quantity": "30"},
+                    {"description": "Shipping and Handling", "quantity": "1"},
+                ]
+            },
+            "supplier_research": {
+                "catalog_matches": [
+                    {"description": "Big Pig Traps", "published_price": 5_695.0, "price_basis": "list"}
+                ]
+            },
+        }
+    )
+    v = _value_class_from_evidence(opp, {"usable_unit_prices": 0, "awards": [], "pricing_profile": {}})
+    assert v["amount"] == 170_850.0
+    by_desc = {e["description"]: e for e in v["line_item_estimates"]}
+    assert by_desc["each"]["excluded"] == "extraction_debris"
+    assert by_desc["Option Quantity Big Pig Traps"]["excluded"] == "option_quantity_not_guaranteed"
+    assert by_desc["Shipping and Handling"]["excluded"] == "non_product_line"
+    assert by_desc["Big Pig Traps (BPT)"]["duplicate_of"]

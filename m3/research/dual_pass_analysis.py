@@ -22,6 +22,7 @@ from m3.research.document_coverage import (
     add_requirement,
     assert_no_false_complete,
     build_clarification_question,
+    critical_requirements,
     empty_document_row,
     load_ledger,
     mark_budget_paused,
@@ -1168,6 +1169,7 @@ def _run_dual_pass_on_text_pages_inner(
         "paid_calls": paid_calls,
         "segment_max_chars": _SEGMENT_MAX_CHARS,
         "coverage": summary,
+        "critical_requirements": critical_requirements(ledger),
         "ledger_path": str(save_ledger(ledger)),
         "finished_at": _utc(),
     }

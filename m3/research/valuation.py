@@ -53,7 +53,20 @@ _SIZE_STANDARD_NEAR_MONEY_RE = re.compile(
     r"SBA\s+size\s+standard|"
     r"size\s+standard\s+(?:for|of|is|under|under\s+NAICS)"
 )
-_MONEY = r"\$?\s*([\d][\d,]*(?:\.\d{1,2})?)\s*(k|m|mm|thousand|million)?"
+# Suffix must end on a word boundary: "A-130, Managing" is not $130 million.
+_MONEY = r"\$?\s*([\d][\d,]*(?:\.\d{1,2})?)\s*(?:(k|m|mm|thousand|million)\b)?"
+_CTX_HEAD_RE = re.compile(rf"(?i){_CTX_VALUE}")
+# FAR/agency clauses state thresholds ("has an estimated value that exceeds
+# $700,000", "$750,000 or more") — conditions, never this contract's value.
+_THRESHOLD_FILLER_RE = re.compile(
+    r"(?i)\b(?:exceed(?:s|ing)?|excess|greater|more\s+than|less\s+than|over|under|"
+    r"below|above|threshold|at\s+least|at\s+or|up\s+to|if|whether)\b"
+)
+_THRESHOLD_TAIL_RE = re.compile(
+    r"(?i)^\s*(?:or\s+(?:more|less|greater|higher|above|below)|and\s+(?:above|over|below)|threshold)"
+)
+# "Office of Management and Budget (OMB) Circular A-130" is a regulation cite.
+_REGULATORY_CITE_RE = re.compile(r"(?i)management\s+and\s+budget|\bOMB\b|\bcircular\b")
 
 _RANGE_RE = re.compile(
     rf"(?i){_CTX_VALUE}[^$\d]{{0,40}}{_MONEY}\s*(?:-|–|to|through)\s*{_MONEY}"
@@ -137,6 +150,20 @@ def extract_published_estimates(
             return True
         return False
 
+    def _looks_like_threshold_or_cite(m: re.Match[str]) -> bool:
+        """Reject regulatory thresholds and regulation citations."""
+        digit_start = m.start(1) if m.group(1) is not None else m.end()
+        head = body[m.start() : digit_start]
+        ctx = _CTX_HEAD_RE.match(head)
+        filler = head[ctx.end() :] if ctx else head
+        if _THRESHOLD_FILLER_RE.search(filler):
+            return True
+        if _THRESHOLD_TAIL_RE.search(body[m.end() : m.end() + 30]):
+            return True
+        if _REGULATORY_CITE_RE.search(body[max(0, m.start() - 30) : digit_start]):
+            return True
+        return False
+
     def _looks_like_size_standard(m: re.Match[str]) -> bool:
         """Reject NAICS/SBA size-standard dollars (never contract value)."""
         start = max(0, m.start() - 100)
@@ -153,7 +180,7 @@ def extract_published_estimates(
         hi = _money_value(m.group(3), m.group(4))
         if not _plausible(m, lo, m.group(2)) or not _plausible(m, hi, m.group(4)):
             continue
-        if _looks_like_identifier(m) or _looks_like_size_standard(m):
+        if _looks_like_identifier(m) or _looks_like_size_standard(m) or _looks_like_threshold_or_cite(m):
             continue
         if hi < lo:
             lo, hi = hi, lo
@@ -174,7 +201,7 @@ def extract_published_estimates(
         v = _money_value(m.group(1), m.group(2))
         if not _plausible(m, v, m.group(2)):
             continue
-        if _looks_like_identifier(m) or _looks_like_size_standard(m):
+        if _looks_like_identifier(m) or _looks_like_size_standard(m) or _looks_like_threshold_or_cite(m):
             continue
         if (v, None) in seen or any(o["amount_min"] == v for o in out):
             continue

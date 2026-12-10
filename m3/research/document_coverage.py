@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -210,6 +211,42 @@ def add_requirement(
         reqs.append(row)
         ledger["requirements"] = reqs
     return row
+
+
+_CRITICAL_REQ_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("samples", re.compile(r"(?i)\b(?:product|control|physical|bid|pre-?production|production)?\s*samples?\b")),
+    ("first_article", re.compile(r"(?i)\bfirst[\s-]+article\b|\bFAT\b")),
+    (
+        "production_approval",
+        re.compile(r"(?i)(?:approval|approve)[^.]{0,60}\b(?:before|prior\s+to)[^.]{0,30}\bproduction\b|pre-?production\s+approval"),
+    ),
+    ("testing_inspection", re.compile(r"(?i)\b(?:lab(?:oratory)?\s+test|testing\s+(?:is\s+)?required|independent\s+test|certificate\s+of\s+(?:analysis|conformance))\b")),
+    ("insurance", re.compile(r"(?i)\binsurance\b|\bcertificate\s+of\s+insurance\b")),
+    ("bonding", re.compile(r"(?i)\b(?:bid|performance|payment)\s+bonds?\b|\bsurety\b")),
+    ("set_aside", re.compile(r"(?i)\bset[\s-]?aside\b|\b8\(a\)|\bHUBZone\b|\bSDVOSB\b|service-disabled|women-owned|\bWOSB\b")),
+    ("registration_certification", re.compile(r"(?i)\bITAR\b|\bJCP\b|DD\s*2345|facility\s+clearance|\bAS9100\b|\bISO\s*9001\b|\bNIST\s*800-171\b|\bCMMC\b")),
+)
+
+
+def critical_requirements(ledger: dict[str, Any], *, limit_per_category: int = 6) -> dict[str, list[dict[str, Any]]]:
+    """Owner-visible requirements that decide whether Sam can bid (samples, approvals, bonds, ...).
+
+    Read from the OpenAI coverage ledger; extraction != evaluation, so these are
+    surfaced verbatim with their page reference for the gate and the owner.
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in ledger.get("requirements") or []:
+        if not isinstance(r, dict):
+            continue
+        text = str(r.get("source_wording") or "").strip()
+        if not text:
+            continue
+        for cat, rx in _CRITICAL_REQ_PATTERNS:
+            if rx.search(text):
+                bucket = out.setdefault(cat, [])
+                if len(bucket) < limit_per_category and not any(b["text"] == text[:400] for b in bucket):
+                    bucket.append({"text": text[:400], "page": r.get("page_or_section"), "mandatory": bool(r.get("mandatory", True))})
+    return out
 
 
 def build_clarification_question(

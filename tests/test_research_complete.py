@@ -277,3 +277,65 @@ def test_research_package_lists_manual_actions():
     assert pkg["supplier_and_product"]["match_count"] == 0
     assert any("supplier" in a.lower() for a in pkg["remaining_manual_actions"])
     assert pkg["financial_research"]["hypothetical_target_costs"] is True
+
+
+# --- 2026-12-10 Worth audit regressions ---------------------------------------
+
+
+def test_restricted_set_aside_fails_eligibility_until_confirmed():
+    from m3.research.research_complete import set_aside_eligibility
+
+    assert set_aside_eligibility(None)["status"] == "pass"
+    assert set_aside_eligibility("Total Small Business Set-Aside (FAR 19.5)")["status"] == "pass"
+    blocked = set_aside_eligibility("Service-Disabled Veteran-Owned Small Business (SDVOSB) Set-Aside")
+    assert blocked["status"] == "blocked" and blocked["required_program"] == "sdvosb"
+    r = evaluate_research_completion(_opp())
+    assert r["checks"]["eligibility"]["status"] == "pass"
+
+
+def test_debris_line_items_do_not_count_as_extracted():
+    r = evaluate_research_completion(
+        _opp(raw_evidence={"dual_pass": {"line_items": [{"description": "each", "quantity": "6400000"}, {"description": "00 EA", "quantity": "64000"}]}})
+    )
+    assert r["checks"]["line_items"]["status"] != "pass"
+
+
+def test_idiq_is_not_pursued():
+    from m3.research.auto_pipeline import _idiq_blocker
+
+    opp = _opp(title="IDIQ for aircraft fuel nozzles")
+    assert _idiq_blocker(opp) == "idiq_not_pursued:listing"
+    opp = _opp(raw_evidence={"dual_pass": {"award_basis": {"type": "IDIQ"}}})
+    assert _idiq_blocker(opp) == "idiq_not_pursued:award_basis"
+
+
+def test_critical_requirements_surface_samples_and_production_approval():
+    from m3.research.document_coverage import critical_requirements
+
+    ledger = {
+        "requirements": [
+            {"source_wording": "Submit no less than five (5) control samples within 7 calendar days of the closing date.", "page_or_section": "p3"},
+            {"source_wording": "Obtain written Government approval before beginning full production.", "page_or_section": "Amd 1"},
+            {"source_wording": "Cards shall be 5 x 6 inches.", "page_or_section": "p2"},
+        ]
+    }
+    crit = critical_requirements(ledger)
+    assert crit["samples"][0]["page"] == "p3"
+    assert "production_approval" in crit
+
+
+def test_deadline_shown_in_solicitation_time_zone():
+    from m3.research.enrich import human_datetime
+
+    noon_et = datetime(2026, 12, 21, 17, 0, tzinfo=timezone.utc)
+    assert human_datetime(noon_et, "UTC-05")["time"] == "12:00 PM"
+    assert human_datetime(noon_et, None)["time"] == "5:00 PM"
+
+
+def test_fuel_parts_are_not_fuel_commodity():
+    from m3.research.product_category import guess_product_category
+
+    assert guess_product_category("START, FUEL NOZZLE") != "fuel"
+    assert guess_product_category("NOZZLE, FUEL") != "fuel"
+    assert guess_product_category("Diesel fuel #2 delivery") == "fuel"
+    assert guess_product_category("Entire lot of brackets") != "automotive"

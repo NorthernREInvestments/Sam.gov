@@ -82,6 +82,28 @@ def _parse_deadline(raw: Any) -> tuple[datetime | None, str | None, str]:
         return None, None, "unable_to_retrieve"
 
 
+def _tz_from_label(tz_label: str | None):
+    """'UTC-05' / 'UTC+05:30' / IANA name -> tzinfo; None when unparseable."""
+    import re
+    from datetime import timedelta
+
+    text = str(tz_label or "").strip()
+    if not text:
+        return None
+    m = re.fullmatch(r"(?i)(?:UTC|GMT)\s*([+-])(\d{1,2})(?::?(\d{2}))?", text)
+    if m:
+        minutes = int(m.group(2)) * 60 + int(m.group(3) or 0)
+        return timezone(timedelta(minutes=minutes if m.group(1) == "+" else -minutes))
+    if text.upper() in {"UTC", "GMT", "Z"}:
+        return timezone.utc
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(text)
+    except Exception:
+        return None
+
+
 def human_datetime(dt: datetime | None, tz_label: str | None = None) -> dict[str, str]:
     if not dt:
         return {
@@ -93,6 +115,10 @@ def human_datetime(dt: datetime | None, tz_label: str | None = None) -> dict[str
         }
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    # Stored instants are UTC; show the clock time in the solicitation's own zone.
+    target_tz = _tz_from_label(tz_label)
+    if target_tz is not None:
+        dt = dt.astimezone(target_tz)
     off = dt.utcoffset()
     if tz_label:
         label = tz_label

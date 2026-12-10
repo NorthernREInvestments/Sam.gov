@@ -13,6 +13,7 @@ Bid-ready remains a separate readiness stage (firm quote + prelim financing + do
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 from m3.models import Opportunity
@@ -209,11 +210,13 @@ def _usable_line_items(dual: dict[str, Any]) -> list[dict[str, Any]]:
     items = dual.get("line_items")
     if not isinstance(items, list):
         return []
+    from m3.research.auto_pipeline import line_description_is_debris
+
     usable: list[dict[str, Any]] = []
     for it in items:
         if not isinstance(it, dict):
             continue
-        if not str(it.get("description") or "").strip():
+        if line_description_is_debris(it.get("description")):
             continue
         if not str(it.get("quantity") or "").strip():
             continue
@@ -282,6 +285,36 @@ def _amendment_unresolved(raw: dict[str, Any]) -> bool:
     if listing.get("change_unresolved"):
         return True
     return False
+
+
+_SET_ASIDE_PROGRAMS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("edwosb", re.compile(r"(?i)\bEDWOSB\b|economically\s+disadvantaged\s+wom")),
+    ("wosb", re.compile(r"(?i)\bWOSB\b|women[\s-]owned")),
+    ("sdvosb", re.compile(r"(?i)\bSDVOSB\b|service[\s-]disabled")),
+    ("vosb", re.compile(r"(?i)\bVOSB\b|veteran[\s-]owned")),
+    ("hubzone", re.compile(r"(?i)hub\s*zone")),
+    ("8a", re.compile(r"(?i)\b8\s*\(\s*a\s*\)|\b8a\b")),
+    ("small_business", re.compile(r"(?i)small\s+business|\bSBA\b|\bSBP\b|\bSB\b")),
+)
+
+
+def set_aside_eligibility(set_aside: Any) -> dict[str, Any]:
+    """Required program from the listing set-aside vs Sam's configured eligibility."""
+    text = str(set_aside or "").strip()
+    if not text or re.search(r"(?i)^(?:none|n/?a|no\s+set[\s-]?aside|full\s+and\s+open|unrestricted)", text):
+        return {"status": "pass", "required_program": None, "set_aside": text or None}
+    required = next((name for name, rx in _SET_ASIDE_PROGRAMS if rx.search(text)), "unrecognized")
+    from m3.config import get_settings
+
+    held = {p.strip().lower() for p in str(get_settings().m3_set_aside_eligibility or "").split(",") if p.strip()}
+    if required in held:
+        return {"status": "pass", "required_program": required, "set_aside": text}
+    return {
+        "status": "blocked",
+        "required_program": required,
+        "set_aside": text,
+        "detail": "set_aside_eligibility_not_confirmed",
+    }
 
 
 def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
@@ -702,8 +735,10 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
     ledger_artifact = bool(
         req_unresolved and req_identified and req_unresolved >= req_identified
     )
+    critical = dual.get("critical_requirements") if isinstance(dual.get("critical_requirements"), dict) else {}
     checks["mandatory_requirements"] = {
         "status": "pass",
+        "critical_requirements": critical,
         "requirements_identified": req_identified,
         "requirements_unresolved_ledger": req_unresolved,
         "clarifications": len(clarifications),
@@ -725,6 +760,12 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         unknowns.append("solicitation_amendment")
     else:
         checks["amendments"] = {"status": "pass"}
+
+    elig = set_aside_eligibility(getattr(opp, "set_aside", None))
+    checks["eligibility"] = elig
+    if elig["status"] != "pass":
+        blockers.append(f"set_aside_eligibility_not_confirmed:{elig['required_program']}")
+        unknowns.append("set_aside_eligibility")
 
     if raw.get("known_disqualifying_obligation"):
         checks["disqualifying"] = {"status": "blocked"}
