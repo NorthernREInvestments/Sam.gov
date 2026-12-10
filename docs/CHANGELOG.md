@@ -4,8 +4,9 @@ Concise running log of material product changes. Prefer updating this file over 
 
 ## 2026-12-10 — OpenAI budget (owner-authorized) + web price batch
 
-- Owner authorized $5/day, $150/month; per-job stays $0.50 (large packages resume across jobs).
-- Daily OpenAI window now configurable (`openai_window_daily_usd`, `openai_window_start`); default $5 from 00:00 Denver (was $1 from 17:00), so research runs all day.
+- Budget is $1/day, $0.50/job (owner). A $5/day setting briefly applied 07:03–07:35 CT was a misread and was reverted; ~$0.35 over $1 was spent that budget day.
+- Daily OpenAI window settings (`openai_window_daily_usd`, `openai_window_start`) default to the standing $1 from 17:00 Denver.
+- Web price batch counts only paid lookups and skips when the budget is empty.
 - Web list-price batch: product-only prompt (manufacturer/MPN/NSN), bid/aggregator sites rejected, prior accepted prices kept until re-priced, no state written when no lookup ran.
 
 ## 2026-12-10 — Worth audit: valuation integrity + qualification gate
