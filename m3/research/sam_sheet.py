@@ -1274,8 +1274,8 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
                     pass
                 db.add(opp)
                 synced += 1
-            if synced and synced % 200 == 0:
-                db.commit()
+        # One commit after the stream: committing mid-yield_per invalidates the
+        # server-side cursor and aborted all dedupe below.
         db.commit()
 
         # 2) Exact-title duplicates (100% word match) — archive extras.
