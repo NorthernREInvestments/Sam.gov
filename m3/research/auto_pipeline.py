@@ -496,7 +496,8 @@ def _manufacturer_public_search_targets(
 # Lines that are never a product purchase: freight, data deliverables, option
 # quantities (not guaranteed buys), and extraction debris like "each"/"00 EA".
 _NON_PRODUCT_LINE_RE = re.compile(
-    r"(?i)\b(shipping|freight|handling|delivery\s+charge|cdrl|contract\s+data\s+requirements?)\b"
+    r"(?i)\b(shipping|freight|handling|delivery\s+charge|delivery\s+address|ship\s+to|"
+    r"cdrl|contract\s+data\s+requirements?)\b"
 )
 _OPTION_LINE_RE = re.compile(r"(?i)\boption(?:al)?\b")
 _HIST_LINE_MATCH_MIN = 0.5
@@ -7081,13 +7082,18 @@ def _accept_web_price_items(
         whole = str(int(price)) if price >= 1 else ""
         if not whole or whole not in digits:
             continue
+        match = str(item.get("product_match"))
+        mpn = re.sub(r"[^a-z0-9]", "", str(lines[idx].get("mpn") or "").lower())
+        if match == "exact" and len(mpn) >= 4 and mpn not in re.sub(r"[^a-z0-9]", "", evidence.lower()):
+            # A different part number on the cited page is a comparable model, not this one.
+            match = "equivalent"
         matches.append(
             {
                 "description": str(lines[idx].get("description") or "")[:160],
                 "mpn": lines[idx].get("mpn"),
                 "published_price": round(price, 2),
                 "source_url": url,
-                "price_basis": f"web_list_price_{item.get('product_match')}",
+                "price_basis": f"web_list_price_{match}",
                 "evidence": evidence[:240],
             }
         )
@@ -7121,11 +7127,17 @@ def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
     try:
         if not ensure_budget_policy(db).paid_research_enabled:
             return {"ok": True, "skipped": "paid_window_closed", **out}
+        from m3.research.budget import estimate_reserve_for_call, spending_snapshot
+
+        snap = spending_snapshot(db)
+        reserve = float(estimate_reserve_for_call(model=str(snap.get("default_model") or "gpt-4o-mini")))
+        if float(snap.get("today_remaining_usd") or 0) < reserve or float(snap.get("month_remaining_usd") or 0) < reserve:
+            return {"ok": True, "skipped": "budget_exhausted", **out}
         done_today = int(
             db.execute(
                 _sql_text(
                     "select count(*) from research_runs where objective = 'value_web_price' "
-                    "and started_at >= date_trunc('day', now())"
+                    "and status = 'completed' and started_at >= date_trunc('day', now())"
                 )
             ).scalar()
             or 0

@@ -253,6 +253,24 @@ def test_web_price_searches_products_not_solicitations():
     assert _accept_web_price_items(mirror, lines, None) == []
 
 
+def test_web_price_exact_needs_the_line_part_number():
+    from m3.research.auto_pipeline import _accept_web_price_items, _web_price_lines
+
+    lines = [{"description": "VirTra V-300 4K - ProTruss", "mpn": "2000307"},
+             {"description": "VirTra V-300 Installation/Training", "mpn": "8000300"}]
+    url = "https://d3n9y02raazwpg.cloudfront.net/pcbgov/list.pdf#page=49"
+    parsed = {"items": [
+        {"line": 0, "unit_price": 160292.53, "source_url": url, "product_match": "exact",
+         "evidence": "VirTra V-300 (w/ 1-year warranty) 1300000 V-300LE-1 $160,292.53"},
+        {"line": 1, "unit_price": 7643.13, "source_url": url, "product_match": "exact",
+         "evidence": "VirTra V-300 Installation/Training 8000300 V-300-INSTL $7,643.13"},
+    ]}
+    got = _accept_web_price_items(parsed, lines, None)
+    assert [m["price_basis"] for m in got] == ["web_list_price_equivalent", "web_list_price_exact"]
+    addr = {"dual_pass": {"line_items": [{"description": "000000 Delivery Address: Federal Bureau of Prisons MSTC Aurora"}]}}
+    assert _web_price_lines(addr) == []
+
+
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
     from m3.policy import owner_settings
     from m3.research.auto_pipeline import run_web_list_price_batch
