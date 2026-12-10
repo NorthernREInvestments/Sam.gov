@@ -160,7 +160,11 @@ def _current_solicitation_quantity(opp: Opportunity) -> float | None:
     from m3.research.valuation import parse_title_quantity
 
     raw = _raw(opp)
-    qty = _parse_qty(opp.quantity or raw.get("quantity") or raw.get("what_they_want"))
+    qty = _parse_qty(opp.quantity or raw.get("quantity"))
+    if qty is not None:
+        return qty
+    # Free text: only an explicit leading "10 EA — Product"; "48--VALVE" is a supply class.
+    qty = parse_title_quantity(raw.get("what_they_want"))
     if qty is not None:
         return qty
     dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}

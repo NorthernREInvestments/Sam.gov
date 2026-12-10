@@ -314,6 +314,20 @@ def test_historical_review_verdicts_only_reject_or_quote_quantities():
     assert not historical_review_pending(raw)
 
 
+def test_supply_class_prefix_is_not_a_quantity_and_agency_does_not_shadow_product():
+    from types import SimpleNamespace
+
+    from m3.research.auto_pipeline import _current_solicitation_quantity
+    from m3.research.historical_intelligence import build_keywords_from_opportunity
+
+    o = SimpleNamespace(quantity=None, display_title="48--SNUBBER Assembly, va",
+                        raw_evidence={"what_they_want": "48--SNUBBER ASSEMBLY,VA"})
+    assert _current_solicitation_quantity(o) is None
+    o.raw_evidence = {"what_they_want": "26 EA — Power Supply F-16"}
+    assert _current_solicitation_quantity(o) == 26.0
+    assert build_keywords_from_opportunity({"title": "48--SNUBBER ASSEMBLY,VA", "buyer": "Dept OF Defense"}) == ["SNUBBER ASSEMBLY"]
+
+
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
     from m3.policy import owner_settings
     from m3.research.auto_pipeline import run_web_list_price_batch

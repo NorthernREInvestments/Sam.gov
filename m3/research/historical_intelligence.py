@@ -75,6 +75,13 @@ def empty_research_plan(*, keywords: list[str] | None = None) -> dict[str, Any]:
     }
 
 
+# "Dept OF Defense" → "Dept SNUBBER Assembly" finds nothing and shadowed the real search.
+_GENERIC_AGENCY_WORDS = {
+    "dept", "department", "us", "u.s", "united", "the", "office", "city", "county",
+    "state", "national", "federal", "general", "defense", "agency", "bureau",
+}
+
+
 def _short_product_keywords(title: str | None) -> list[str]:
     """Turn a listing title into short USAspending-safe product tokens."""
     raw = _TITLE_QTY_PREFIX_RE.sub("", str(title or "")).strip()
@@ -170,7 +177,7 @@ def build_keywords_from_opportunity(item: dict[str, Any]) -> list[str]:
     if agency and family:
         # Agency + product often surfaces same-buyer awards without burying hits.
         agency_tok = agency.split()[0][:24]
-        if len(agency_tok) >= 3:
+        if len(agency_tok) >= 3 and agency_tok.lower().strip(".,") not in _GENERIC_AGENCY_WORDS:
             keys.append(f"{agency_tok} {family[0]}"[:64])
     cat = item.get("product_category")
     if cat and str(cat).strip():
@@ -370,7 +377,8 @@ def research_historical_for_item(
         for kw in keywords[:5]:
             # Skip near-duplicate keywords already searched this pass.
             kl = kw.lower()
-            if any(kl == s.lower() or (kl in s.lower() and len(kl) >= 5) for s in searched_kws):
+            # Only exact repeats: a longer phrase with zero hits must not hide its core product.
+            if any(kl == s.lower() for s in searched_kws):
                 continue
             searched_kws.append(kw)
             result = search_awards_by_keyword([kw], limit=per_kw_limit)
