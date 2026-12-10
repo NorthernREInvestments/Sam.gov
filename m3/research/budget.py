@@ -566,39 +566,75 @@ def reserve_budget(
     meta: dict | None = None,
 ) -> ResearchSpendEvent:
     """Atomically reserve estimated spend or raise BudgetDenied."""
-    with _lock:
-        policy = ensure_budget_policy(db)
-        if not policy.paid_research_enabled:
-            raise BudgetDenied("Paid OpenAI research is disabled by owner policy.")
-        settings = get_settings()
-        if not (settings.openai_enabled and settings.openai_api_key):
-            raise BudgetDenied("OpenAI is not configured or enabled.")
-        est = _d(estimated_usd)
-        if est <= 0:
-            est = estimate_reserve_for_call(model=model)
-        sums = _period_sums(db, user_id=user_id)
-        if sums["day"] + est > _d(policy.daily_budget_usd):
-            raise BudgetDenied("Daily research budget exhausted.")
-        if sums["month"] + est > _d(policy.monthly_budget_usd):
-            raise BudgetDenied("Monthly research budget exhausted.")
-        if user_id and sums["user_day"] + est > _d(policy.per_user_daily_budget_usd):
-            raise BudgetDenied("Per-user daily research budget exhausted.")
-        if job_spent_usd + est > _d(policy.per_job_budget_usd):
-            raise BudgetDenied("Per-job research budget exhausted.")
-        ev = ResearchSpendEvent(
-            user_id=user_id,
-            research_run_id=research_run_id,
-            objective=objective,
-            model=model,
-            status="reserved",
-            estimated_cost_usd=float(est),
-            spend_date=date.today(),
-            meta=meta or {},
-        )
-        db.add(ev)
-        db.commit()
-        db.refresh(ev)
-        return ev
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        with _lock:
+            return _reserve_budget_locked(
+                db, user_id=user_id, objective=objective, model=model,
+                estimated_usd=estimated_usd, research_run_id=research_run_id,
+                job_spent_usd=job_spent_usd, meta=meta,
+            )
+    from sqlalchemy import text
+
+    # The OpenAI lane runs in its own process; _lock only covers this one.
+    # Held on a dedicated connection so a deny or caller txn never leaks it.
+    engine = getattr(bind, "engine", bind)
+    with _lock, engine.connect() as lk:
+        lk.execute(text("select pg_advisory_lock(733001)"))
+        try:
+            return _reserve_budget_locked(
+                db, user_id=user_id, objective=objective, model=model,
+                estimated_usd=estimated_usd, research_run_id=research_run_id,
+                job_spent_usd=job_spent_usd, meta=meta,
+            )
+        finally:
+            lk.execute(text("select pg_advisory_unlock(733001)"))
+            lk.commit()
+
+
+def _reserve_budget_locked(
+    db: Session,
+    *,
+    user_id: uuid.UUID | None,
+    objective: str,
+    model: str,
+    estimated_usd: Decimal,
+    research_run_id: uuid.UUID | None,
+    job_spent_usd: Decimal,
+    meta: dict | None,
+) -> ResearchSpendEvent:
+    policy = ensure_budget_policy(db)
+    if not policy.paid_research_enabled:
+        raise BudgetDenied("Paid OpenAI research is disabled by owner policy.")
+    settings = get_settings()
+    if not (settings.openai_enabled and settings.openai_api_key):
+        raise BudgetDenied("OpenAI is not configured or enabled.")
+    est = _d(estimated_usd)
+    if est <= 0:
+        est = estimate_reserve_for_call(model=model)
+    sums = _period_sums(db, user_id=user_id)
+    if sums["day"] + est > _d(policy.daily_budget_usd):
+        raise BudgetDenied("Daily research budget exhausted.")
+    if sums["month"] + est > _d(policy.monthly_budget_usd):
+        raise BudgetDenied("Monthly research budget exhausted.")
+    if user_id and sums["user_day"] + est > _d(policy.per_user_daily_budget_usd):
+        raise BudgetDenied("Per-user daily research budget exhausted.")
+    if job_spent_usd + est > _d(policy.per_job_budget_usd):
+        raise BudgetDenied("Per-job research budget exhausted.")
+    ev = ResearchSpendEvent(
+        user_id=user_id,
+        research_run_id=research_run_id,
+        objective=objective,
+        model=model,
+        status="reserved",
+        estimated_cost_usd=float(est),
+        spend_date=date.today(),
+        meta=meta or {},
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+    return ev
 
 
 def commit_spend(

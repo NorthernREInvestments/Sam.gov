@@ -797,6 +797,10 @@ def run_sheet_import_file(
 
     delta, merged_fps, new_n, changed_n = filter_changed_solicitations(skeletons, prior_fps)
     unchanged_skipped = max(0, len(skeletons) - len(delta))
+    try:
+        delta, removed_stats = apply_removed_contract_policy(delta)
+    except Exception as exc:  # noqa: BLE001
+        removed_stats = {"removed_contract_policy_error": f"{type(exc).__name__}:{exc}"[:200]}
     ranked = rank_items(delta)
     if max_new:  # owner rule: no cap by default — take everything the file offers
         cap = max(1, int(max_new))
@@ -867,6 +871,7 @@ def run_sheet_import_file(
         "mapping": mapping,
         "notice_ids_synced": hygiene.get("notice_ids_synced"),
         "exact_title_duplicates_archived": hygiene.get("exact_title_duplicates_archived"),
+        **removed_stats,
     }
     last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     return summary
@@ -1085,6 +1090,145 @@ def start_sheet_import_worker() -> bool:
     return True
 
 
+def _as_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif hasattr(value, "year") and hasattr(value, "month"):
+        dt = datetime(value.year, value.month, value.day)
+    else:
+        dt = _parse_date(value)
+        if dt is None:
+            return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _posting_version(o: Any) -> tuple[datetime, datetime]:
+    """(posted, deadline) — a later posting of the same title + solicitation is an amendment."""
+    get = o.get if isinstance(o, dict) else (lambda k: getattr(o, k, None))
+    return (_as_utc(get("posted_at")) or _EPOCH, _as_utc(get("deadline_at")) or _EPOCH)
+
+
+_AMENDMENT_WORD_RE = re.compile(r"(?i)\b(amend(?:ment|ed)?|modification|revised|extension)\b")
+
+
+def is_amendment_of(item: dict[str, Any], prior: Any) -> bool:
+    """True when ``item`` is a newer version of ``prior`` (never trash these)."""
+    new_posted, new_deadline = _posting_version(item)
+    old_posted, old_deadline = _posting_version(prior)
+    if new_posted.date() > old_posted.date():
+        return True
+    if new_deadline != _EPOCH and old_deadline != _EPOCH and new_deadline != old_deadline:
+        return True
+    blob = f"{item.get('title') or ''} {item.get('procurement_type') or ''}"
+    return bool(_AMENDMENT_WORD_RE.search(blob))
+
+
+def _is_removed(o: Opportunity) -> bool:
+    """We already judged this contract out (not merely expired)."""
+    raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+    if raw.get("owner_worth_hold") or raw.get("funnel_eliminated"):
+        return True
+    doc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    if str(doc.get("status") or "") == "skipped_not_product_or_out_of_scope":
+        return True
+    if (o.status or "") != "archived":
+        return False
+    notes = str(o.notes or "")
+    if any(t in notes for t in ("past_deadline", "exact_title_duplicate", "superseded_by_newer_posting")):
+        return False
+    return raw.get("archived_reason") != "past_deadline_hide"
+
+
+def apply_removed_contract_policy(
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Drop uploaded listings we already removed; amendments come back for a re-check.
+
+    Match = same Notice ID, or exact title + solicitation number. An amended
+    listing (newer posting, changed deadline, or amendment wording) is kept and,
+    when it lands on the removed row itself, that row is reopened once.
+    """
+    from m3.db import SessionLocal
+    from m3.models import Opportunity
+
+    stats = {"removed_contract_suppressed": 0, "amendment_rechecks": 0}
+    if not items:
+        return items, stats
+    keys = {str(it.get("external_key")) for it in items if it.get("external_key")}
+    sols = {str(it.get("solicitation_number")) for it in items if it.get("solicitation_number")}
+    db = SessionLocal()
+    try:
+        candidates = (
+            db.query(Opportunity)
+            .filter(
+                (Opportunity.external_key.in_(list(keys)))
+                | (Opportunity.solicitation_number.in_(list(sols)))
+            )
+            .all()
+        )
+        by_key: dict[str, Opportunity] = {}
+        by_title_sol: dict[tuple[str, str], Opportunity] = {}
+        live_keys: set[str] = set()
+        for o in candidates:
+            if not _is_removed(o):
+                live_keys.add(str(o.external_key or ""))
+                continue
+            by_key[str(o.external_key or "")] = o
+            tkey = (_exact_title_key(o.title), str(o.solicitation_number or ""))
+            prev = by_title_sol.get(tkey)
+            if prev is None or _posting_version(o) > _posting_version(prev):
+                by_title_sol[tkey] = o
+        kept: list[dict[str, Any]] = []
+        for it in items:
+            if str(it.get("external_key") or "") in live_keys:
+                kept.append(it)
+                continue
+            prior = by_key.get(str(it.get("external_key") or "")) or by_title_sol.get(
+                (_exact_title_key(it.get("title")), str(it.get("solicitation_number") or ""))
+            )
+            if prior is None:
+                kept.append(it)
+                continue
+            if not is_amendment_of(it, prior):
+                stats["removed_contract_suppressed"] += 1
+                continue
+            stats["amendment_rechecks"] += 1
+            kept.append(it)
+            if str(prior.external_key or "") == str(it.get("external_key") or ""):
+                raw = dict(prior.raw_evidence or {})
+                raw.pop("funnel_eliminated", None)
+                raw["amendment_recheck"] = {
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "posted_at": it.get("posted_at"),
+                    "deadline_at": it.get("deadline_at"),
+                }
+                raw["auto_pipeline"] = {"completed": [], "next_action": "doc_capture"}
+                raw["doc_capture"] = {}
+                prior.raw_evidence = raw
+                if prior.status == "archived":
+                    prior.status = "saved"
+                db.add(prior)
+        db.commit()
+        return kept, stats
+    finally:
+        db.close()
+
+
+def _protected_from_dedupe(o: Opportunity) -> bool:
+    raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+    return bool(
+        raw.get("worth_reviewing_commercial")
+        or raw.get("owner_pursuit_review")
+        or raw.get("owner_worth_hold")
+        or (o.status or "") == "pursuing"
+    )
+
+
 def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Sync Notice IDs onto raw_evidence and archive exact-title duplicates.
 
@@ -1135,7 +1279,8 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
         db.commit()
 
         # 2) Exact-title duplicates (100% word match) — archive extras.
-        # Keep one per exact title; prefer worth → has notice → researched → newest.
+        # The newest posting (amendment) always stays; Worth / owner-held rows are
+        # never archived. Older plain repeats are the only rows trashed.
         by_title: dict[str, list[Opportunity]] = {}
         for opp in (
             db.query(Opportunity)
@@ -1149,15 +1294,10 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
 
         def _keep_score(o: Opportunity) -> tuple:
             raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
-            worth = 1 if (raw.get("worth_reviewing_commercial") or raw.get("owner_pursuit_review")) else 0
-            has_nid = 1 if (
-                str(raw.get("notice_id") or raw.get("sam_notice_id") or "").strip()
-                or str(o.external_key or "").lower().startswith("sam:")
-            ) else 0
             doc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
             researched = 1 if str(doc.get("status") or "").startswith("researched") else 0
             updated = o.updated_at.timestamp() if o.updated_at else 0.0
-            return (worth, has_nid, researched, updated)
+            return (*_posting_version(o), researched, updated)
 
         for _title, group in by_title.items():
             if len(group) < 2:
@@ -1171,7 +1311,7 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
                 if not nid and str(o.external_key or "").lower().startswith("sam:"):
                     nid = str(o.external_key).split(":", 1)[1].strip()
                 sol = str(o.solicitation_number or "").strip()
-                ident = f"nid:{nid}" if nid else (f"sol:{sol}" if sol else "")
+                ident = f"sol:{sol}" if sol else (f"nid:{nid}" if nid else "")
                 if not ident:
                     continue
                 buckets.setdefault(ident, []).append(o)
@@ -1179,9 +1319,16 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
                 if len(rows) < 2:
                     continue
                 rows_sorted = sorted(rows, key=_keep_score, reverse=True)
+                keeper = rows_sorted[0]
                 for dup in rows_sorted[1:]:
+                    if _protected_from_dedupe(dup):
+                        continue
                     note = (dup.notes or "").strip()
-                    tag = "SCRAPPED:exact_title_duplicate"
+                    tag = (
+                        "SCRAPPED:superseded_by_newer_posting"
+                        if _posting_version(keeper) > _posting_version(dup)
+                        else "SCRAPPED:exact_title_duplicate"
+                    )
                     if tag not in note:
                         dup.notes = (note + "\n" + tag).strip() if note else tag
                     dup.status = "archived"

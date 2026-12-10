@@ -188,7 +188,7 @@ def _repair_loop(stop: threading.Event) -> None:
         try:
             h = heal_package_blob_paths_batch(limit=400)
             w = apply_worth_for_ready_batch(limit=150)
-            p = run_web_list_price_batch(limit=2)
+            p = {} if openai_process_enabled() else run_web_list_price_batch(limit=2)
             _log(
                 f"repair#{n} blobs_scanned={h.get('scanned')} healed={h.get('healed')} "
                 f"restored={h.get('restored_missing')} worth_cand={w.get('candidates')} "
@@ -199,6 +199,91 @@ def _repair_loop(stop: threading.Event) -> None:
         except Exception as exc:
             _log(f"repair_err {type(exc).__name__}:{exc}"[:240])
         stop.wait(180)
+
+
+def openai_process_enabled() -> bool:
+    raw = (os.getenv("M3_OPENAI_PROCESS") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _openai_proc_loop(stop: threading.Event) -> None:
+    """Run OpenAI work (dual, profiles, web price) in a child process.
+
+    A slow parse or SDK call in a thread holds the GIL for every lane; in its
+    own process it cannot starve PDF/funnel/web. Budget caps are DB-enforced.
+    """
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    while not stop.is_set():
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "m3.research.parallel_lanes", "openai"],
+            cwd=str(root),
+        )
+        _log(f"openai_proc_start pid={proc.pid}")
+        while not stop.is_set() and proc.poll() is None:
+            stop.wait(10)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return
+        _log(f"openai_proc_exit code={proc.returncode} — restarting in 15s")
+        stop.wait(15)
+
+
+def openai_process_main() -> None:
+    from m3.db import SessionLocal
+    from m3.research.auto_pipeline import run_auto_pipeline_pass, run_web_list_price_batch
+    from m3.research.budget import spending_snapshot
+
+    parent = os.getppid()
+    last_web = 0.0
+    n = 0
+    _log(f"openai_proc_main pid={os.getpid()} parent={parent}")
+    while os.getppid() == parent and parallel_lanes_enabled():
+        n += 1
+        advanced = 0
+        db = SessionLocal()
+        try:
+            snap = spending_snapshot(db)
+            allowed = bool(snap.get("paid_research_enabled")) and float(
+                snap.get("today_remaining_usd") or 0
+            ) >= 0.05
+            if allowed:
+                r = run_auto_pipeline_pass(
+                    db,
+                    limit=80,
+                    max_steps_per_opp=3,
+                    allow_openai=True,
+                    focus_limit=80,
+                    worth_path_only=False,
+                    stop_at_monotonic=time.monotonic() + 180.0,
+                )
+                advanced = int(r.get("advanced_steps") or 0)
+            _log(
+                f"openai#{n} allowed={allowed} advanced={advanced} "
+                f"remain_usd={snap.get('today_remaining_usd')}"
+            )
+        except Exception as exc:
+            _log(f"openai_err {type(exc).__name__}:{exc}"[:240])
+        finally:
+            db.close()
+        if time.monotonic() - last_web >= 180:
+            last_web = time.monotonic()
+            try:
+                p = run_web_list_price_batch(limit=2)
+                _log(
+                    f"openai_web_price looked={p.get('looked_up')} priced={p.get('priced')} "
+                    f"promoted={p.get('promoted')} skip={p.get('skipped') or p.get('stopped')}"
+                )
+            except Exception as exc:
+                _log(f"openai_web_err {type(exc).__name__}:{exc}"[:240])
+        time.sleep(5 if advanced else 60)
+    _log("openai_proc_main exit")
 
 
 def _funnel_loop(stop: threading.Event) -> None:
@@ -447,6 +532,38 @@ def _pdf_loop(stop: threading.Event) -> None:
         time.sleep(2)
 
 
+STAGE_STUCK_HOURS = 6.0
+
+
+def stage_age_snapshot() -> dict[str, Any]:
+    """Per next_action: open-row count and how long the oldest has sat untouched."""
+    from sqlalchemy import text
+
+    from m3.db import SessionLocal
+
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            text(
+                "select raw_evidence->'auto_pipeline'->>'next_action' a, count(*) n, "
+                "extract(epoch from now() - min((raw_evidence->'auto_pipeline'->>'updated_at')::timestamptz)) / 3600 h "
+                "from opportunities where status in ('saved','pursuing','researching') "
+                "and deadline_at > now() group by 1"
+            )
+        ).fetchall()
+    finally:
+        db.close()
+    stages = {
+        str(a or "none"): {"count": int(n), "oldest_untouched_hours": round(float(h or 0), 1)}
+        for a, n, h in rows
+    }
+    stuck = sorted(
+        a for a, s in stages.items()
+        if a not in {"done", "idle", "none", "blocked_human"} and s["oldest_untouched_hours"] > STAGE_STUCK_HOURS
+    )
+    return {"at": datetime.now(timezone.utc).isoformat(), "stages": stages, "stuck": stuck}
+
+
 def _supervisor_main() -> None:
     stop = _stop
     until = _until_utc()
@@ -462,6 +579,8 @@ def _supervisor_main() -> None:
         ("pdf", lambda: _pdf_loop(stop)),
         ("repair", lambda: _repair_loop(stop)),
     ]
+    if openai_process_enabled():
+        lane_defs.append(("openai_proc", lambda: _openai_proc_loop(stop)))
     threads: dict[str, threading.Thread] = {}
 
     def _spawn(name: str, fn: Callable[[], None]) -> None:
@@ -483,7 +602,17 @@ def _supervisor_main() -> None:
         "pdf_used": None,
         "idle_ticks": 0,
     }
+    stage_age: dict[str, Any] | None = None
+    tick = 0
     while not stop.is_set():
+        tick += 1
+        if tick % 10 == 1:
+            try:
+                stage_age = stage_age_snapshot()
+                if stage_age.get("stuck"):
+                    _log(f"STAGE_STUCK >{STAGE_STUCK_HOURS}h stages={stage_age['stuck']}")
+            except Exception as sa_exc:
+                _log(f"stage_age_err {type(sa_exc).__name__}:{sa_exc}"[:200])
         try:
             if until and datetime.now(timezone.utc) >= until:
                 _log("SUPERVISOR_UNTIL_REACHED")
@@ -563,6 +692,7 @@ def _supervisor_main() -> None:
                     "pdf_credits": pdf_ok,
                     "accounting": accounting,
                     "idle_ticks": last_progress.get("idle_ticks"),
+                    "stage_age": stage_age,
                 }
             )
         except Exception:
@@ -706,3 +836,10 @@ def start_parallel_lanes_watchdog() -> bool:
     threading.Thread(target=_loop, name="parallel-lanes-watchdog", daemon=True).start()
     _log("watchdog_started")
     return True
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:2] == ["openai"]:
+        openai_process_main()

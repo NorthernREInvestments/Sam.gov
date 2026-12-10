@@ -14,7 +14,7 @@ import os
 import re
 import threading
 import time as _time_mod
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -1596,9 +1596,65 @@ def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
     return {"eligible": not blockers, "blockers": blockers}
 
 
+_SERVICE_LINE_RE = re.compile(
+    r"(?i)\b(install(?:ation|ing)?|training|service\s+plan|protection\s+plan|"
+    r"maintenance|labor|repair\s+(?:of|services?)|removal|disposal|"
+    r"calibration\s+services?|support\s+services?|annual\s+service)\b"
+)
+_SHIPPING_LINE_RE = re.compile(r"(?i)\b(shipping|freight|delivery|handling)\b")
+_SERVICE_TITLE_RE = re.compile(
+    r"(?i)\b(replacement\s+of|remove\s+and\s+replace|install(?:ation)?\s+of|"
+    r"repair\s+of|maintenance\s+of|training)\b"
+)
+STANDALONE_PRODUCT_LINE_MIN_USD = 10_000.0
+
+
+def _standalone_biddable_blocker(opp: Opportunity) -> str | None:
+    """Owner rule: Worth needs a product Sam can bid and win by itself.
+
+    All-or-none (or unknown award basis) with installation/training/service
+    work bundled in is a service buy. Line-by-line awards that mix services
+    still qualify when one product-only line is worth ≥ $10k on its own.
+    """
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    lines = [l for l in (dual.get("line_items") or []) if isinstance(l, dict)]
+    if not lines:
+        return None
+    service, product = [], []
+    for line in lines:
+        desc = str(line.get("description") or "")
+        if _SERVICE_LINE_RE.search(desc):
+            service.append(line)
+        elif not _SHIPPING_LINE_RE.search(desc):
+            product.append(line)
+    if not product:
+        return "no_standalone_biddable_product:all_lines_service"
+    award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
+    per_line = str(award.get("type") or "").lower() == "per_line_item"
+    title = f"{opp.title or ''} {opp.display_title or ''}"
+    if not per_line:
+        if service or _SERVICE_TITLE_RE.search(title):
+            return "no_standalone_biddable_product:all_or_none_with_service"
+        return None
+    if not service:
+        return None
+    product_desc = {str(l.get("description") or "")[:160] for l in product}
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    for est in _line_item_value_estimates(opp, hist):
+        if est.get("description") in product_desc and float(est.get("line_total") or 0) >= STANDALONE_PRODUCT_LINE_MIN_USD:
+            return None
+    return "no_standalone_biddable_product:no_product_line_over_10k"
+
+
 def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
     decision = evaluate_worth_reviewing(opp)
     raw = _raw(opp)
+    standalone = _standalone_biddable_blocker(opp) if decision.get("worth_reviewing") else None
+    if standalone:
+        decision = dict(decision)
+        decision["worth_reviewing"] = False
+        decision["blockers"] = list(decision.get("blockers") or []) + [standalone]
     # Sticky owner hold (e.g. CDC mobile labs) — never auto-repromote.
     hold = raw.get("owner_worth_hold")
     if isinstance(hold, dict) and hold.get("reason"):
@@ -7234,6 +7290,9 @@ def run_free_resource_classify_batch(
     }
 
 
+FREE_RESEARCH_URGENT_HOURS = 72
+
+
 def run_parallel_free_research_batch(
     *,
     limit: int = 40,
@@ -7302,13 +7361,21 @@ def run_parallel_free_research_batch(
             rows.extend(chunk)
         seen: set[str] = set()
         _far = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        _urgent_before = datetime.now(timezone.utc) + timedelta(hours=FREE_RESEARCH_URGENT_HOURS)
+
+        def _dl(o: Opportunity) -> datetime:
+            d = o.deadline_at
+            if d is None:
+                return _far
+            return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
+
         for opp in sorted(
             rows,
             key=lambda o: (
+                0 if _dl(o) <= _urgent_before else 1,
                 0 if (str(o.id) in member_ids or is_funnel_member(o)) else 1,
                 0 if (_raw(o).get("worth_reviewing_commercial") or _raw(o).get("high_value_priority")) else 1,
-                (o.deadline_at.replace(tzinfo=timezone.utc) if o.deadline_at and o.deadline_at.tzinfo is None else o.deadline_at)
-                or _far,
+                _dl(o),
             ),
         ):
             oid = str(opp.id)
@@ -7317,7 +7384,11 @@ def run_parallel_free_research_batch(
             req = (opp.requirement_class or "").lower()
             if req in {"services", "service", "construction"}:
                 continue
-            if not cohort_gate_allows(opp, cohort_full=cohort_full, member_ids=member_ids):
+            # Closing soon: free steps run regardless of cohort seats so
+            # nothing expires waiting for a slot.
+            if _dl(opp) > _urgent_before and not cohort_gate_allows(
+                opp, cohort_full=cohort_full, member_ids=member_ids
+            ):
                 continue
             na = str((pipeline_state(opp).get("next_action") or ""))
             if na not in free_actions:

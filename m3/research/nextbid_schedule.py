@@ -777,6 +777,10 @@ def _run_post_acquisition_auto_pipeline(
         bulk_reopen_empty_dual_pass_for_docs,
         run_auto_pipeline_pass,
     )
+    from m3.research.parallel_lanes import openai_process_enabled
+
+    if openai_process_enabled():
+        allow_openai = False
 
     def _revive_drain_session(db):
         """Close/reopen when parallel lanes leave the main session unusable.

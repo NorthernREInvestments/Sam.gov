@@ -2,6 +2,31 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-09 (evening) — Never-stuck pipeline repairs
+
+- Root cause of the 12-hour stall: pure-Python PDF text extraction ran in
+  abandoned timeout threads and held the GIL (process pinned at 1 core), a
+  budget lock was held across file I/O, and temp-file descriptors leaked
+  (9k open). PDF parsing now runs in a killable child process; fd leak and
+  lock contention fixed; drain phases each survive a DB error.
+- DB uses the Railway private network.
+- OpenAI work (dual pass, line profiles, web list price) runs in its own
+  supervised process (`python -m m3.research.parallel_lanes openai`,
+  `M3_OPENAI_PROCESS=0` reverts to in-drain). Budget reservations take a
+  Postgres advisory lock so the $1/day, $0.50/job caps hold across processes.
+- Worth: standalone-biddable rule. Blocked when every line is a service,
+  when an all-or-none award includes service, or when a per-line award has
+  no product line worth >= $10k.
+- Sheet duplicates: same exact title AND same solicitation only; the newest
+  posting is kept (older = `superseded_by_newer_posting`). Worth/held/pursued
+  rows are never archived by dedupe. Contracts removed from the funnel are
+  suppressed on later uploads unless the listing is an amendment (newer
+  posting, changed deadline, or amendment wording), which re-checks once.
+- Free research runs rows closing within 72h first, regardless of cohort seats.
+- `/healthz/detail` `stage_age`: count and oldest-untouched hours per stage;
+  `STAGE_STUCK` logged for any stage over 6h. Funnel failure and PDF stall
+  alarms reset the DB pool.
+
 ## 2026-12-09 — Web list-price lookup for value-blocked products
 
 - Owner-authorized (narrow grant `openai_web_price_lookup_authorized`; the

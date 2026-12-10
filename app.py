@@ -552,6 +552,13 @@ def healthz_detail():
         watchdog = watchdog_snapshot()
     except Exception as exc:  # noqa: BLE001
         watchdog = {"error": f"{type(exc).__name__}:{exc}"[:120]}
+    stage_age: dict = {}
+    try:
+        from m3.research.parallel_lanes import parallel_lanes_status
+
+        stage_age = ((parallel_lanes_status().get("status_file") or {}).get("stage_age")) or {}
+    except Exception as exc:  # noqa: BLE001
+        stage_age = {"error": f"{type(exc).__name__}:{exc}"[:120]}
     return {
         "ok": True,
         "build": BUILD_ID,
@@ -559,6 +566,7 @@ def healthz_detail():
         "quality_audit": quality_audit,
         "sam_pdf": sam_pdf,
         "watchdog": watchdog,
+        "stage_age": stage_age,
     }
 
 

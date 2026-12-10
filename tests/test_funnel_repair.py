@@ -109,6 +109,80 @@ def test_web_list_price_prices_matching_line_only():
     assert est["Metal Detectors Training"]["line_total"] is None
 
 
+def test_standalone_biddable_product_rule():
+    from m3.research.auto_pipeline import _standalone_biddable_blocker
+
+    ups = Opportunity(
+        title="The Replacement of 5 UPS Battery Systems and Chargers",
+        raw_evidence={"dual_pass": {
+            "award_basis": {"type": "all_or_none"},
+            "line_items": [{"description": "Switchgear UPS battery system 1", "quantity": "24"}],
+        }},
+    )
+    assert _standalone_biddable_blocker(ups) == "no_standalone_biddable_product:all_or_none_with_service"
+
+    traps = Opportunity(
+        title="Big Pig Traps",
+        raw_evidence={"dual_pass": {
+            "award_basis": {"type": "all_or_none"},
+            "line_items": [{"description": "Big Pig Traps", "quantity": "30"}, {"description": "Shipping", "quantity": "1"}],
+        }},
+    )
+    assert _standalone_biddable_blocker(traps) is None
+
+    vr_lines = [
+        {"description": "VirTra V-300 4K - ProTruss", "quantity": "1"},
+        {"description": "VirTra V-300 Installation/Training", "quantity": "1"},
+        {"description": "Annual Service Plan", "quantity": "1"},
+    ]
+    vr = Opportunity(
+        title="VR Training",
+        raw_evidence={"dual_pass": {"award_basis": {"type": "per_line_item"}, "line_items": vr_lines}},
+    )
+    assert _standalone_biddable_blocker(vr) == "no_standalone_biddable_product:no_product_line_over_10k"
+    vr.raw_evidence["web_list_prices"] = {"matches": [{
+        "description": "VirTra V-300 4K - ProTruss", "published_price": 120000.0,
+        "source_url": "https://example.com/v300", "price_basis": "web_list_price_exact",
+    }]}
+    assert _standalone_biddable_blocker(vr) is None
+
+    services_only = Opportunity(
+        title="Simulator support",
+        raw_evidence={"dual_pass": {"award_basis": {"type": "per_line_item"},
+                                    "line_items": [{"description": "Annual Service Plan", "quantity": "1"}]}},
+    )
+    assert _standalone_biddable_blocker(services_only) == "no_standalone_biddable_product:all_lines_service"
+
+
+def test_sheet_duplicates_keep_distinct_solicitations_and_amendments():
+    from m3.research.sam_sheet import _is_removed, dedupe_items, is_amendment_of
+
+    items = [
+        {"external_key": "sam:a", "notice_id": "a", "title": "53--GASKET", "solicitation_number": "SPE1", "posted_at": "2026-12-01"},
+        {"external_key": "sam:b", "notice_id": "b", "title": "53--GASKET", "solicitation_number": "SPE2", "posted_at": "2026-12-01"},
+        {"external_key": "sam:c", "notice_id": "c", "title": "53--GASKET", "solicitation_number": "SPE1", "posted_at": "2026-12-05"},
+    ]
+    kept, removed = dedupe_items(items)
+    assert removed == 1
+    assert {(k["solicitation_number"], k["notice_id"]) for k in kept} == {("SPE1", "c"), ("SPE2", "b")}
+
+    from datetime import datetime
+
+    prior = Opportunity(title="Big Pig Traps", solicitation_number="124PSA27Q0069",
+                        posted_at=datetime(2026, 12, 1))
+    repeat = {"title": "Big Pig Traps", "posted_at": "2026-12-01"}
+    newer = {"title": "Big Pig Traps", "posted_at": "2026-12-08"}
+    amended = {"title": "Big Pig Traps - Amendment 0001", "posted_at": "2026-12-01"}
+    assert not is_amendment_of(repeat, prior)
+    assert is_amendment_of(newer, prior)
+    assert is_amendment_of(amended, prior)
+
+    eliminated = Opportunity(status="saved", raw_evidence={"funnel_eliminated": True})
+    dup = Opportunity(status="archived", notes="SCRAPPED:exact_title_duplicate", raw_evidence={})
+    expired = Opportunity(status="archived", raw_evidence={"archived_reason": "past_deadline_hide"})
+    assert _is_removed(eliminated) and not _is_removed(dup) and not _is_removed(expired)
+
+
 def test_web_price_acceptance_rejects_mirrors_and_mismatched_quotes():
     from m3.research.auto_pipeline import _accept_web_price_items
 
