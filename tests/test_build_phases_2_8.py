@@ -7,7 +7,6 @@ from m3.ops.pricing import evaluate_bid_economics
 from m3.research.dla_discovery import run_dla_public_discovery
 from m3.research.dual_discovery import contract_first_normalize
 from m3.research.historical_intelligence import research_historical_for_item
-from m3.research.nextbid_value_audit import run_offline_value_audit
 from m3.research.openai_tools import assert_tool_allowed, tool_registry
 from m3.web.display import opportunity_jurisdiction
 
@@ -104,14 +103,6 @@ def test_financing_scenario_includes_canonical_economics():
     )
     assert "canonical_economics" in calc
     assert calc["canonical_economics"]["calculation_authority"] == "m3.ops.pricing"
-
-
-def test_nextbid_value_audit_zero_metered():
-    report = run_offline_value_audit()
-    assert report["ok"] is True
-    assert report["metered_calls_used"] == 0
-    assert report["do_not_auto_unlock"] is True
-    assert report["do_not_auto_cancel_subscription"] is True
 
 
 def test_pricing_after_financing_floor():

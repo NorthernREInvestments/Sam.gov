@@ -17,7 +17,6 @@ from sqlalchemy.orm import Session
 
 from m3.config import get_settings
 from m3.research.ai_document_analysis import (
-    PROMPT_VERSION,
     analysis_cache_key,
     analyze_solicitation_documents,
     build_single_request_corpus,
@@ -27,8 +26,6 @@ from m3.research.ai_document_analysis import (
 from m3.research.ai_output_verify import verify_analysis_against_sources
 from m3.research.commercial_criteria import evaluate_deadline_gate
 from m3.research.local_evidence import assemble_local_evidence_package
-from m3.research.owner_queues import empty_queues, write_queues
-from m3.research.queue_deadline_repair import demote_expired_from_owner_queues
 
 # --- Mandatory ordered stages (durable) — owner permanent SOP ---
 SOP_STAGES: tuple[str, ...] = (
@@ -315,8 +312,7 @@ def plan_acquisition_decision(
     allow_nextbid: bool = False,
 ) -> dict[str, Any]:
     """Compact machine-readable acquisition decision. Fail closed without justification."""
-    from m3.research.nextbid_controller import acquisition_locked, load_budget_state, controller_status
-    from m3.research.nextbid_response_store import load_by_request_id
+    from m3.research.nextbid_controller import acquisition_locked, load_budget_state
 
     coverage = coverage_label_from_package(package)
     locked = acquisition_locked()
@@ -971,132 +967,6 @@ def expected_call_scenarios() -> list[dict[str, Any]]:
             "stop": "Reuse; re-verify gates only",
         },
     ]
-
-
-def validate_retained_failure_cases(db: Session | None) -> dict[str, Any]:
-    """Offline SOP checks against retained evidence (zero API)."""
-    cases = [
-        ("NB00375309", "propane_multi_line_estimated_vs_tank"),
-        ("NB00321554", "monterey_pump_no_triplicate"),
-        ("NB00320329", "lottery_forklifts"),
-        ("NB00375339", "unication_pagers_brand_vs_uom"),
-        ("NB00380092", "weg_motor_mpn"),
-        ("NB00320237", "chemical_controller_obligations"),
-    ]
-    out = []
-    for nb, label in cases:
-        path = get_settings().data_root() / "ai_doc_understanding" / "by_nb_id" / f"{nb}.json"
-        ft = get_settings().data_root() / "solicitation_full_text" / f"{nb}.json"
-        local = {
-            "nb_id": nb,
-            "case": label,
-            "ai_result_present": path.exists(),
-            "full_text_present": ft.exists(),
-            "sop_run": None,
-        }
-        if ft.exists() or path.exists():
-            try:
-                local["sop_run"] = {
-                    k: v
-                    for k, v in run_sop_pipeline(db, nb, allow_live_openai=False, allow_nextbid=False).items()
-                    if k != "workflow"
-                }
-            except Exception as exc:
-                local["sop_run"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
-        out.append(local)
-    return {"cases": out, "openai_spent_usd": 0.0, "nextbid_calls": 0}
-
-
-def process_fresh_inventory_sop(db: Session) -> dict[str, Any]:
-    """Apply SOP to every active fresh-inventory record — zero NextBid/OpenAI spend."""
-    demote_expired_from_owner_queues()
-    inv_path = get_settings().data_root() / "nextbid_inventory" / "opportunities.jsonl"
-    rows: list[dict[str, Any]] = []
-    with inv_path.open(encoding="utf-8") as fh:
-        for line in fh:
-            if line.strip():
-                rows.append(json.loads(line))
-
-    # Guard: refuse if active inventory looks like legacy reimport
-    policy_path = get_settings().data_root() / "nextbid_inventory" / "ACTIVE_INVENTORY_POLICY.json"
-    policy = {}
-    if policy_path.exists():
-        policy = json.loads(policy_path.read_text(encoding="utf-8"))
-    if len(rows) > 500 and policy.get("policy") == "fresh_window_only":
-        # soft warn only — process what is active
-        pass
-
-    results = []
-    queues = {q: [] for q in OWNER_QUEUES}
-    for row in rows:
-        nb = str(row.get("nb_id") or "")
-        if not nb:
-            continue
-        r = run_sop_pipeline(
-            db,
-            nb,
-            title=row.get("title"),
-            inventory_row=row,
-            allow_live_openai=False,
-            allow_nextbid=False,
-        )
-        results.append(r)
-        oq = r.get("owner_queue") or "NEEDS_DOCUMENTATION"
-        queues.setdefault(oq, []).append(
-            {
-                "nb_id": nb,
-                "title": r.get("title") or row.get("title"),
-                "owner_queue": oq,
-                "coverage": r.get("coverage"),
-                "supplier_pricing_possible": r.get("supplier_pricing_possible"),
-                "terminal": r.get("terminal"),
-                "verified_line_items": r.get("verified_line_items") or [],
-                "fresh_cohort": True,
-                "sop": True,
-            }
-        )
-
-    # Map to existing procurement_queues keys
-    pq = empty_queues()
-    mapping = {
-        "SUPPLIER_PRICING": "awaiting_supplier_quotations",
-        "NEEDS_DOCUMENTATION": "verified_product_information_needed",
-        "NEEDS_VERIFICATION": "promising_awaiting_verification",
-        "BLOCKED_EXPIRED": "closed_expired_non_solicitation",
-        "UNSUITABLE": "confirmed_disqualification",
-    }
-    for oq, cards in queues.items():
-        key = mapping.get(oq)
-        if key and key in pq:
-            pq[key].extend(cards)
-    qsummary = write_queues(pq, build="solicitation-sop-fresh")
-
-    from collections import Counter
-
-    report = {
-        "ok": True,
-        "finished_at": _utc(),
-        "fresh_accounted": len(results),
-        "coverage": dict(Counter(r.get("coverage") for r in results)),
-        "owner_queues": {k: len(v) for k, v in queues.items()},
-        "ai_cached_reuse": sum(1 for r in results if r.get("ai_cached")),
-        "awaiting_ai_auth": sum(1 for r in results if r.get("awaiting_ai_authorization")),
-        "supplier_pricing_yes": sum(1 for r in results if r.get("supplier_pricing_possible") == "YES"),
-        "openai_spent_usd": 0.0,
-        "nextbid_calls": 0,
-        "killswitch_locked": True,
-        "queue_summary": qsummary,
-        "policy": policy,
-        "scenarios": expected_call_scenarios(),
-        "results": results,
-    }
-    out = get_settings().data_root() / "acceptance" / "jobs_solicitation_sop_last.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    temp = Path(__file__).resolve().parents[2] / "TEMP" / "solicitation_sop"
-    temp.mkdir(parents=True, exist_ok=True)
-    (temp / "OWNER_REPORT.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    return report
 
 
 def sop_stage_function_map() -> dict[str, dict[str, Any]]:

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -257,7 +256,6 @@ def fetch_notice_description(notice_id: str, description_url: str | None = None)
     import shutil
     import subprocess
     import sys
-    import tempfile
 
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for description fetch.")

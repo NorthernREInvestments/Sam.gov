@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from m3.db import get_db
 from m3.models import User
-from m3.security import has_perm, read_session_token
+from m3.security import read_session_token
 from m3.config import get_settings
 
 
@@ -40,10 +40,3 @@ def require_user(user: User | None = Depends(current_user)) -> User:
     return user
 
 
-def require_perm(perm: str):
-    def _inner(user: User = Depends(require_user)) -> User:
-        if not has_perm(user.role, user.extra_permissions, perm):
-            raise HTTPException(status_code=403, detail="forbidden")
-        return user
-
-    return _inner

@@ -9,9 +9,6 @@ CRITICAL:
 
 from __future__ import annotations
 
-import hashlib
-import json
-import re
 from decimal import Decimal
 from typing import Any
 
@@ -435,7 +432,7 @@ def analyze_solicitation_documents(
     try:
         from openai import OpenAI
 
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=settings.openai_api_key, timeout=180.0, max_retries=1)
         partials: list[dict[str, Any]] = []
         total_in = 0
         total_out = 0
@@ -530,156 +527,6 @@ def build_single_request_corpus(evidence_package: dict[str, Any]) -> dict[str, A
         "doc_count": len(refs),
         "approx_input_tokens": max(1, len(corpus) // 4),
     }
-
-
-def analyze_solicitation_one_shot_live(
-    db: Session | None,
-    *,
-    evidence_package: dict[str, Any],
-    owner_live_authorization: str,
-    max_spend_usd: float = 0.05,
-    model: str | None = None,
-) -> dict[str, Any]:
-    """Owner-authorized SINGLE OpenAI Responses call over the full assembled corpus.
-
-    Refuses if authorization token missing, if estimated cost exceeds max_spend_usd,
-    or if multi-call would be required by caller policy (this function never loops).
-    No NextBid. No retries.
-    """
-    from decimal import Decimal
-
-    from m3.research.openai_client import _extract_usage, _output_text, _parse_json_blob
-
-    if owner_live_authorization != "OWNER_AUTHORIZED_LIVE_OPENAI":
-        return {
-            "ok": False,
-            "live_ai_invoked": False,
-            "error": "missing_owner_live_authorization_token",
-            "openai_spent_usd": 0.0,
-        }
-
-    settings = get_settings()
-    model = model or settings.openai_default_model or "gpt-4o-mini"
-    single = build_single_request_corpus(evidence_package)
-    # Context check: gpt-4o-mini / gpt-4o family ≥ 128k; keep headroom
-    approx_in = single["approx_input_tokens"] + 1500
-    if approx_in > 100_000:
-        return {
-            "ok": False,
-            "live_ai_invoked": False,
-            "error": "corpus_exceeds_safe_single_request_context",
-            "approx_input_tokens": approx_in,
-            "openai_spent_usd": 0.0,
-            "stopped_before_spend": True,
-        }
-
-    # Conservative max cost using published gpt-4o-mini rates + large output allowance
-    worst_out = 8000
-    worst_usd = (approx_in / 1_000_000) * 0.15 + (worst_out / 1_000_000) * 0.60
-    if worst_usd > float(max_spend_usd):
-        return {
-            "ok": False,
-            "live_ai_invoked": False,
-            "error": "worst_case_cost_exceeds_owner_cap",
-            "worst_case_usd": round(worst_usd, 4),
-            "max_spend_usd": max_spend_usd,
-            "openai_spent_usd": 0.0,
-            "stopped_before_spend": True,
-        }
-
-    api_key = (settings.openai_api_key or "").strip()
-    if not api_key:
-        return {"ok": False, "live_ai_invoked": False, "error": "OPENAI_API_KEY missing", "openai_spent_usd": 0.0}
-
-    prompt = (
-        "Independently interpret this COMPLETE locally retained government solicitation package "
-        "for M3 Supply (tangible product resale).\n"
-        "Include all available tables, schedules, specifications, amendments, and requirements "
-        "present in the source text below.\n"
-        "Extract: every product line item; quantities and units; technical specs; brand/model "
-        "restrictions and equivalents; ancillary services; delivery/execution obligations; "
-        "mandatory meetings; bonding/insurance/licensing; deadlines (with timezone if stated); "
-        "eligibility; submission requirements.\n"
-        "For EVERY material fact include source_snippet copied from the labeled SOURCE blocks.\n"
-        "Distinguish firm ordered quantity vs evaluation/estimated quantity vs tank capacity/"
-        "equipment rating vs optional purchases. Never invent.\n"
-        f"NB_ID: {evidence_package.get('nb_id')}\n"
-        f"TITLE: {evidence_package.get('title')}\n"
-        f"DOC_COUNT: {single['doc_count']} CORPUS_CHARS: {single['corpus_chars']}\n\n"
-        f"{single['corpus']}\n\n"
-        "Respond with JSON only matching this schema:\n"
-        + json.dumps(DOCUMENT_ANALYSIS_SCHEMA)
-    )
-
-    from openai import OpenAI
-
-    client = OpenAI(api_key=api_key)
-    resp = client.responses.create(
-        model=model,
-        input=[
-            {"role": "system", "content": DOCUMENT_ANALYSIS_SYSTEM},
-            {"role": "user", "content": prompt},
-        ],
-    )
-    usage = _extract_usage(resp)
-    # Prefer official usage when present; fall back to estimate
-    from m3.research.budget import estimate_response_cost
-
-    cost = estimate_response_cost(
-        model=model,
-        input_tokens=usage["input_tokens"],
-        output_tokens=usage["output_tokens"],
-        web_search_calls=0,
-    )
-    if float(cost) > float(max_spend_usd):
-        # Call already happened — report breach; do not retry
-        cost_note = "actual_estimate_exceeded_cap_after_single_call"
-    else:
-        cost_note = "within_owner_cap"
-
-    text_out = _output_text(resp)
-    parsed = _parse_json_blob(text_out)
-    result = {
-        "ok": True,
-        "live_ai_invoked": True,
-        "mocked": False,
-        "single_request": True,
-        "model": model,
-        "prompt_version": PROMPT_VERSION,
-        "corpus_hash": single["corpus_hash"],
-        "corpus_chars": single["corpus_chars"],
-        "doc_count": single["doc_count"],
-        "source_refs": single["source_refs"],
-        "input_tokens": usage["input_tokens"],
-        "output_tokens": usage["output_tokens"],
-        "openai_spent_usd": float(cost),
-        "cost_basis": "application_estimate_not_invoice",
-        "cost_note": cost_note,
-        "max_spend_usd": max_spend_usd,
-        "response_id": getattr(resp, "id", None),
-        "raw_text": text_out,
-        "parsed": parsed if isinstance(parsed, dict) else None,
-        "parse_ok": isinstance(parsed, dict),
-    }
-    if db is not None:
-        try:
-            _save_analysis_cache(
-                db,
-                analysis_cache_key(corpus_hash=single["corpus_hash"], model=model),
-                {
-                    "parsed": result["parsed"],
-                    "live": True,
-                    "mocked": False,
-                    "single_request": True,
-                    "response_id": result["response_id"],
-                    "openai_spent_usd": result["openai_spent_usd"],
-                    "input_tokens": result["input_tokens"],
-                    "output_tokens": result["output_tokens"],
-                },
-            )
-        except Exception:
-            pass
-    return result
 
 
 def estimate_live_analysis_cost_usd(evidence_package: dict[str, Any]) -> dict[str, Any]:

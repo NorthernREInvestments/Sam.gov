@@ -249,25 +249,6 @@ def persist_paid_response(
     }
 
 
-def mark_processing(req_id: str, status: str, *, error: str | None = None) -> None:
-    row = load_by_request_id(req_id)
-    if not row:
-        return
-    row["processing_status"] = status
-    row["processed_at"] = _utc()
-    if error:
-        row["processing_error"] = error[:500]
-    # Never drop body
-    path = _req_path(req_id)
-    path.write_text(json.dumps(row, ensure_ascii=False, default=str), encoding="utf-8")
-
-
-def store_stats() -> dict[str, Any]:
-    root = store_root() / "by_request"
-    n = sum(1 for _ in root.glob("*.json")) if root.exists() else 0
-    return {"paid_response_files": n, "root": str(store_root())}
-
-
 def _opportunity_from_paid_body(body: Any) -> dict[str, Any] | None:
     if not isinstance(body, dict):
         return None
@@ -302,15 +283,18 @@ def load_paid_rows_for_nb_id(nb_id: str) -> list[dict[str, Any]]:
         row = load_by_request_id(rid)
         if row:
             out.append(row)
-    # Fallback: scan by_request for this nb_id when index is thin.
+    # Fallback when by_nb_id is thin: the in-memory solicitation index carries nb_id.
     if not out:
-        for path in (store_root() / "by_request").glob("*.json"):
-            try:
-                row = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if str(row.get("nb_id") or "") == str(nb_id):
-                out.append(row)
+        for entries in (_solicitation_index() or {}).values():
+            for entry in entries:
+                if str(entry.get("nb_id") or "") != str(nb_id):
+                    continue
+                rid = str(entry.get("request_id") or "")
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    row = load_by_request_id(rid)
+                    if row:
+                        out.append(row)
     return out
 
 
@@ -367,12 +351,51 @@ def lookup_paid_get_opportunity(
                 }
     if not sol_norm:
         return None
-    for hit in iter_paid_get_opportunity():
-        opp = hit.get("opportunity") or {}
-        cand = " ".join(str(opp.get("solicitation_number") or "").split()).strip().lower()
-        if cand and cand == sol_norm:
-            return hit
+    index = _solicitation_index()
+    if index is None:
+        for hit in iter_paid_get_opportunity():
+            opp = hit.get("opportunity") or {}
+            cand = " ".join(str(opp.get("solicitation_number") or "").split()).strip().lower()
+            if cand and cand == sol_norm:
+                return hit
+        return None
+    for entry in index.get(sol_norm) or []:
+        row = load_by_request_id(str(entry.get("request_id") or ""))
+        if not row or str(row.get("endpoint") or "") != "get_opportunity":
+            continue
+        opp = _opportunity_from_paid_body(row.get("body"))
+        if opp:
+            return {
+                "request_id": row.get("request_id"),
+                "nb_id": row.get("nb_id") or opp.get("nb_id") or entry.get("nb_id"),
+                "endpoint": "get_opportunity",
+                "retrieved_at": row.get("retrieved_at"),
+                "opportunity": opp,
+                "body": row.get("body"),
+            }
     return None
+
+
+_sol_index_cache: dict[str, Any] = {"mtime": None, "map": None}
+_sol_index_lock = threading.Lock()
+
+
+def _solicitation_index() -> dict[str, list[dict[str, str]]] | None:
+    """Cached by_solicitation index; a full by_request scan per research step pinned the CPU."""
+    path = store_root() / "index" / "by_solicitation.json"
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    with _sol_index_lock:
+        if _sol_index_cache["mtime"] != mtime:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            _sol_index_cache["map"] = data.get("by_solicitation") or {}
+            _sol_index_cache["mtime"] = mtime
+        return _sol_index_cache["map"]
 
 
 def rebuild_solicitation_index() -> dict[str, Any]:

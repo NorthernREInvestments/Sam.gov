@@ -35,7 +35,10 @@ import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
+
+if TYPE_CHECKING:
+    from m3.models import Opportunity
 
 from m3.config import get_settings
 
@@ -932,7 +935,6 @@ def enqueue_sheet_import(
     max_new: int | None = None,
 ) -> dict[str, Any]:
     """Queue a durable import job on the volume and ensure the worker is up."""
-    import threading
     import uuid as _uuid
 
     inbox = sheet_store_dir() / "inbox"

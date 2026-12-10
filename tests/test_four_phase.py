@@ -384,31 +384,6 @@ def test_four_phase_persists_case_progress_on_opportunity():
     assert case.get("workflow") == "four_phase"
 
 
-def test_undercount_checkpoint_survives_round_trip(tmp_path):
-    from m3.research.four_phase_pilot import (
-        load_undercount_checkpoint,
-        save_undercount_checkpoint,
-    )
-
-    path = tmp_path / "undercount.json"
-    state = {
-        "status": "paused_runtime",
-        "offset": 40,
-        "downloaded_packages_scanned": 40,
-        "scanned_package_ids": ["a", "b"],
-        "of336_undercount": [{"id": "1", "sol": "X", "delta_lines": 5}],
-        "scan_errors": [{"error": "ssl"}],
-        "last_cause": "max_runtime_seconds=90; resume to continue",
-    }
-    save_undercount_checkpoint(state, path)
-    loaded = load_undercount_checkpoint(path)
-    assert loaded["status"] == "paused_runtime"
-    assert loaded["offset"] == 40
-    assert loaded["of336_undercount_n"] == 1
-    assert loaded["total_unique_affected"] == 1
-    assert loaded["last_cause"].startswith("max_runtime")
-
-
 def test_flag_off_does_not_enter_four_phase(monkeypatch):
     from m3.research.auto_pipeline import advance_one
 

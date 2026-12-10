@@ -1779,14 +1779,6 @@ def _historical_refresh_pending(opp: Opportunity) -> bool:
     return hist_at < str(req["requested_at"])
 
 
-def request_historical_refresh(opp: Opportunity, *, reason: str) -> bool:
-    """Queue a one-time historical re-research for this opportunity."""
-    raw = _raw(opp)
-    raw["historical_refresh"] = {"requested_at": _utc(), "reason": reason}
-    opp.raw_evidence = raw
-    return True
-
-
 _VALUE_GAP_BLOCKERS = frozenset(
     {
         "value_unproven_above_worth_floor",
@@ -1898,73 +1890,6 @@ def requeue_for_verified_pricing(
         "reason": reason,
         "count": prior + 1,
         "next_action": ACTION_HISTORICAL,
-    }
-
-
-def requeue_value_gap_holds(
-    db: Session,
-    *,
-    limit: int | None = None,
-    commit: bool = True,
-) -> dict[str, Any]:
-    """Bulk: audit value-holds / value-unproven duals → hist+supplier requeue."""
-    from m3.provenance import ACTIVE_OPP_STATUSES
-    from sqlalchemy.orm.attributes import flag_modified
-
-    scanned = 0
-    requeued = 0
-    skipped_cap = 0
-    samples: list[dict[str, Any]] = []
-    cap = int(limit) if limit is not None and int(limit) > 0 else None
-    for opp in (
-        db.query(Opportunity)
-        .filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
-        .yield_per(200)
-    ):
-        raw = _raw(opp)
-        hold_reason = str(raw.get("owner_worth_hold_reason") or "")
-        held = bool(raw.get("owner_worth_hold")) and any(
-            hold_reason.startswith(p) for p in _VALUE_GAP_HOLD_PREFIXES
-        )
-        wr_blockers = list(raw.get("worth_reviewing_blockers") or [])
-        promise = raw.get("commercial_promise") if isinstance(raw.get("commercial_promise"), dict) else {}
-        blockers = list(wr_blockers) + list(promise.get("blockers") or [])
-        dual_ok = _dual_review_complete(
-            raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-        ) or bool(raw.get("documents_read"))
-        if not held and not (dual_ok and _has_value_gap(blockers, raw)):
-            continue
-        if raw.get("worth_reviewing_commercial") and not held:
-            continue
-        scanned += 1
-        res = requeue_for_verified_pricing(opp, reason="bulk_value_gap_requeue")
-        try:
-            flag_modified(opp, "raw_evidence")
-        except Exception:
-            pass
-        db.add(opp)
-        if res.get("requeued"):
-            requeued += 1
-            if len(samples) < 20:
-                samples.append(
-                    {
-                        "sol": opp.solicitation_number,
-                        "count": res.get("count"),
-                        "hold": hold_reason or None,
-                    }
-                )
-        else:
-            skipped_cap += 1
-        if cap is not None and scanned >= cap:
-            break
-    if commit and (requeued or skipped_cap):
-        db.commit()
-    return {
-        "ok": True,
-        "scanned": scanned,
-        "requeued": requeued,
-        "skipped_cap": skipped_cap,
-        "samples": samples,
     }
 
 
@@ -4826,6 +4751,7 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
             links = pr.get("external_attachment_links") or _raw(opp).get(
                 "external_attachment_links"
             ) or []
+            _release_db_txn_before_io(db)
             return apply_external_portal_evidence(opp, links)
         pkg_res = _step_package(db, opp)
         if not pkg_res.get("ok"):
@@ -4853,6 +4779,7 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         if int(pr.get("downloaded_count") or 0) <= 0:
             if pr.get("external_portal_required"):
                 links = pr.get("external_attachment_links") or []
+                _release_db_txn_before_io(db)
                 return apply_external_portal_evidence(opp, links)
             if pr.get("no_attachments"):
                 desc_res = apply_notice_description_evidence(opp)
@@ -5571,13 +5498,6 @@ def doc_capture_worker_count() -> int:
     return max(1, min(96, n))
 
 
-def funnel_batch_capacity() -> int:
-    """Active funnel width (= doc choke). Alias for cohort capacity."""
-    from m3.research.funnel_cohort import funnel_capacity
-
-    return funnel_capacity()
-
-
 _DOC_CAPTURE_TERMINAL = frozenset(
     {
         "researched",
@@ -5671,6 +5591,7 @@ def _advance_doc_opp_isolated(
 
             if portal_html_missing_additional_docs(cap0):
                 links = cap0.get("external_attachment_links") or []
+                _release_db_txn_before_io(db)
                 portal_res = apply_external_portal_evidence(opp, links if links else None)
                 raw_after = _raw(opp)
                 dc_after = (
@@ -7409,7 +7330,6 @@ def run_parallel_free_research_batch(
         return {"ok": True, "workers": workers, "candidates": 0, "advanced_steps": 0, "results": []}
 
     def _one_safe(oid: str) -> dict[str, Any]:
-        from sqlalchemy.orm.attributes import flag_modified
 
         try:
             from m3.research.drain_watchdog import bind_drain_generation, current_generation
@@ -9659,6 +9579,9 @@ def run_auto_pipeline_pass(
             sol_label = str(getattr(opp, "solicitation_number", None) or opp.id)[:64]
             _wd_beat("advance_one", f"{before}:{sol_label}")
             opp_id = opp.id
+            # Persist pre-step reopens so the isolated step sees them, and never
+            # sit idle-in-transaction while it runs (Postgres kills at 90s).
+            _release_db_txn_before_io(db)
 
             def _isolated_step() -> dict[str, Any]:
                 from m3.db import SessionLocal
@@ -9677,6 +9600,7 @@ def run_auto_pipeline_pass(
                     o2 = sdb.get(Opportunity, opp_id)
                     if o2 is None:
                         return {"ok": False, "error": "missing_opp", "advanced": False}
+                    _release_db_txn_before_io(sdb)
                     res = advance_one(sdb, o2, allow_openai=allow_openai)
                     # Superseded workers must not commit stale research overwrites.
                     if not _gen_ok():

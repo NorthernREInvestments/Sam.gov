@@ -92,45 +92,6 @@ def build_financing_capability_profile(db: Session) -> dict[str, Any]:
     }
 
 
-def evaluate_opportunity_financing(
-    db: Session,
-    *,
-    contract_value: float | None,
-    fulfillment_cost: float | None,
-    gross_margin_pct: float | None = None,
-) -> list[dict[str, Any]]:
-    """Per-program compatibility for one contract, funding math done right.
-
-    financing_amount = fulfillment cost (what must actually be financed),
-    never the contract revenue. Unknown fulfillment cost -> the funding
-    gates report 'additional information required', not a pass.
-    """
-    out: list[dict[str, Any]] = []
-    for org in list_financing_orgs(db, limit=500):
-        for prog in org.financing_programs or []:
-            if (prog.record_status or "active") != "active":
-                continue
-            terms = dict(prog.terms or {})
-            ev = evaluate_program_for_m3(
-                {**terms, "financing_type": prog.financing_type},
-                contract_amount=contract_value,
-                financing_amount=fulfillment_cost,
-                gross_margin_pct=gross_margin_pct,
-                needs_pre_delivery_funding=True,
-            )
-            out.append(
-                {
-                    "org": org.name,
-                    "program": prog.name,
-                    "owner_state": ev.get("owner_state"),
-                    "classification": ev.get("classification"),
-                    "reasons": ev.get("reasons") or [],
-                    "missing": ev.get("missing") or [],
-                }
-            )
-    return out
-
-
 def create_financing_org(
     db: Session,
     *,

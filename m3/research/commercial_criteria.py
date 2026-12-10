@@ -230,30 +230,6 @@ def evaluate_deadline_gate(
     }
 
 
-def apply_initial_m3_criteria(item: dict[str, Any]) -> dict[str, Any]:
-    """Backward-compatible wrapper — prefer evaluate_procurement_pipeline."""
-    pipe = evaluate_procurement_pipeline(item)
-    status = "not_eligible"
-    if pipe.get("stage") == STAGE_C:
-        status = "verified_initial_fit"
-    elif pipe.get("stage") in {STAGE_B, STAGE_D} or pipe.get("product_opportunity"):
-        status = "unknown" if pipe.get("unknown_flags") else "verified_initial_fit"
-        if pipe.get("stage") == STAGE_B and not pipe.get("quantity_defined"):
-            status = "unknown"
-        if pipe.get("stage") == STAGE_C:
-            status = "verified_initial_fit"
-    elif pipe.get("excluded"):
-        status = "not_eligible"
-    else:
-        status = "unknown"
-    return {
-        "initial_m3_status": status,
-        "reasons": pipe.get("reasons") or [],
-        "unknown_flags": pipe.get("unknown_flags") or [],
-        "pipeline": pipe,
-    }
-
-
 def evaluate_procurement_pipeline(
     item: dict[str, Any],
     *,

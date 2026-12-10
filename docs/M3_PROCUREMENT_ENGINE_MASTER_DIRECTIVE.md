@@ -65,8 +65,6 @@ Canonical enforcement module: `m3/research/solicitation_sop.py`.
 - No paid NextBid call without `plan_acquisition_decision` + `set_acquisition_decision` (wired into `nextbid_controller._reserve`).
 - OpenAI path remains `local_evidence` → `ai_document_analysis` → `ai_output_verify` → commercial gates; AI confidence alone never promotes.
 - Preview-only packages terminate as incomplete; never treated as full evaluation.
-- Job: `python -m m3.research.jobs solicitation-sop` (zero spend validation / fresh inventory).
-
 ## Permanent ordered solicitation analysis (all sources)
 
 Canonical owner operating rule. Applies to BidNet, NextBid, free portals, and every future source. Do not invent parallel pipelines.

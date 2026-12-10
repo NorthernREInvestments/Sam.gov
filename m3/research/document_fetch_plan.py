@@ -277,11 +277,6 @@ def build_document_fetch_plan(
     }
 
 
-def downloadable_targets_from_plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    """Entries safe to attempt (free URL then paid sha). Excludes document0 by default."""
-    return list(plan.get("targets_for_download") or [])
-
-
 def entry_url(e: dict[str, Any]) -> str:
     return _url(e)
 

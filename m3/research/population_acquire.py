@@ -17,7 +17,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from m3.config import get_settings
-from m3.models import Opportunity, PackageAcquisitionJob, PackageJobItem, SolicitationPackage
+from m3.models import Opportunity, PackageAcquisitionJob, PackageJobItem
 from m3.research.package import (
     acquire_solicitation_package,
     package_to_item_enrichment,
@@ -115,23 +115,6 @@ def write_population_file(run_id: str | UUID, items: list[dict[str, Any]]) -> Pa
     return path
 
 
-def load_population_file(path: str | Path) -> list[dict[str, Any]]:
-    p = Path(path)
-    items: list[dict[str, Any]] = []
-    if not p.exists():
-        return items
-    with p.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                items.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return items
-
-
 def prioritize_population(items: list[dict[str, Any]], *, saved_keys: set[str] | None = None) -> list[dict[str, Any]]:
     """Order only — never drops records."""
     saved_keys = saved_keys or set()
@@ -185,121 +168,6 @@ def reconcile_population(
         "by_class": by_class,
         "note": "Delta reflects source/page coverage and publication churn — not silent exclusion",
     }
-
-
-def _slim_item(it: dict[str, Any]) -> dict[str, Any]:
-    return {
-        k: it.get(k)
-        for k in (
-            "external_key",
-            "title",
-            "display_title",
-            "solicitation_number",
-            "buyer_name",
-            "buyer",
-            "official_url",
-            "source_key",
-            "requirement_class",
-            "product_category",
-            "procurement_type",
-            "solicitation_status",
-            "deadline_at",
-            "geo_state",
-            "quantity",
-            "description",
-            "include_in_product_resale",
-            "uncertain_resolution",
-            "attachment_candidates",
-            "classification_evidence",
-            "record_type",
-            "record_type_evidence",
-            "verified_individual_solicitation",
-            "identity_strength",
-            "source_purpose",
-            "discovery_url",
-        )
-        if it.get(k) is not None
-    }
-
-
-def create_population_job(
-    db: Session,
-    items: list[dict[str, Any]],
-    *,
-    run_id: str | UUID | None = None,
-    mode: str = "population",
-    created_by=None,
-    population_path: str | None = None,
-) -> PackageAcquisitionJob:
-    saved_keys = {r[0] for r in db.query(Opportunity.external_key).all() if r[0]}
-    ordered = prioritize_population(items, saved_keys=saved_keys)
-    rid = run_id or f"freeze_{int(time.time())}"
-    if not population_path:
-        population_path = str(write_population_file(rid, ordered))
-    else:
-        write_population_file(Path(population_path).stem, ordered)
-        population_path = str(populations_root() / f"{Path(population_path).stem}.jsonl")
-
-    job = PackageAcquisitionJob(
-        status="queued",
-        priority="normal",
-        mode=mode,
-        total=len(ordered),
-        queued=len(ordered),
-        processing=0,
-        completed=0,
-        partial=0,
-        restricted=0,
-        failed=0,
-        created_by=created_by,
-        progress={
-            "identified_docs": 0,
-            "downloaded_docs": 0,
-            "extracted_docs": 0,
-            "missing_docs": 0,
-            "newly_product": 0,
-            "newly_resolved": 0,
-            "by_status": {},
-            "by_source": {},
-            "by_platform": {},
-            "verification_required": 0,
-            "update_available": 0,
-            "not_acquired": 0,
-            "inventory_verified": 0,
-            "detail_resolved": 0,
-        },
-        checkpoint={
-            "cursor": 0,
-            "population_path": population_path,
-            "research_run_id": str(run_id) if run_id else None,
-            "batch_size": 40,
-            "errors_sample": [],
-            "queue": "postgres_package_job_items",
-        },
-    )
-    db.add(job)
-    db.flush()
-    # Durable queue in Postgres (Railway + local share DATABASE_URL)
-    chunk: list[PackageJobItem] = []
-    for seq, it in enumerate(ordered):
-        chunk.append(
-            PackageJobItem(
-                job_id=job.id,
-                seq=seq,
-                external_key=str(it.get("external_key") or "")[:255] or None,
-                payload=_slim_item(it),
-                status="pending",
-            )
-        )
-        if len(chunk) >= 500:
-            db.add_all(chunk)
-            db.flush()
-            chunk = []
-    if chunk:
-        db.add_all(chunk)
-    db.commit()
-    db.refresh(job)
-    return job
 
 
 def replan_pending_progressive(
@@ -778,31 +646,3 @@ def job_metrics(db: Session, job: PackageAcquisitionJob) -> dict[str, Any]:
     }
 
 
-def recount_packages(db: Session) -> dict[str, Any]:
-    pkgs = db.query(SolicitationPackage).all()
-    by_status: dict[str, int] = {}
-    identified = downloaded = missing = extracted = 0
-    detail_resolved = inventory = 0
-    for p in pkgs:
-        by_status[p.package_status] = by_status.get(p.package_status, 0) + 1
-        identified += int(p.identified_count or 0)
-        downloaded += int(p.downloaded_count or 0)
-        missing += int(p.missing_count or 0)
-        extracted += int(p.extracted_count or 0)
-        if p.url_kind in {"detail", "document"} and p.authoritative_url:
-            detail_resolved += 1
-        if (p.detail_fields or {}).get("attachment_inventory_examined"):
-            inventory += 1
-    return {
-        "packages": len(pkgs),
-        "by_status": by_status,
-        "identified_documents": identified,
-        "downloaded_documents": downloaded,
-        "missing_documents": missing,
-        "extracted_documents": extracted,
-        "detail_urls_resolved": detail_resolved,
-        "inventories_verified": inventory,
-        "document_download_success_rate": (downloaded / identified) if identified else None,
-        "extraction_success_rate": (extracted / downloaded) if downloaded else None,
-        "package_complete_rate": (by_status.get("COMPLETE", 0) / len(pkgs)) if pkgs else None,
-    }

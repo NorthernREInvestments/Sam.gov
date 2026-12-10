@@ -1106,6 +1106,9 @@ def enrich_item_from_text(item: dict[str, Any], text: str, *, source: str = "doc
     return out
 
 
+OCR_PAGE_TIMEOUT_SEC = 45
+
+
 def ocr_pdf_bytes(data: bytes, *, max_pages: int = 5) -> dict[str, Any]:
     """OCR fallback for scanned PDFs. Optional deps; never fabricates text."""
     try:
@@ -1129,7 +1132,10 @@ def ocr_pdf_bytes(data: bytes, *, max_pages: int = 5) -> dict[str, Any]:
             pil = bitmap.to_pil()
             if pil.mode not in ("RGB", "L"):
                 pil = pil.convert("RGB")
-            txt = pytesseract.image_to_string(pil) or ""
+            try:
+                txt = pytesseract.image_to_string(pil, timeout=OCR_PAGE_TIMEOUT_SEC) or ""
+            except RuntimeError:  # pytesseract's timeout kills tesseract and raises
+                continue
             if txt.strip():
                 parts.append(f"[page {i+1}]\n{txt.strip()}")
         text = "\n\n".join(parts)

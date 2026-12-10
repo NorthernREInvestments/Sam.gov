@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, or_
@@ -47,7 +47,7 @@ from m3.models import (
     User,
     UserInvitation,
 )
-from m3.provenance import ACTIVE_OPP_STATUSES, build_cleanup_preview, classify_user_origin
+from m3.provenance import ACTIVE_OPP_STATUSES, build_cleanup_preview
 from m3.research.budget import ensure_budget_policy, spending_snapshot, update_owner_policy
 from m3.research.commercial import build_commercial_evidence
 from m3.research.engine import (
@@ -62,7 +62,6 @@ from m3.services import (
     authenticate,
     catalog_import_mode,
     catalog_max_bytes,
-    create_user,
     exact_mpn_matches,
     ingest_catalog,
     new_catalog_storage_path,
@@ -76,7 +75,7 @@ from m3.services import (
 from m3.ops.command_center_router import router as ops_command_center_router
 from m3.ops.financing_router import router as ops_financing_router
 from m3.ops.router import router as ops_router
-from m3.web.deps import current_user, require_user
+from m3.web.deps import current_user
 from m3.web.display import enrich_discovery_item, unknown
 from m3.web.labels import label
 from m3.web.titles import build_display_title
@@ -289,15 +288,6 @@ def _detail_display(item: dict) -> dict:
     )
     d["value_method"] = label(item.get("value_estimate_method")) if item.get("value_estimate_method") else "Not Yet Researched"
     return d
-
-
-def _identify_test_accounts(users: list[User]) -> list[dict]:
-    out = []
-    for u in users:
-        c = classify_user_origin(u)
-        if c:
-            out.append({**c, "reason": ", ".join(c.get("reasons") or [])})
-    return out
 
 
 def _supplier_form_options() -> dict:

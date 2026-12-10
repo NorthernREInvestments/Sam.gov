@@ -22,7 +22,7 @@ import os
 import threading
 import time
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -179,7 +179,6 @@ def _repair_loop(stop: threading.Event) -> None:
     from m3.research.auto_pipeline import (
         apply_worth_for_ready_batch,
         heal_package_blob_paths_batch,
-        run_web_list_price_batch,
     )
 
     n = 0
@@ -188,22 +187,14 @@ def _repair_loop(stop: threading.Event) -> None:
         try:
             h = heal_package_blob_paths_batch(limit=400)
             w = apply_worth_for_ready_batch(limit=150)
-            p = {} if openai_process_enabled() else run_web_list_price_batch(limit=2)
             _log(
                 f"repair#{n} blobs_scanned={h.get('scanned')} healed={h.get('healed')} "
                 f"restored={h.get('restored_missing')} worth_cand={w.get('candidates')} "
-                f"worth_promoted={w.get('promoted')} web_price={p.get('looked_up')}/"
-                f"{p.get('priced')}/{p.get('promoted')} web_skip={p.get('skipped') or p.get('stopped')} "
-                f"err={h.get('error') or w.get('error') or p.get('error')}"
+                f"worth_promoted={w.get('promoted')} err={h.get('error') or w.get('error')}"
             )
         except Exception as exc:
             _log(f"repair_err {type(exc).__name__}:{exc}"[:240])
         stop.wait(180)
-
-
-def openai_process_enabled() -> bool:
-    raw = (os.getenv("M3_OPENAI_PROCESS") or "1").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
 
 
 def _openai_proc_loop(stop: threading.Event) -> None:
@@ -315,6 +306,9 @@ def _funnel_loop(stop: threading.Event) -> None:
             except Exception:
                 _apply_pdf_soft_cap(False)
             r = run_auto_pipeline_drain(force=True)
+            if isinstance(r, dict) and r.get("skipped") == "drain_already_running":
+                stop.wait(30)
+                continue
             pt = (r or {}).get("phase_timings") or {} if isinstance(r, dict) else {}
             ok = bool(r.get("ok")) if isinstance(r, dict) else False
             _log(
@@ -344,6 +338,11 @@ def _reset_db_pool() -> None:
         _log(f"db_pool_reset_err {type(exc).__name__}:{exc}"[:200])
 
 
+# Re-promoting paid NextBid bodies every 20s rescanned the whole paid store and
+# rewrote the same rows other lanes were working.
+OFFLINE_PROMOTE_EVERY_SEC = 600.0
+
+
 def _nextbid_loop(stop: threading.Event) -> None:
     from m3.db import SessionLocal
     from m3.research.nextbid_killswitch import clear_emergency_stop, emergency_stop_status
@@ -359,16 +358,35 @@ def _nextbid_loop(stop: threading.Event) -> None:
     from m3.research.nextbid_client import load_checkpoint, save_checkpoint
     from m3.research.nextbid_offline_promote import promote_paid_nextbid_into_free_funnel
 
-    try:
-        clear_emergency_stop(owner_authorized=True)
-        reset_metered_error_streak()
-        write_owner_authorization(
-            authorized=True,
-            note="parallel_lanes_nextbid",
-            max_additional_calls=200,
-        )
-    except Exception as exc:
-        _log(f"nextbid_auth_err {type(exc).__name__}:{exc}"[:200])
+    auth_day_file = LOG_DIR / "nextbid_auth_day.txt"
+
+    def _authorize_today() -> None:
+        """Owner standing order: NextBid runs every day up to 200 calls.
+
+        Authorize (and clear an error trip) once per Denver day — a restart
+        mid-day must not undo a trip or re-arm a fresh allowance.
+        """
+        today = datetime.now(DENVER).date().isoformat()
+        try:
+            if auth_day_file.read_text(encoding="utf-8").strip() == today:
+                return
+        except OSError:
+            pass
+        try:
+            clear_emergency_stop(owner_authorized=True)
+            reset_metered_error_streak()
+            write_owner_authorization(
+                authorized=True,
+                note=f"owner_daily_200:{today}",
+                max_additional_calls=200,
+            )
+            _ensure_dir()
+            auth_day_file.write_text(today, encoding="utf-8")
+            _log(f"nextbid_daily_authorized day={today}")
+        except Exception as exc:
+            _log(f"nextbid_auth_err {type(exc).__name__}:{exc}"[:200])
+
+    _authorize_today()
 
     start = 1
     try:
@@ -395,9 +413,11 @@ def _nextbid_loop(stop: threading.Event) -> None:
     stalls = 0
     n = 0
     metered_done = False
+    last_promote = -OFFLINE_PROMOTE_EVERY_SEC
     while not stop.is_set():
         n += 1
         try:
+            _authorize_today()
             if emergency_stop_status().get("engaged") or acquisition_locked():
                 metered_done = True
             used, avail = day_used()
@@ -444,14 +464,16 @@ def _nextbid_loop(stop: threading.Event) -> None:
                         stalls = 0
                     continue
 
-            db = SessionLocal()
-            try:
-                off = promote_paid_nextbid_into_free_funnel(
-                    db, package_limit=120, paid_detail_limit=80
-                )
-            finally:
-                db.close()
-            _log(f"nextbid_offline#{n} ok={off.get('ok') if isinstance(off, dict) else None}")
+            if time.monotonic() - last_promote >= OFFLINE_PROMOTE_EVERY_SEC:
+                last_promote = time.monotonic()
+                db = SessionLocal()
+                try:
+                    off = promote_paid_nextbid_into_free_funnel(
+                        db, package_limit=120, paid_detail_limit=80
+                    )
+                finally:
+                    db.close()
+                _log(f"nextbid_offline#{n} ok={off.get('ok') if isinstance(off, dict) else None}")
             time.sleep(20)
         except Exception as exc:
             _log(f"nextbid_err {type(exc).__name__}:{exc}"[:300])
@@ -578,9 +600,8 @@ def _supervisor_main() -> None:
         ("nextbid", lambda: _nextbid_loop(stop)),
         ("pdf", lambda: _pdf_loop(stop)),
         ("repair", lambda: _repair_loop(stop)),
+        ("openai_proc", lambda: _openai_proc_loop(stop)),
     ]
-    if openai_process_enabled():
-        lane_defs.append(("openai_proc", lambda: _openai_proc_loop(stop)))
     threads: dict[str, threading.Thread] = {}
 
     def _spawn(name: str, fn: Callable[[], None]) -> None:

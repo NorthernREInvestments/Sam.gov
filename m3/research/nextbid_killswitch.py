@@ -69,11 +69,3 @@ def emergency_stop_status() -> dict[str, Any]:
     }
 
 
-def assert_metered_allowed() -> None:
-    """Raise if any metered NextBid call is attempted while stopped."""
-    st = emergency_stop_status()
-    if not st.get("metered_calls_allowed"):
-        raise RuntimeError(
-            "NEXTBID_EMERGENCY_STOP: metered NextBid API calls are forbidden. "
-            "Await owner authorization before resuming."
-        )

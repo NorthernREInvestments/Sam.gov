@@ -52,14 +52,3 @@ def cache_put(kind: str, payload: dict[str, Any], *parts: str) -> Path:
     return path
 
 
-def cache_stats() -> dict[str, Any]:
-    root = cache_root()
-    by_kind: dict[str, int] = {}
-    total = 0
-    for kind_dir in root.iterdir() if root.exists() else []:
-        if not kind_dir.is_dir():
-            continue
-        n = sum(1 for p in kind_dir.glob("*.json"))
-        by_kind[kind_dir.name] = n
-        total += n
-    return {"total": total, "by_kind": by_kind, "root": str(root)}

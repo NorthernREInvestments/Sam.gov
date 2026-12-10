@@ -13,7 +13,6 @@ from m3.policy.owner_settings import estimated_financing_expense, load_owner_set
 from m3.policy.qualification import (
     GROSS_MARGIN_MIN_BEFORE_FINANCING,
     HISTORICAL_PRICE_ESCALATION_PCT_PER_YEAR,
-    min_bid_for_gross_margin,
 )
 from m3.research.historical_match import normalize_award_record
 

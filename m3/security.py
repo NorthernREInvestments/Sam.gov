@@ -99,10 +99,6 @@ def read_session_token(token: str, max_age: int | None = None) -> dict[str, Any]
         return None
 
 
-def invite_serializer() -> URLSafeTimedSerializer:
-    return URLSafeTimedSerializer(get_settings().resolved_secret(), salt="m3-invite-v1")
-
-
 def hash_invite_token(raw_token: str) -> str:
     import hashlib
 

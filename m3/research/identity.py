@@ -419,23 +419,6 @@ def apply_identity_batch(
     }
 
 
-def summarize_identity(items: list[dict[str, Any]]) -> dict[str, Any]:
-    breakdown: dict[str, int] = {}
-    verified = 0
-    for it in items:
-        rt = it.get("record_type") or "UNRESOLVED_RECORD"
-        breakdown[rt] = breakdown.get(rt, 0) + 1
-        if it.get("verified_individual_solicitation"):
-            verified += 1
-    return {
-        "total": len(items),
-        "identity_breakdown": breakdown,
-        "verified_individual_solicitations": verified,
-        "leads": sum(breakdown.get(t, 0) for t in LEAD_TYPES),
-        "non_opportunity": sum(breakdown.get(t, 0) for t in NON_OPPORTUNITY_TYPES),
-    }
-
-
 # --- NJ / multi-notice PDF helpers (identity boundaries, not fabrication) ---
 
 NOTICE_SPLIT_RE = re.compile(

@@ -181,18 +181,6 @@ def is_bid_protected(opportunity: Opportunity | dict[str, Any] | None, *, nb_id:
     return False
 
 
-def mark_bid_submitted(opportunity: Opportunity, *, note: str | None = None) -> None:
-    """Owner/path marks that M3 bid — protects from 30-day purge."""
-    raw = dict(opportunity.raw_evidence or {})
-    raw["bid_submitted"] = True
-    raw["bid_submitted_at"] = _utc_iso()
-    if note:
-        raw["bid_submitted_note"] = note[:500]
-    opportunity.raw_evidence = raw
-    if (opportunity.status or "").lower() in {"saved", "archived", "not_interested", ""}:
-        opportunity.status = "pursuing"
-
-
 def close_plus_retention_deadline(
     deadline_at: Any, *, last_change_at: Any = None, days: int = CLOSED_RETENTION_DAYS
 ) -> datetime | None:

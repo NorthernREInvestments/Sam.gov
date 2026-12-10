@@ -193,10 +193,6 @@ def snapshot() -> dict[str, Any]:
         }
 
 
-def register_stall_callback(fn: Callable[[dict[str, Any]], None]) -> None:
-    _on_stall_callbacks.append(fn)
-
-
 def _recover_stall(reason: str) -> dict[str, Any]:
     with _lock:
         _state["stalls"] = int(_state.get("stalls") or 0) + 1

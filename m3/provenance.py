@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from m3.models import AuditEvent, Opportunity, Supplier, User
+from m3.models import Opportunity, Supplier, User
 from m3.research.seeds import SEED_SOURCES
 
 # Distributor names seeded into source_registry and often bulk-saved by acceptance_build001

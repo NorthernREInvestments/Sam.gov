@@ -658,7 +658,7 @@ def triage_listing_titles(
                 "openai_spent_usd": 0.0,
                 "results": [],
             }
-        client = OpenAI(api_key=api_key)
+        client = OpenAI(api_key=api_key, timeout=60.0, max_retries=1)
 
     compact = []
     for row in listings:
@@ -878,7 +878,7 @@ def triage_opportunity(
                 "live_ai_invoked": False,
                 "openai_spent_usd": 0.0,
             }
-        client = OpenAI(api_key=api_key)
+        client = OpenAI(api_key=api_key, timeout=60.0, max_retries=1)
 
     title = str(opportunity.get("title") or "")
     user = build_user_prompt(nb_id, opportunity)
@@ -1140,167 +1140,3 @@ MIX_SEPARABLE_SCHEMA = {
 }
 
 
-def triage_mix_separable_goods(
-    *,
-    nb_id: str,
-    opportunity: dict[str, Any],
-    client: Any | None = None,
-    model: str | None = None,
-    max_attempts: int = 2,
-) -> dict[str, Any]:
-    """For MIX notices: can M3 bid goods without providing the service?"""
-    from openai import OpenAI
-
-    settings = get_settings()
-    model = model or settings.openai_default_model or MODEL_DEFAULT
-    if client is None:
-        api_key = (settings.openai_api_key or "").strip()
-        if not api_key:
-            return {
-                "ok": False,
-                "status": "ERROR",
-                "error": "OPENAI_API_KEY missing",
-                "nb_id": nb_id,
-                "next_step": "DELETE",
-                "separable_goods_bid_possible": False,
-                "live_ai_invoked": False,
-                "openai_spent_usd": 0.0,
-            }
-        client = OpenAI(api_key=api_key)
-
-    title = str(opportunity.get("title") or "")
-    user = (
-        f"NB_ID: {nb_id}\n"
-        f"TITLE: {title}\n\n"
-        "This solicitation was previously labeled MIX (goods + service/install/labor). "
-        "Answer from the COMPLETE opportunity JSON only:\n"
-        "1) Are there tangible product/material line items?\n"
-        "2) Can a vendor bid/supply ONLY those goods without also performing "
-        "install, construction, maintenance, repair, or other labor/service?\n"
-        "3) If goods-only bid is allowed or clearly separable → "
-        "separable_goods_bid_possible=true, next_step=INVESTIGATE_FURTHER, "
-        "list product_line_items_we_could_bid.\n"
-        "4) If award requires bundled service/install/labor, or notice is cancelled / "
-        "no-bids / advertisement-only → separable_goods_bid_possible=false, "
-        "next_step=DELETE.\n"
-        f"JSON shape: {json.dumps(MIX_SEPARABLE_SCHEMA)}\n\n"
-        f"COMPLETE_OPPORTUNITY_JSON:\n{opportunity_corpus(opportunity)}"
-    )
-
-    spent = Decimal("0")
-    attempts: list[dict[str, Any]] = []
-    parsed: dict[str, Any] | None = None
-    last_text = ""
-    last_resp = None
-    last_usage = {"input_tokens": 0, "output_tokens": 0}
-
-    for attempt in range(1, max_attempts + 1):
-        prompt = user
-        if attempt > 1:
-            prompt = (
-                "Previous reply was INVALID JSON. Return ONE valid JSON object only.\n\n"
-                f"Previous invalid reply:\n{last_text[:2000]}\n\n{user}"
-            )
-        resp, text, usage, cost = _call_model(client, model, MIX_SEPARABLE_SYSTEM, prompt)
-        spent += cost
-        last_text, last_resp, last_usage = text, resp, usage
-        ok, obj, err = require_json_object(text)
-        attempts.append(
-            {
-                "attempt": attempt,
-                "parse_ok": ok,
-                "parse_error": err,
-                "response_id": getattr(resp, "id", None),
-                "openai_spent_usd": float(cost),
-                "input_tokens": usage["input_tokens"],
-                "output_tokens": usage["output_tokens"],
-            }
-        )
-        if ok and obj is not None:
-            parsed = obj
-            break
-
-    if parsed is None:
-        return {
-            "ok": False,
-            "status": "PARSE_ERROR",
-            "error": "model_returned_invalid_json_after_retry",
-            "nb_id": nb_id,
-            "title": title,
-            "separable_goods_bid_possible": False,
-            "next_step": "DELETE",
-            "live_ai_invoked": True,
-            "openai_spent_usd": float(spent),
-            "raw_text": last_text,
-            "attempts": attempts,
-            "analyzed_at": _utc(),
-            "checklist_version": "owner_mix_separable_goods_v1",
-        }
-
-    # Fail closed on ambiguous / cancelled signals in title
-    title_l = title.lower()
-    forced_delete = None
-    if "[cancelled]" in title_l or "advertisement only" in title_l or "no bids" in title_l:
-        forced_delete = "title_cancelled_or_no_bids"
-    separable = bool(parsed.get("separable_goods_bid_possible"))
-    next_step = str(parsed.get("next_step") or "").upper()
-    if forced_delete:
-        separable = False
-        next_step = "DELETE"
-        parsed = {
-            **parsed,
-            "separable_goods_bid_possible": False,
-            "next_step": "DELETE",
-            "why": f"{forced_delete}; {parsed.get('why') or ''}".strip(),
-            "forced_delete": forced_delete,
-        }
-    elif next_step not in {"INVESTIGATE_FURTHER", "DELETE"}:
-        next_step = "INVESTIGATE_FURTHER" if separable else "DELETE"
-        parsed["next_step"] = next_step
-    elif separable and next_step == "DELETE":
-        # model contradicted itself — trust separable flag toward investigate
-        next_step = "INVESTIGATE_FURTHER"
-        parsed["next_step"] = next_step
-    elif (not separable) and next_step == "INVESTIGATE_FURTHER":
-        next_step = "DELETE"
-        parsed["next_step"] = next_step
-
-    return {
-        "ok": True,
-        "status": "OK",
-        "nb_id": nb_id,
-        "title": title,
-        "separable_goods_bid_possible": separable,
-        "next_step": next_step,
-        "product_line_items_we_could_bid": parsed.get("product_line_items_we_could_bid") or [],
-        "service_or_install_required_for_award": parsed.get("service_or_install_required_for_award"),
-        "why": parsed.get("why"),
-        "parsed": parsed,
-        "raw_text": last_text,
-        "live_ai_invoked": True,
-        "model": model,
-        "openai_spent_usd": float(spent),
-        "input_tokens": sum(a["input_tokens"] for a in attempts),
-        "output_tokens": sum(a["output_tokens"] for a in attempts),
-        "response_id": getattr(last_resp, "id", None),
-        "attempts": attempts,
-        "analyzed_at": _utc(),
-        "checklist_version": "owner_mix_separable_goods_v1",
-    }
-
-
-def triage_mix_separable_parallel(
-    items: list[dict[str, Any]],
-    *,
-    max_workers: int = 10,
-) -> list[dict[str, Any]]:
-    """items: [{nb_id, opportunity}, ...]"""
-    from m3.research.parallel_work import map_parallel
-
-    def _one(row: dict[str, Any]) -> dict[str, Any]:
-        return triage_mix_separable_goods(
-            nb_id=str(row["nb_id"]),
-            opportunity=row["opportunity"],
-        )
-
-    return map_parallel(_one, items, max_workers=max_workers, ordered=True)

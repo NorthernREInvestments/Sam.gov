@@ -127,7 +127,7 @@ def _live_plan_tools(
         from m3.research.openai_client import _extract_usage, _output_text, _parse_json_blob
 
         settings = get_settings()
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=settings.openai_api_key, timeout=60.0, max_retries=1)
         catalog = tool_registry(include_instructions=False)
         prompt = (
             "Return JSON only: {\"tools\":[{\"tool\":\"name\",\"arguments\":{...}}]}. "

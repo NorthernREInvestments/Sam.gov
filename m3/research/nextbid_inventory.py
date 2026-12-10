@@ -200,14 +200,3 @@ def upsert_inventory(items: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def needs_enrichment(nb_id: str, *, inventory: dict[str, dict] | None = None) -> bool:
-    inv = inventory if inventory is not None else load_inventory()
-    row = inv.get(nb_id)
-    if not row:
-        return True
-    if row.get("acquisition_status") in {"changed", "listed"}:
-        return True
-    if row.get("processing_status") in {"discovered", "VERIFIED_PRODUCT_OPPORTUNITY"}:
-        # May need docs — but incremental mode must not auto-spend
-        return False
-    return False

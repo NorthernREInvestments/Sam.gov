@@ -406,10 +406,3 @@ def build_display_title(
     }
 
 
-def display_title_for_item(item: dict[str, Any]) -> str:
-    return build_display_title(
-        official_title=item.get("title") or item.get("official_title"),
-        buyer_name=item.get("buyer_name"),
-        solicitation_number=item.get("solicitation_number"),
-        source_name=(item.get("evidence") or {}).get("source_name") if isinstance(item.get("evidence"), dict) else None,
-    )["display_title"]

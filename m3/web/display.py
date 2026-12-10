@@ -7,7 +7,7 @@ from typing import Any
 
 from m3.research.enrich import enrich_opportunity_fields, human_datetime
 from m3.web.labels import label
-from m3.web.titles import build_display_title, build_product_list_title, ui_list_title
+from m3.web.titles import build_display_title, ui_list_title
 
 
 FEDERAL_SOURCE_KEYS = frozenset(
@@ -55,10 +55,6 @@ def unknown(val: Any, empty: str = "Unknown") -> str:
 
 def not_researched(val: Any) -> str:
     return unknown(val, "Not Yet Researched")
-
-
-def field_label(code: str | None) -> str:
-    return label(code)
 
 
 def days_remaining(deadline: Any) -> str | int:

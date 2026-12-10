@@ -10,7 +10,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from m3.models import CatalogProduct, Opportunity
+from m3.models import CatalogProduct
 from m3.services import exact_mpn_matches
 
 
@@ -120,58 +120,3 @@ def attach_catalog_matches_to_item(
     return out
 
 
-def catalog_first_opportunity_candidates(
-    db: Session,
-    *,
-    supplier_id: str | None = None,
-    limit: int = 50,
-) -> dict[str, Any]:
-    """Catalog-first scan: products we stock/can source → find related open opps.
-
-    Returns match pairs; does not create duplicate opportunity systems.
-    """
-    q = db.query(CatalogProduct)
-    if supplier_id:
-        q = q.filter(CatalogProduct.supplier_id == supplier_id)
-    products = q.order_by(CatalogProduct.row_index.desc()).limit(limit).all()
-
-    pairs: list[dict[str, Any]] = []
-    for p in products:
-        if not (p.mpn or "").strip():
-            continue
-        opps = (
-            db.query(Opportunity)
-            .filter(
-                Opportunity.status.in_(["saved", "pursuing", "open", "active"]),
-            )
-            .limit(200)
-            .all()
-        )
-        # Match when opportunity text/meta mentions MPN
-        mpn_l = (p.mpn or "").strip().lower()
-        for o in opps:
-            blob = " ".join(
-                [
-                    str(o.title or ""),
-                    str(o.display_title or ""),
-                    str(o.product_category or ""),
-                    str(o.solicitation_number or ""),
-                ]
-            ).lower()
-            if mpn_l and mpn_l in blob:
-                pairs.append(
-                    {
-                        "discovery_mode": "catalog_first",
-                        "catalog_product": catalog_product_to_match_hint(p),
-                        "opportunity_id": str(o.id),
-                        "opportunity_title": o.display_title or o.title,
-                        "readiness_stage": getattr(o, "readiness_stage", None),
-                    }
-                )
-    return {
-        "ok": True,
-        "discovery_mode": "catalog_first",
-        "pair_count": len(pairs),
-        "pairs": pairs,
-        "note": "Pairs feed Sam sourcing workspace; same Opportunity rows as contract-first.",
-    }

@@ -13,7 +13,6 @@ from typing import Any
 from m3.config import get_settings
 from m3.research.nextbid_controller import (
     NextBidBudgetExhausted,
-    NextBidControllerError,
     NextBidUnauthorized,
     acquisition_locked,
     controller_status,

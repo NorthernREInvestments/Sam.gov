@@ -75,8 +75,3 @@ def is_exact_or_verified_match(match_class: str | None) -> bool:
     return normalize_match_class(match_class) in exact_match_classes()
 
 
-def is_market_context_only(match_class: str | None) -> bool:
-    from m3.research.historical_match import MATCH_MARKET, MATCH_NONE, normalize_match_class
-
-    cls = normalize_match_class(match_class)
-    return cls in {MATCH_MARKET, MATCH_NONE} or "MARKET_CONTEXT" in cls

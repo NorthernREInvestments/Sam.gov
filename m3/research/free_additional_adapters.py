@@ -19,13 +19,12 @@ from urllib.parse import unquote, urljoin, urlparse
 
 from m3.research.free_municipal_adapters import (
     _docs_from_urls,
-    _guess_category,
     _is_doc,
     _item_base,
     _serviceish,
     _strip,
 )
-from m3.research.http_util import fetch_bytes, fetch_text
+from m3.research.http_util import fetch_text
 
 
 def _utc() -> str:

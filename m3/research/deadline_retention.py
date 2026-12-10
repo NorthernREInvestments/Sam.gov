@@ -9,9 +9,7 @@ Longer policy (close + 30 days, change-order watch, bid exception) lives in
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 from m3.config import get_settings
@@ -86,46 +84,3 @@ def has_business_activity(nb_id: str) -> bool:
     return False
 
 
-def apply_retention_to_inventory(*, dry_run: bool = False) -> dict[str, Any]:
-    """Move past-48h unpursued working rows out of active inventory (not evidence)."""
-    inv = get_settings().data_root() / "nextbid_inventory" / "opportunities.jsonl"
-    if not inv.exists():
-        return {"ok": False, "error": "no_inventory"}
-    kept: list[str] = []
-    archived: list[dict[str, Any]] = []
-    actionable_blocked: list[str] = []
-    with inv.open(encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            nb = str(row.get("nb_id") or "")
-            st = retention_state(row)
-            if not st.get("actionable"):
-                actionable_blocked.append(nb)
-            if st.get("past_48h_window") and not has_business_activity(nb):
-                archived.append({"nb_id": nb, "retain_until": st.get("retain_until"), "title": row.get("title")})
-                # keep compact identifier
-                continue
-            kept.append(json.dumps(row, default=str) + "\n")
-    if not dry_run and archived:
-        arch = get_settings().data_root() / "nextbid_inventory" / "archived_after_close.jsonl"
-        with arch.open("a", encoding="utf-8") as fh:
-            for a in archived:
-                fh.write(json.dumps({**a, "archived_at": _utc()}, default=str) + "\n")
-        # also write minimal id registry
-        ids_path = get_settings().data_root() / "nextbid_inventory" / "closed_identity_index.jsonl"
-        with ids_path.open("a", encoding="utf-8") as fh:
-            for a in archived:
-                fh.write(json.dumps({"nb_id": a["nb_id"], "at": _utc()}, default=str) + "\n")
-        tmp = inv.with_suffix(".tmp")
-        tmp.write_text("".join(kept), encoding="utf-8")
-        tmp.replace(inv)
-    return {
-        "ok": True,
-        "archived_after_48h": len(archived),
-        "remaining_active": len(kept),
-        "non_actionable_count": len(actionable_blocked),
-        "dry_run": dry_run,
-        "archived_sample": archived[:20],
-    }

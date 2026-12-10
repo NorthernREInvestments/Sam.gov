@@ -105,8 +105,6 @@ def _curl_fetch(url: str, *, timeout: float, binary: bool = False) -> tuple[int,
     import shutil
     import subprocess
     import sys
-    import tempfile
-    from pathlib import Path
 
     curl = "curl.exe" if sys.platform.startswith("win") else "curl"
     if not shutil.which(curl):

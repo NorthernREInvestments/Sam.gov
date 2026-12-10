@@ -16,7 +16,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -484,24 +483,6 @@ def capture_portal_attachments(
         "store": str(store),
         "note": "Portal HTML attachments — free capture, no SAM credits.",
     }
-
-
-def capture_neco_additional_documents(
-    html: str,
-    *,
-    page_url: str | None = None,
-    solicitation_number: str | None = None,
-    timeout: float = 45.0,
-    max_files: int = 8,
-) -> dict[str, Any]:
-    """Alias — capture attachments from any portal HTML (NECO included)."""
-    return capture_portal_attachments(
-        html,
-        page_url=page_url,
-        solicitation_number=solicitation_number,
-        timeout=timeout,
-        max_files=max_files,
-    )
 
 
 def parse_neco_html(html: str, *, source_url: str | None = None) -> dict[str, Any]:

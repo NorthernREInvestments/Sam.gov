@@ -311,7 +311,7 @@ def read_every_word_for_nb(
     from openai import OpenAI
 
     settings = get_settings()
-    client = OpenAI(api_key=(settings.openai_api_key or "").strip())
+    client = OpenAI(api_key=(settings.openai_api_key or "").strip(), timeout=120.0, max_retries=1)
     model = settings.openai_default_model or "gpt-4o-mini"
 
     orig = Path(originals_dir) / nb_id

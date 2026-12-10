@@ -2,6 +2,25 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-10 — Code cleanup + stall-risk fixes
+
+- Dead code removed (~26.6k lines): 24 unreachable `m3/research` modules
+  (one-time audits/repairs/probes), `scripts/_ops_overnight_parallel.py`,
+  ~89 uncalled functions, and every `jobs.py` command not referenced by the
+  app, schedules, or docs. Kept owner levers (clear trips/circuits, stop lanes).
+- OpenAI always runs in its own process (no `M3_OPENAI_PROCESS` toggle, no
+  in-drain OpenAI worker). Web list price runs only there.
+- NextBid: authorized automatically once per Denver day, hard 200 calls/day;
+  restarts do not re-arm.
+- One drain at a time: `force` no longer bypasses the drain lock; slot runs
+  go through the same drain; the funnel lane waits 30s when one is running.
+- Offline paid-NextBid promote runs every 10 min and skips rows already
+  promoted from the same paid response. Paid-store lookups use the
+  solicitation index (cached) instead of scanning every stored file.
+- Every OpenAI client has a timeout (60–180s, 1 retry); OCR has a 45s
+  per-page timeout. Research steps and portal fetches release their DB
+  transaction before network/OpenAI work.
+
 ## 2026-12-09 (night) — 7-day lead rule + amendment alerts
 
 - Owner rule: contracts closing in 7 days or less are scrapped (not enough
@@ -23,8 +42,8 @@ Concise running log of material product changes. Prefer updating this file over 
   lock contention fixed; drain phases each survive a DB error.
 - DB uses the Railway private network.
 - OpenAI work (dual pass, line profiles, web list price) runs in its own
-  supervised process (`python -m m3.research.parallel_lanes openai`,
-  `M3_OPENAI_PROCESS=0` reverts to in-drain). Budget reservations take a
+  supervised process (`python -m m3.research.parallel_lanes openai`).
+  Budget reservations take a
   Postgres advisory lock so the $1/day, $0.50/job caps hold across processes.
 - Worth: standalone-biddable rule. Blocked when every line is a service,
   when an all-or-none award includes service, or when a per-line award has

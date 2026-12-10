@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from decimal import Decimal
 from typing import Any
 
 from m3.research.free_municipal_adapters import _guess_category
@@ -84,35 +83,3 @@ def guess_product_category(*texts: Any) -> str | None:
     return None
 
 
-def classify_product_category_openai(
-    *,
-    title: str,
-    what_they_want: str | None = None,
-    quantity: str | None = None,
-) -> tuple[str | None, Decimal]:
-    """Cheap one-shot category classify. Returns (category|None, spend_usd)."""
-    from openai import OpenAI
-
-    from m3.config import get_settings
-    from m3.research.every_word_doc_read import _ask_json
-    from m3.research.openai_client import openai_ready
-
-    ok, why = openai_ready()
-    if not ok:
-        return guess_product_category(title, what_they_want), Decimal("0")
-    settings = get_settings()
-    client = OpenAI(api_key=settings.openai_api_key)
-    model = "gpt-4o-mini"
-    prompt = (
-        "Classify this government goods solicitation into exactly one product_category.\n"
-        f"Allowed values: {', '.join(CATEGORY_CHOICES)}.\n"
-        "Return JSON only: {\"product_category\": \"...\", \"why\": \"short\"}.\n\n"
-        f"TITLE: {title}\n"
-        f"WHAT_THEY_WANT: {what_they_want or ''}\n"
-        f"QUANTITY: {quantity or ''}\n"
-    )
-    parsed, cost = _ask_json(client, model, prompt)
-    cat = normalize_product_category(parsed.get("product_category"))
-    if cat:
-        return cat, cost
-    return guess_product_category(title, what_they_want), cost

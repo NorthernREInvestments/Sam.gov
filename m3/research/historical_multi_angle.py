@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from m3.research.historical_intelligence import empty_research_plan, research_historical_for_item
+from m3.research.historical_intelligence import empty_research_plan
 from m3.research.historical_pricing_profile import build_historical_pricing_profile, max_supplier_merchandise_cost
 from m3.research.historical_usaspending import search_awards_by_keyword
 from m3.research.historical_match import normalize_award_record

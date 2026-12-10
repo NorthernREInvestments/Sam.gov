@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import uuid
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from m3.audit import record_audit
 from m3.config import get_settings
-from m3.models import CatalogProduct, CatalogUpload, Opportunity, Supplier, SupplierContact, SupplierNote, Task, User
+from m3.models import CatalogProduct, CatalogUpload, Opportunity, Supplier, User
 from m3.security import hash_password, verify_password
 
 

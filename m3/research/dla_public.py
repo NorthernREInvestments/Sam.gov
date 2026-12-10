@@ -44,10 +44,6 @@ RFQ_INDEX_FIELDS: list[tuple[str, int, int]] = [
 ]
 
 
-class DlaPublicConfigError(RuntimeError):
-    pass
-
-
 class DlaPublicNotActivated(RuntimeError):
     pass
 

@@ -464,33 +464,3 @@ def mark_owner_approved(
     }
 
 
-def record_manual_submission(
-    db: Session,
-    *,
-    package_id: uuid.UUID,
-    version: int,
-    actor: User,
-    channel: str,
-    confirmation: str,
-) -> dict[str, Any]:
-    """Record that the owner already submitted externally — never performs submission."""
-    ver = (
-        db.query(BidPackageVersion)
-        .filter(BidPackageVersion.package_id == package_id, BidPackageVersion.version == version)
-        .first()
-    )
-    if not ver:
-        return {"ok": False, "error": "version_not_found"}
-    if ver.status != "owner_approved":
-        return {"ok": False, "error": "must_be_owner_approved_before_recording_submission"}
-    ver.status = "submitted"
-    ver.submitted_at = _utc()
-    ver.submission_channel = (channel or "")[:128]
-    ver.submission_confirmation = confirmation
-    pkg = db.query(BidPackage).filter(BidPackage.id == package_id).first()
-    if pkg:
-        pkg.status = "submitted"
-        db.add(pkg)
-    db.add(ver)
-    db.commit()
-    return {"ok": True, "status": "submitted", "recorded_by": str(actor.id), "automated": False}

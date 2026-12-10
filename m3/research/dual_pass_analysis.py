@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from m3.config import get_settings
@@ -23,7 +22,6 @@ from m3.research.document_coverage import (
     add_requirement,
     assert_no_false_complete,
     build_clarification_question,
-    coverage_summary,
     empty_document_row,
     load_ledger,
     mark_budget_paused,
@@ -549,7 +547,7 @@ def _call_openai_json(
                 "usage": {},
                 "cost_usd": 0.0,
             }
-    client = OpenAI(api_key=s.openai_api_key)
+    client = OpenAI(api_key=s.openai_api_key, timeout=180.0, max_retries=1)
     try:
         try:
             from m3.research.drain_watchdog import beat as _wd_beat2

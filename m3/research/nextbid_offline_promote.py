@@ -448,6 +448,14 @@ def hydrate_opportunity_from_paid_store(opp: Opportunity) -> dict[str, Any]:
     }
 
 
+def _already_promoted(opp: Opportunity, hit: dict[str, Any]) -> bool:
+    """This paid body is already on the row — re-saving it only clobbers live lanes."""
+    raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+    reuse = raw.get("paid_nextbid_reuse") or {}
+    rid = hit.get("request_id")
+    return bool(rid) and reuse.get("request_id") == rid
+
+
 def promote_paid_nextbid_into_free_funnel(
     db: Session,
     *,
@@ -586,7 +594,7 @@ def promote_paid_nextbid_into_free_funnel(
                     .order_by(Opportunity.updated_at.desc())
                     .first()
                 )
-                if existing_sam is not None:
+                if existing_sam is not None and not _already_promoted(existing_sam, hit):
                     hyd = hydrate_opportunity_from_paid_store(existing_sam)
                     if hyd.get("ok"):
                         db.add(existing_sam)
@@ -644,6 +652,9 @@ def promote_paid_nextbid_into_free_funnel(
                     .order_by(Opportunity.updated_at.desc())
                     .first()
                 )
+            if existed is not None and _already_promoted(existed, hit):
+                paid_stats["skipped"] += 1
+                continue
             save_item = {
                 "external_key": ek if existed is None else (existed.external_key or ek),
                 "title": item.get("title"),

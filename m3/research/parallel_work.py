@@ -9,7 +9,7 @@ Rules:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Iterable, TypeVar
+from typing import Callable, Iterable, TypeVar
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -57,13 +57,3 @@ def map_parallel(
     return results  # type: ignore[return-value]
 
 
-def map_parallel_keyed(
-    fn: Callable[[T], R],
-    items: dict[Any, T],
-    *,
-    max_workers: int = DEFAULT_OPENAI_WORKERS,
-) -> dict[Any, R]:
-    keys = list(items.keys())
-    vals = [items[k] for k in keys]
-    out = map_parallel(fn, vals, max_workers=max_workers, ordered=True)
-    return {k: out[i] for i, k in enumerate(keys)}

@@ -77,7 +77,6 @@ from m3.research.free_municipal_adapters import (
     search_worcester_ma,
 )
 from m3.research.http_util import fetch_bytes, fetch_text
-from m3.research.nextbid_owner_filters import listing_skip_before_detail_reason
 from m3.research.opportunity_checklist_triage import (
     authorize_document_fetch,
     body_agency_not_buying_reason,
@@ -85,7 +84,6 @@ from m3.research.opportunity_checklist_triage import (
     body_service_contract_reason,
     body_surplus_sale_reason,
     perishable_food_reason,
-    title_signal_decision,
     triage_opportunities_parallel,
 )
 from m3.research.package import (
@@ -836,10 +834,6 @@ def step1_list_source(source_key: str, *, limit: int | None = None) -> dict[str,
         "stats": result.get("stats") or {},
         "errors": result.get("errors") or [],
     }
-
-
-def step1_list_nebraska(*, limit: int | None = None) -> dict[str, Any]:
-    return step1_list_source("nebraska_spb", limit=limit)
 
 
 # Cheap title/category kills — never spend OpenAI body triage on these.

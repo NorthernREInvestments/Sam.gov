@@ -12,7 +12,7 @@ from typing import Any
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from m3.models import Opportunity, Supplier
+from m3.models import Opportunity
 from m3.ops.pricing import evaluate_bid_economics
 from m3.ops.readiness import evaluate_readiness
 from m3.policy.qualification import policy_snapshot

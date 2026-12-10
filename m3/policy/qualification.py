@@ -396,11 +396,6 @@ def evaluate_lane_eligibility(
     }
 
 
-def primary_actionable_lane_ids() -> list[str]:
-    """Lanes that may appear on Sam priority / owner actionable dashboards."""
-    return [INITIAL_FINANCING_LANE_ID]
-
-
 def policy_snapshot() -> dict[str, Any]:
     from m3.policy.financing_workflow import financing_workflow_snapshot
 

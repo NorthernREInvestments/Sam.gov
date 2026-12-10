@@ -12,7 +12,6 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from m3.config import get_settings
 from m3.policy.qualification import classify_value_lane
 from m3.research.document_cost import explain_document_cost
 from m3.research.extract_fields import bind_model_lines_to_source, parse_purchasing_schedule
@@ -54,10 +53,6 @@ _FINANCING_NAME_MARKERS = (
     "dll",
 )
 _BUSY_TTL_SECONDS = 30 * 60
-
-
-def four_phase_enabled() -> bool:
-    return bool(get_settings().four_phase_research_enabled)
 
 
 def _raw(opp: Any) -> dict[str, Any]:

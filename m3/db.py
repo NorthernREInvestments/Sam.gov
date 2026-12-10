@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from m3.config import get_settings
@@ -79,8 +79,3 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def ping_db() -> bool:
-    eng = get_engine()
-    with eng.connect() as conn:
-        conn.execute(text("SELECT 1"))
-    return True

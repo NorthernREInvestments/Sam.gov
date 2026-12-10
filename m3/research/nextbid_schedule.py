@@ -559,9 +559,7 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
                 result["dla_public"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
 
             change_watch = _run_change_watch_pass()
-            auto_pipe = _run_post_acquisition_auto_pipeline(
-                rounds=3, limit=80, max_steps_per_opp=4, allow_openai=True
-            )
+            auto_pipe = run_auto_pipeline_drain(force=True)
             _free_ran_slots.add(slot["slot"])
             slot_payload = {
                 "slot": slot["slot"],
@@ -696,9 +694,7 @@ def run_scheduled_sam_discovery(*, force: bool = False) -> dict[str, Any]:
                     sdb.close()
 
             change_watch = _run_change_watch_pass()
-            auto_pipe = _run_post_acquisition_auto_pipeline(
-                rounds=3, limit=80, max_steps_per_opp=4, allow_openai=True
-            )
+            auto_pipe = run_auto_pipeline_drain(force=True)
             _sam_ran_slots.add(slot["slot"])
             slot_payload = {
                 "slot": slot["slot"],
@@ -765,9 +761,10 @@ def _run_post_acquisition_auto_pipeline(
 ) -> dict[str, Any]:
     """Drain the commercial funnel after a discovery slot so new keeps hit the UI.
 
-    Speed layout: SAM docs + portal links + OpenAI dual-pass run **concurrently**
-    (own DB sessions). Free commercial fills remaining wall. Daily/job ceilings
-    still bound OpenAI spend. Internal wall/interval are recycle guards only.
+    Speed layout: SAM docs + portal links run **concurrently** (own DB sessions);
+    free commercial fills remaining wall. No OpenAI here — that runs in the
+    OpenAI child process; ``allow_openai`` is accepted for caller compatibility.
+    Internal wall/interval are recycle guards only.
     """
     import time as _time
     from concurrent.futures import ThreadPoolExecutor
@@ -777,11 +774,6 @@ def _run_post_acquisition_auto_pipeline(
         bulk_reopen_empty_dual_pass_for_docs,
         run_auto_pipeline_pass,
     )
-    from m3.research.parallel_lanes import openai_process_enabled
-
-    if openai_process_enabled():
-        allow_openai = False
-
     def _revive_drain_session(db):
         """Close/reopen when parallel lanes leave the main session unusable.
 
@@ -922,80 +914,6 @@ def _run_post_acquisition_auto_pipeline(
             except Exception:
                 adb = _revive_drain_session(adb)
             base_focus = int(focus_limit) if focus_limit is not None else 80
-            openai_focus = max(24, base_focus)
-
-            def _openai_lane_worker() -> dict[str, Any]:
-                """Own DB session — OpenAI dual-pass while docs/portal also run."""
-                from m3.research.drain_watchdog import (
-                    bind_drain_generation,
-                    current_generation,
-                )
-
-                odb = _SL()
-                t0 = _time.monotonic()
-                bind_drain_generation(current_generation())
-                try:
-                    print(
-                        f"auto_pipeline_drain openai_lane start focus={openai_focus} "
-                        f"remain={max(0.0, stop_at - _time.monotonic()):.0f}s",
-                        flush=True,
-                    )
-                    _watchdog_beat("openai_lane", f"focus={openai_focus}")
-                    # Multiple short passes so newly-doc'd rows can enter dual_pass
-                    # mid-cycle while downloads continue on the other lanes.
-                    # Prefer ~3 min slices so a 34-page dual (~60s) can finish;
-                    # 90s was timing out mid-package with $0 spend.
-                    passes: list[dict[str, Any]] = []
-                    while _time.monotonic() < stop_at - 3:
-                        rem = stop_at - _time.monotonic()
-                        if rem < 8:
-                            break
-                        passes.append(
-                            run_auto_pipeline_pass(
-                                odb,
-                                limit=max(limit, 80),
-                                max_steps_per_opp=3,
-                                allow_openai=True,
-                                focus_limit=openai_focus,
-                                worth_path_only=False,
-                                stop_at_monotonic=min(
-                                    stop_at, _time.monotonic() + min(180.0, rem)
-                                ),
-                            )
-                        )
-                        try:
-                            odb.expire_all()
-                        except Exception:
-                            pass
-                    advanced = sum(int(p.get("advanced_steps") or 0) for p in passes)
-                    print(
-                        f"auto_pipeline_drain openai_lane done passes={len(passes)} "
-                        f"advanced={advanced}",
-                        flush=True,
-                    )
-                    return {
-                        "ok": True,
-                        "allow_openai": True,
-                        "passes": len(passes),
-                        "advanced_steps": advanced,
-                        "elapsed_sec": round(_time.monotonic() - t0, 2),
-                        "round_results": passes,
-                        "timed_out": any(bool(p.get("timed_out")) for p in passes),
-                    }
-                except Exception as oai_exc:  # noqa: BLE001
-                    return {
-                        "ok": False,
-                        "allow_openai": True,
-                        "advanced_steps": 0,
-                        "error": f"{type(oai_exc).__name__}:{oai_exc}"[:200],
-                        "elapsed_sec": round(_time.monotonic() - t0, 2),
-                    }
-                finally:
-                    try:
-                        bind_drain_generation(None)
-                    except Exception:
-                        pass
-                    odb.close()
 
             # Three lanes at once: SAM files + portal links + OpenAI dual-pass.
             # Doc admit width = funnel capacity (≈144), not workers×8 churn.
@@ -1063,14 +981,10 @@ def _run_post_acquisition_auto_pipeline(
                 pdf_lane_ok = True
             phase_timings["sam_files_lane"] = "run" if pdf_lane_ok else "parked_pdf_budget"
 
-            _watchdog_beat("parallel_docs_and_openai")
+            _watchdog_beat("parallel_docs")
             t_docs = _time.monotonic()
-            lane_n = 1  # portal always
-            if pdf_lane_ok:
-                lane_n += 1
-            if allow_openai:
-                lane_n += 1
-            with ThreadPoolExecutor(max_workers=max(1, lane_n)) as _lane_pool:
+            lane_n = 2 if pdf_lane_ok else 1
+            with ThreadPoolExecutor(max_workers=lane_n) as _lane_pool:
                 fut_sam = (
                     _lane_pool.submit(
                         run_parallel_doc_capture_batch,
@@ -1090,9 +1004,6 @@ def _run_post_acquisition_auto_pipeline(
                     max_steps_per_opp=2,
                     stop_at_monotonic=free_stop_at,
                     lane="portal_links",
-                )
-                fut_openai = (
-                    _lane_pool.submit(_openai_lane_worker) if allow_openai else None
                 )
                 def _lane_result(fut, lane_name: str) -> dict[str, Any]:
                     try:
@@ -1144,37 +1055,6 @@ def _run_post_acquisition_auto_pipeline(
                         f"adv={phase_timings['parallel_free_advanced']}",
                     )
                     adb = _revive_drain_session(adb)
-                # Already-paid NextBid → funnel (zero metered) — never waits on API cap.
-                if _time.monotonic() < free_stop_at - 3:
-                    try:
-                        from m3.research.nextbid_offline_promote import (
-                            promote_paid_nextbid_into_free_funnel,
-                        )
-
-                        _watchdog_beat("paid_store_promote")
-                        t_pay = _time.monotonic()
-                        paid_promo = promote_paid_nextbid_into_free_funnel(
-                            adb,
-                            package_limit=80,
-                            paid_detail_limit=40,
-                            dry_run=False,
-                        )
-                        phase_timings["paid_store_promote_sec"] = round(
-                            _time.monotonic() - t_pay, 2
-                        )
-                        _pkg = paid_promo.get("packages") or {}
-                        _det = paid_promo.get("paid_details") or {}
-                        phase_timings["paid_store_promoted"] = int(
-                            _pkg.get("promoted") or _pkg.get("created") or 0
-                        ) + int(_det.get("created") or 0) + int(
-                            _det.get("enqueued") or 0
-                        )
-                        adb = _revive_drain_session(adb)
-                    except Exception as _pay_exc:  # noqa: BLE001
-                        phase_timings["paid_store_error"] = (
-                            f"{type(_pay_exc).__name__}:{_pay_exc}"[:120]
-                        )
-                        adb = _revive_drain_session(adb)
                 # Worth path + free general on main session (no OpenAI — lane owns AI).
                 if _time.monotonic() < free_stop_at - 5:
                     adb = _revive_drain_session(adb)
@@ -1230,19 +1110,6 @@ def _run_post_acquisition_auto_pipeline(
                         )
                         adb = _revive_drain_session(adb)
 
-                if fut_openai is not None:
-                    openai_lane = _lane_result(fut_openai, "openai")
-                    for p in openai_lane.get("round_results") or []:
-                        if isinstance(p, dict):
-                            round_results.append(p)
-                    if openai_lane.get("error"):
-                        phase_timings["openai_error"] = str(openai_lane.get("error"))[:80]
-                    phase_timings["openai_sec"] = float(openai_lane.get("elapsed_sec") or 0)
-                    phase_timings["openai_lane_advanced"] = int(
-                        openai_lane.get("advanced_steps") or 0
-                    )
-                    phase_timings["openai_lane_passes"] = int(openai_lane.get("passes") or 0)
-
             phase_timings["parallel_docs_sec"] = round(_time.monotonic() - t_docs, 2)
             phase_timings["parallel_docs_files"] = int(
                 parallel_docs.get("files_downloaded") or 0
@@ -1258,8 +1125,7 @@ def _run_post_acquisition_auto_pipeline(
             _watchdog_beat(
                 "parallel_docs_done",
                 f"files={phase_timings['parallel_docs_files']} "
-                f"portal_adv={phase_timings['parallel_portal_advanced']} "
-                f"openai_adv={phase_timings.get('openai_lane_advanced')}",
+                f"portal_adv={phase_timings['parallel_portal_advanced']}",
             )
             adb = _revive_drain_session(adb)
         finally:
@@ -1417,7 +1283,6 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         from m3.research.budget import (
             enforce_temporary_daily_budget_window,
             maybe_authorize_daily_openai_five_pm,
-            spending_snapshot,
         )
         from m3.db import SessionLocal as _BudgetSession
 
@@ -1451,12 +1316,14 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     start_watchdog_thread()
     # If a prior cycle is silent, recover before treating the lock as busy.
     recovered = check_and_recover()
+    # The lock holds even when forced: two drains at once invalidated each
+    # other's workers and released each other's lock.
     run_lock = try_acquire_run_lock("auto_pipeline", stale_seconds=float(LOCK_STALE_SEC))
-    if not run_lock.get("acquired") and not force:
+    if not run_lock.get("acquired"):
         # One more recovery attempt in case heartbeat went stale mid-check.
         recovered = check_and_recover()
         run_lock = try_acquire_run_lock("auto_pipeline", stale_seconds=float(LOCK_STALE_SEC))
-    if not run_lock.get("acquired") and not force:
+    if not run_lock.get("acquired"):
         print(
             f"auto_pipeline_drain skipped=drain_already_running lock={run_lock.get('path')} "
             f"recovered_stall={bool(recovered.get('stalled'))}",
