@@ -337,5 +337,6 @@ def test_fuel_parts_are_not_fuel_commodity():
 
     assert guess_product_category("START, FUEL NOZZLE") != "fuel"
     assert guess_product_category("NOZZLE, FUEL") != "fuel"
+    assert guess_product_category("PURCHASE START, FUEL NOZZEL", "Start, Fuel Nozzle") != "fuel"
     assert guess_product_category("Diesel fuel #2 delivery") == "fuel"
     assert guess_product_category("Entire lot of brackets") != "automotive"
