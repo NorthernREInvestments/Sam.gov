@@ -521,10 +521,10 @@ def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool
                 continue
             # Title shape beats stale product_supply tags (custodial/roof/MAPS).
             try:
-                from m3.research.auto_pipeline import _NOT_BIDDABLE_PRODUCT_RE
+                from m3.research.auto_pipeline import service_shape_hit
 
                 blob = f"{opp.title or ''} {getattr(opp, 'display_title', None) or ''}"
-                if _NOT_BIDDABLE_PRODUCT_RE.search(blob):
+                if service_shape_hit(blob):
                     continue
             except Exception:
                 pass

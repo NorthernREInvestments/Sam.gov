@@ -271,6 +271,16 @@ def test_web_price_exact_needs_the_line_part_number():
     assert _web_price_lines(addr) == []
 
 
+def test_overhaul_parts_kits_are_products_but_overhaul_work_is_not():
+    from m3.research.auto_pipeline import service_shape_hit
+
+    assert not service_shape_hit("PARTS KIT,VALVE,OVERHAUL; NSN: 1660-00-442-2007")
+    assert not service_shape_hit("ANT Mobile Marine Diesel Engine Overhaul Parts Hull #643502")
+    assert service_shape_hit("USNS JOHN LEWIS (T-AO 205) Regular Overhaul/Dry-Docking Availability")
+    assert service_shape_hit("F117-PW-100 Engine Overhaul and SCM")
+    assert service_shape_hit("Part Kit, Overhaul - support services")
+
+
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
     from m3.policy import owner_settings
     from m3.research.auto_pipeline import run_web_list_price_batch

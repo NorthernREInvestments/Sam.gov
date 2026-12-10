@@ -1255,6 +1255,18 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
 )
 
 
+# "Parts Kit, Valve, Overhaul" / "Engine Overhaul Parts" are spare-part buys, not overhaul work.
+_OVERHAUL_PARTS_TITLE_RE = re.compile(r"(?i)\bparts?\s*,?\s*kits?\b|\boverhaul\s+(?:parts?|kits?)\b")
+
+
+def service_shape_hit(text: str, title: str | None = None) -> bool:
+    """True when text reads as a non-product buy (service/construction/RFI...)."""
+    hits = {m.group(0).lower() for m in _NOT_BIDDABLE_PRODUCT_RE.finditer(text or "")}
+    if hits == {"overhaul"} and _OVERHAUL_PARTS_TITLE_RE.search(title if title is not None else text or ""):
+        return False
+    return bool(hits)
+
+
 def _historical_usable_for_worth(hist: dict[str, Any]) -> bool:
     """True only with a sane verified unit price — not match-class noise alone.
 
@@ -1495,7 +1507,7 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
         "",
     }:
         return f"title_requirement_{cls}"
-    if _NOT_BIDDABLE_PRODUCT_RE.search(blob):
+    if service_shape_hit(blob, str(opp.title or "")):
         return "title_requirement_service_shape"
     return None
 
@@ -4535,7 +4547,7 @@ def _non_product_no_qty_reason(opp: Opportunity, text: str = "") -> str | None:
     )
     if not blob.strip():
         return None
-    if _NOT_BIDDABLE_PRODUCT_RE.search(blob):
+    if service_shape_hit(blob, str(getattr(opp, "title", None) or "")):
         return "doc_requirement_non_product_shape"
     # Explicit market-research / RFI markers even if regex missed a variant.
     if re.search(
@@ -7017,6 +7029,7 @@ _WEB_PRICE_HOPELESS_BLOCKERS = (
     "set_aside_eligibility", "idiq_not_pursued", "owner_worth_hold", "no_standalone",
     "deadline", "expired", "non_product", "service", "license", "out_of_scope",
     "construction", "janitorial", "perishable", "chemical", "known_disqualifying",
+    "title_requirement_", "doc_requirement_non_product",
 )
 
 
@@ -9453,7 +9466,7 @@ def run_auto_pipeline_pass(
         # $100k+ boost. Cheap title regex only here — full classify is too
         # expensive across the OpenAI candidate window.
         shape_penalty = 0
-        if allow_openai and _NOT_BIDDABLE_PRODUCT_RE.search(
+        if allow_openai and service_shape_hit(
             f"{o.title or ''} {o.display_title or ''}"
         ):
             product_rank = 1
