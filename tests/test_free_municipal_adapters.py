@@ -8,7 +8,6 @@ from m3.research.free_municipal_adapters import (
     parse_alaska_opn_listing_html,
     parse_cleveland_listing_html,
     parse_erie_ny_listing_html,
-    parse_jefferson_tx_listing_html,
     parse_worcester_listing_html,
     search_alaska_opn,
     search_jefferson_tx,

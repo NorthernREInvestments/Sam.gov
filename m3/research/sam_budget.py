@@ -130,6 +130,28 @@ def _load(kind: str) -> dict[str, Any]:
     return {"kind": kind, "days": {}}
 
 
+# Budget checks run per candidate across dozens of workers; re-parsing the
+# ledger each time serialized them. Cache today's count by file mtime/size.
+_USED_CACHE: dict[str, tuple[tuple[int, int], str, int]] = {}
+LEDGER_KEEP_DAYS = 7
+
+
+def _cached_used(kind: str, day: str) -> int:
+    path = _ledger_path(kind)
+    try:
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (0, 0)
+    hit = _USED_CACHE.get(kind)
+    if hit and hit[0] == sig and hit[1] == day:
+        return hit[2]
+    data = _load(kind)
+    used = int(((data.get("days") or {}).get(day) or {}).get("used") or 0)
+    _USED_CACHE[kind] = (sig, day, used)
+    return used
+
+
 def _save(kind: str, data: dict[str, Any]) -> None:
     """Atomic ledger write — unique temp file (shared ``.tmp`` races abort spends)."""
     import os
@@ -156,8 +178,7 @@ def _save(kind: str, data: dict[str, Any]) -> None:
 def used_today(kind: str) -> int:
     day = budget_day_key()
     with _LOCK:
-        data = _load(kind)
-        return int(((data.get("days") or {}).get(day) or {}).get("used") or 0)
+        return _cached_used(kind, day)
 
 
 def remaining_today(kind: str, *, ceiling: int) -> int:
@@ -195,7 +216,10 @@ def record_spend(kind: str, units: int = 1, *, meta: dict[str, Any] | None = Non
         # Keep ledger bounded
         if len(entries) > 500:
             row["entries"] = entries[-500:]
+        for old in sorted(days)[:-LEDGER_KEEP_DAYS]:
+            days.pop(old, None)
         _save(kind, data)
+        _USED_CACHE.pop(kind, None)
         return int(row["used"])
 
 

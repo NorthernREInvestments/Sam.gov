@@ -2,7 +2,7 @@
 
 **DISCOVER → SAVE → READ → UNDERSTAND → INVESTIGATE MISSING → VERIFY → PROMOTE OR REJECT**
 
-Canonical code paths: `solicitation_sop.py`, `local_evidence.py`, `document_inventory.py`, `ai_output_verify.py`, `document_recovery_run.py`, NextBid controller gates.
+Canonical code paths: `solicitation_sop.py`, `local_evidence.py`, `document_inventory.py`, `ai_output_verify.py`, NextBid controller gates.
 
 ## Stages
 

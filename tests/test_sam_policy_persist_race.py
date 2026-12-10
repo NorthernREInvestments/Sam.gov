@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from pathlib import Path
 
 
 def test_download_policy_persist_concurrent(tmp_path, monkeypatch):

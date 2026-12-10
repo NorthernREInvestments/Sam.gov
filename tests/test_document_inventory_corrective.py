@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-import pytest
 
 from m3.research.ai_output_verify import verify_analysis_against_sources
 from m3.research.document_inventory import (

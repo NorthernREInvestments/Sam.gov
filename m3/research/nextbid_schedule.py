@@ -1249,35 +1249,6 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     # to run its free steps end-to-end in a single visit (up to 12 steps)
     # until it hits a genuinely gated step, instead of 4 steps per cycle.
     started_at = datetime.now(timezone.utc).isoformat()
-    # Heartbeat so /healthz shows the cycle is alive even if a long free pass
-    # has not finished yet (otherwise "finished_at: null" looks like a stall).
-    _auto_pipe_last_result = {
-        "ok": None,
-        "running": True,
-        "forced": force,
-        "started_at": started_at,
-        "finished_at": None,
-    }
-    _auto_pipe_status_path().write_text(
-        json.dumps(
-            {
-                "started": _auto_pipe_scheduler_started,
-                "paused": _auto_pipe_stop_event.is_set(),
-                "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
-                "last_ok": None,
-                "last_result": _auto_pipe_last_result,
-                "at": started_at,
-                "config": {
-                    "enabled": free_scheduler_enabled() or sam_scheduler_enabled(),
-                    **schedule_summary(),
-                },
-            },
-            indent=2,
-            default=str,
-        ),
-        encoding="utf-8",
-    )
-    print(f"auto_pipeline_drain starting forced={force} at={started_at}", flush=True)
     # Daily OpenAI $1@17:00 Denver window; then enforce expiry → $0 / paid off.
     try:
         from m3.research.budget import (
@@ -1289,10 +1260,11 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
         _bdb = _BudgetSession()
         try:
             oai_win = maybe_authorize_daily_openai_five_pm(_bdb)
-            print(
-                f"auto_pipeline_drain openai_window action={oai_win.get('action')}",
-                flush=True,
-            )
+            if oai_win.get("action") != "already_active":
+                print(
+                    f"auto_pipeline_drain openai_window action={oai_win.get('action')}",
+                    flush=True,
+                )
             enforce_temporary_daily_budget_window(_bdb)
         finally:
             _bdb.close()
@@ -1339,23 +1311,36 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "running": False,
         }
-        _auto_pipe_last_result = skipped
-        _auto_pipe_status_path().write_text(
-            json.dumps(
-                {
-                    "started": _auto_pipe_scheduler_started,
-                    "paused": _auto_pipe_stop_event.is_set(),
-                    "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
-                    "last_ok": True,
-                    "last_result": skipped,
-                    "at": datetime.now(timezone.utc).isoformat(),
-                },
-                indent=2,
-                default=str,
-            ),
-            encoding="utf-8",
-        )
         return skipped
+    # Heartbeat so /healthz shows the cycle is alive even if a long free pass
+    # has not finished yet (otherwise "finished_at: null" looks like a stall).
+    _auto_pipe_last_result = {
+        "ok": None,
+        "running": True,
+        "forced": force,
+        "started_at": started_at,
+        "finished_at": None,
+    }
+    _auto_pipe_status_path().write_text(
+        json.dumps(
+            {
+                "started": _auto_pipe_scheduler_started,
+                "paused": _auto_pipe_stop_event.is_set(),
+                "interval_sec": _AUTO_PIPE_INTERVAL_SEC,
+                "last_ok": None,
+                "last_result": _auto_pipe_last_result,
+                "at": started_at,
+                "config": {
+                    "enabled": free_scheduler_enabled() or sam_scheduler_enabled(),
+                    **schedule_summary(),
+                },
+            },
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+    print(f"auto_pipeline_drain starting forced={force} at={started_at}", flush=True)
     # New drain generation — abandoned workers from a prior stall cannot keep
     # spending SAM/OpenAI once they are bound to a superseded generation.
     drain_gen = start_drain_cycle()

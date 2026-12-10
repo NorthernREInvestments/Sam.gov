@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from m3.research import nextbid_controller as ctrl
-from m3.research.nextbid_killswitch import engage_emergency_stop, emergency_stop_status
+from m3.research.nextbid_killswitch import engage_emergency_stop
 
 
 @pytest.fixture(autouse=True)

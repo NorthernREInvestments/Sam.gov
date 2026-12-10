@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from m3.research.auto_pipeline import stamp_doc_capture_from_inventory
 from m3.research.sam_documents import inventory_from_resources

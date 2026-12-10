@@ -9589,6 +9589,11 @@ def run_auto_pipeline_pass(
 
                 from m3.research.drain_watchdog import metered_work_allowed as _gen_ok
 
+                # A timed-out step keeps running in its thread; never start a
+                # second worker on the same row until it finishes.
+                claim_key = str(opp_id)
+                if not _claim_doc_opp(claim_key):
+                    return {"ok": False, "skipped": "opp_inflight", "advanced": False}
                 sdb = SessionLocal()
                 try:
                     if not _gen_ok():
@@ -9635,6 +9640,7 @@ def run_auto_pipeline_pass(
                         sdb.close()
                     except Exception:
                         pass
+                    _release_doc_opp(claim_key)
 
             _ok_step, out = run_with_timeout(
                 _isolated_step,

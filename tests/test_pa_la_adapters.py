@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from m3.research.free_additional_adapters import (
     parse_lapac_segment_html,
-    search_louisiana_lapac,
     search_pa_emarketplace,
 )
 from m3.research.package import detect_platform

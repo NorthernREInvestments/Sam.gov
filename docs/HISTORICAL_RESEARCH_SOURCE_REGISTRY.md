@@ -13,7 +13,12 @@ Cost: **free** portals/APIs. OpenAI only when reading evidence for an active opp
 | **Blocked** | Bot wall / obfuscation / operating lock |
 | **Not unit price** | Totals/funding/catalog — label carefully |
 
-Code: `m3/research/historical_sources.py`, `historical_usaspending.py`, `historical_match.py`
+Code: `historical_usaspending.py`, `historical_match.py`.
+
+**Not wired (2026-12-10):** the Texas ESBD, USAC E-Rate, LaPAC bid-number, BSO and
+Missouri probes lived in `historical_sources.py`, which no production path ever
+called; it was removed in the dead-code cleanup. The methods below stay documented
+so a source can be rebuilt on demand inside the live historical pricing step.
 
 ---
 
@@ -51,7 +56,7 @@ Code: `m3/research/historical_sources.py`, `historical_usaspending.py`, `histori
 | URL | https://www.txsmartbuy.gov/esbdawards |
 | Method | `GET ?keyword=` (no login) |
 | Returns | PO Number, PO Amount, Vendor Name, Award Date, Agency # |
-| Code | `historical_sources.search_texas_esbd_awards` |
+| Code | Not wired (method only) |
 | Also | `/esbd?status=Awarded` lists awarded solicitations; `/browsecontracts` statewide catalogs |
 | Pricing type | `purchase_order_price` total — **not** line unit price |
 | Catalog vs purchase | SmartBuy contract browse = authorized catalog; ESBD awards = PO evidence |
@@ -68,7 +73,7 @@ Code: `m3/research/historical_sources.py`, `historical_usaspending.py`, `histori
 | UI | https://opendata.usac.org/d/hbj5-2bpj |
 | Search | `$where` on manufacturer/model or `$q` |
 | Fields | manufacturer, model, product, unit, qty, one-time/monthly costs |
-| Code | `historical_sources.search_usac_erate_line_items` |
+| Code | Not wired (method only) |
 | Pricing type | Treat as `government_estimate` / funding context |
 | Validated | 2026-11-26 Cisco model query returned line costs (e.g. unit eligible cost + qty) |
 | Hard rule | Approved/requested E-Rate cost ≠ awarded/paid government unit price |
@@ -86,7 +91,7 @@ Related datasets: FRN status `qdmp-ygft`, 471 basic `9s6i-myen`, commitments `av
 | eCat contract catalog | Partial | `eCat/dsp_eCatSearchLagov.cfm` — brittle ColdFusion (`searchForLaGOV`, `Coop`, …) |
 | PROACT login contracts | Blocked | Login wall |
 
-Code: `search_louisiana_lapac_by_bidno` (+ live open-bid adapter).
+Code: live open-bid adapter only; bid-number search not wired.
 
 ---
 
@@ -109,7 +114,7 @@ Shared UI: `/bso/view/search/external/advancedSearchBid.xhtml`
 - PrimeFaces `searchNew` ajax returns large form markup; **result table extraction not reliable yet**.
 - Next step: one browser Network trace of a successful Closed/PO search → mirror partial-render IDs in a shared BSO adapter.
 
-Helper: `historical_sources.bso_automation_status()`.
+Not wired.
 
 ---
 
@@ -122,7 +127,7 @@ Helper: `historical_sources.bso_automation_status()`.
 | Finding | Bundled JS does not expose readable REST paths; naive `/api/search` = 404 |
 | Next | Owner-attended XHR capture or published API |
 
-`historical_sources.missouri_awarded_status()`
+Not wired.
 
 ---
 

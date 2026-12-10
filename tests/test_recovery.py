@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from m3.research.auto_pipeline import ACTION_DUAL_PASS, advance_one, pipeline_state
 from m3.research.documents import extract_pdf_text
-from m3.research.scheduler_locks import claim_slot, mark_slot_finished, locks_root
+from m3.research.scheduler_locks import claim_slot, mark_slot_finished
 
 
 def _opp(**kw):
@@ -40,7 +40,6 @@ def test_pdf_extract_timeout_does_not_hang_forever():
 
 
 def test_park_incomplete_does_not_mark_dual_pass_complete(monkeypatch):
-    from m3 import research as research_pkg
     import m3.research.auto_pipeline as ap
 
     monkeypatch.setattr(

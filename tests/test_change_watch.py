@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from m3.research.change_watch import (
     CLOSED_RETENTION_DAYS,

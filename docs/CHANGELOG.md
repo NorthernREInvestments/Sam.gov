@@ -20,6 +20,14 @@ Concise running log of material product changes. Prefer updating this file over 
 - Every OpenAI client has a timeout (60–180s, 1 retry); OCR has a 45s
   per-page timeout. Research steps and portal fetches release their DB
   transaction before network/OpenAI work.
+- A timed-out research step keeps its contract claimed until its thread ends,
+  so no second worker starts on the same row.
+- SAM budget checks read a cached daily count (ledger re-parsed only when it
+  changes) instead of parsing the 900 KB ledger per candidate; ledger keeps 7 days.
+- Skipped drain attempts no longer log "starting" or overwrite the running
+  drain's status in `/healthz`.
+- Tests never touch the Railway database (`tests/conftest.py`); DB tests use
+  `M3_TEST_DATABASE_URL` or skip.
 
 ## 2026-12-09 (night) — 7-day lead rule + amendment alerts
 

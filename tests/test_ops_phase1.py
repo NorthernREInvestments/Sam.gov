@@ -113,7 +113,7 @@ def _cleanup_synthetic(db):
 
 def test_ops_service_workflow(db_ready):
     from m3.db import SessionLocal
-    from m3.models import SupplierActivity, SupplierApplication, Task, User
+    from m3.models import SupplierActivity, Task, User
     from m3.ops import services as ops
     from m3.services import create_user, find_user_by_email
 
@@ -283,7 +283,6 @@ def test_ops_service_workflow(db_ready):
 def test_ops_http_workflow(db_ready):
     from m3.db import SessionLocal
     from m3.models import User
-    from m3.ops import services as ops
     from m3.security import issue_session_token
     from m3.services import create_user, find_user_by_email
     from m3.config import get_settings

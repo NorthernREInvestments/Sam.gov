@@ -981,7 +981,7 @@ def sop_stage_function_map() -> dict[str, dict[str, Any]]:
             "enforced": True,
         },
         "AI_INITIAL_TRIAGE": {
-            "functions": ["document_recovery_run.openai_triage", "solicitation_sop triage from coverage/cache"],
+            "functions": ["solicitation_sop triage from coverage/cache"],
             "enforced": True,
         },
         "RETAINED_EVIDENCE_SEARCHED": {
@@ -1001,7 +1001,7 @@ def sop_stage_function_map() -> dict[str, dict[str, Any]]:
             "enforced": True,
         },
         "DOCUMENT_RETRIEVED": {
-            "functions": ["document_recovery_run.recover_one_document", "nextbid_controller.metered_request"],
+            "functions": ["nextbid_controller.metered_request"],
             "enforced": True,
             "note": "Skipped with reason when local reuse only",
         },
