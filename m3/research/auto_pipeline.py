@@ -1236,7 +1236,7 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"incident\s+management\s+response\s+truck|"
     r"communications?\s+support|lump\s+sum\s+contract|"
     # Not a firm product buy — park after docs, do not keep hunting qty.
-    r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|"
+    r"sources\s+sought|request\s+for\s+information|\brfi\b|industry\s+day|open\s+call\s+for|"
     r"market\s+research|architect-?engineering|\bae\b\s+indefinite|"
     r"indefinite\s+delivery\s+contract|\bidc\b|"
     r"certification\s+course|paramedic\s+training|"

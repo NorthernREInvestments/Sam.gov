@@ -279,6 +279,7 @@ def test_overhaul_parts_kits_are_products_but_overhaul_work_is_not():
     assert service_shape_hit("USNS JOHN LEWIS (T-AO 205) Regular Overhaul/Dry-Docking Availability")
     assert service_shape_hit("F117-PW-100 Engine Overhaul and SCM")
     assert service_shape_hit("Part Kit, Overhaul - support services")
+    assert service_shape_hit("USSOCOM Open Call for the Program Manager Family of Special Operations Vehicles Rodeo 2027")
 
 
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
