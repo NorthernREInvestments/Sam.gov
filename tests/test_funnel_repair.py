@@ -282,6 +282,38 @@ def test_overhaul_parts_kits_are_products_but_overhaul_work_is_not():
     assert service_shape_hit("USSOCOM Open Call for the Program Manager Family of Special Operations Vehicles Rodeo 2027")
 
 
+def test_historical_review_verdicts_only_reject_or_quote_quantities():
+    from m3.research.auto_pipeline import (
+        _award_verified_unit_source,
+        apply_historical_verdicts,
+        historical_review_pending,
+    )
+
+    priced = {"award_id": "A1", "source": "usaspending", "unit_price": 24260.0, "total_award_value": 509460.0, "quantity": 21,
+              "quantity_source": "usaspending_award_detail_description", "relevance": "QUALIFIED_COMPARABLE",
+              "description": "21 EA F-16 POWER SUPPLIES"}
+    unpriced = {"award_id": "A2", "total_award_value": 50000.0, "relevance": "QUALIFIED_COMPARABLE",
+                "description": "F-16 POWER SUPPLY P/N 123, QTY 10 EA"}
+    invented = {"award_id": "A3", "total_award_value": 90000.0, "relevance": "QUALIFIED_COMPARABLE",
+                "description": "F-16 POWER SUPPLY"}
+    raw = {"historical_research": {"awards": [priced, unpriced, invented]}}
+    assert _award_verified_unit_source(priced) and historical_review_pending(raw)
+
+    verdicts = {
+        "A1": {"same_product": "different", "relevant": False, "reason": "different P/N"},
+        "A2": {"same_product": "exact", "relevant": True, "quantity": 10, "quantity_is_single_product": True,
+               "quantity_quote": "QTY 10 EA"},
+        "A3": {"same_product": "exact", "relevant": True, "quantity": 3, "quantity_is_single_product": True,
+               "quantity_quote": "3 units"},
+    }
+    apply_historical_verdicts(raw["historical_research"]["awards"], verdicts)
+    assert priced["relevance"] == "IRRELEVANT" and not _award_verified_unit_source(priced)
+    assert unpriced["unit_price"] == 5000.0 and unpriced["quantity_source"] == "ai_reviewed_award_description"
+    assert invented.get("unit_price") is None
+    raw["historical_validation"] = {"verdicts": verdicts}
+    assert not historical_review_pending(raw)
+
+
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
     from m3.policy import owner_settings
     from m3.research.auto_pipeline import run_web_list_price_batch

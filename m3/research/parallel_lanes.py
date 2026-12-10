@@ -228,7 +228,11 @@ def _openai_proc_loop(stop: threading.Event) -> None:
 
 def openai_process_main() -> None:
     from m3.db import SessionLocal
-    from m3.research.auto_pipeline import run_auto_pipeline_pass, run_web_list_price_batch
+    from m3.research.auto_pipeline import (
+        run_auto_pipeline_pass,
+        run_historical_validation_batch,
+        run_web_list_price_batch,
+    )
     from m3.research.budget import spending_snapshot
 
     parent = os.getppid()
@@ -265,6 +269,14 @@ def openai_process_main() -> None:
             db.close()
         if time.monotonic() - last_web >= 180:
             last_web = time.monotonic()
+            try:
+                h = run_historical_validation_batch(limit=3)
+                _log(
+                    f"openai_hist_review reviewed={h.get('reviewed')} rejected={h.get('rejected')} "
+                    f"qty={h.get('qty_normalized')} skip={h.get('skipped') or h.get('stopped') or h.get('error')}"
+                )
+            except Exception as exc:
+                _log(f"openai_hist_err {type(exc).__name__}:{exc}"[:240])
             try:
                 p = run_web_list_price_batch(limit=4)
                 _log(

@@ -7,6 +7,8 @@ Concise running log of material product changes. Prefer updating this file over 
 - Budget is $1/day, $0.50/job (owner). A $5/day setting briefly applied 07:03–07:35 CT was a misread and was reverted; ~$0.35 over $1 was spent that budget day.
 - Daily OpenAI window settings (`openai_window_daily_usd`, `openai_window_start`) default to the standing $1 from 17:00 Denver.
 - Web price batch counts only paid lookups and skips when the budget is empty.
+- Historical evidence review (`run_historical_validation_batch`, OpenAI lane, no web search): OpenAI compares free-source awards with the current spec, rejects irrelevant/different-product awards, labels winner type and reliability, and may supply a quantity only by quoting the award text verbatim (code re-checks the quote and divides). Verdicts are kept on `raw_evidence.historical_validation` and re-applied on every profile rebuild. Worth waits (`historical_review_pending`) while a priced award is unreviewed.
+- Classification: parts kits titled "overhaul" are products; "open call" events are not firm buys; delivery-address lines are not product lines; web price lookups skip service/construction rows.
 - Web list-price batch: product-only prompt (manufacturer/MPN/NSN), bid/aggregator sites rejected, prior accepted prices kept until re-priced, no state written when no lookup ran.
 
 ## 2026-12-10 — Worth audit: valuation integrity + qualification gate

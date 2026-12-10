@@ -214,6 +214,8 @@ def _award_verified_unit_source(a: dict[str, Any]) -> bool:
         return False
     if _sane_hist_unit_price(a.get("unit_price")) is None:
         return False
+    if str(a.get("relevance") or "").upper() in {"IRRELEVANT", "UNUSABLE", "MARKET_CONTEXT_ONLY"}:
+        return False
     award_id = str(a.get("award_id") or a.get("piid") or "").upper()
     if award_id.startswith("BENCH") or "-BENCH" in award_id or award_id.endswith("BENCH"):
         return False
@@ -288,6 +290,89 @@ def _count_usable_hist_unit_prices(awards: list[dict[str, Any]] | None) -> int:
     return n
 
 
+def _hist_award_key(award: dict[str, Any]) -> str:
+    return str(award.get("award_id") or award.get("generated_internal_id") or "").strip()
+
+
+def _hist_review_candidates(awards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Awards that could move a price: product-matched or already carrying a unit $."""
+    out = []
+    for a in awards:
+        if not isinstance(a, dict) or not _hist_award_key(a):
+            continue
+        mc = str(a.get("match_class") or "").upper()
+        priced = a.get("unit_price") not in (None, "", "null")
+        if priced or (mc and mc not in {"GENERAL_MARKET_CONTEXT_ONLY", "NO_RELIABLE_MATCH", "MARKET_CONTEXT_ONLY"}):
+            out.append(a)
+    out.sort(key=lambda a: (a.get("unit_price") in (None, "", "null"), not str(a.get("match_class") or "").upper().startswith("EXACT")))
+    return out[:12]
+
+
+def _norm_ws(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def apply_historical_verdicts(awards: list[dict[str, Any]], verdicts: dict[str, Any]) -> int:
+    """Apply kept OpenAI review verdicts to award rows (idempotent).
+
+    A verdict can only remove or downgrade an award, or supply a quantity it
+    quoted verbatim from the award's own description (code re-checks the quote
+    and does the division). It never supplies a price.
+    """
+    changed = 0
+    for a in awards:
+        if not isinstance(a, dict):
+            continue
+        v = verdicts.get(_hist_award_key(a))
+        if not isinstance(v, dict):
+            continue
+        a["ai_validation"] = {k: v.get(k) for k in ("same_product", "matched_line", "relevant", "winner_type", "reliability", "reason")}
+        same = str(v.get("same_product") or "").lower()
+        rel = str(a.get("relevance") or "").upper()
+        if v.get("relevant") is False or same == "different":
+            if rel != "IRRELEVANT":
+                a.setdefault("relevance_before_ai", a.get("relevance"))
+                a["relevance"] = "IRRELEVANT"
+                changed += 1
+            continue
+        if same not in {"exact", "equivalent"}:
+            if rel not in {"IRRELEVANT", "MARKET_CONTEXT_ONLY"}:
+                a.setdefault("relevance_before_ai", a.get("relevance"))
+                a["relevance"] = "MARKET_CONTEXT_ONLY"
+                changed += 1
+            continue
+        if a.get("unit_price") not in (None, "", "null") or not v.get("quantity_is_single_product"):
+            continue
+        try:
+            qty = float(v.get("quantity"))
+            total = float(a.get("total_award_value"))
+        except (TypeError, ValueError):
+            continue
+        quote = _norm_ws(v.get("quantity_quote"))
+        desc = _norm_ws(" | ".join(str(a.get(k) or "") for k in ("description", "quantity_evidence")))
+        qty_txt = str(int(qty)) if qty == int(qty) else str(qty)
+        if not (qty >= 1 and total > 0 and quote and quote in desc and re.search(rf"(?<![\d.]){re.escape(qty_txt)}(?![\d])", quote)):
+            continue
+        a["quantity"] = qty
+        a["quantity_source"] = "ai_reviewed_award_description"
+        a["quantity_evidence"] = str(v.get("quantity_quote"))[:200]
+        a["unit_price"] = round(total / qty, 2)
+        a["unit_price_derived"] = True
+        changed += 1
+    return changed
+
+
+def historical_review_pending(raw: dict[str, Any]) -> bool:
+    """True when a priced historical award has not been through the OpenAI review."""
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    verdicts = (raw.get("historical_validation") or {}).get("verdicts") or {}
+    return any(
+        _award_verified_unit_source(a) and _hist_award_key(a) not in verdicts
+        for a in hist.get("awards") or []
+        if isinstance(a, dict)
+    )
+
+
 def sync_historical_pricing_into_opportunity(
     opp: Opportunity,
     *,
@@ -307,6 +392,10 @@ def sync_historical_pricing_into_opportunity(
     if awards is not None:
         hist["awards"] = awards
     awards_list = [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
+    verdicts = (raw.get("historical_validation") or {}).get("verdicts") or {}
+    if verdicts:
+        apply_historical_verdicts(awards_list, verdicts)
+    profile_awards = [a for a in awards_list if str(a.get("relevance") or "").upper() not in {"IRRELEVANT", "UNUSABLE"}]
     usable = _count_usable_hist_unit_prices(awards_list)
     prior_profile = hist.get("pricing_profile") if isinstance(hist.get("pricing_profile"), dict) else {}
     qty = _current_solicitation_quantity(opp)
@@ -319,7 +408,7 @@ def sync_historical_pricing_into_opportunity(
         current_buyer=opp.buyer_name,
         current_nsn=str(nsn) if nsn else None,
         current_mpn=_opportunity_mpn(opp),
-        awards=awards_list,
+        awards=profile_awards,
         commercial_prices=list(prior_profile.get("commercial_prices") or []),
     )
     hist["awards"] = awards_list
@@ -328,6 +417,8 @@ def sync_historical_pricing_into_opportunity(
     hist["research_usable"] = usable > 0
     if usable > 0:
         hist["research_outcome"] = "usable_evidence"
+    elif hist.get("research_outcome") == "usable_evidence":
+        hist["research_outcome"] = "partial"
     hist["pricing_synced_at"] = _utc()
     hist["quantity_gap_summary"] = _historical_quantity_gap_summary(awards_list)
     raw["historical_research"] = hist
@@ -1890,6 +1981,13 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
             if "value_unproven_above_worth_floor" not in blockers:
                 blockers.append("value_unproven_above_worth_floor")
             decision["blockers"] = blockers
+    # A value built on historical awards waits for the OpenAI evidence review.
+    if decision.get("worth_reviewing") and historical_review_pending(raw):
+        vsrc = str(value.get("source") or value.get("method") or "").lower()
+        if "historical" in vsrc or "line_items" in vsrc:
+            decision = dict(decision)
+            decision["worth_reviewing"] = False
+            decision["blockers"] = list(decision.get("blockers") or []) + ["historical_review_pending"]
     raw["worth_reviewing_commercial"] = bool(decision["worth_reviewing"])
     raw["worth_reviewing_reasons"] = decision.get("reasons") or []
     raw["worth_reviewing_blockers"] = decision.get("blockers") or []
@@ -7302,6 +7400,184 @@ def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
                 out["ids"].append(oid)
             if stopped:
                 break
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200], **out}
+    finally:
+        db.close()
+    return {"ok": True, **out}
+
+
+_HIST_REVIEW_SYSTEM = (
+    "You review historical government award records gathered for a current solicitation, "
+    "for a company that resells products. Use only the data given; never invent numbers, "
+    "products or vendors. Answer with JSON only."
+)
+
+
+def _hist_review_prompt(opp: Opportunity, lines: list[dict[str, Any]], awards: list[dict[str, Any]]) -> str:
+    cur = [
+        f"L{i}: {str(li.get('description') or '')[:140]} | qty {li.get('quantity') or '?'} {li.get('uom') or ''}"
+        f" | mpn {li.get('mpn') or '-'} | nsn {li.get('nsn') or '-'}"
+        for i, li in enumerate(lines[:15])
+    ]
+    rows = []
+    for a in awards:
+        rows.append(
+            f"[{_hist_award_key(a)}] winner: {a.get('awardee') or a.get('recipient') or '?'} | date {a.get('award_date') or '?'}"
+            f" | buyer {a.get('awarding_agency') or a.get('buyer') or '?'} | total ${a.get('total_award_value') or '?'}"
+            f" | qty {a.get('quantity') or '?'} ({a.get('quantity_source') or 'no source'}) | unit ${a.get('unit_price') or '?'}"
+            f" | description: {str(a.get('description') or '')[:400]}"
+        )
+    return (
+        f"CURRENT SOLICITATION: {opp.display_title or opp.title}\nBuyer: {opp.buyer_name or '?'}\n"
+        + ("Line items:\n" + "\n".join(cur) if cur else "Line items: none extracted")
+        + "\n\nHISTORICAL AWARDS:\n" + "\n".join(rows)
+        + "\n\nFor every award return one entry:\n"
+        '{"awards": [{"key": "<id in brackets>", "same_product": "exact|equivalent|different|unclear", '
+        '"matched_line": <line number or null>, "relevant": true|false, "quantity": <number or null>, '
+        '"quantity_quote": "<verbatim words from that award description stating the quantity, or null>", '
+        '"quantity_is_single_product": true|false, '
+        '"winner_type": "manufacturer|reseller_distributor|service_contractor|unknown", '
+        '"reliability": "high|medium|low", "reason": "<one short sentence>"}]}\n'
+        "Rules: exact = same make/model/part or NSN; equivalent = directly comparable product of the same "
+        "type, size and spec; different = another product, a service, repair, a multi-product bundle, or a "
+        "different scale (a full system vs. a spare part). relevant=false for different. Give quantity only "
+        "when the award description itself states the number of units bought of this one product, and quote "
+        "those exact words. reliability reflects how safely this award's price represents the current buy."
+    )
+
+
+def run_historical_validation_batch(*, limit: int = 3) -> dict[str, Any]:
+    """OpenAI review of historical awards gathered by the free sources (no web search).
+
+    Compares each award with the current spec, rejects irrelevant awards,
+    normalizes quantities only from verbatim award text, labels the winner
+    type and reliability. The full response is kept on the opportunity and its
+    ``ResearchRun`` before use; identical prompts are served from cache.
+    """
+    import hashlib
+
+    from m3.db import SessionLocal
+    from m3.models import ResearchRun
+    from m3.research.budget import ensure_budget_policy, spending_snapshot
+    from m3.research.dual_pass_analysis import _call_openai_json
+    from m3.research.openai_client import openai_ready
+    from sqlalchemy import text as _sql_text
+    from sqlalchemy.orm.attributes import flag_modified
+
+    out: dict[str, Any] = {"reviewed": 0, "rejected": 0, "qty_normalized": 0, "ids": []}
+    ready, why = openai_ready()
+    if not ready:
+        return {"ok": True, "skipped": why, **out}
+    db = SessionLocal()
+    try:
+        if not ensure_budget_policy(db).paid_research_enabled:
+            return {"ok": True, "skipped": "paid_window_closed", **out}
+        snap = spending_snapshot(db)
+        # _call_openai_json reserves $0.01 per review.
+        if float(snap.get("today_remaining_usd") or 0) < 0.01 or float(snap.get("month_remaining_usd") or 0) < 0.01:
+            return {"ok": True, "skipped": "budget_exhausted", **out}
+        rows = db.execute(
+            _sql_text(
+                """
+                select id::text
+                from opportunities
+                where status in ('saved','pursuing','researching')
+                  and deadline_at > now() + interval '12 hours'
+                  and coalesce(raw_evidence->'owner_worth_hold'->>'reason', '') = ''
+                  and jsonb_array_length(coalesce(raw_evidence->'historical_research'->'awards', '[]'::jsonb)) > 0
+                order by coalesce((raw_evidence->>'worth_reviewing_commercial')::boolean, false) desc,
+                         deadline_at asc
+                limit 200
+                """
+            )
+        ).fetchall()
+        for (oid,) in rows:
+            if out["reviewed"] >= int(limit):
+                break
+            opp = db.get(Opportunity, UUID(oid))
+            if opp is None:
+                continue
+            raw = _raw(opp)
+            hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+            prior = raw.get("historical_validation") if isinstance(raw.get("historical_validation"), dict) else {}
+            verdicts = dict(prior.get("verdicts") or {})
+            todo = [a for a in _hist_review_candidates(list(hist.get("awards") or [])) if _hist_award_key(a) not in verdicts]
+            if not todo:
+                continue
+            blockers = evaluate_worth_reviewing(opp).get("blockers") or []
+            if any(str(b).startswith(_WEB_PRICE_HOPELESS_BLOCKERS) for b in blockers) or _idiq_blocker(opp):
+                continue
+            lines = [li for li in _web_price_lines(raw)] or [
+                {"description": opp.display_title or opp.title, "quantity": opp.quantity, "mpn": _opportunity_mpn(opp)}
+            ]
+            prompt = _hist_review_prompt(opp, lines, todo)
+            run = ResearchRun(
+                objective="historical_validation",
+                params={"opportunity_id": oid, "solicitation": opp.solicitation_number, "awards": len(todo)},
+                status="running",
+            )
+            db.add(run)
+            db.commit()
+            ai = _call_openai_json(
+                system=_HIST_REVIEW_SYSTEM,
+                user=prompt,
+                db=db,
+                objective="historical_validation",
+                content_hash=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                identity_key=oid,
+            )
+            data = ai.get("data") if isinstance(ai.get("data"), dict) else {}
+            run.result_snapshot = [{"response": data, "cost_usd": ai.get("cost_usd"), "cached": bool(ai.get("cached"))}]
+            run.estimated_cost_usd = float(ai.get("cost_usd") or 0)
+            run.finished_at = datetime.now(timezone.utc)
+            if not ai.get("ok") or not isinstance(data.get("awards"), list):
+                run.status = "failed"
+                run.error = str(ai.get("error") or data.get("parse_error") or "no_awards_in_response")[:400]
+                db.add(run)
+                db.commit()
+                if ai.get("budget_denied"):
+                    out["stopped"] = run.error
+                    break
+                continue
+            keys = {_hist_award_key(a) for a in todo}
+            new = {str(v.get("key")): v for v in data["awards"] if isinstance(v, dict) and str(v.get("key")) in keys}
+            verdicts.update(new)
+            raw = _raw(opp)
+            raw["historical_validation"] = {
+                "at": _utc(),
+                "research_run_id": str(run.id),
+                "model": ai.get("model"),
+                "verdicts": verdicts,
+                "responses": (list(prior.get("responses") or []) + [{"at": _utc(), "research_run_id": str(run.id), "response": data}])[-6:],
+                "note": "OpenAI reviewed free-source awards; it may only reject/downgrade or quote a quantity.",
+            }
+            opp.raw_evidence = raw
+            flag_modified(opp, "raw_evidence")
+            run.status = "completed"
+            run.result_count = len(new)
+            db.add_all([opp, run])
+            db.commit()
+            out["reviewed"] += 1
+            out["rejected"] += sum(1 for v in new.values() if v.get("relevant") is False or str(v.get("same_product")) == "different")
+            awards_now = [a for a in (_raw(opp).get("historical_research") or {}).get("awards") or [] if isinstance(a, dict)]
+            before = sum(1 for a in awards_now if a.get("quantity_source") == "ai_reviewed_award_description")
+            sync_historical_pricing_into_opportunity(opp, reopen_downstream=True)
+            after = sum(
+                1
+                for a in (_raw(opp).get("historical_research") or {}).get("awards") or []
+                if isinstance(a, dict) and a.get("quantity_source") == "ai_reviewed_award_description"
+            )
+            out["qty_normalized"] += max(0, after - before)
+            apply_worth_reviewing_flag(opp)
+            flag_modified(opp, "raw_evidence")
+            db.add(opp)
+            db.commit()
+            out["ids"].append(oid)
     except Exception as exc:  # noqa: BLE001
         try:
             db.rollback()
