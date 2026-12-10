@@ -183,6 +183,33 @@ def test_sheet_duplicates_keep_distinct_solicitations_and_amendments():
     assert _is_removed(eliminated) and not _is_removed(dup) and not _is_removed(expired)
 
 
+def test_seven_day_lead_window_scraps_close_deadlines():
+    from datetime import datetime, timedelta, timezone
+
+    from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
+
+    now = datetime.now(timezone.utc)
+    assert past_deadline_scrap_reason({"deadline_at": (now - timedelta(days=1)).isoformat()}).startswith("past_deadline")
+    assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=5)).isoformat()}).startswith("closes_within_7_days")
+    assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=10)).isoformat()}) is None
+    assert past_deadline_scrap_reason({}) is None
+
+
+def test_amendment_alert_flags_worth_row_once():
+    from datetime import datetime
+
+    from m3.research.sam_sheet import flag_amendment_alert
+
+    o = Opportunity(title="Big Pig Traps", solicitation_number="124PSA27Q0069", status="saved",
+                    deadline_at=datetime(2026, 12, 20), raw_evidence={"worth_reviewing_commercial": True})
+    item = {"external_key": "sam:new", "posted_at": "2026-12-08", "deadline_at": "2026-12-27"}
+    assert flag_amendment_alert(o, item)
+    w = o.raw_evidence["listing_change_watch"]
+    assert w["change_unresolved"] and w["last_change_reasons"] == ["amendment_posted", "deadline_changed"]
+    assert o.raw_evidence["needs_owner_review"]
+    assert not flag_amendment_alert(o, item)
+
+
 def test_web_price_acceptance_rejects_mirrors_and_mismatched_quotes():
     from m3.research.auto_pipeline import _accept_web_price_items
 

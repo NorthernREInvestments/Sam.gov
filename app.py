@@ -968,6 +968,7 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         row["gov_change"] = bool(
             lc.get("change_unresolved") or ev.get("needs_owner_review") or ev.get("material_change_detected")
         )
+        row["amended"] = bool(ev.get("amendment_alert") and lc.get("change_unresolved"))
         stage = (o.readiness_stage or "").strip()
         advanced = stage in {
             "quote_worthy",

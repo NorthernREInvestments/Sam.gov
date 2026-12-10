@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -593,9 +594,14 @@ def apply_deadline_from_evidence(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def min_lead_days() -> int:
+    """Owner rule: fewer days than this to close leaves no time for quotes + underwriting."""
+    return int(os.getenv("M3_MIN_LEAD_DAYS") or "7")
+
+
 def past_deadline_scrap_reason(item: dict[str, Any]) -> str | None:
-    """Once we know the close date and it has passed — scrap, do not keep/hold."""
-    from datetime import datetime, timezone
+    """Scrap once the close date is known and is past or inside the lead window."""
+    from datetime import datetime, timedelta, timezone
 
     from m3.research.opportunity_ui_ready import parse_deadline_value
 
@@ -606,14 +612,21 @@ def past_deadline_scrap_reason(item: dict[str, Any]) -> str | None:
         due = parse_deadline_value(
             doc_final.get("close_date") or triage.get("close_date")
         )
-    if due is not None and due < datetime.now(timezone.utc):
+    now = datetime.now(timezone.utc)
+    if due is not None and due < now:
         return f"past_deadline:{due.date().isoformat()}"
+    if due is not None and due < now + timedelta(days=min_lead_days()):
+        return f"closes_within_{min_lead_days()}_days:{due.date().isoformat()}"
     return None
 
 
 def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
-    """Hide saved/pursuing rows whose stored deadline has passed (Active list)."""
-    from datetime import datetime, timezone
+    """Hide active rows that are past deadline or inside the minimum lead window.
+
+    Owner-pursued rows (status pursuing) and Worth rows grandfathered when the
+    7-day rule started (``lead_window_grandfathered``) are only hidden once past due.
+    """
+    from datetime import datetime, timedelta, timezone
 
     from m3.audit import record_audit
     from m3.db import SessionLocal
@@ -621,6 +634,7 @@ def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
     from m3.provenance import ACTIVE_OPP_STATUSES
 
     now = datetime.now(timezone.utc)
+    cutoff = now + timedelta(days=min_lead_days())
     db = SessionLocal()
     archived: list[dict[str, Any]] = []
     try:
@@ -629,13 +643,19 @@ def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
             .filter(
                 Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)),
                 Opportunity.deadline_at.isnot(None),
-                Opportunity.deadline_at < now,
+                Opportunity.deadline_at < cutoff,
             )
             .order_by(Opportunity.deadline_at.asc())
             .limit(limit)
             .all()
         )
         for o in rows:
+            due = o.deadline_at if o.deadline_at.tzinfo else o.deadline_at.replace(tzinfo=timezone.utc)
+            past = due < now
+            grandfathered = bool((o.raw_evidence or {}).get("lead_window_grandfathered"))
+            if not past and (o.status == "pursuing" or grandfathered):
+                continue
+            reason = "past_deadline_hide" if past else "inside_min_lead_window"
             prev = o.status
             o.status = "archived"
             ev = dict(o.raw_evidence or {})
@@ -645,11 +665,11 @@ def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
                     "at": now.isoformat(),
                     "from": prev,
                     "to": "archived",
-                    "reason": "past_deadline_hide",
+                    "reason": reason,
                 }
             )
             ev["status_history"] = hist[-30:]
-            ev["archived_reason"] = "past_deadline_hide"
+            ev["archived_reason"] = reason
             o.raw_evidence = ev
             db.add(o)
             record_audit(

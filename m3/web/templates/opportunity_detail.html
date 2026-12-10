@@ -311,7 +311,11 @@
   <section>
     <h2>Change / amendment watch</h2>
     {% if listing_change_watch and listing_change_watch.change_unresolved %}
+    {% if 'amendment_posted' in (listing_change_watch.last_change_reasons or []) %}
+    <p><strong>Amendment posted</strong> — a newer version of this solicitation was listed. Re-read before bidding.</p>
+    {% else %}
     <p><strong>Listing update detected</strong> — SAM/portal metadata changed since last check. Re-read before bidding.</p>
+    {% endif %}
     <p class="muted">{{ listing_change_watch.last_change_reasons|join(', ') if listing_change_watch.last_change_reasons else 'listing changed' }} · {{ listing_change_watch.last_change_at or '' }}</p>
     {% if can_write and saved_id %}
     <form method="post" action="/opportunities/{{ saved_id }}/acknowledge-change" class="form-actions" style="margin:.5rem 0 1rem">

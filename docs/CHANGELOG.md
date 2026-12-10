@@ -2,7 +2,19 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
-## 2026-12-09 (evening) — Never-stuck pipeline repairs
+## 2026-12-09 (night) — 7-day lead rule + amendment alerts
+
+- Owner rule: contracts closing in 7 days or less are scrapped (not enough
+  time for supplier quotes + underwriting). Intake scrap reason
+  `closes_within_7_days`; active rows archived with `inside_min_lead_window`
+  (`M3_MIN_LEAD_DAYS`, default 7). Exempt until actually past due: status
+  `pursuing`, and the 12 Worth rows grandfathered when the rule started
+  (`lead_window_grandfathered`). A later amendment that moves the deadline
+  out past 7 days brings a scrapped row back for one re-check.
+- Amendment alerts: when an uploaded listing is an amendment of a Worth,
+  held, or pursued contract, that contract gets an AMENDED badge on the list
+  and an "Amendment posted" banner on its page until acknowledged.
+- Free-research priority window moved to 7–14 days out.
 
 - Root cause of the 12-hour stall: pure-Python PDF text extraction ran in
   abandoned timeout threads and held the GIL (process pinned at 1 core), a

@@ -1174,7 +1174,11 @@ def apply_removed_contract_policy(
         by_key: dict[str, Opportunity] = {}
         by_title_sol: dict[tuple[str, str], Opportunity] = {}
         live_keys: set[str] = set()
+        watched: dict[tuple[str, str], list[Opportunity]] = {}
         for o in candidates:
+            if o.status != "archived" and _protected_from_dedupe(o):
+                wkey = (_exact_title_key(o.title), str(o.solicitation_number or ""))
+                watched.setdefault(wkey, []).append(o)
             if not _is_removed(o):
                 live_keys.add(str(o.external_key or ""))
                 continue
@@ -1183,8 +1187,15 @@ def apply_removed_contract_policy(
             prev = by_title_sol.get(tkey)
             if prev is None or _posting_version(o) > _posting_version(prev):
                 by_title_sol[tkey] = o
+        stats["amendment_alerts"] = 0
         kept: list[dict[str, Any]] = []
         for it in items:
+            for o in watched.get(
+                (_exact_title_key(it.get("title")), str(it.get("solicitation_number") or "")), []
+            ):
+                if is_amendment_of(it, o) and flag_amendment_alert(o, it):
+                    db.add(o)
+                    stats["amendment_alerts"] += 1
             if str(it.get("external_key") or "") in live_keys:
                 kept.append(it)
                 continue
@@ -1217,6 +1228,40 @@ def apply_removed_contract_policy(
         return kept, stats
     finally:
         db.close()
+
+
+def flag_amendment_alert(o: Opportunity, item: dict[str, Any]) -> bool:
+    """Raise the owner change banner on a Worth/held/pursued row. False if already flagged."""
+    posted, deadline = item.get("posted_at"), item.get("deadline_at")
+    raw = dict(o.raw_evidence or {})
+    prev = raw.get("amendment_alert") or {}
+    if prev.get("posted_at") == str(posted) and prev.get("deadline_at") == str(deadline):
+        return False
+    now = datetime.now(timezone.utc).isoformat()
+    raw["amendment_alert"] = {
+        "at": now,
+        "notice_key": item.get("external_key"),
+        "posted_at": str(posted),
+        "deadline_at": str(deadline),
+        "previous_deadline_at": o.deadline_at.isoformat() if o.deadline_at else None,
+    }
+    reasons = ["amendment_posted"]
+    if _as_utc(deadline) != _as_utc(o.deadline_at):
+        reasons.append("deadline_changed")
+    watch = dict(raw.get("listing_change_watch") or {})
+    watch.update(
+        change_detected=True,
+        change_unresolved=True,
+        last_change_at=now,
+        last_change_reasons=reasons,
+    )
+    raw["listing_change_watch"] = watch
+    raw["needs_owner_review"] = True
+    log = list(raw.get("owner_change_log") or [])
+    log.insert(0, {"at": now, "kind": "amendment", "reasons": reasons})
+    raw["owner_change_log"] = log[:40]
+    o.raw_evidence = raw
+    return True
 
 
 def _protected_from_dedupe(o: Opportunity) -> bool:

@@ -7290,7 +7290,8 @@ def run_free_resource_classify_batch(
     }
 
 
-FREE_RESEARCH_URGENT_HOURS = 72
+# Rows inside the 7-day lead window are scrapped, so "urgent" = 7–14 days out.
+FREE_RESEARCH_URGENT_HOURS = 14 * 24
 
 
 def run_parallel_free_research_batch(
