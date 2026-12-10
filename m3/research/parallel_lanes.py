@@ -266,7 +266,7 @@ def openai_process_main() -> None:
         if time.monotonic() - last_web >= 180:
             last_web = time.monotonic()
             try:
-                p = run_web_list_price_batch(limit=2)
+                p = run_web_list_price_batch(limit=4)
                 _log(
                     f"openai_web_price looked={p.get('looked_up')} priced={p.get('priced')} "
                     f"promoted={p.get('promoted')} skip={p.get('skipped') or p.get('stopped')}"

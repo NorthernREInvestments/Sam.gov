@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     # Historical pricing must NOT burn SAM Opportunities API/PDF by default.
     # Owner must explicitly enable after free sources are exhausted.
     hist_sam_api_enabled: bool = False
-    # Set-aside programs Sam qualifies for (comma list): small_business, 8a,
+    # Set-aside programs the owner's bidding company qualifies for (comma list): small_business, 8a,
     # hubzone, sdvosb, vosb, wosb, edwosb. Restricted set-asides outside this
     # list fail the eligibility gate.
     m3_set_aside_eligibility: str = "small_business"

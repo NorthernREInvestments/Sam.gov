@@ -232,6 +232,27 @@ def test_web_price_acceptance_rejects_mirrors_and_mismatched_quotes():
     assert len(_accept_web_price_items(parsed, lines, {"https://bigpigtrap.com/collections/big-pig-traps?x=1"})) == 1
 
 
+def test_web_price_searches_products_not_solicitations():
+    from types import SimpleNamespace
+
+    from m3.research.auto_pipeline import _accept_web_price_items, _web_price_lines, _web_price_prompt
+
+    raw = {"dual_pass": {"line_items": [
+        {"description": "each", "quantity": "4"},
+        {"description": "Miller XMT 350 Welder", "quantity": "20", "mpn": "907161"},
+        {"description": "Miller XMT 350 Welder", "quantity": "20", "mpn": "907161"},
+        {"description": "Shipping and Handling", "quantity": "1"},
+        {"description": "Option Quantity Welders", "quantity": "5"},
+    ]}}
+    lines = _web_price_lines(raw)
+    assert [li["description"] for li in lines] == ["Miller XMT 350 Welder"]
+    prompt = _web_price_prompt(SimpleNamespace(title="Combined Synopsis W912CH27RA053"), lines)
+    assert "W912CH27RA053" not in prompt and "907161" in prompt
+    mirror = {"items": [{"line": 0, "unit_price": 6500.0, "source_url": "https://samclerk.com/opportunity/x",
+                         "product_match": "exact", "evidence": "$6,500"}]}
+    assert _accept_web_price_items(mirror, lines, None) == []
+
+
 def test_web_list_price_batch_respects_owner_lock(monkeypatch):
     from m3.policy import owner_settings
     from m3.research.auto_pipeline import run_web_list_price_batch
