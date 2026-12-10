@@ -7181,10 +7181,11 @@ def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
             out["candidates"] += 1
             prior = raw.get("web_list_prices") if isinstance(raw.get("web_list_prices"), dict) else {}
             fresh = int(prior.get("prompt_version") or 1) >= 2 and not prior.get("at")
+            # Accepted prices stay in force until a new lookup re-prices the line.
             state = {
                 "prompt_version": 2,
                 "at": None,
-                "matches": list(prior.get("matches") or []) if fresh else [],
+                "matches": list(prior.get("matches") or []),
                 "lookups": list(prior.get("lookups") or []) if fresh else [],
                 "done_keys": list(prior.get("done_keys") or []) if fresh else [],
                 "previous_attempt": None if fresh else {k: prior.get(k) for k in ("at", "research_run_id", "matches")},
@@ -7243,7 +7244,8 @@ def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
                     }
                 )
                 state["done_keys"].append(ckey)
-                state["matches"].extend(matches)
+                repriced = {m["description"] for m in matches}
+                state["matches"] = [m for m in state["matches"] if m.get("description") not in repriced] + matches
                 raw = _raw(opp)
                 raw["web_list_prices"] = state
                 opp.raw_evidence = raw
@@ -7258,6 +7260,8 @@ def run_web_list_price_batch(*, limit: int = 2) -> dict[str, Any]:
                 db.commit()
             if not stopped:
                 state["at"] = _utc()
+            if not state["lookups"]:
+                break
             raw = _raw(opp)
             raw["web_list_prices"] = state
             opp.raw_evidence = raw
