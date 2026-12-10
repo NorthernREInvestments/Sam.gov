@@ -523,13 +523,12 @@ def metrics_snapshot() -> dict[str, Any]:
     _ensure_day()
     with _LOCK:
         m = {k: (list(v) if isinstance(v, list) else v) for k, v in _metrics.items()}
-        m["unique_notices_ok_count"] = len(m.get("unique_notices_ok") or [])
-        m["unique_notices_attempted_count"] = len(m.get("unique_notices_attempted") or [])
-        used = int(budget.used_today(budget.KIND_PDF))
-        pkgs = int(m.get("complete_packages") or 0)
-        m["api_requests_per_complete_package"] = (
-            round(used / pkgs, 2) if pkgs > 0 else None
-        )
         m["circuit"] = dict(_circuit)
-        m["validation"] = validation_snapshot()
-        return m
+    # Ledger file reads stay outside _LOCK — every download worker waits on it.
+    m["unique_notices_ok_count"] = len(m.get("unique_notices_ok") or [])
+    m["unique_notices_attempted_count"] = len(m.get("unique_notices_attempted") or [])
+    used = int(budget.used_today(budget.KIND_PDF))
+    pkgs = int(m.get("complete_packages") or 0)
+    m["api_requests_per_complete_package"] = round(used / pkgs, 2) if pkgs > 0 else None
+    m["validation"] = validation_snapshot()
+    return m

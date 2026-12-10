@@ -6409,8 +6409,8 @@ def run_parallel_doc_capture_batch(
         # Nested step details may carry db_conn when the outer wrapper looked ok.
         if sk == "ok":
             for d in r.get("details") or []:
-                if isinstance(d, dict) and d.get("skipped") == "db_conn":
-                    sk = "db_conn"
+                if isinstance(d, dict) and d.get("skipped") in {"db_conn", "watchdog_step_timeout"}:
+                    sk = "db_conn" if d.get("skipped") == "db_conn" else "step_timeout"
                     break
                 if isinstance(d, dict) and d.get("error") and not d.get("ok"):
                     el = str(d.get("error") or "").lower()
@@ -6456,6 +6456,7 @@ def run_parallel_doc_capture_batch(
         "advanced_steps": advanced,
         "files_downloaded": files_downloaded,
         "portal_or_empty_terminals": portal_or_empty,
+        "skips": skip_counts,
         "cohort_full": cohort_full,
         "funnel_members": len(member_ids),
         "elapsed_sec": round(_time_mod.monotonic() - started, 2),

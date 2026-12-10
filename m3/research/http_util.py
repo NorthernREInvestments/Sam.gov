@@ -88,6 +88,18 @@ def _shared_client(timeout: float) -> httpx.Client:
     return client
 
 
+def temp_path(prefix: str):
+    """Fresh temp file path for curl ``-o``; the mkstemp descriptor is closed
+    (discarding it leaked one fd per fetch — 9k+ open in production)."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    fd, name = tempfile.mkstemp(prefix=prefix)
+    os.close(fd)
+    return Path(name)
+
+
 def _curl_fetch(url: str, *, timeout: float, binary: bool = False) -> tuple[int, str, bytes]:
     """Fallback for hosts that JA3/fingerprint-block httpx (e.g. Pantheon 403)."""
     import shutil
@@ -99,7 +111,7 @@ def _curl_fetch(url: str, *, timeout: float, binary: bool = False) -> tuple[int,
     curl = "curl.exe" if sys.platform.startswith("win") else "curl"
     if not shutil.which(curl):
         return 403, url, b""
-    tmp = Path(tempfile.mkstemp(prefix="m3_curl_")[1])
+    tmp = temp_path("m3_curl_")
     try:
         cmd = [
             curl,

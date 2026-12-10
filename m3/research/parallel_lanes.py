@@ -215,6 +215,7 @@ def _funnel_loop(stop: threading.Event) -> None:
         _log(f"funnel_sched_start_err {type(exc).__name__}:{exc}"[:200])
 
     n = 0
+    fail_streak = 0
     while not stop.is_set():
         n += 1
         try:
@@ -230,15 +231,32 @@ def _funnel_loop(stop: threading.Event) -> None:
                 _apply_pdf_soft_cap(False)
             r = run_auto_pipeline_drain(force=True)
             pt = (r or {}).get("phase_timings") or {} if isinstance(r, dict) else {}
+            ok = bool(r.get("ok")) if isinstance(r, dict) else False
             _log(
-                f"funnel#{n} ok={r.get('ok') if isinstance(r, dict) else None} "
+                f"funnel#{n} ok={ok} "
                 f"adv={r.get('advanced_steps_total') if isinstance(r, dict) else None} "
-                f"sam_lane={pt.get('sam_files_lane')} soft={os.getenv('SAM_PDF_IGNORE_SOFT_CAP')}"
+                f"sam_lane={pt.get('sam_files_lane')} soft={os.getenv('SAM_PDF_IGNORE_SOFT_CAP')} "
+                f"err={(r.get('error') if isinstance(r, dict) else None)}"
             )
+            fail_streak = 0 if ok else fail_streak + 1
         except Exception as exc:
             _log(f"funnel_err {type(exc).__name__}:{exc}"[:300])
+            fail_streak += 1
             time.sleep(8)
+        if fail_streak >= 2:
+            _log(f"FUNNEL_FAILING streak={fail_streak} — resetting DB pool")
+            _reset_db_pool()
+            fail_streak = 0
         time.sleep(2)
+
+
+def _reset_db_pool() -> None:
+    try:
+        from m3.db import get_engine
+
+        get_engine().dispose()
+    except Exception as exc:
+        _log(f"db_pool_reset_err {type(exc).__name__}:{exc}"[:200])
 
 
 def _nextbid_loop(stop: threading.Event) -> None:
@@ -363,6 +381,7 @@ def _pdf_loop(stop: threading.Event) -> None:
 
     stagnant = 0
     last_used = int(sb.used_today(sb.KIND_PDF) or 0)
+    last_rise = time.monotonic()
     n = 0
     while not stop.is_set():
         if not _pdf_credits_available():
@@ -404,6 +423,15 @@ def _pdf_loop(stop: threading.Event) -> None:
                 stagnant += 1
             else:
                 stagnant = 0
+            if used2 > last_used or files:
+                last_rise = time.monotonic()
+            elif time.monotonic() - last_rise > 1800:
+                _log(
+                    f"PDF_STALL no_credit_use_30m used={used2} cand={r.get('candidates')} "
+                    f"skips={r.get('skips')} — resetting DB pool"
+                )
+                _reset_db_pool()
+                last_rise = time.monotonic()
             last_used = used2
             if stagnant >= 8:
                 _log("pdf_stagnant_pause_120s")

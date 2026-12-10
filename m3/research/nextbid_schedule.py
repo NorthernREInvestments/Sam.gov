@@ -820,7 +820,11 @@ def _run_post_acquisition_auto_pipeline(
         try:
             _watchdog_beat("bulk_reopen")
             t_bulk = _time.monotonic()
-            bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=400)
+            try:
+                bulk = bulk_reopen_empty_dual_pass_for_docs(adb, limit=400)
+            except Exception as _bulk_exc:  # noqa: BLE001
+                phase_timings["bulk_reopen_error"] = f"{type(_bulk_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
             phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
             from m3.research.auto_pipeline import (
                 bulk_repair_stale_next_action_docs_first,
@@ -890,14 +894,29 @@ def _run_post_acquisition_auto_pipeline(
 
             # Keep reopen/repair short so the download + commercial windows are not eaten.
             t_repair = _time.monotonic()
-            stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=500)
+            try:
+                stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=500)
+                phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
+            except Exception as _sr_exc:  # noqa: BLE001
+                phase_timings["stale_next_error"] = f"{type(_sr_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
-            phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
-            false_reopen = bulk_reopen_false_research_completions(adb, limit=300)
-            phase_timings["false_research_reopened"] = int(false_reopen.get("reopened") or 0)
-            phase_timings["competitive_reclassified"] = int(
-                false_reopen.get("competitive_reclassified") or 0
-            )
+            try:
+                false_reopen = bulk_reopen_false_research_completions(adb, limit=300)
+                phase_timings["false_research_reopened"] = int(false_reopen.get("reopened") or 0)
+                phase_timings["competitive_reclassified"] = int(
+                    false_reopen.get("competitive_reclassified") or 0
+                )
+            except Exception as _fr_exc:  # noqa: BLE001
+                phase_timings["false_research_error"] = f"{type(_fr_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            # Never hold this session idle-in-transaction across the long parallel
+            # phase: Postgres kills it at 90s and the next use aborted the cycle.
+            adb = _revive_drain_session(adb)
+            try:
+                adb.commit()
+            except Exception:
+                adb = _revive_drain_session(adb)
             base_focus = int(focus_limit) if focus_limit is not None else 80
             openai_focus = max(24, base_focus)
 
@@ -1071,8 +1090,17 @@ def _run_post_acquisition_auto_pipeline(
                 fut_openai = (
                     _lane_pool.submit(_openai_lane_worker) if allow_openai else None
                 )
+                def _lane_result(fut, lane_name: str) -> dict[str, Any]:
+                    try:
+                        return fut.result()
+                    except Exception as _lane_exc:  # noqa: BLE001
+                        phase_timings[f"{lane_name}_error"] = (
+                            f"{type(_lane_exc).__name__}:{_lane_exc}"[:120]
+                        )
+                        return {"ok": False, "lane": lane_name, "advanced_steps": 0}
+
                 parallel_docs = (
-                    fut_sam.result()
+                    _lane_result(fut_sam, "sam_files")
                     if fut_sam is not None
                     else {
                         "ok": True,
@@ -1083,18 +1111,24 @@ def _run_post_acquisition_auto_pipeline(
                         "files_downloaded": 0,
                     }
                 )
-                parallel_portal = fut_portal.result()
+                parallel_portal = _lane_result(fut_portal, "portal_links")
                 # Docs finished — keep free commercial going while OpenAI may still run.
                 if _time.monotonic() < free_stop_at - 5:
                     _watchdog_beat("parallel_free")
                     t_free_p = _time.monotonic()
                     free_limit = max(80, int(doc_capture_worker_count()) * 4)
-                    parallel_free = run_parallel_free_research_batch(
-                        limit=free_limit,
-                        max_workers=None,
-                        max_steps_per_opp=4,
-                        stop_at_monotonic=free_stop_at,
-                    )
+                    try:
+                        parallel_free = run_parallel_free_research_batch(
+                            limit=free_limit,
+                            max_workers=None,
+                            max_steps_per_opp=4,
+                            stop_at_monotonic=free_stop_at,
+                        )
+                    except Exception as _pf_exc:  # noqa: BLE001
+                        phase_timings["parallel_free_error"] = (
+                            f"{type(_pf_exc).__name__}:{_pf_exc}"[:120]
+                        )
+                        parallel_free = {"ok": False, "advanced_steps": 0}
                     phase_timings["parallel_free_sec"] = round(
                         _time.monotonic() - t_free_p, 2
                     )
@@ -1193,7 +1227,7 @@ def _run_post_acquisition_auto_pipeline(
                         adb = _revive_drain_session(adb)
 
                 if fut_openai is not None:
-                    openai_lane = fut_openai.result()
+                    openai_lane = _lane_result(fut_openai, "openai")
                     for p in openai_lane.get("round_results") or []:
                         if isinstance(p, dict):
                             round_results.append(p)

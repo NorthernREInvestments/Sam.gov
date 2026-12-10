@@ -290,7 +290,9 @@ def fetch_notice_description(notice_id: str, description_url: str | None = None)
     body: Any = {}
     curl = "curl.exe" if sys.platform.startswith("win") else "curl"
     if shutil.which(curl):
-        tmp = Path(tempfile.mkstemp(prefix="m3_noticedesc_")[1])
+        from m3.research.http_util import temp_path
+
+        tmp = temp_path("m3_noticedesc_")
         try:
             # Keep noticeid in --data-urlencode (not only embedded in URL) so
             # curl -G builds a clean query string; httpx was returning 400s.

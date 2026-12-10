@@ -92,7 +92,9 @@ def fetch_portal_html(url: str, *, timeout: float = 30.0) -> dict[str, Any]:
     curl = next((c for c in curl_candidates if shutil.which(c) or Path(c).is_file()), None)
     curl_error: str | None = None
     if curl:
-        tmp = Path(tempfile.mkstemp(prefix="m3_portal_")[1])
+        from m3.research.http_util import temp_path
+
+        tmp = temp_path("m3_portal_")
         try:
             cmd = [
                 curl,
@@ -293,7 +295,9 @@ def fetch_portal_bytes(url: str, *, timeout: float = 45.0) -> dict[str, Any]:
     if not shutil.which(curl):
         return {"ok": False, "error": "curl_missing", "url": safe}
 
-    tmp = Path(tempfile.mkstemp(prefix="m3_portal_bin_")[1])
+    from m3.research.http_util import temp_path
+
+    tmp = temp_path("m3_portal_bin_")
     try:
         cmd = [
             curl,

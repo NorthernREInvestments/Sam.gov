@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -61,24 +63,81 @@ def _pdf_text_any(data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES) -> str
         return "\n".join(out)
 
 
+_PDF_PROC_SLOTS = threading.BoundedSemaphore(int(os.getenv("M3_PDF_EXTRACT_PROCS") or "8"))
+_pdf_mp_ctx = None
+
+
+def _pdf_ctx():
+    global _pdf_mp_ctx
+    if _pdf_mp_ctx is None:
+        import multiprocessing as mp
+
+        try:
+            _pdf_mp_ctx = mp.get_context("forkserver")
+            mp.set_forkserver_preload(["pypdf", "m3.research.documents"])
+        except (ValueError, RuntimeError):
+            _pdf_mp_ctx = mp.get_context("spawn")
+    return _pdf_mp_ctx
+
+
+def _pdf_child(conn, data: bytes, max_pages: int | None, per_page: bool) -> None:
+    try:
+        if per_page:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(data))
+            conn.send(("ok", [(page.extract_text() or "") for page in reader.pages]))
+        else:
+            conn.send(("ok", _pdf_text_any(data, max_pages=max_pages)))
+    except BaseException as exc:  # noqa: BLE001
+        try:
+            conn.send(("err", f"{type(exc).__name__}:{exc}"[:200]))
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+def _run_pdf_child(
+    data: bytes, *, max_pages: int | None, per_page: bool, timeout_sec: float
+) -> Any:
+    """Parse in a child process: pure-Python PDF parsing holds the GIL and, in a
+    thread, cannot be killed on timeout — abandoned parses starved every other
+    in-app lane (downloads, DB, OpenAI) on 2026-12-09."""
+    with _PDF_PROC_SLOTS:
+        ctx = _pdf_ctx()
+        parent, child = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            target=_pdf_child, args=(child, data, max_pages, per_page), daemon=True
+        )
+        proc.start()
+        child.close()
+        try:
+            if not parent.poll(timeout_sec):
+                raise TimeoutError(f"pdf_extract_timeout_{int(timeout_sec)}s")
+            status, payload = parent.recv()
+        except EOFError as exc:
+            raise RuntimeError("pdf_extract_child_died") from exc
+        finally:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(5)
+            parent.close()
+    if status != "ok":
+        raise RuntimeError(str(payload))
+    return payload
+
+
 def _pdf_text_any_timed(
     data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES, timeout_sec: float | None = None
 ) -> str:
-    """Run PDF extract in a worker thread; raise TimeoutError if it exceeds budget."""
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
-
-    # wait=False on timeout so a stuck pdfminer thread cannot freeze the drain.
-    pool = ThreadPoolExecutor(max_workers=1)
+    """PDF extract in a killable child process; TimeoutError past the budget."""
     wait_s = float(timeout_sec if timeout_sec is not None else _PDF_EXTRACT_TIMEOUT_SEC)
-    try:
-        fut = pool.submit(_pdf_text_any, data, max_pages=max_pages)
-        try:
-            return fut.result(timeout=wait_s)
-        except FuturesTimeout as exc:
-            fut.cancel()
-            raise TimeoutError(f"pdf_extract_timeout_{int(wait_s)}s") from exc
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    return str(_run_pdf_child(data, max_pages=max_pages, per_page=False, timeout_sec=wait_s) or "")
+
+
+def _pdf_pages_timed(data: bytes, *, timeout_sec: float) -> list[str]:
+    return list(_run_pdf_child(data, max_pages=None, per_page=True, timeout_sec=timeout_sec) or [])
 
 
 def extract_pdf_pages_for_analysis(
@@ -121,10 +180,7 @@ def extract_pdf_pages_for_analysis(
     if len(parts) == 1 and pdf_page_count and pdf_page_count > 1:
         # No form feeds — fall back to per-page extract when available.
         try:
-            from pypdf import PdfReader
-
-            reader = PdfReader(io.BytesIO(data))
-            parts = [(page.extract_text() or "") for page in reader.pages]
+            parts = _pdf_pages_timed(data, timeout_sec=timeout_sec) or [text or ""]
             method = "pypdf_pages"
         except Exception:
             parts = [text or ""]
