@@ -10,6 +10,9 @@ Concise running log of material product changes. Prefer updating this file over 
 - Historical evidence review (`run_historical_validation_batch`, OpenAI lane, no web search): OpenAI compares free-source awards with the current spec, rejects irrelevant/different-product awards, labels winner type and reliability, and may supply a quantity only by quoting the award text verbatim (code re-checks the quote and divides). Verdicts are kept on `raw_evidence.historical_validation` and re-applied on every profile rebuild. Worth waits (`historical_review_pending`) while a priced award is unreviewed.
 - Classification: parts kits titled "overhaul" are products; "open call" events are not firm buys; delivery-address lines are not product lines; web price lookups skip service/construction rows.
 - Web list-price batch: product-only prompt (manufacturer/MPN/NSN), bid/aggregator sites rejected, prior accepted prices kept until re-priced, no state written when no lookup ran.
+- Historical review: verdict keys returned in brackets ("[A3]") are matched (previously every verdict was dropped); stored answers are re-applied without a new call. "Exact/equivalent" on a part-numbered buy requires the award to show that NSN/part number, otherwise the award is market context only.
+- Historical search: a federal supply-class prefix ("48--VALVE") is not a quantity; generic agency words ("Dept", "Office") no longer replace the product keyword.
+- Notices of intent and titles that name a service ("Profiling Services") are not product buys; FAR "non-personal services" / "supplies and services" wording alone does not block a supply buy.
 
 ## 2026-12-10 — Worth audit: valuation integrity + qualification gate
 

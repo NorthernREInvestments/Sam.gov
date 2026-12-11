@@ -316,13 +316,28 @@ def _norm_ws(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
 
 
-def apply_historical_verdicts(awards: list[dict[str, Any]], verdicts: dict[str, Any]) -> int:
+def _verdict_key(key: Any) -> str:
+    return str(key or "").strip().strip("[]").strip()
+
+
+def _id_norm(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+
+def apply_historical_verdicts(
+    awards: list[dict[str, Any]],
+    verdicts: dict[str, Any],
+    current_ids: set[str] | None = None,
+) -> int:
     """Apply kept OpenAI review verdicts to award rows (idempotent).
 
     A verdict can only remove or downgrade an award, or supply a quantity it
     quoted verbatim from the award's own description (code re-checks the quote
-    and does the division). It never supplies a price.
+    and does the division). It never supplies a price. When the current buy
+    names a part number / NSN, a match counts only if the award shows one of them.
     """
+    verdicts = {_verdict_key(k): v for k, v in (verdicts or {}).items()}
+    ids = {i for i in (current_ids or set()) if len(i) >= 5}
     changed = 0
     for a in awards:
         if not isinstance(a, dict):
@@ -332,6 +347,14 @@ def apply_historical_verdicts(awards: list[dict[str, Any]], verdicts: dict[str, 
             continue
         a["ai_validation"] = {k: v.get(k) for k in ("same_product", "matched_line", "relevant", "winner_type", "reliability", "reason")}
         same = str(v.get("same_product") or "").lower()
+        if ids and same in {"exact", "equivalent"}:
+            award_text = _id_norm(
+                " ".join(str(a.get(k) or "") for k in ("nsn", "national_stock_number", "part_number", "manufacturer_part_number", "mpn", "description"))
+            )
+            if not any(i in award_text for i in ids):
+                same = "unclear"
+                a["ai_validation"]["same_product"] = "unclear"
+                a["ai_validation"]["identifier_check"] = "award_shows_no_matching_part_number_or_nsn"
         rel = str(a.get("relevance") or "").upper()
         if v.get("relevant") is False or same == "different":
             if rel != "IRRELEVANT":
@@ -366,10 +389,21 @@ def apply_historical_verdicts(awards: list[dict[str, Any]], verdicts: dict[str, 
     return changed
 
 
+def current_identifiers(opp: Opportunity) -> set[str]:
+    """Normalized part numbers / NSNs the current buy names (opportunity + lines)."""
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    vals = [raw.get("nsn"), raw.get("NSN"), raw.get("mpn"), dual.get("nsn"), _opportunity_mpn(opp)]
+    for li in dual.get("line_items") or []:
+        if isinstance(li, dict):
+            vals += [li.get("nsn"), li.get("mpn"), li.get("part_number"), li.get("manufacturer_part_number")]
+    return {n for n in (_id_norm(v) for v in vals if v) if len(n) >= 5}
+
+
 def historical_review_pending(raw: dict[str, Any]) -> bool:
     """True when a priced historical award has not been through the OpenAI review."""
     hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
-    verdicts = (raw.get("historical_validation") or {}).get("verdicts") or {}
+    verdicts = {_verdict_key(k) for k in ((raw.get("historical_validation") or {}).get("verdicts") or {})}
     return any(
         _award_verified_unit_source(a) and _hist_award_key(a) not in verdicts
         for a in hist.get("awards") or []
@@ -398,7 +432,7 @@ def sync_historical_pricing_into_opportunity(
     awards_list = [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
     verdicts = (raw.get("historical_validation") or {}).get("verdicts") or {}
     if verdicts:
-        apply_historical_verdicts(awards_list, verdicts)
+        apply_historical_verdicts(awards_list, verdicts, current_identifiers(opp))
     profile_awards = [a for a in awards_list if str(a.get("relevance") or "").upper() not in {"IRRELEVANT", "UNUSABLE"}]
     usable = _count_usable_hist_unit_prices(awards_list)
     prior_profile = hist.get("pricing_profile") if isinstance(hist.get("pricing_profile"), dict) else {}
@@ -1571,11 +1605,26 @@ def _fulfillment_obligation_blockers(opp: Opportunity) -> list[str]:
     return out
 
 
+# A notice of intent announces a planned (usually sole-source) award, not an open buy.
+_NOTICE_OF_INTENT_RE = re.compile(r"(?i)notice\s*_?of\s*_?intent|intent\s+to\s+(?:award\s+)?sole[\s-]?source")
+# The title itself says the buy is a service ("Profiling Services", "Repair Services").
+_TITLE_SERVICES_RE = re.compile(r"(?i)\bservices\b")
+# FAR contract-type boilerplate that also appears on pure supply buys.
+_TITLE_SERVICES_BOILERPLATE_RE = re.compile(
+    r"(?i)\bnon[\s-]?personal\s+services\b|\bsupplies\s*(?:and|&|or|/)\s*services\b"
+)
+
+
 def _title_non_product_blocker(opp: Opportunity) -> str | None:
     """Catch service/construction/software/rental buys mis-stored as product_supply.
 
     Uses title + dual-pass line text — display titles alone are not enough.
     """
+    title = f"{getattr(opp, 'title', None) or ''} {getattr(opp, 'display_title', None) or ''}"
+    if _NOTICE_OF_INTENT_RE.search(f"{title} {getattr(opp, 'solicitation_number', None) or ''}"):
+        return "title_requirement_notice_of_intent"
+    if _TITLE_SERVICES_RE.search(_TITLE_SERVICES_BOILERPLATE_RE.sub(" ", title)):
+        return "title_requirement_services"
     blob = _pursuit_text_blob(opp, include_summary=False)
     if not blob.strip():
         return None
@@ -7511,9 +7560,23 @@ def run_historical_validation_batch(*, limit: int = 3) -> dict[str, Any]:
             raw = _raw(opp)
             hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
             prior = raw.get("historical_validation") if isinstance(raw.get("historical_validation"), dict) else {}
-            verdicts = dict(prior.get("verdicts") or {})
+            verdicts = {_verdict_key(k): v for k, v in (prior.get("verdicts") or {}).items()}
+            # Answers already paid for but dropped by the old bracketed-key bug.
+            for resp in prior.get("responses") or []:
+                for v in ((resp or {}).get("response") or {}).get("awards") or []:
+                    if isinstance(v, dict) and _verdict_key(v.get("key")) and _verdict_key(v.get("key")) not in verdicts:
+                        verdicts[_verdict_key(v.get("key"))] = v
             todo = [a for a in _hist_review_candidates(list(hist.get("awards") or [])) if _hist_award_key(a) not in verdicts]
             if not todo:
+                if verdicts != (prior.get("verdicts") or {}):
+                    raw["historical_validation"] = {**prior, "verdicts": verdicts, "recovered_at": _utc()}
+                    opp.raw_evidence = raw
+                    sync_historical_pricing_into_opportunity(opp, reopen_downstream=True)
+                    apply_worth_reviewing_flag(opp)
+                    flag_modified(opp, "raw_evidence")
+                    db.add(opp)
+                    db.commit()
+                    out["recovered"] = int(out.get("recovered") or 0) + 1
                 continue
             blockers = evaluate_worth_reviewing(opp).get("blockers") or []
             if any(str(b).startswith(_WEB_PRICE_HOPELESS_BLOCKERS) for b in blockers) or _idiq_blocker(opp):
@@ -7551,7 +7614,7 @@ def run_historical_validation_batch(*, limit: int = 3) -> dict[str, Any]:
                     break
                 continue
             keys = {_hist_award_key(a) for a in todo}
-            new = {str(v.get("key")): v for v in data["awards"] if isinstance(v, dict) and str(v.get("key")) in keys}
+            new = {_verdict_key(v.get("key")): v for v in data["awards"] if isinstance(v, dict) and _verdict_key(v.get("key")) in keys}
             verdicts.update(new)
             raw = _raw(opp)
             raw["historical_validation"] = {

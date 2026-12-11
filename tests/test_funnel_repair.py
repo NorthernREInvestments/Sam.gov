@@ -314,6 +314,26 @@ def test_historical_review_verdicts_only_reject_or_quote_quantities():
     assert not historical_review_pending(raw)
 
 
+def test_review_keys_in_brackets_and_part_numbered_buys_need_the_part_number():
+    from types import SimpleNamespace
+
+    from m3.research.auto_pipeline import _title_non_product_blocker, apply_historical_verdicts
+
+    award = {"award_id": "SPRHA419C0006", "source": "usaspending", "unit_price": 24260.0, "quantity": 21,
+             "quantity_source": "usaspending_award_detail_description", "relevance": "QUALIFIED_COMPARABLE",
+             "description": "21 EA F-16 POWER SUPPLIES"}
+    verdict = {"[SPRHA419C0006]": {"same_product": "exact", "relevant": True}}
+    apply_historical_verdicts([award], verdict, {"31293075", "6130014571188"})
+    assert award["ai_validation"]["same_product"] == "unclear" and award["relevance"] == "MARKET_CONTEXT_ONLY"
+    named = dict(award, relevance="QUALIFIED_COMPARABLE", description="21 EA PN 3129307-5 POWER SUPPLY")
+    apply_historical_verdicts([named], verdict, {"31293075"})
+    assert named["relevance"] == "QUALIFIED_COMPARABLE"
+
+    noi = SimpleNamespace(title="Quantitative Multiplex Cytokine and Chemokine Profiling Services", display_title=None,
+                          solicitation_number="USUHS_NoticeOfIntent_Cytokine_Profiling", raw_evidence={})
+    assert _title_non_product_blocker(noi) == "title_requirement_notice_of_intent"
+
+
 def test_supply_class_prefix_is_not_a_quantity_and_agency_does_not_shadow_product():
     from types import SimpleNamespace
 
