@@ -5,7 +5,8 @@ Concise running log of material product changes. Prefer updating this file over 
 ## 2026-12-12 — NextBid federal search + FedSift lane
 
 - NextBid under `federal_only_mode` searches open `sam.gov` commodities (not empty state/local deep pages). Cursor resets when sources fingerprint changes.
-- FedSift discover→admit loop wired into `parallel_lanes` (read-only MCP).
+- NextBid search sort=`posted` (not soonest deadline) so discovery pages are not all <5-day closings; short-lead listings never enter the paid-detail pool.
+- FedSift discover→admit loop wired into `parallel_lanes` (read-only MCP); searches use `deadline_within_days=45` + “due next 30 days” queries.
 - Federal create admit rejects past-due / short-lead / fuel-chem scope before new rows.
 
 ## 2026-12-12 — Streamlined ops UI (owner + Sam)

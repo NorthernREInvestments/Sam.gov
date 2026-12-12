@@ -103,7 +103,8 @@ PRODUCT_LISTING_HINT_RE = re.compile(
 )
 
 
-def owner_product_search_params(*, page: int = 1, page_size: int = 25, sort: str = "deadline") -> dict[str, Any]:
+def owner_product_search_params(*, page: int = 1, page_size: int = 25, sort: str = "posted") -> dict[str, Any]:
+    """Search params. Default sort=posted so first pages are not all short-lead closings."""
     return {
         **owner_product_search_filters(),
         "page": page,

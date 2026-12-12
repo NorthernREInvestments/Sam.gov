@@ -346,14 +346,15 @@ def discover_federal_matches(
         }
 
     lim = max(1, min(int(limit or 25), 50))
-    q = (query or "").strip() or "solicitation supply OR equipment OR product"
+    q = (query or "").strip() or "equipment supplies solicitation due next 30 days"
+    # Prefer a multi-week horizon; client still drops < min_lead_days on admit.
     tool = call_tool(
         "search_opportunities",
         {
-            "keyword": q,
             "query": q,
             "limit": lim,
-            "max_results": lim,
+            "open_only": True,
+            "deadline_within_days": 45,
         },
     )
     if not tool.get("ok"):

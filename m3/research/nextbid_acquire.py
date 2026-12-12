@@ -326,8 +326,8 @@ def discover_opportunities(
         state["owner_sources_fp"] = sources_fp
 
     queries: list[dict[str, Any]] = []
-    # Owner efficiency path: ONE filter shape (open + commodities + active sources),
-    # soonest deadline first. Each page is one credit — no shotgun keyword burn.
+    # Owner efficiency path: ONE filter shape (open + commodities + active sources).
+    # Sort by posted (newest first) so pages are not dominated by <5-day closings.
     # Resume past already-paid search pages so burns actually spend NEW credits
     # instead of replaying durable/cache hits on pages 1..N forever.
     max_pages = max(1, int(max_discovery_calls or 5))
@@ -337,7 +337,7 @@ def discover_opportunities(
     skipped_cached_pages = 0
     while probe_page < start_page + 400:
         probe_params = owner_product_search_params(
-            page=probe_page, page_size=page_size, sort="deadline"
+            page=probe_page, page_size=page_size, sort="posted"
         )
         if lookup_cached_response("GET", "/opportunities", probe_params):
             skipped_cached_pages += 1
@@ -346,10 +346,10 @@ def discover_opportunities(
         break
     start_page = probe_page
     for page in range(start_page, start_page + max_pages):
-        params = owner_product_search_params(page=page, page_size=page_size, sort="deadline")
+        params = owner_product_search_params(page=page, page_size=page_size, sort="posted")
         queries.append(
             {
-                "label": f"owner_commodities:deadline:p{page}",
+                "label": f"owner_commodities:posted:p{page}",
                 "params": params,
             }
         )
@@ -420,6 +420,14 @@ def discover_opportunities(
                 # Drop obvious non-bids before they enter the detail pool (same credit).
                 if not _looks_productish(item):
                     continue
+                # Do not pool short-lead / past-due listings for paid detail.
+                try:
+                    from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
+
+                    if past_deadline_scrap_reason(item):
+                        continue
+                except Exception:
+                    pass
                 items_by_id[nb_id] = item
             page += 1
             if label.startswith("owner_commodities:"):

@@ -356,14 +356,14 @@ def _reset_db_pool() -> None:
 OFFLINE_PROMOTE_EVERY_SEC = 600.0
 FEDSIFT_EVERY_SEC = 90.0
 FEDSIFT_QUERIES = (
-    "equipment supply solicitation",
-    "product procurement commodities",
-    "industrial supplies equipment",
-    "medical supplies equipment",
-    "furniture appliances equipment",
-    "safety equipment PPE supplies",
-    "tools hardware electrical supplies",
-    "generator pump trailer equipment",
+    "equipment supplies due next 30 days",
+    "commodities product solicitation due next 30 days",
+    "industrial supplies equipment due next 30 days",
+    "medical supplies equipment due next 30 days",
+    "furniture appliances equipment due next 30 days",
+    "safety equipment PPE supplies due next 30 days",
+    "tools hardware electrical supplies due next 30 days",
+    "generator pump trailer equipment due next 30 days",
 )
 
 
@@ -425,17 +425,24 @@ def _nextbid_loop(stop: threading.Event) -> None:
             _log(f"nextbid_sources_reset fp={sources_fp}")
         else:
             for p in range(1, 500):
-                params = owner_product_search_params(page=p, page_size=25, sort="deadline")
+                params = owner_product_search_params(page=p, page_size=25, sort="posted")
                 if not lookup_cached_response("GET", "/opportunities", params):
                     start = p
                     break
             else:
                 start = 500
+        # Posted-sort fingerprint change must restart pagination (old deadline cursor
+        # burned short-lead pages).
+        sort_fp = f"{sources_fp}|sort=posted"
+        if str(st.get("owner_sort_fp") or "") != sort_fp:
+            start = 1
+            st["owner_sort_fp"] = sort_fp
+            _log(f"nextbid_sort_reset fp={sort_fp}")
         st["owner_deadline_next_page"] = start
         st["completed_queries"] = []
         st["owner_sources_fp"] = sources_fp
         save_checkpoint(st, "nextbid_acquire_parallel_burn")
-        _log(f"nextbid_seed_page={start} sources={sources_fp}")
+        _log(f"nextbid_seed_page={start} sources={sources_fp} sort=posted")
     except Exception as exc:
         _log(f"nextbid_seed_err {type(exc).__name__}:{exc}"[:200])
 
