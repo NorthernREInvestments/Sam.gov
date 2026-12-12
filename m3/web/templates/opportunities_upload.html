@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Upload lists · Opportunities{% endblock %}
+{% block content %}
+{% include "_pipeline_rail.html" %}
+<h1>Upload lists</h1>
+<p class="lead">Daily SAM CSV uploads are the primary discovery source. Every row is screened and dispositioned into the pipeline.</p>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Upload Contract Notice CSV</h2>
+  <form id="sam-sheet-form" method="post" action="/settings/research/sam-sheet/upload" enctype="multipart/form-data" class="form-grid cols-2" style="margin-top:.75rem">
+    <label class="field form-span-2"><span>SAM.gov Contract_Notice_Details file</span>
+      <input type="file" name="file" accept=".csv,text/csv" required>
+    </label>
+    <input type="hidden" name="return_to" value="/opportunities/upload">
+    <div class="form-actions"><button type="submit" id="sam-sheet-btn" class="btn">Upload &amp; check columns</button></div>
+  </form>
+  <div id="sam-sheet-progress" style="display:none;margin-top:.75rem">
+    <div style="background:#dfe7ee;border-radius:6px;height:18px;overflow:hidden"><div id="sam-sheet-bar" style="background:var(--accent);height:100%;width:0%"></div></div>
+    <p class="muted" id="sam-sheet-status" style="margin:.4rem 0">Starting upload…</p>
+  </div>
+  <script>
+  (function () {
+    var form = document.getElementById('sam-sheet-form');
+    if (!form) return;
+    form.addEventListener('submit', function () {
+      var btn = document.getElementById('sam-sheet-btn');
+      var wrap = document.getElementById('sam-sheet-progress');
+      if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
+      if (wrap) wrap.style.display = 'block';
+    });
+  })();
+  </script>
+</section>
+
+{% if sam_sheet_import and sam_sheet_import.status in ['queued','running'] %}
+<div class="flash ok" data-sam-import-poll>
+  Import <strong>{{ sam_sheet_import.status }}</strong>
+  {% if sam_sheet_import.file %} · {{ sam_sheet_import.file }}{% endif %}
+  — {{ sam_sheet_import.message or 'Running on Railway (safe to close this tab).' }}
+</div>
+{% endif %}
+
+{% if sam_sheet_last %}
+<section class="inbox-section">
+  <h2>Last import</h2>
+  <dl class="kv">
+    <dt>When</dt><dd>{{ sam_sheet_last.imported_at }} · {{ sam_sheet_last.file }}</dd>
+    <dt>Rows</dt><dd>{{ sam_sheet_last.rows_in_file }} · into research {{ sam_sheet_last.shortlisted }}</dd>
+    <dt>Result</dt><dd>kept {{ sam_sheet_last.kept_count }} · screened out {{ sam_sheet_last.trashed_count }}</dd>
+  </dl>
+  <p class="actions"><a class="btn secondary small" href="/opportunities?wf=in_pipeline">Open Research</a></p>
+</section>
+{% else %}
+<p class="empty">No uploads yet on this clean slate. Drop today’s SAM list above.</p>
+{% endif %}
+{% endblock %}

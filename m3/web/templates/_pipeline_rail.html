@@ -1,0 +1,8 @@
+{# Shared Opportunities stage rail. Expects pipeline_tabs (list of {key,label,count,href}) and pipeline_active. #}
+<nav class="pipeline-rail" aria-label="Opportunity pipeline">
+  {% for t in pipeline_tabs %}
+  <a href="{{ t.href }}" class="{% if pipeline_active==t.key %}active{% endif %}">
+    {{ t.label }}{% if t.count is defined %} <span class="count">{{ t.count }}</span>{% endif %}
+  </a>
+  {% endfor %}
+</nav>

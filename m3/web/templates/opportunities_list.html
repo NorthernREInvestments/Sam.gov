@@ -1,15 +1,9 @@
 ﻿{% extends "base.html" %}
 {% block title %}Opportunities · M3{% endblock %}
 {% block content %}
-{% include "_opp_subnav.html" %}
+{% include "_pipeline_rail.html" %}
 <h1>Opportunities</h1>
-<p class="muted" style="margin:.25rem 0 .75rem">Business workflow — what is waiting, what is being researched, what is ready, and what needs attention. Research is preserved when stages change.</p>
-
-<nav class="subnav" aria-label="Workflow" style="flex-wrap:wrap; gap:.35rem">
-  {% for t in workflow_tabs %}
-  <a href="/opportunities?wf={{ t.key }}&sort={{ sort_filter|default('deadline') }}" class="{% if workflow_filter==t.key %}active{% endif %}">{{ t.label }} <span class="badge">{{ t.count }}</span></a>
-  {% endfor %}
-</nav>
+<p class="muted" style="margin:.25rem 0 .75rem">Pipeline stages for deals in flight. Worth screening runs in the background — Research is the first human queue after upload.</p>
 
 <p class="muted" style="margin:.5rem 0">
   Sort:
@@ -19,9 +13,11 @@
 </p>
 
 {% if not rows %}
-<p class="muted">Nothing in this tab right now.</p>
+<p class="empty">Nothing in this stage right now.</p>
 {% else %}
-<table class="data">
+{# One list only — table + cards used to paint the same deals twice. #}
+<div class="table-wrap">
+<table class="data result-table" style="display:table">
   <thead>
     <tr>
       <th>Opportunity</th>
@@ -56,24 +52,6 @@
     {% endfor %}
   </tbody>
 </table>
-
-<div class="card-list">
-  {% for row in rows %}
-  <article class="card">
-    <h3>{{ row.display.title }}</h3>
-    <dl class="kv">
-      <dt>Deadline</dt><dd>{{ row.display.closes or '—' }}</dd>
-      <dt>Value</dt><dd>{% if row.estimate_amount %}${{ '{:,.0f}'.format(row.estimate_amount) }}{% else %}—{% endif %}</dd>
-      {% if workflow_filter=='in_pipeline' %}
-      <dt>Research</dt><dd>{% if row.research_percent is not none %}{{ row.research_percent }}%{% else %}—{% endif %}{% if row.research_activity %} · {{ row.research_activity }}{% endif %}</dd>
-      {% endif %}
-      {% if row.workflow_reason and workflow_filter in ['on_hold','rejected'] %}
-      <dt>Reason</dt><dd>{{ row.workflow_reason }}</dd>
-      {% endif %}
-    </dl>
-    <a class="btn secondary small" href="/opportunities/{{ row.saved_id }}?return_to=/opportunities?wf={{ workflow_filter }}">Open</a>
-  </article>
-  {% endfor %}
 </div>
 {% endif %}
 {% endblock %}

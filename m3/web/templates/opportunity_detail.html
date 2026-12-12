@@ -1,11 +1,32 @@
 {% extends "base.html" %}
 {% block title %}{{ display.title }} · M3{% endblock %}
 {% block content %}
-{% if return_to %}<a class="back-link" href="{{ return_to }}">← Back to results</a>{% else %}<a class="back-link" href="/opportunities">← Saved opportunities</a>{% endif %}
-{% include "_opp_subnav.html" %}
-<h1>{{ display.title }}</h1>
-<p class="muted">Official title: {{ display.official_title }}</p>
+{% if return_to %}<a class="back-link" href="{{ return_to }}">← Back</a>{% else %}<a class="back-link" href="/opportunities?wf=in_pipeline">← Opportunities</a>{% endif %}
+{% if pipeline_tabs is defined and pipeline_tabs %}
+{% include "_pipeline_rail.html" %}
+{% endif %}
+<header class="panel" style="margin-bottom:1rem">
+  <h1 style="margin:0">{{ display.title }}</h1>
+  <p class="muted" style="margin:.35rem 0 0">
+    {% if workflow_stage %}<span class="badge">{{ workflow_stage }}</span>{% endif %}
+    {% if display.closes %} · due {{ display.closes }}{% endif %}
+    {% if estimate_amount %} · ≈ ${{ '{:,.0f}'.format(estimate_amount) }}{% endif %}
+  </p>
+  {% if saved_id %}
+  <p class="actions" style="margin-top:.65rem">
+    {% if primary_cta_href %}<a class="btn" href="{{ primary_cta_href }}">{{ primary_cta_label or 'Continue' }}</a>{% endif %}
+    <form method="post" action="/ops/bid-followups/start" style="display:inline">
+      <input type="hidden" name="opportunity_id" value="{{ saved_id }}">
+      <button type="submit" class="btn secondary">Bid follow-up</button>
+    </form>
+  </p>
+  {% endif %}
+</header>
 {% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+<details class="panel" style="margin-bottom:1rem">
+  <summary style="cursor:pointer;font-weight:600">Research detail</summary>
+  <p class="muted" style="margin:.5rem 0 0">Official title: {{ display.official_title }}</p>
+</details>
 {% if openai_pursuit %}
 <section class="panel" style="margin-bottom:1rem">
   <p style="margin:0"><span class="badge">Worth reviewing</span>

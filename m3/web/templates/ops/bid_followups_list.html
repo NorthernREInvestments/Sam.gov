@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Bid follow-ups · M3{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Bid follow-ups</h1>
+<p class="lead">
+  Track conversations, questions, and answers on contracts. Correspondence stays available until
+  <strong>6 months after the contract is complete</strong>, then drops off the active list (still retained).
+</p>
+
+{% if threads %}
+<div class="list">
+  {% for t in threads %}
+  <article class="item">
+    <h3><a href="{{ t.href }}">{{ t.title }}</a></h3>
+    <div class="meta">
+      {% if t.solicitation_number %}<span>{{ t.solicitation_number }}</span>{% endif %}
+      {% if t.last_at %}<span>Last {{ t.last_at[:16].replace('T',' ') }}</span>{% endif %}
+      {% if t.retain_until %}<span class="badge">retain until {{ t.retain_until[:10] }}</span>{% endif %}
+    </div>
+    {% if t.last_body %}<p class="muted" style="margin:.35rem 0 0">{{ t.last_body }}</p>{% endif %}
+    <p class="actions"><a class="btn small" href="{{ t.href }}">Open thread</a>
+      <a class="btn secondary small" href="/opportunities/{{ t.opportunity_id }}">Deal</a></p>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<p class="empty">No active bid follow-ups. Open a Quote Ready deal and start a thread, or create one below.</p>
+{% endif %}
+
+<section class="panel" style="margin-top:1rem">
+  <h2 style="margin-top:0">Start follow-up on a deal</h2>
+  <form method="post" action="/ops/bid-followups/start" class="form-grid cols-2">
+    <label class="field form-span-2"><span>Opportunity ID</span>
+      <input type="text" name="opportunity_id" placeholder="Paste opportunity UUID from deal page" required>
+    </label>
+    <div class="form-actions"><button type="submit" class="btn">Start thread</button></div>
+  </form>
+</section>
+{% endblock %}

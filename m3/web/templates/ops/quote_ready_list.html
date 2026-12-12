@@ -1,11 +1,11 @@
 {% extends "base.html" %}
-{% block title %}Quote Ready Contracts · Sam Operations{% endblock %}
+{% block title %}Quote Ready · M3{% endblock %}
 {% block content %}
 {% include "ops/_subnav.html" %}
-<h1>Quote Ready Contracts</h1>
+<h1>Quote Ready</h1>
 <p class="lead">
-  Research-complete contracts ready for written supplier quotes. Get quotes from <strong>multiple</strong> suppliers —
-  include estimated lead time and shipping every time. Best price is useless if they cannot deliver on time.
+  Same queue for owner (pipeline stage) and Sam (daily sourcing). Get quotes from multiple suppliers —
+  lead time and shipping every time. Log conversations under Bid follow-ups.
 </p>
 {% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
 
@@ -22,10 +22,19 @@
       {% if it.quote_count %} · <span class="badge">{{ it.quote_count }} quote{% if it.quote_count != 1 %}s{% endif %}</span>{% elif it.quotes_received %} · <span class="badge">quote on file</span>{% endif %}
       {% if it.stage == 'ready_for_financing' %} · underwriting{% endif %}
     </p>
+    <p class="actions">
+      <a class="btn small" href="{{ it.href }}">Open</a>
+      {% if it.opportunity_id %}
+      <form method="post" action="/ops/bid-followups/start" style="display:inline">
+        <input type="hidden" name="opportunity_id" value="{{ it.opportunity_id }}">
+        <button type="submit" class="btn secondary small">Bid follow-up</button>
+      </form>
+      {% endif %}
+    </p>
   </article>
   {% endfor %}
 </div>
 {% else %}
-<p class="muted">No Quote Ready contracts yet. When research hits 100% for quote-ready, they appear here by product name.</p>
+<p class="empty">No Quote Ready contracts yet. When Research completes, they land here.</p>
 {% endif %}
 {% endblock %}

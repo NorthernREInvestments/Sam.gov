@@ -1173,6 +1173,7 @@ def search_suppliers(
     include_archived: bool = False,
     exclude_synthetic: bool = True,
     limit: int = 100,
+    filter_new: bool = False,
 ) -> list[Supplier]:
     query = db.query(Supplier)
     # Default supplier directory: product suppliers + both (financing-only lives under /ops/financing)
@@ -1188,7 +1189,10 @@ def search_suppliers(
         )
     if not include_archived:
         query = query.filter(or_(Supplier.record_status.is_(None), Supplier.record_status == "active"))
-    if status:
+    if filter_new:
+        # Sam "New Suppliers" queue: early-stage relationships, newest first.
+        query = query.filter(Supplier.relationship_status.in_(["lead", "contacted", "applied"]))
+    elif status:
         query = query.filter(Supplier.relationship_status == status)
     if category_id:
         query = query.join(SupplierCategoryLink).filter(SupplierCategoryLink.category_id == category_id)
@@ -1203,4 +1207,6 @@ def search_suppliers(
                 Supplier.website.ilike(like),
             )
         )
+    if filter_new:
+        return query.order_by(Supplier.created_at.desc(), Supplier.name.asc()).limit(limit).all()
     return query.order_by(Supplier.name.asc()).limit(limit).all()

@@ -72,6 +72,13 @@ def test_excluded_scope_reason_hits_owner_exclusions():
 
     assert excluded_scope_reason("Bulk Chemicals for Water Treatment")
     assert excluded_scope_reason("Herbicide Application Chemicals")
+    assert excluded_scope_reason("Supply and Delivery of Petroleum Products")
+    assert excluded_scope_reason("Diesel Fuel 2027")
+    assert excluded_scope_reason("Gasoline Fuel 2027")
+    assert excluded_scope_reason("Fluids and Lubricants for Automobiles")
+    # Fuel hardware stays in scope.
+    assert excluded_scope_reason("Diesel Fuel Filter Kit") is None
+    assert excluded_scope_reason("Fuel Pump Assembly") is None
     # Maintenance / installation / service wording is NOT a hard kill: mixed
     # product+service buys go to OpenAI, which judges separable product.
     assert excluded_scope_reason("Preventive Maintenance Services for HVAC") is None

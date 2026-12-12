@@ -73,7 +73,7 @@ PRODUCT_LISTING_HINT_RE = re.compile(
     r"golf\s*cart|ppe|glove|respirator|mower|tractor|signage|\bsigns?\b|"
     r"hardware|plumbing|electrical|hvac|medical|office\s+suppl|tools?\b|"
     r"materials?\b|commodit|vehicle|truck|van|pick[\s-]?up|parts?\b|uniforms?|"
-    r"extinguisher|first\s+aid|paper\s+products?|fuel\b|diesel|gasoline|"
+    r"extinguisher|first\s+aid|paper\s+products?|"
     r"janitorial|custodial"
     r")\b"
 )
@@ -120,10 +120,18 @@ def listing_missing_product_hint_reason(title: str, *, notice_type: str | None =
     return "missing_product_hint"
 
 
+def listing_excluded_scope_reason(title: str, *, notice_type: str | None = None) -> str | None:
+    """Hard owner skip: chemicals / bulk fuels — do not spend get_opportunity."""
+    from m3.research.product_discovery_config import excluded_scope_reason
+
+    return excluded_scope_reason(title, notice_type)
+
+
 def listing_skip_before_detail_reason(title: str, *, notice_type: str | None = None) -> str | None:
-    """Pre-get_opportunity gate: non-competitive, service/construction, or no product hint."""
+    """Pre-get_opportunity gate: scope, non-competitive, service, or no product hint."""
     return (
-        listing_non_competitive_reason(title, notice_type=notice_type)
+        listing_excluded_scope_reason(title, notice_type=notice_type)
+        or listing_non_competitive_reason(title, notice_type=notice_type)
         or listing_service_title_reason(title, notice_type=notice_type)
         or listing_missing_product_hint_reason(title, notice_type=notice_type)
     )

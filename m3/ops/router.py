@@ -85,12 +85,57 @@ def _flash_from_query(request: Request) -> dict | None:
     return {"message": msg, "kind": kind}
 
 
-def _ctx(request: Request, user: User | None, ops_nav: str = "", **extra):
+def _pipeline_ctx(db: Session | None, ops_nav: str) -> dict:
+    """Shared Opportunities stage rail for quote/underwriting/lender pages."""
+    try:
+        from m3.db import SessionLocal
+        from m3.research.workflow import (
+            STAGE_AWAITING_LENDER,
+            STAGE_READY_FOR_FINANCING,
+            STAGE_READY_FOR_QUOTE,
+            tab_counts,
+            ui_pipeline_tabs,
+        )
+
+        own_session = False
+        if db is None:
+            db = SessionLocal()
+            own_session = True
+        try:
+            counts = tab_counts(db)
+        finally:
+            if own_session:
+                db.close()
+        active = {
+            "quote_ready": STAGE_READY_FOR_QUOTE,
+            "underwriting": STAGE_READY_FOR_FINANCING,
+            "finance_review": STAGE_READY_FOR_FINANCING,
+            "awaiting_lender": STAGE_AWAITING_LENDER,
+            "bid_followups": STAGE_READY_FOR_QUOTE,
+        }.get(ops_nav, STAGE_READY_FOR_QUOTE)
+        return {
+            "pipeline_tabs": ui_pipeline_tabs(counts),
+            "pipeline_active": active,
+        }
+    except Exception:
+        return {}
+
+
+def _ctx(request: Request, user: User | None, ops_nav: str = "", db: Session | None = None, **extra):
     flash = _flash_from_query(request) or getattr(request, "session_flash", None)
+    pipe = {}
+    if ops_nav in {
+        "quote_ready",
+        "underwriting",
+        "finance_review",
+        "awaiting_lender",
+        "bid_followups",
+    }:
+        pipe = _pipeline_ctx(db, ops_nav)
     return {
         "request": request,
         "user": user,
-        "nav": "ops",
+        "nav": "ops" if user and user.role == "supplier_manager" else "opportunities",
         "ops_nav": ops_nav,
         "flash": flash,
         "build": BUILD_ID,
@@ -100,6 +145,7 @@ def _ctx(request: Request, user: User | None, ops_nav: str = "", **extra):
         "yn_options": C.YN_UNKNOWN,
         "doc_keys": C.DOC_CHECKLIST_KEYS,
         "catalog_max_bytes": catalog_max_bytes(),
+        **pipe,
         **extra,
     }
 
@@ -205,6 +251,8 @@ def ops_suppliers_list(
         return RedirectResponse("/", status_code=303)
     q = (request.query_params.get("q") or "").strip()
     status = (request.query_params.get("status") or "").strip() or None
+    filter_mode = (request.query_params.get("filter") or "").strip().lower()
+    filter_new = filter_mode == "new"
     cat_raw = (request.query_params.get("category") or "").strip()
     category_id = None
     if cat_raw:
@@ -212,7 +260,14 @@ def ops_suppliers_list(
             category_id = uuid.UUID(cat_raw)
         except Exception:
             category_id = None
-    items = ops.search_suppliers(db, q=q, status=status, category_id=category_id)
+    items = ops.search_suppliers(
+        db,
+        q=q,
+        status=None if filter_new else status,
+        category_id=category_id,
+        filter_new=filter_new,
+        limit=150 if filter_new else 100,
+    )
     from sqlalchemy import func as sa_func
 
     catalog_stats: dict = {}
@@ -232,20 +287,21 @@ def ops_suppliers_list(
             .all()
         ):
             catalog_stats.setdefault(sid, {"uploads": 0, "products": 0})["products"] = int(n)
-    return TEMPLATES.TemplateResponse(
-        "ops/suppliers_list.html",
-        _ctx(
-            request,
-            user,
-            ops_nav="suppliers",
-            items=items,
-            q=q,
-            status=status or "",
-            category_id=str(category_id) if category_id else "",
-            categories=ops.list_active_categories(db),
-            catalog_stats=catalog_stats,
-        ),
+    ctx = _ctx(
+        request,
+        user,
+        ops_nav="suppliers",
+        items=items,
+        q=q,
+        status="" if filter_new else (status or ""),
+        category_id=str(category_id) if category_id else "",
+        categories=ops.list_active_categories(db),
+        catalog_stats=catalog_stats,
+        filter_new=filter_new,
     )
+    if filter_new and user.role == "supplier_manager":
+        ctx["nav"] = "sam_new_suppliers"
+    return TEMPLATES.TemplateResponse("ops/suppliers_list.html", ctx)
 
 
 @router.get("/suppliers/new", response_class=HTMLResponse)
@@ -1262,6 +1318,7 @@ def ops_quote_ready_list(
             request,
             user,
             ops_nav="quote_ready",
+            db=db,
             items=items,
             bid_ready_floor_usd=float(BID_READY_PRETAX_PROFIT_FLOOR_USD),
             flash=_flash_from_query(request),
@@ -1680,3 +1737,107 @@ async def ops_awaiting_lender_decide(
         "Lender nay — back to underwriting to pick another path or skip.",
         "ok",
     )
+
+
+@router.get("/bid-followups", response_class=HTMLResponse)
+def ops_bid_followups_list(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.ops import bid_followups as bf
+
+    threads = bf.list_active_threads(db, limit=100)
+    return TEMPLATES.TemplateResponse(
+        "ops/bid_followups_list.html",
+        _ctx(request, user, ops_nav="bid_followups", db=db, threads=threads),
+    )
+
+
+@router.post("/bid-followups/start")
+async def ops_bid_followups_start(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+    opportunity_id: Annotated[str, Form()] = "",
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/bid-followups", "Permission denied.", "err")
+    from m3.ops import bid_followups as bf
+
+    try:
+        thread = bf.get_or_create_thread(
+            db,
+            opportunity_id.strip(),
+            user_id=user.id,
+        )
+    except Exception as exc:
+        return _redir("/ops/bid-followups", f"Could not start thread: {exc}", "err")
+    return _redir(f"/ops/bid-followups/{thread.id}", "Thread ready.")
+
+
+@router.get("/bid-followups/{thread_id}", response_class=HTMLResponse)
+def ops_bid_followup_detail(
+    thread_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops/bid-followups", "Permission denied.", "err")
+    from m3.ops import bid_followups as bf
+
+    detail = bf.thread_detail(db, thread_id)
+    if not detail:
+        return _redir("/ops/bid-followups", "Thread not found.", "err")
+    return TEMPLATES.TemplateResponse(
+        "ops/bid_followup_detail.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="bid_followups",
+            db=db,
+            thread=detail["thread"],
+            opportunity=detail["opportunity"],
+            messages=detail["messages"],
+            retain_until=detail.get("retain_until"),
+            status=detail.get("status"),
+        ),
+    )
+
+
+@router.post("/bid-followups/{thread_id}/message")
+async def ops_bid_followup_message(
+    thread_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+    body: Annotated[str, Form()] = "",
+    kind: Annotated[str, Form()] = "note",
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/bid-followups", "Permission denied.", "err")
+    from m3.ops import bid_followups as bf
+
+    try:
+        bf.add_message(
+            db,
+            thread_id,
+            body=body,
+            kind=kind,
+            user_id=user.id,
+            author_label=user.full_name or user.email,
+        )
+    except Exception as exc:
+        return _redir(f"/ops/bid-followups/{thread_id}", f"Could not save: {exc}", "err")
+    return _redir(f"/ops/bid-followups/{thread_id}", "Saved.")

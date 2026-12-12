@@ -1,189 +1,79 @@
 {% extends "base.html" %}
-{% block title %}Home · M3{% endblock %}
+{% block title %}Dashboard · M3{% endblock %}
 {% block content %}
-<h1>Hello, {{ user.full_name.split(' ')[0] }}</h1>
-<p class="lead">
-  {% if user.role == 'owner' %}
-    Opportunities, assignments, and team activity.
-  {% elif user.role == 'supplier_manager' %}
-    Supplier recruitment, applications, catalogs, and follow-ups.
-  {% else %}
-    Contracts, saved opportunities, and your tasks.
-  {% endif %}
-</p>
+<h1>Dashboard</h1>
+<p class="lead">What came back, what’s waiting, and what needs you — not the full pipeline.</p>
 
-<div class="stat-strip">
-  <a class="stat" href="/?tab=overview"><div class="n">{{ saved_opps }}</div><div class="l">Saved opportunities</div></a>
-  <a class="stat" href="/ops#manual-next"><div class="n">{{ manual_actions_count if manual_actions_count is defined else 0 }}</div><div class="l">Manual next steps</div></a>
-  <a class="stat" href="/opportunities?status=active&amp;priority=pursuit"><div class="n">{{ pursuit_count if pursuit_count is defined else 0 }}</div><div class="l">Worth reviewing</div></a>
-  <a class="stat" href="/?tab=deadlines"><div class="n">{{ deadlines_count }}</div><div class="l">Due in 14 days</div></a>
-  <a class="stat" href="/?tab=tasks"><div class="n">{{ open_tasks }}</div><div class="l">Open tasks</div></a>
-  <a class="stat" href="/?tab=followups"><div class="n">{{ followups }}</div><div class="l">Overdue follow-ups</div></a>
-  {% if user.role in ['owner','supplier_manager'] %}
-  <a class="stat" href="/?tab=applications"><div class="n">{{ apps_in_progress }}</div><div class="l">Apps in progress</div></a>
-  <a class="stat" href="/suppliers"><div class="n">{{ supplier_count }}</div><div class="l">Suppliers</div></a>
-  {% endif %}
+{% if source_chips %}
+<div class="source-chips">
+  {% for c in source_chips %}
+  <span class="source-chip {% if c.on %}on{% endif %}">{{ c.label }}{% if c.on %} · on{% else %} · off{% endif %}</span>
+  {% endfor %}
 </div>
-
-<nav class="subnav" aria-label="Dashboard">
-  <a href="/?tab=overview" class="{% if tab=='overview' %}active{% endif %}">Overview</a>
-  <a href="/?tab=deadlines" class="{% if tab=='deadlines' %}active{% endif %}">Upcoming Deadlines {% if deadlines_count %}<span class="count">{{ deadlines_count }}</span>{% endif %}</a>
-  <a href="/?tab=tasks" class="{% if tab=='tasks' %}active{% endif %}">Assigned Tasks {% if open_tasks %}<span class="count">{{ open_tasks }}</span>{% endif %}</a>
-  {% if user.role in ['owner','supplier_manager'] %}
-  <a href="/?tab=followups" class="{% if tab=='followups' %}active{% endif %}">Supplier Follow-ups {% if followups %}<span class="count">{{ followups }}</span>{% endif %}</a>
-  <a href="/?tab=applications" class="{% if tab=='applications' %}active{% endif %}">Applications {% if apps_in_progress %}<span class="count">{{ apps_in_progress }}</span>{% endif %}</a>
-  {% endif %}
-  {% if user.is_primary_owner or user.role == 'owner' %}
-  <a href="/?tab=activity" class="{% if tab=='activity' %}active{% endif %}">Recent Activity</a>
-  {% endif %}
-</nav>
-
-{% if tab == 'overview' %}
-{% if manual_actions %}
-<section class="dash-section dash-wide">
-  <h2>Manual next steps <span class="count">{{ manual_actions|length }}</span></h2>
-  <p class="muted" style="margin-top:0">Ready for Sam/owner — automation already did the research it can.</p>
-  {% for a in manual_actions %}
-  <div class="dash-row">
-    <div>
-      <a href="{{ a.href }}">{{ a.human_action }}</a>
-      <div class="meta">{{ a.title }}{% if a.detail %} · {{ a.detail }}{% endif %}</div>
-    </div>
-    <a class="btn secondary small" href="{{ a.href }}">Open</a>
-  </div>
-  {% endfor %}
-  <div class="actions"><a class="btn secondary small" href="/ops#manual-next">All in Ops</a></div>
-</section>
 {% endif %}
-{% if pursuit_candidates %}
-<section class="dash-section dash-wide">
-  <h2>Worth reviewing <span class="count">{{ pursuit_candidates|length }}</span></h2>
-  <p class="muted" style="margin-top:0">Commercially promising for M3 (not product-fit alone). Already saved under Opportunities.</p>
-  {% for c in pursuit_candidates %}
-  <div class="dash-row">
+
+{% set has_any = (heard_back or waiting or needs_you or gov_updates) %}
+{% if not has_any %}
+<p class="empty">Nothing waiting right now. <a href="/opportunities/upload">Upload today’s SAM list</a> or open <a href="/opportunities?wf=in_pipeline">Research</a>.</p>
+{% endif %}
+
+{% if heard_back %}
+<section class="inbox-section">
+  <h2>Heard back <span class="count">{{ heard_back|length }}</span></h2>
+  {% for a in heard_back %}
+  <div class="inbox-row">
     <div>
-      <a href="/opportunities/{{ c.opportunity_id }}">{{ c.title }}</a>
-      <div class="meta">
-        <span class="badge">{{ c.readiness_stage }}</span>
-        {% if c.openai_supplier_quote_ready %}<span class="badge warn">Quote-ready signal</span>{% endif %}
-        {% if c.award_basis %}<span class="badge">Award: {{ c.award_basis|replace('_', ' ') }}</span>{% endif %}
-        {% if c.line_item_count %}<span class="badge">{{ c.line_item_count }} line items</span>{% endif %}
-        {% if c.shipping_fob and c.shipping_fob != 'unknown' %}<span class="badge">FOB {{ c.shipping_fob }}</span>{% endif %}
-        {% if c.value_display %}<span class="badge">{{ c.value_display }}</span>{% endif %}
-        {{ c.solicitation_number or '' }}{% if c.deadline_at %} · closes {{ c.deadline_at }}{% endif %}
-      </div>
+      <strong>{{ a.title }}</strong>
+      <div class="meta">{{ a.detail }}{% if a.when %} · {{ a.when }}{% endif %}</div>
     </div>
-    <a class="btn secondary small" href="/opportunities/{{ c.opportunity_id }}">Open</a>
+    <a class="btn small" href="{{ a.href }}">Open</a>
   </div>
   {% endfor %}
 </section>
 {% endif %}
-<section class="dash-section dash-wide">
-  <h2>Saved opportunities <span class="count">{{ recent_opps|length }}</span></h2>
-  {% for o in recent_opps %}
-  <div class="dash-row">
+
+{% if waiting %}
+<section class="inbox-section">
+  <h2>Waiting on others <span class="count">{{ waiting|length }}</span></h2>
+  {% for a in waiting %}
+  <div class="inbox-row">
     <div>
-      <a href="/opportunities/{{ o.id }}">{{ o|opp_heading }}</a>
-      <div class="meta">{{ o.buyer_name or 'Unknown' }} · {{ o.geo_state or 'Unknown' }}</div>
+      <strong>{{ a.title }}</strong>
+      <div class="meta">{{ a.detail }}{% if a.when %} · {{ a.when }}{% endif %}</div>
     </div>
-    <a class="btn secondary small" href="/opportunities/{{ o.id }}">Open</a>
+    <a class="btn small" href="{{ a.href }}">Open</a>
   </div>
-  {% else %}
-  <div class="empty">None saved yet. Use Filter to discover contracts, then Save Opportunity.</div>
-  {% endfor %}
-  <div class="actions">
-    <a class="btn secondary small" href="/opportunities/find">Filter</a>
-    <a class="btn secondary small" href="/opportunities">All saved</a>
-  </div>
-</section>
-{% elif tab == 'deadlines' %}
-<section class="dash-section dash-wide">
-  <h2>Upcoming bid deadlines <span class="count">{{ deadlines|length }}</span></h2>
-  {% for o in deadlines %}
-  <div class="dash-row">
-    <div>
-      <a href="/opportunities/{{ o.id }}">{{ o|opp_heading }}</a>
-      <div class="meta">{{ o.buyer_name or 'Unknown buyer' }} · Due {{ o.deadline_at or 'Unknown' }}</div>
-    </div>
-    <a class="btn secondary small" href="/opportunities/{{ o.id }}">Open</a>
-  </div>
-  {% else %}
-  <div class="empty">No upcoming deadlines on active saved opportunities.</div>
   {% endfor %}
 </section>
-{% elif tab == 'tasks' %}
-<section class="dash-section dash-wide">
-  <h2>Assigned tasks <span class="count">{{ tasks|length }}</span></h2>
-  {% for t in tasks %}
-  <div class="dash-row">
+{% endif %}
+
+{% if needs_you %}
+<section class="inbox-section">
+  <h2>Needs you <span class="count">{{ needs_you|length }}</span></h2>
+  {% for a in needs_you %}
+  <div class="inbox-row">
     <div>
-      {{ t.title }}
-      <div class="meta">Due {{ t.due_on or '—' }} · {{ t.status }}</div>
+      <strong>{{ a.title }}</strong>
+      <div class="meta">{{ a.detail }}{% if a.when %} · {{ a.when }}{% endif %}</div>
     </div>
-    <a class="btn secondary small" href="/tasks">Open</a>
+    <a class="btn small" href="{{ a.href }}">Open</a>
   </div>
-  {% else %}
-  <div class="empty">No open tasks assigned to you.</div>
   {% endfor %}
 </section>
-{% elif tab == 'followups' %}
-<section class="dash-section dash-wide">
-  <h2>Overdue supplier follow-ups <span class="count">{{ overdue_suppliers|length }}</span></h2>
-  {% for s in overdue_suppliers %}
-  <div class="dash-row">
+{% endif %}
+
+{% if gov_updates %}
+<section class="inbox-section">
+  <h2>Gov updates <span class="count">{{ gov_updates|length }}</span></h2>
+  {% for a in gov_updates %}
+  <div class="inbox-row">
     <div>
-      <a href="/suppliers/{{ s.id }}">{{ s.name }}</a>
-      <div class="meta">Due {{ s.follow_up_on }} · Reseller {{ s.reseller_application_status|replace('_',' ')|title }}</div>
+      <strong>{{ a.title }}</strong>
+      <div class="meta">{{ a.detail }}{% if a.when %} · {{ a.when }}{% endif %}</div>
     </div>
-    <a class="btn secondary small" href="/suppliers/{{ s.id }}">Open</a>
-  </div>
-  {% else %}
-  <div class="empty">No overdue follow-ups.</div>
-  {% endfor %}
-</section>
-{% elif tab == 'applications' %}
-<section class="dash-section dash-wide">
-  <h2>Applications in progress <span class="count">{{ app_suppliers|length }}</span></h2>
-  {% for s in app_suppliers %}
-  <div class="dash-row">
-    <div>
-      <a href="/suppliers/{{ s.id }}">{{ s.name }}</a>
-      <div class="meta">Reseller {{ s.reseller_application_status|replace('_',' ')|title }} · Credit {{ s.credit_application_status|replace('_',' ')|title }}</div>
-    </div>
-    <a class="btn secondary small" href="/suppliers/{{ s.id }}">Open</a>
-  </div>
-  {% else %}
-  <div class="empty">No applications currently in progress. Statuses change only when you record them.</div>
-  {% endfor %}
-  {% if recent_suppliers %}
-  <h2 style="margin-top:1.25rem">Recently added suppliers</h2>
-  {% for s in recent_suppliers %}
-  <div class="dash-row">
-    <div>
-      <a href="/suppliers/{{ s.id }}">{{ s.name }}</a>
-      <div class="meta">{{ s.created_at }}</div>
-    </div>
-    <a class="btn secondary small" href="/suppliers/{{ s.id }}">Open</a>
+    <a class="btn small" href="{{ a.href }}">Open</a>
   </div>
   {% endfor %}
-  {% endif %}
-</section>
-{% elif tab == 'activity' %}
-<section class="dash-section dash-wide">
-  <h2>Recent team activity <span class="count">{{ recent_activity|length }}</span></h2>
-  {% for e in recent_activity %}
-  <div class="dash-row">
-    <div>
-      {{ e.action_label }}
-      <div class="meta">{{ e.actor_name }} · {{ e.at_human }}{% if e.entity_type %} · {{ e.entity_type }}{% endif %}</div>
-    </div>
-  </div>
-  {% else %}
-  <div class="empty">No recent activity.</div>
-  {% endfor %}
-  {% if user.is_primary_owner %}
-  <div class="actions"><a class="btn secondary small" href="/settings/audit">Full audit</a></div>
-  {% endif %}
 </section>
 {% endif %}
 {% endblock %}

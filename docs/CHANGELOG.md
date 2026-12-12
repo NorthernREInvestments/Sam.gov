@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Streamlined ops UI (owner + Sam)
+
+- Owner nav: Dashboard · Opportunities · Settings · More. Sam: New Suppliers · Quote Ready · Bid follow-ups.
+- Opportunities rail: Upload lists → Research → Quote Ready → Underwriting → Awaiting Lender → Ready to Bid (Worth background-only).
+- Thin Dashboard inbox (heard back / waiting / needs you / gov updates) + source chips.
+- Bid follow-up threads on deals; soft-hide ~6 months after contract complete (`bid_followup_threads` / `_messages`).
+- Visual refresh: graphite/teal tokens, Sora + IBM Plex.
+
 ## 2026-12-12 — Unified federal discovery contract (SAM + NextBid + FedSift)
 
 - Canonical doc: `docs/FEDERAL_UNIFIED_DISCOVERY.md` (SAM primary; NextBid/FedSift supplemental; one pipeline).

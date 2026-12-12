@@ -1,16 +1,26 @@
 {% extends "base.html" %}
-{% block title %}Suppliers · Sam Operations{% endblock %}
+{% block title %}{% if filter_new %}New Suppliers{% else %}Suppliers{% endif %} · Sam Operations{% endblock %}
 {% block content %}
 {% include "ops/_subnav.html" %}
-<h1>Suppliers</h1>
+<h1>{% if filter_new %}New Suppliers{% else %}Suppliers{% endif %}</h1>
 <p class="lead">
+  {% if filter_new %}
+  Early-stage suppliers (lead → contacted → applied), newest first — Sam’s daily work queue.
+  {% else %}
   Every supplier Sam creates from the template is stored here — open any record to keep editing it as you learn more.
+  {% endif %}
   <a href="/ops/categories">Manage categories</a>
+</p>
+<p class="muted" style="margin:.25rem 0 .75rem">
+  <a href="/ops/suppliers?filter=new" class="{% if filter_new %}active{% endif %}">New</a> ·
+  <a href="/ops/suppliers" class="{% if not filter_new %}active{% endif %}">All</a>
 </p>
 <p><a class="btn" href="/ops/suppliers/new">＋ Create new supplier from template</a></p>
 
 <form method="get" class="panel form-grid cols-3">
+  {% if filter_new %}<input type="hidden" name="filter" value="new">{% endif %}
   <label class="field"><span>Search</span><input type="search" name="q" value="{{ q }}" placeholder="Name, email, phone, website"></label>
+  {% if not filter_new %}
   <label class="field"><span>Status</span>
     <select name="status">
       <option value="">Any</option>
@@ -19,6 +29,7 @@
       {% endfor %}
     </select>
   </label>
+  {% endif %}
   <label class="field"><span>Category</span>
     <select name="category">
       <option value="">Any</option>

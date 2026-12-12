@@ -135,6 +135,7 @@ def list_quote_ready_contracts(db: Session, *, limit: int = 100) -> list[dict[st
         out.append(
             {
                 "id": str(opp.id),
+                "opportunity_id": str(opp.id),
                 "product": product_title(opp),
                 "solicitation_number": opp.solicitation_number,
                 "deadline_at": opp.deadline_at.isoformat() if getattr(opp, "deadline_at", None) else None,

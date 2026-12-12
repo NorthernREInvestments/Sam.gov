@@ -727,132 +727,178 @@ def signup_submit(
 def home(request: Request, db: Session = Depends(get_db), user: User | None = Depends(current_user)):
     if not user:
         return _login_redirect()
-    # Supplier managers use Sam Operations as their primary home
+    # Sam's home is Quote Ready (not the legacy Ops overview)
     if user.role == "supplier_manager" and not (request.query_params.get("tab") or "").strip():
-        return RedirectResponse("/ops", status_code=303)
-    tab = (request.query_params.get("tab") or "overview").lower()
-    allowed = {"overview", "deadlines", "tasks", "followups", "applications", "activity"}
-    if tab not in allowed:
-        tab = "overview"
-    if tab in {"followups", "applications"} and user.role not in {"owner", "supplier_manager"}:
-        tab = "overview"
-    if tab == "activity" and not (user.is_primary_owner or user.role == "owner"):
-        tab = "overview"
+        return RedirectResponse("/ops/quote-ready", status_code=303)
+
+    from m3.research.workflow import (
+        STAGE_AWAITING_LENDER,
+        STAGE_AWAITING_QUOTES,
+        STAGE_READY_FOR_FINANCING,
+        list_for_stage,
+        tab_counts,
+    )
 
     now = datetime.now(timezone.utc)
-    soon = now + timedelta(days=14)
-    active = _active_opps(db)
-    open_tasks = db.query(Task).filter(Task.assigned_to == user.id, Task.status == "open").count()
-    # Only count follow-ups / apps that operators actually recorded
-    followups = (
-        _supplier_directory(db.query(Supplier))
-        .filter(
-            Supplier.follow_up_on != None,  # noqa: E711
-            Supplier.follow_up_on <= date.today(),
-            or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"),
-        )
-        .count()
-    )
-    saved_opps = active.count()
-    supplier_count = (
-        _supplier_directory(db.query(Supplier))
-        .filter(or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"))
-        .count()
-    )
-    deadlines = (
-        active.filter(Opportunity.deadline_at != None, Opportunity.deadline_at >= now, Opportunity.deadline_at <= soon)  # noqa: E711
-        .order_by(Opportunity.deadline_at.asc())
-        .limit(20)
-        .all()
-    )
-    tasks = (
-        db.query(Task)
-        .filter(Task.assigned_to == user.id, Task.status == "open")
-        .order_by(Task.due_on.asc().nulls_last())
-        .limit(20)
-        .all()
-    )
-    overdue_suppliers = (
-        _supplier_directory(db.query(Supplier))
-        .filter(
-            Supplier.follow_up_on != None,  # noqa: E711
-            Supplier.follow_up_on <= date.today(),
-            or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"),
-        )
-        .order_by(Supplier.follow_up_on.asc())
-        .limit(20)
-        .all()
-    )
-    app_suppliers = (
-        _supplier_directory(db.query(Supplier))
-        .filter(
-            or_(
-                Supplier.reseller_application_status.in_(["submitted", "pending", "in_progress"]),
-                Supplier.credit_application_status.in_(["submitted", "pending", "in_progress"]),
-            ),
-            or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"),
-        )
-        .order_by(Supplier.updated_at.desc())
-        .limit(20)
-        .all()
-    )
-    recent_suppliers = (
-        _supplier_directory(db.query(Supplier))
-        .filter(or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"))
-        .order_by(Supplier.created_at.desc())
-        .limit(8)
-        .all()
-    )
-    recent_opps = (
-        active.order_by(
-            Opportunity.posted_at.desc().nulls_last(),
-            Opportunity.updated_at.desc(),
-            Opportunity.created_at.desc(),
-        )
-        .limit(12)
-        .all()
-    )
-    from m3.ops.services import manual_action_queue, owner_pursuit_candidates
+    heard_back: list[dict] = []
+    waiting: list[dict] = []
+    needs_you: list[dict] = []
+    gov_updates: list[dict] = []
 
-    # Keep these tight — prior 200/500 scans re-evaluated thousands of rows
-    # on every Home load and made the UI feel frozen next to the drain.
-    _pursuit = owner_pursuit_candidates(db, limit=40)
-    pursuit_candidates = _pursuit[:12]
-    pursuit_count = len(_pursuit)
-    manual_actions = manual_action_queue(db, limit=15)
-    recent_activity = []
-    if user.is_primary_owner or user.role == "owner":
-        raw_events = db.query(AuditEvent).order_by(AuditEvent.at.desc()).limit(20).all()
-        actor_ids = {e.actor_user_id for e in raw_events if e.actor_user_id}
-        users_by_id = {}
-        if actor_ids:
-            for u in db.query(User).filter(User.id.in_(list(actor_ids))).all():
-                users_by_id[u.id] = u
-        recent_activity = enrich_activity_events(raw_events, users_by_id)
+    # Thin inbox — do not mirror full Research / Quote Ready lists
+    for o in list_for_stage(db, STAGE_AWAITING_LENDER, limit=12):
+        waiting.append(
+            {
+                "title": o.display_title or o.title,
+                "detail": "Awaiting lender",
+                "when": None,
+                "href": f"/ops/awaiting-lender/{o.id}",
+            }
+        )
+    for o in list_for_stage(db, STAGE_AWAITING_QUOTES, limit=12):
+        waiting.append(
+            {
+                "title": o.display_title or o.title,
+                "detail": "Awaiting supplier quotes",
+                "when": None,
+                "href": f"/ops/quote-ready/{o.id}",
+            }
+        )
+    for o in list_for_stage(db, STAGE_READY_FOR_FINANCING, limit=8):
+        needs_you.append(
+            {
+                "title": o.display_title or o.title,
+                "detail": "Ready for underwriting decision",
+                "when": None,
+                "href": f"/ops/underwriting/{o.id}",
+            }
+        )
+    try:
+        from m3.ops.services import manual_action_queue
+
+        for a in manual_action_queue(db, limit=12):
+            needs_you.append(
+                {
+                    "title": a.get("human_action") or a.get("title") or "Action",
+                    "detail": a.get("title") or a.get("detail") or "",
+                    "when": None,
+                    "href": a.get("href") or "/opportunities",
+                }
+            )
+    except Exception:
+        pass
+    try:
+        overdue = (
+            _supplier_directory(db.query(Supplier))
+            .filter(
+                Supplier.follow_up_on != None,  # noqa: E711
+                Supplier.follow_up_on <= date.today(),
+                or_(Supplier.data_origin.is_(None), Supplier.data_origin != "acceptance_harness"),
+            )
+            .order_by(Supplier.follow_up_on.asc())
+            .limit(8)
+            .all()
+        )
+        for s in overdue:
+            needs_you.append(
+                {
+                    "title": f"Follow up · {s.name}",
+                    "detail": f"Due {s.follow_up_on}",
+                    "when": str(s.follow_up_on),
+                    "href": f"/ops/suppliers/{s.id}",
+                }
+            )
+    except Exception:
+        pass
+    try:
+        amended = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(("saved", "pursuing", "researching")))
+            .order_by(Opportunity.updated_at.desc())
+            .limit(40)
+            .all()
+        )
+        for o in amended:
+            raw = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+            if raw.get("listing_change") or (raw.get("change_watch") or {}).get("needs_ack"):
+                gov_updates.append(
+                    {
+                        "title": o.display_title or o.title,
+                        "detail": "Government listing update",
+                        "when": None,
+                        "href": f"/opportunities/{o.id}",
+                    }
+                )
+            if len(gov_updates) >= 10:
+                break
+    except Exception:
+        pass
+
+    source_chips = []
+    try:
+        from m3.config import get_settings
+        from m3.research.fedsift_client import fedsift_enabled
+        from m3.research.nextbid_safeguards import nextbid_safeguard_snapshot
+
+        s = get_settings()
+        source_chips = [
+            {"label": "SAM", "on": bool(getattr(s, "sam_federal_discovery_enabled", False))},
+            {"label": "NextBid", "on": bool(nextbid_safeguard_snapshot().get("unlocked"))},
+            {"label": "FedSift", "on": bool(fedsift_enabled())},
+        ]
+    except Exception:
+        source_chips = []
+
     return TEMPLATES.TemplateResponse(
         "home.html",
         _ctx(
             request,
             user,
-            "home",
-            tab=tab,
-            open_tasks=open_tasks,
-            followups=followups,
-            saved_opps=saved_opps,
-            supplier_count=supplier_count,
-            deadlines=deadlines,
-            deadlines_count=len(deadlines),
-            tasks=tasks,
-            overdue_suppliers=overdue_suppliers,
-            app_suppliers=app_suppliers,
-            apps_in_progress=len(app_suppliers),
-            recent_suppliers=recent_suppliers,
-            recent_opps=recent_opps,
-            pursuit_candidates=pursuit_candidates,
-            pursuit_count=pursuit_count,
-            manual_actions=manual_actions,
-            manual_actions_count=len(manual_actions),
-            recent_activity=recent_activity,
+            "dashboard",
+            heard_back=heard_back[:20],
+            waiting=waiting[:20],
+            needs_you=needs_you[:20],
+            gov_updates=gov_updates[:15],
+            source_chips=source_chips,
+        ),
+    )
+
+
+@app.get("/more", response_class=HTMLResponse)
+def more_page(request: Request, user: User | None = Depends(current_user)):
+    if not user:
+        return _login_redirect()
+    return TEMPLATES.TemplateResponse("more.html", _ctx(request, user, "more"))
+
+
+@app.get("/opportunities/upload", response_class=HTMLResponse)
+def opportunities_upload(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not has_perm(user.role, user.extra_permissions, "opportunities.read"):
+        return RedirectResponse("/", status_code=303)
+    from m3.research.sam_sheet import load_import_status, load_last_import, start_sheet_import_worker
+    from m3.research.workflow import tab_counts, ui_pipeline_tabs
+
+    try:
+        start_sheet_import_worker()
+    except Exception:
+        pass
+    counts = tab_counts(db)
+    return TEMPLATES.TemplateResponse(
+        "opportunities_upload.html",
+        _ctx(
+            request,
+            user,
+            "opportunities",
+            pipeline_tabs=ui_pipeline_tabs(counts),
+            pipeline_active="upload",
+            sam_sheet_last=load_last_import(),
+            sam_sheet_import=load_import_status(),
         ),
     )
 
@@ -868,17 +914,24 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
     from m3.research.workflow import (
         TAB_DEFS,
         STAGE_IN_PIPELINE,
-        STAGE_WORTH_INVESTIGATING,
+        STAGE_READY_FOR_QUOTE,
+        STAGE_AWAITING_QUOTES,
         list_for_stage,
         sync_workflow_stage,
         tab_counts,
+        ui_pipeline_tabs,
     )
 
-    # Business workflow tab (backend stages). Legacy status/scope kept as optional filters.
-    wf = (request.query_params.get("wf") or STAGE_WORTH_INVESTIGATING).strip().lower()
+    # Default human queue is Research (Worth is background-only).
+    wf = (request.query_params.get("wf") or STAGE_IN_PIPELINE).strip().lower()
     valid_wf = {k for k, _ in TAB_DEFS}
     if wf not in valid_wf:
-        wf = STAGE_WORTH_INVESTIGATING
+        wf = STAGE_IN_PIPELINE
+    # Quote Ready UI covers awaiting_quotes too when opened via list
+    if wf == STAGE_AWAITING_QUOTES:
+        return RedirectResponse("/ops/quote-ready", status_code=303)
+    if wf == STAGE_READY_FOR_QUOTE:
+        return RedirectResponse("/ops/quote-ready", status_code=303)
     sort = (request.query_params.get("sort") or "deadline").strip().lower()
     if sort not in {"deadline", "value", "completion"}:
         sort = "deadline"
@@ -944,7 +997,8 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             row["show_pipeline_meta"] = True
         rows.append(row)
 
-    tabs = [{"key": k, "label": lab, "count": int(counts.get(k) or 0)} for k, lab in TAB_DEFS]
+    pipeline_tabs = ui_pipeline_tabs(counts)
+    pipeline_active = wf if wf != "worth_investigating" else STAGE_IN_PIPELINE
     return TEMPLATES.TemplateResponse(
         "opportunities_list.html",
         _ctx(
@@ -953,7 +1007,9 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             "opportunities",
             rows=rows,
             opp_tab="saved",
-            workflow_tabs=tabs,
+            pipeline_tabs=pipeline_tabs,
+            pipeline_active=pipeline_active,
+            workflow_tabs=pipeline_tabs,
             workflow_filter=wf,
             sort_filter=sort,
             value_state_counts={
@@ -1551,6 +1607,40 @@ def opportunity_detail(
             "documents_read": bool(research_completion.get("documents_read")),
             "manual_actions": (research_package.get("remaining_manual_actions") or [])[:6],
         }
+    from m3.research.workflow import (
+        STAGE_AWAITING_LENDER,
+        STAGE_IN_PIPELINE,
+        STAGE_READY_FOR_FINANCING,
+        STAGE_READY_FOR_QUOTE,
+        STAGE_READY_TO_BID,
+        tab_counts,
+        ui_pipeline_tabs,
+    )
+
+    wf_blob = ev.get("workflow") if isinstance(ev.get("workflow"), dict) else {}
+    workflow_stage = str(wf_blob.get("stage") or STAGE_IN_PIPELINE)
+    primary_cta_href = f"/opportunities/{opp.id}"
+    primary_cta_label = "Continue"
+    if workflow_stage == STAGE_READY_FOR_QUOTE:
+        primary_cta_href = f"/ops/quote-ready/{opp.id}"
+        primary_cta_label = "Enter quotes"
+    elif workflow_stage == STAGE_READY_FOR_FINANCING:
+        primary_cta_href = f"/ops/underwriting/{opp.id}"
+        primary_cta_label = "Underwrite"
+    elif workflow_stage == STAGE_AWAITING_LENDER:
+        primary_cta_href = f"/ops/awaiting-lender/{opp.id}"
+        primary_cta_label = "Lender package"
+    elif workflow_stage == STAGE_READY_TO_BID:
+        primary_cta_href = f"/opportunities/{opp.id}"
+        primary_cta_label = "Ready to bid"
+    _amt = ((ev.get("value_research") or {}).get("amount"))
+    if _amt is None:
+        _amt = opp.estimated_value_max if opp.estimated_value_max is not None else opp.estimated_value_min
+    try:
+        estimate_amount = float(_amt) if _amt is not None else None
+    except Exception:
+        estimate_amount = None
+
     return TEMPLATES.TemplateResponse(
         "opportunity_detail.html",
         _ctx(
@@ -1583,6 +1673,12 @@ def opportunity_detail(
             stage_b=stage_b_ui,
             stage_c=stage_c_ui,
             go_docs=go_docs_ui,
+            pipeline_tabs=ui_pipeline_tabs(tab_counts(db)),
+            pipeline_active=workflow_stage if workflow_stage != "worth_investigating" else STAGE_IN_PIPELINE,
+            workflow_stage=workflow_stage,
+            primary_cta_href=primary_cta_href,
+            primary_cta_label=primary_cta_label,
+            estimate_amount=estimate_amount,
             **pkg_view,
         ),
     )

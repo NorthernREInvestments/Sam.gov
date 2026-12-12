@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}More · M3{% endblock %}
+{% block content %}
+<h1>More</h1>
+<p class="lead">Side tools kept out of the main path. Use Dashboard and Opportunities for daily deal work.</p>
+
+{% if user.role == 'supplier_manager' %}
+<section class="inbox-section">
+  <h2>Owner tools</h2>
+  <div class="more-grid">
+    <a class="more-card" href="/"><strong>Dashboard</strong><span>What came back / needs attention</span></a>
+    <a class="more-card" href="/opportunities?wf=in_pipeline"><strong>Opportunities</strong><span>Full pipeline (research through bid)</span></a>
+  </div>
+</section>
+{% endif %}
+
+<section class="inbox-section">
+  <h2>Core directories</h2>
+  <div class="more-grid">
+    <a class="more-card" href="/ops/financing"><strong>Financing</strong><span>Lenders and financing programs</span></a>
+    <a class="more-card" href="/ops/suppliers"><strong>All suppliers</strong><span>Full supplier directory</span></a>
+    <a class="more-card" href="/ops/tasks"><strong>Tasks / follow-ups</strong><span>Dated follow-up tasks</span></a>
+    <a class="more-card" href="/ops/applications"><strong>Applications</strong><span>Credit and reseller applications</span></a>
+  </div>
+</section>
+
+<section class="inbox-section">
+  <h2>Optional tools</h2>
+  <div class="more-grid">
+    <a class="more-card" href="/hunt"><strong>Hunt list</strong><span>Legacy morning call list (prefer Quote Ready)</span></a>
+    <a class="more-card" href="/ops/command-center"><strong>AI command center</strong><span>Natural-language research sessions</span></a>
+    <a class="more-card" href="/ops/guides"><strong>Outreach guides</strong><span>Talk tracks for supplier/financing calls</span></a>
+    <a class="more-card" href="/ops/fulfillment"><strong>Fulfillment explorer</strong><span>Cross-link opportunities, suppliers, financing</span></a>
+    <a class="more-card" href="/ops/arrangements"><strong>Arrangements</strong><span>Financing arrangements</span></a>
+    <a class="more-card" href="/ops"><strong>Ops overview</strong><span>Legacy operations overview</span></a>
+  </div>
+</section>
+{% endblock %}

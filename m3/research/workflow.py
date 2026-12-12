@@ -62,6 +62,42 @@ TAB_DEFS: list[tuple[str, str]] = [
     (STAGE_REJECTED, "Rejected"),
 ]
 
+# Human Opportunities rail — Worth stays background-only (no UI tab).
+# Awaiting Quotes folds into Quote Ready for display; counts still tracked.
+UI_PIPELINE_TABS: list[tuple[str, str]] = [
+    (STAGE_IN_PIPELINE, "Research"),
+    (STAGE_READY_FOR_QUOTE, "Quote Ready"),
+    (STAGE_READY_FOR_FINANCING, "Underwriting"),
+    (STAGE_AWAITING_LENDER, "Awaiting Lender"),
+    (STAGE_READY_TO_BID, "Ready to Bid"),
+]
+
+
+def ui_pipeline_tabs(counts: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    """Build Opportunities stage rail entries (Upload lists added by templates/routes)."""
+    counts = counts or {}
+    tabs: list[dict[str, Any]] = [
+        {
+            "key": "upload",
+            "label": "Upload lists",
+            "count": None,
+            "href": "/opportunities/upload",
+        }
+    ]
+    for key, label in UI_PIPELINE_TABS:
+        n = int(counts.get(key) or 0)
+        if key == STAGE_READY_FOR_QUOTE:
+            n += int(counts.get(STAGE_AWAITING_QUOTES) or 0)
+        href = {
+            STAGE_IN_PIPELINE: "/opportunities?wf=in_pipeline",
+            STAGE_READY_FOR_QUOTE: "/ops/quote-ready",
+            STAGE_READY_FOR_FINANCING: "/ops/underwriting",
+            STAGE_AWAITING_LENDER: "/ops/awaiting-lender",
+            STAGE_READY_TO_BID: "/opportunities?wf=ready_to_bid",
+        }.get(key, f"/opportunities?wf={key}")
+        tabs.append({"key": key, "label": label, "count": n, "href": href})
+    return tabs
+
 ACTIVE_WORKFLOW_STAGES = {
     STAGE_WORTH_INVESTIGATING,
     STAGE_IN_PIPELINE,

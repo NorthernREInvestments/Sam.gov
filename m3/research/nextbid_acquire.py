@@ -1039,19 +1039,19 @@ def _run_nextbid_acquisition_after_auth(
 
     # Never fall back to unfiltered listings — that re-admits noise for paid detail.
     candidates = list(disc.get("productish") or [])
-    now = datetime.now(timezone.utc)
 
-    def _deadline_open(it: dict) -> bool:
-        raw_dl = it.get("deadline_at")
+    def _deadline_buyable(it: dict) -> str | None:
+        """Refuse past-due and short-lead listings before spending get_opportunity.
+
+        Owner rule: NextBid must bring in ZERO past-due contracts, and must keep
+        ≥ min_lead_days (default 5) for quote → underwrite → bid.
+        """
+        from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
+
+        raw_dl = it.get("deadline_at") or it.get("response_deadline") or it.get("due_date")
         if not raw_dl:
-            return False  # no deadline → do not spend get_opportunity
-        try:
-            dl = datetime.fromisoformat(str(raw_dl).replace("Z", "+00:00"))
-            if dl.tzinfo is None:
-                dl = dl.replace(tzinfo=timezone.utc)
-            return dl >= now
-        except Exception:
-            return False
+            return "deadline_missing"
+        return past_deadline_scrap_reason({"deadline_at": raw_dl})
 
     gated: list[dict[str, Any]] = []
     gate_skips: dict[str, int] = {}
@@ -1060,8 +1060,9 @@ def _run_nextbid_acquisition_after_auth(
         if not ok:
             gate_skips[reason] = gate_skips.get(reason, 0) + 1
             continue
-        if not _deadline_open(it):
-            gate_skips["deadline_not_open"] = gate_skips.get("deadline_not_open", 0) + 1
+        dl_skip = _deadline_buyable(it)
+        if dl_skip:
+            gate_skips[dl_skip.split(":", 1)[0]] = gate_skips.get(dl_skip.split(":", 1)[0], 0) + 1
             continue
         gated.append(it)
     report["detail_pool"] = {

@@ -131,21 +131,53 @@ import re as _re
 # NOTE: maintenance / installation / service *wording* is deliberately NOT a
 # hard kill. Mixed product+service solicitations may contain separately
 # biddable product line items; OpenAI reads the full solicitation and decides
-# (see checklist prompt separable-product rule). Only commodity scope that is
-# never biddable for M3 — chemicals — kills on sight, with perishables.
+# (see checklist prompt separable-product rule). Commodity scope that is
+# never biddable for M3 — chemicals + bulk fuels/petroleum — kills on sight,
+# with perishables.
 _EXCLUDED_SCOPE_RE = _re.compile(
     r"(?i)("
     r"\bchemicals?\b|\bherbicides?\b|\bpesticides?\b|\binsecticides?\b|"
     r"\bfungicides?\b|\bfertilizers?\b|\bdisinfectants?\b|\bsanitizers?\b|"
     r"\bsolvents?\b|\bdegreasers?\b|\bchlorine\b|\banhydrous\s+ammonia\b|"
-    r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b"
+    r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b|"
+    # Bulk oils / lubricants (chemical commodities, not equipment).
+    r"\blubricants?\b|\bmotor\s+oils?\b|\bengine\s+oils?\b|"
+    r"\bfluids?\s+and\s+lubricants?\b|\bhydraulic\s+fluids?\b|"
+    # Bulk fuel / petroleum commodities (not fuel nozzles, pumps, filters, parts).
+    r"\bpetroleum\s+products?\b|\bpetroleum\b|"
+    r"\b(?:aviation|jet)\s+fuel\b|"
+    r"\b(?:diesel|gasoline|petrol|propane|heating\s+oil)\s+fuel\b|"
+    r"\bfuel\s+(?:oil|supply|delivery|deliveries)\b|"
+    r"\b(?:diesel|gasoline|petrol|propane)\b(?!\s*(?:engine|generator|pump|nozzle|"
+    r"filter|hose|tank\s+gauge|line|feed|injector|system|part|kit|pump))"
     r")"
+)
+
+# Fuel *hardware* — never treat as bulk-fuel exclusion.
+_FUEL_HARDWARE_RE = _re.compile(
+    r"(?i)\b(?:fuel|diesel|gasoline|propane)\s*(?:nozzles?|pumps?|filters?|hoses?|"
+    r"lines?|feed\s*lines?|injectors?|gauges?|caps?|senders?|parts?|kits?)\b|"
+    r"\bfuel[\s-]?water\s+separator\b"
 )
 
 
 def excluded_scope_reason(*texts: Any) -> str | None:
-    """Owner commodity scope: no chemical buys (perishables are screened too)."""
+    """Owner commodity scope: no chemical or bulk-fuel buys (perishables too)."""
     blob = " ".join(str(t or "") for t in texts)
+    if _FUEL_HARDWARE_RE.search(blob):
+        # Hardware titles may still mention "fuel" — only kill true chemicals here.
+        m = _re.search(
+            r"(?i)("
+            r"\bchemicals?\b|\bherbicides?\b|\bpesticides?\b|\binsecticides?\b|"
+            r"\bfungicides?\b|\bfertilizers?\b|\bdisinfectants?\b|\bsanitizers?\b|"
+            r"\bsolvents?\b|\bdegreasers?\b|\bchlorine\b|\banhydrous\s+ammonia\b|"
+            r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b"
+            r")",
+            blob,
+        )
+        if m:
+            return f"excluded_scope:{m.group(0).lower()}"
+        return None
     m = _EXCLUDED_SCOPE_RE.search(blob)
     if m:
         return f"excluded_scope:{m.group(0).lower()}"

@@ -1687,14 +1687,12 @@ def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
     scope = excluded_scope_reason(blob) or perishable_food_reason(blob)
     if scope:
         out.append(scope)
-    # Bare milk / fuel commodities that regex lists can miss in short titles.
+    # Bare milk commodities that regex lists can miss in short titles.
     if re.search(r"(?i)\bmilk\b", blob) and not re.search(
         r"(?i)milk\s+(?:crate|jug|carton|dispenser|cooler)\b", blob
     ):
         if not any(str(x).startswith("perishable_food:") for x in out):
             out.append("perishable_food:milk")
-    if re.search(r"(?i)\b(aviation\s+fuel|jet\s+fuel)\b", blob):
-        out.append("excluded_scope:regulated_fuel")
     if raw.get("known_disqualifying_obligation"):
         out.append("known_disqualifying_obligation")
     if _LICENSE_DISQUALIFY_RE.search(blob):

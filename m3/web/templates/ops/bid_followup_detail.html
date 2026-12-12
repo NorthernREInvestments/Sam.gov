@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ thread.title }} · Bid follow-up{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="back-link"><a href="/ops/bid-followups">← Bid follow-ups</a></p>
+<h1>{{ thread.title }}</h1>
+<p class="muted">
+  {% if opportunity %}
+  <a href="/opportunities/{{ opportunity.id }}">{{ opportunity.display_title or opportunity.title }}</a>
+  {% if opportunity.solicitation_number %} · {{ opportunity.solicitation_number }}{% endif %}
+  {% endif %}
+  {% if retain_until %} · retain until {{ retain_until.strftime('%Y-%m-%d') }}{% endif %}
+  {% if status == 'soft_hidden' %} · <span class="badge warn">past active window</span>{% endif %}
+</p>
+
+<section class="thread" style="margin:1rem 0">
+  {% for m in messages %}
+  <article class="thread-msg">
+    <div class="who">{{ m.kind }}{% if m.author_label %} · {{ m.author_label }}{% endif %}</div>
+    <div class="when">{% if m.created_at %}{{ m.created_at.strftime('%Y-%m-%d %H:%M') }}{% endif %}</div>
+    <p style="margin:.45rem 0 0; white-space:pre-wrap">{{ m.body }}</p>
+  </article>
+  {% else %}
+  <p class="empty">No messages yet. Log a call note, question, or answer below.</p>
+  {% endfor %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Add to thread</h2>
+  <form method="post" action="/ops/bid-followups/{{ thread.id }}/message" class="stack">
+    <label class="field"><span>Type</span>
+      <select name="kind">
+        <option value="note">Note</option>
+        <option value="call">Call</option>
+        <option value="question">Question</option>
+        <option value="answer">Answer</option>
+        <option value="email">Email</option>
+      </select>
+    </label>
+    <label class="field"><span>Message</span>
+      <textarea name="body" rows="4" required placeholder="What was asked or answered…"></textarea>
+    </label>
+    <div class="form-actions"><button type="submit" class="btn">Save</button></div>
+  </form>
+</section>
+{% endblock %}

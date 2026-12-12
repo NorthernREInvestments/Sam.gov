@@ -173,6 +173,11 @@ def _should_skip(item: dict[str, Any]) -> str | None:
     title = str(item.get("title") or "")
     if re_search_cancel(title):
         return "cancelled_or_non_solicitation_title"
+    from m3.research.product_discovery_config import excluded_scope_reason
+
+    scope = excluded_scope_reason(title, item.get("description"), item.get("buyer_name"))
+    if scope:
+        return scope
     if listing_prefilter(item) == "exclude":
         return "listing_prefilter_exclude"
     req = str(item.get("requirement_class") or "").strip().lower()
@@ -255,6 +260,11 @@ def promote_kept_nextbid_packages(
                 continue
 
             enriched = enrich_deadline_from_evidence(item)
+            if not enriched.get("deadline_at"):
+                stats["skipped"] += 1
+                if len(stats["skip_reasons"]) < 40:
+                    stats["skip_reasons"].append(f"{item.get('external_key')}:deadline_missing")
+                continue
             past = past_deadline_scrap_reason(enriched)
             if past:
                 stats["skipped"] += 1
@@ -597,6 +607,13 @@ def promote_paid_nextbid_into_free_funnel(
             else detail.get("state"),
         }
         enriched = enrich_deadline_from_evidence(item)
+        # Hard rule: never create a NextBid opportunity without a usable deadline,
+        # and never admit past-due / short-lead seats (min_lead_days).
+        if not enriched.get("deadline_at"):
+            paid_stats["skipped"] += 1
+            if len(paid_stats["skip_reasons"]) < 30:
+                paid_stats["skip_reasons"].append(f"{nb}:deadline_missing")
+            continue
         past = past_deadline_scrap_reason(enriched)
         if past:
             # Still hydrate any existing SAM/free seat that shares the sol #.

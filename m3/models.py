@@ -1113,6 +1113,50 @@ class ProcurementSourceLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class BidFollowupThread(Base):
+    """Sam bid follow-up correspondence tied to an opportunity (and optional supplier)."""
+
+    __tablename__ = "bid_followup_threads"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    opportunity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id"), index=True
+    )
+    supplier_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("suppliers.id"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(255), default="Bid follow-up")
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)  # active | soft_hidden
+    contract_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Keep available until 6 months after contract complete; then soft-hide from active lists.
+    retain_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class BidFollowupMessage(Base):
+    """One Q&A / note / reply in a bid follow-up thread."""
+
+    __tablename__ = "bid_followup_messages"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    thread_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("bid_followup_threads.id"), index=True
+    )
+    # note | question | answer | call | email
+    kind: Mapped[str] = mapped_column(String(32), default="note", index=True)
+    body: Mapped[str] = mapped_column(Text, default="")
+    author_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    author_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    meta: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class CommandCenterSession(Base):
     """Owner AI command-center conversation — temporary criteria stay session-scoped."""
 
