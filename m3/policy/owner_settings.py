@@ -66,7 +66,7 @@ def default_owner_settings() -> dict[str, Any]:
             "dla_public": False,  # pending activation
             "free_state_local": False,  # parked — re-enable with financing
             "nextbid": False,  # emergency lock
-            "fedsift": False,  # not production-enabled
+            "fedsift": True,  # owner-unlocked when FEDSIFT_ENABLED + token on Railway
         },
         "updated_at": None,
         "updated_by": None,

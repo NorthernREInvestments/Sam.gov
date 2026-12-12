@@ -1,49 +1,81 @@
-"""FedSift read-only intake (P5) — offline / flagged off by default.
+"""FedSift read-only intake via MCP (personal access token / bearer).
 
-Owner rules:
-- Not production-enabled until separate approval.
-- Read-only discovery + optional historical assists; no AI matrix auto-calls.
-- No company-profile / NAICS gate as eligibility for what M3 may evaluate.
-- Federal-only while ``federal_only_mode`` is on.
-- Merge into canonical opportunities via ``source_refs`` (never overwrite provenance).
+Owner unlock: ``FEDSIFT_ENABLED=true`` + ``FEDSIFT_API_TOKEN`` on Railway.
+Uses Streamable HTTP MCP at ``FEDSIFT_MCP_URL`` (default api.fedsift.app/api/mcp).
+Read-only discovery only — never propose_change / pipeline writes from M3.
+NextBid stays separately locked.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import threading
+import uuid
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from m3.config import get_settings
 from m3.policy.owner_settings import load_owner_settings
 
 SOURCE_KEY = "fedsift"
+DEFAULT_MCP_URL = "https://api.fedsift.app/api/mcp"
+
+# Soft local counters (FedSift also enforces 60/min · 1000/day server-side).
+_rate_lock = threading.Lock()
+_day_key: str | None = None
+_day_count: int = 0
+_minute_key: str | None = None
+_minute_count: int = 0
 
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _token() -> str:
+    return (get_settings().fedsift_api_token or "").strip()
+
+
+def _mcp_url() -> str:
+    return (get_settings().fedsift_mcp_url or DEFAULT_MCP_URL).strip() or DEFAULT_MCP_URL
+
+
 def fedsift_enabled() -> bool:
+    """Live when Railway flag + personal access token are both set."""
     settings = get_settings()
     if not bool(getattr(settings, "fedsift_enabled", False)):
         return False
-    prefs = (load_owner_settings().get("source_preferences") or {})
-    return bool(prefs.get("fedsift"))
+    return bool(_token())
 
 
 def fedsift_status() -> dict[str, Any]:
     settings = get_settings()
+    prefs = (load_owner_settings().get("source_preferences") or {})
+    enabled = fedsift_enabled()
     return {
-        "enabled": fedsift_enabled(),
+        "enabled": enabled,
         "config_flag": bool(getattr(settings, "fedsift_enabled", False)),
-        "owner_preference": bool((load_owner_settings().get("source_preferences") or {}).get("fedsift")),
+        "token_configured": bool(_token()),
+        "mcp_url": _mcp_url(),
+        "owner_preference": bool(prefs.get("fedsift")),
         "read_only": True,
-        "production_authorized": False,
+        "production_authorized": enabled,
         "federal_only": bool(getattr(settings, "federal_only_mode", True)),
-        "note": "FedSift stays off until owner enables config + source preference.",
-        "metered_calls_forbidden": not fedsift_enabled(),
+        "rate_limits": {
+            "per_minute": int(getattr(settings, "fedsift_per_minute_limit", 60) or 60),
+            "per_day": int(getattr(settings, "fedsift_daily_call_limit", 1000) or 1000),
+            "day_used": _day_count if _day_key == date.today().isoformat() else 0,
+        },
+        "note": (
+            "FedSift live (bearer MCP). Read-only discovery into canonical pipeline."
+            if enabled
+            else "Set FEDSIFT_ENABLED=true and FEDSIFT_API_TOKEN to unlock."
+        ),
+        "metered_calls_forbidden": not enabled,
+        "nextbid_still_locked": True,
     }
 
 
@@ -51,6 +83,130 @@ def cache_dir() -> Path:
     p = get_settings().data_root() / "fedsift_cache"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _rate_allow() -> tuple[bool, str | None]:
+    global _day_key, _day_count, _minute_key, _minute_count
+    settings = get_settings()
+    day_lim = int(getattr(settings, "fedsift_daily_call_limit", 1000) or 1000)
+    min_lim = int(getattr(settings, "fedsift_per_minute_limit", 60) or 60)
+    now = datetime.now(timezone.utc)
+    day = now.date().isoformat()
+    minute = now.strftime("%Y-%m-%dT%H:%M")
+    with _rate_lock:
+        if _day_key != day:
+            _day_key = day
+            _day_count = 0
+        if _minute_key != minute:
+            _minute_key = minute
+            _minute_count = 0
+        if _day_count >= day_lim:
+            return False, "fedsift_daily_limit"
+        if _minute_count >= min_lim:
+            return False, "fedsift_per_minute_limit"
+        _day_count += 1
+        _minute_count += 1
+        return True, None
+
+
+def mcp_call(
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = 45.0,
+) -> dict[str, Any]:
+    """JSON-RPC style MCP request with bearer token (Streamable HTTP)."""
+    if not fedsift_enabled():
+        return {"ok": False, "error": "fedsift_disabled"}
+    ok_rate, why = _rate_allow()
+    if not ok_rate:
+        return {"ok": False, "error": why or "fedsift_rate_limited"}
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": str(uuid.uuid4()),
+        "method": method,
+        "params": params or {},
+    }
+    headers = {
+        "Authorization": f"Bearer {_token()}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            resp = client.post(_mcp_url(), json=payload, headers=headers)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+
+    body_text = resp.text or ""
+    parsed: Any = None
+    # Streamable HTTP may return SSE lines; take last JSON object if needed.
+    if body_text.strip().startswith("{"):
+        try:
+            parsed = json.loads(body_text)
+        except Exception:
+            parsed = None
+    if parsed is None and "data:" in body_text:
+        for line in reversed(body_text.splitlines()):
+            line = line.strip()
+            if line.startswith("data:"):
+                chunk = line[5:].strip()
+                if chunk and chunk != "[DONE]":
+                    try:
+                        parsed = json.loads(chunk)
+                        break
+                    except Exception:
+                        continue
+
+    store = cache_dir() / f"mcp_{method.replace('/', '_')}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+    try:
+        store.write_text(
+            json.dumps(
+                {
+                    "at": _utc(),
+                    "method": method,
+                    "status_code": resp.status_code,
+                    "body": parsed if parsed is not None else body_text[:8000],
+                },
+                indent=2,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    if resp.status_code >= 400:
+        return {
+            "ok": False,
+            "error": f"http_{resp.status_code}",
+            "body": (body_text or "")[:400],
+            "store": str(store),
+        }
+    if isinstance(parsed, dict) and parsed.get("error"):
+        err = parsed.get("error")
+        return {
+            "ok": False,
+            "error": str((err or {}).get("message") or err)[:200],
+            "rpc": parsed,
+            "store": str(store),
+        }
+    return {
+        "ok": True,
+        "result": (parsed or {}).get("result") if isinstance(parsed, dict) else parsed,
+        "raw": parsed,
+        "store": str(store),
+        "status_code": resp.status_code,
+    }
+
+
+def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Invoke an MCP tool (read-only tools only from M3)."""
+    blocked = {"propose_change", "apply_change", "delete", "overwrite"}
+    if name in blocked or name.startswith("propose_"):
+        return {"ok": False, "error": "write_tool_forbidden_read_only"}
+    return mcp_call("tools/call", {"name": name, "arguments": arguments or {}})
 
 
 def normalize_fedsift_notice(raw: dict[str, Any]) -> dict[str, Any]:
@@ -65,10 +221,13 @@ def normalize_fedsift_notice(raw: dict[str, Any]) -> dict[str, Any]:
         "solicitation_number": sol or None,
         "notice_id": notice_id or None,
         "title": title,
-        "deadline_at": raw.get("deadline_at") or raw.get("responseDeadline"),
-        "buyer_name": raw.get("agency") or raw.get("buyer_name"),
+        "deadline_at": raw.get("deadline_at")
+        or raw.get("responseDeadline")
+        or raw.get("response_deadline")
+        or raw.get("due_date"),
+        "buyer_name": raw.get("agency") or raw.get("buyer_name") or raw.get("department"),
         "set_aside": raw.get("set_aside") or raw.get("setAside"),
-        "official_url": raw.get("url") or raw.get("sam_url"),
+        "official_url": raw.get("url") or raw.get("sam_url") or raw.get("link"),
         "jurisdiction": "federal",
         "source_refs": [
             {
@@ -83,13 +242,45 @@ def normalize_fedsift_notice(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_items_from_tool_result(result: Any) -> list[dict[str, Any]]:
+    """Best-effort unwrap of MCP tool payloads into notice dicts."""
+    if result is None:
+        return []
+    if isinstance(result, list):
+        return [r for r in result if isinstance(r, dict)]
+    if not isinstance(result, dict):
+        return []
+    for key in ("items", "opportunities", "results", "notices", "matches", "data"):
+        val = result.get(key)
+        if isinstance(val, list):
+            return [r for r in val if isinstance(r, dict)]
+    # MCP content blocks: [{type:text, text:"...json..."}]
+    content = result.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and text.strip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    continue
+                return _extract_items_from_tool_result(parsed)
+            if isinstance(block.get("data"), (dict, list)):
+                return _extract_items_from_tool_result(block.get("data"))
+    if any(k in result for k in ("title", "solicitation_number", "solicitationNumber", "notice_id")):
+        return [result]
+    return []
+
+
 def discover_federal_matches(
     *,
     query: str | None = None,
     limit: int = 25,
     allow_network: bool = False,
 ) -> dict[str, Any]:
-    """Discovery entrypoint. Hard-stops when disabled or network not allowed."""
+    """Discovery via FedSift ``search_opportunities`` (read-only)."""
     status = fedsift_status()
     if not status["enabled"]:
         return {
@@ -104,21 +295,73 @@ def discover_federal_matches(
             "skipped": "network_disabled_offline_build",
             "status": status,
             "items": [],
-            "note": "Live FedSift HTTP is not wired until owner unlock; use import_normalized_batch for fixtures.",
+            "note": "Pass allow_network=True for live MCP search.",
         }
-    # Placeholder for future HTTP client — never invent live calls here.
+
+    lim = max(1, min(int(limit or 25), 50))
+    q = (query or "").strip() or "solicitation supply OR equipment OR product"
+    tool = call_tool(
+        "search_opportunities",
+        {
+            "keyword": q,
+            "query": q,
+            "limit": lim,
+            "max_results": lim,
+        },
+    )
+    if not tool.get("ok"):
+        return {
+            "ok": False,
+            "error": tool.get("error") or "search_failed",
+            "status": status,
+            "items": [],
+            "tool": tool,
+        }
+
+    raw_items = _extract_items_from_tool_result(tool.get("result"))
+    items = [normalize_fedsift_notice(r) for r in raw_items[:lim]]
+    path = cache_dir() / f"discover_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+    path.write_text(
+        json.dumps({"at": _utc(), "query": q, "count": len(items), "items": items}, indent=2, default=str),
+        encoding="utf-8",
+    )
     return {
-        "ok": False,
-        "skipped": "http_client_not_authorized",
+        "ok": True,
+        "query": q,
+        "count": len(items),
+        "items": items,
+        "cache_path": str(path),
         "status": status,
-        "items": [],
-        "query": query,
-        "limit": limit,
+        "tool_store": tool.get("store"),
+    }
+
+
+def get_opportunity_detail(notice_id: str) -> dict[str, Any]:
+    """Fetch one notice via FedSift ``get_opportunity``."""
+    if not fedsift_enabled():
+        return {"ok": False, "error": "fedsift_disabled"}
+    nid = str(notice_id or "").strip()
+    if not nid:
+        return {"ok": False, "error": "missing_notice_id"}
+    tool = call_tool("get_opportunity", {"id": nid, "notice_id": nid, "opportunity_id": nid})
+    if not tool.get("ok"):
+        return {"ok": False, "error": tool.get("error"), "tool": tool}
+    items = _extract_items_from_tool_result(tool.get("result"))
+    notice = items[0] if items else (tool.get("result") if isinstance(tool.get("result"), dict) else {})
+    if not isinstance(notice, dict):
+        notice = {}
+    return {
+        "ok": True,
+        "notice": normalize_fedsift_notice(notice),
+        "tool_store": tool.get("store"),
     }
 
 
 def import_normalized_batch(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Offline merge helper: normalize fixture/API rows for save_opportunity later."""
+    """Offline/fixture merge helper: normalize rows for save_opportunity later."""
+    if not fedsift_enabled() and not rows:
+        return {"ok": False, "skipped": "fedsift_disabled", "items": []}
+    # Allow fixture import when disabled only if explicitly empty-check — keep gated.
     if not fedsift_enabled():
         return {"ok": False, "skipped": "fedsift_disabled", "items": []}
     items = [normalize_fedsift_notice(r) for r in rows if isinstance(r, dict)]
@@ -128,12 +371,7 @@ def import_normalized_batch(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def merge_fedsift_ref_onto_opportunity(opp: Any, notice: dict[str, Any]) -> dict[str, Any]:
-    """Attach FedSift provenance onto an existing opportunity without wiping other sources.
-
-    Also stamps the shared federal pipeline so FedSift rows enter the same
-    disposition → Quote Ready → underwriting → lender path as SAM/NextBid.
-    Does not enable FedSift spend.
-    """
+    """Attach FedSift provenance onto an existing opportunity without wiping other sources."""
     raw = dict(opp.raw_evidence) if isinstance(getattr(opp, "raw_evidence", None), dict) else {}
     raw["fedsift"] = {
         "last_seen_at": _utc(),
@@ -166,4 +404,50 @@ def merge_fedsift_ref_onto_opportunity(opp: Any, notice: dict[str, Any]) -> dict
         "source_refs": len(refs),
         "pipeline": stamped,
         "downstream": stamped.get("downstream"),
+    }
+
+
+def admit_discovered_notices(
+    db: Any,
+    notices: list[dict[str, Any]],
+    *,
+    owner: Any,
+    enqueue: bool = True,
+) -> dict[str, Any]:
+    """Persist FedSift notices into canonical opportunities (dedupe by external_key)."""
+    from m3.research.auto_pipeline import enqueue_auto_pipeline
+    from m3.research.federal_intake import prepare_save_item_from_notice, stamp_canonical_pipeline
+    from m3.services import save_opportunity
+
+    created = updated = enqueued = 0
+    errors: list[str] = []
+    for notice in notices:
+        if not isinstance(notice, dict):
+            continue
+        try:
+            item = prepare_save_item_from_notice(notice)
+            opp = save_opportunity(db, item, owner, data_origin="operator")
+            stamp_canonical_pipeline(
+                opp,
+                source_key=SOURCE_KEY,
+                notice=notice,
+                actor="fedsift_admit",
+            )
+            merge_fedsift_ref_onto_opportunity(opp, notice)
+            db.add(opp)
+            if enqueue:
+                enqueue_auto_pipeline(opp, reason="fedsift_discover_admit")
+                enqueued += 1
+            db.commit()
+            created += 1
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            errors.append(f"{type(exc).__name__}:{exc}"[:160])
+            if len(errors) >= 20:
+                break
+    return {
+        "ok": True,
+        "created_or_updated": created + updated,
+        "enqueued": enqueued,
+        "errors": errors,
     }

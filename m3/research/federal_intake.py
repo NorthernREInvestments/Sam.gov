@@ -98,10 +98,12 @@ def federal_intake_status() -> dict[str, Any]:
             },
             "fedsift": {
                 "enabled": bool(fedsift.get("enabled")),
-                "role": "supplemental_read_only_federal",
+                "role": "supplemental_read_only_federal_mcp",
                 "production_authorized": bool(fedsift.get("production_authorized")),
                 "enters_canonical_via": "stamp_canonical_pipeline",
                 "attachment_fallback": "sam_gov_api_when_missing",
+                "auth": "bearer_personal_access_token",
+                "rate_limits": fedsift.get("rate_limits"),
                 "detail": fedsift,
             },
             "state_local": {
@@ -112,6 +114,7 @@ def federal_intake_status() -> dict[str, Any]:
         },
         "locks_preserved": {
             "nextbid_locked": not bool(nextbid.get("unlocked")),
+            # FedSift may be owner-unlocked; NextBid emergency stop still required.
             "fedsift_off": not bool(fedsift.get("enabled")),
             "openai_live_ceilings_unchanged": True,
         },

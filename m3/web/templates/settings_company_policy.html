@@ -50,7 +50,7 @@
     <label class="checks"><input type="checkbox" name="source_dla_public" value="1" {% if policy.source_preferences.dla_public %}checked{% endif %}> DLA public (activation still required separately)</label>
     <label class="checks"><input type="checkbox" name="source_free_state_local" value="1" {% if policy.source_preferences.free_state_local %}checked{% endif %}> Free state/local</label>
     <label class="checks"><input type="checkbox" name="source_nextbid" value="1" {% if policy.source_preferences.nextbid %}checked{% endif %}> NextBid (emergency lock — keep off)</label>
-    <label class="checks"><input type="checkbox" name="source_fedsift" value="1" {% if policy.source_preferences.fedsift %}checked{% endif %}> FedSift (config flag also required — keep off)</label>
+    <label class="checks"><input type="checkbox" name="source_fedsift" value="1" {% if policy.source_preferences.fedsift %}checked{% endif %}> FedSift (requires FEDSIFT_ENABLED + API token; read-only MCP)</label>
   </div>
 
   <h2>Default search criteria</h2>

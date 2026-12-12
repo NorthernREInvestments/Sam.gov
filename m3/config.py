@@ -98,8 +98,13 @@ class Settings(BaseSettings):
     research_max_retries: int = 2
     # General attachment ceiling. Catalog price lists use catalog_max_bytes() (512 MB).
     upload_max_bytes: int = 50 * 1024 * 1024
-    # FedSift (read-only supplemental federal). Default OFF — owner unlock separate.
+    # FedSift (read-only supplemental federal). Owner unlock: FEDSIFT_ENABLED + token.
     fedsift_enabled: bool = False
+    fedsift_api_token: str = ""
+    fedsift_mcp_url: str = "https://api.fedsift.app/api/mcp"
+    # Soft rate awareness (FedSift publishes 60/min · 1000/day)
+    fedsift_daily_call_limit: int = 1000
+    fedsift_per_minute_limit: int = 60
     # NextBid Data API (paid; never log the key)
     nextbid_api_key: str = ""
     # Default OFF + emergency stop ON (Build 002J fail-closed)

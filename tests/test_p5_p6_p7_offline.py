@@ -31,9 +31,10 @@ from m3.research.workflow import (
 )
 
 
-def test_fedsift_disabled_by_default(monkeypatch, tmp_path):
+def test_fedsift_disabled_without_token(monkeypatch, tmp_path):
     monkeypatch.setenv("M3_DATA_ROOT", str(tmp_path))
-    monkeypatch.setenv("M3_FEDSIFT_ENABLED", "false")
+    monkeypatch.setenv("FEDSIFT_ENABLED", "true")
+    monkeypatch.setenv("FEDSIFT_API_TOKEN", "")
     try:
         from m3.config import get_settings
 
@@ -43,10 +44,28 @@ def test_fedsift_disabled_by_default(monkeypatch, tmp_path):
     assert fedsift_enabled() is False
     st = fedsift_status()
     assert st["enabled"] is False
-    assert st["production_authorized"] is False
+    assert st["token_configured"] is False
     disc = discover_federal_matches(query="cones", allow_network=True)
     assert disc["ok"] is False
     assert disc.get("skipped") == "fedsift_disabled"
+
+
+def test_fedsift_enabled_with_flag_and_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("M3_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("FEDSIFT_ENABLED", "true")
+    monkeypatch.setenv("FEDSIFT_API_TOKEN", "test-token-not-real")
+    try:
+        from m3.config import get_settings
+
+        get_settings.cache_clear()
+    except Exception:
+        pass
+    assert fedsift_enabled() is True
+    st = fedsift_status()
+    assert st["enabled"] is True
+    assert st["production_authorized"] is True
+    assert st["read_only"] is True
+    assert st["nextbid_still_locked"] is True
 
 
 def test_fedsift_normalize_and_merge_offline():
@@ -79,7 +98,17 @@ def test_nextbid_safeguards_stay_locked():
     assert locked["ok"] is True
 
 
-def test_federal_intake_status_locks():
+def test_federal_intake_status_locks(monkeypatch, tmp_path):
+    monkeypatch.setenv("M3_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("FEDSIFT_ENABLED", "false")
+    monkeypatch.setenv("FEDSIFT_API_TOKEN", "")
+    monkeypatch.delenv("FEDSIFT_API_TOKEN", raising=False)
+    try:
+        from m3.config import get_settings
+
+        get_settings.cache_clear()
+    except Exception:
+        pass
     st = federal_intake_status()
     assert st["locks_preserved"]["nextbid_locked"] is True
     assert st["locks_preserved"]["fedsift_off"] is True

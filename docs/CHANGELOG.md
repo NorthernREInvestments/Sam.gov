@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — FedSift live unlock (read-only MCP bearer)
+
+- Owner Railway vars: `FEDSIFT_ENABLED`, `FEDSIFT_API_TOKEN`, `FEDSIFT_MCP_URL`.
+- Live client calls FedSift MCP (`search_opportunities` / `get_opportunity`) with bearer token; soft 60/min · 1000/day awareness; admits into canonical pipeline.
+- Read-only only (no propose_change). NextBid remains emergency-stopped.
+
 ## 2026-12-12 — Pre-ops readiness bar (commercial + docs + checklist)
 
 - Commercial market pricing: opportunity-specific benchmarks (catalogs if available, public manufacturer/distributor/retailer, comparables); small per-MPN reuse cache; **not** acquisition cost; exhausted → document limitation, do not auto-reject; no bulk catalog downloads.
