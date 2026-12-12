@@ -652,20 +652,18 @@ def promote_paid_nextbid_into_free_funnel(
             promoted += 1
             continue
         try:
-            existed = (
-                db.query(Opportunity)
-                .filter(Opportunity.external_key == ek)
-                .one_or_none()
+            from m3.research.federal_intake import find_canonical_federal_opportunity
+
+            existed, _match = find_canonical_federal_opportunity(
+                db,
+                {
+                    "external_key": ek,
+                    "solicitation_number": item.get("solicitation_number"),
+                    "notice_id": item.get("notice_id"),
+                    "nb_id": nb,
+                    "buyer_name": item.get("buyer_name"),
+                },
             )
-            # Also match SAM seat by solicitation when present
-            sol = str(item.get("solicitation_number") or "").strip()
-            if existed is None and sol:
-                existed = (
-                    db.query(Opportunity)
-                    .filter(Opportunity.solicitation_number == sol)
-                    .order_by(Opportunity.updated_at.desc())
-                    .first()
-                )
             if existed is not None and _already_promoted(existed, hit):
                 paid_stats["skipped"] += 1
                 continue
@@ -855,19 +853,18 @@ def promote_verified_fits_to_funnel(
             stats["created"] += 1
             continue
         try:
-            existed = (
-                db.query(Opportunity)
-                .filter(Opportunity.external_key == ek)
-                .one_or_none()
+            from m3.research.federal_intake import find_canonical_federal_opportunity
+
+            existed, _match = find_canonical_federal_opportunity(
+                db,
+                {
+                    "external_key": ek,
+                    "solicitation_number": item.get("solicitation_number"),
+                    "notice_id": item.get("notice_id"),
+                    "nb_id": nb,
+                    "buyer_name": item.get("buyer_name"),
+                },
             )
-            sol = str(item.get("solicitation_number") or "").strip()
-            if existed is None and sol:
-                existed = (
-                    db.query(Opportunity)
-                    .filter(Opportunity.solicitation_number == sol)
-                    .order_by(Opportunity.updated_at.desc())
-                    .first()
-                )
             save_item = {
                 "external_key": ek if existed is None else (existed.external_key or ek),
                 "title": item.get("title"),

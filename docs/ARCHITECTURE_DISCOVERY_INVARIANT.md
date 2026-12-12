@@ -30,3 +30,14 @@
 ## Display vs discovery
 
 The Opportunities UI may default to showing tangible product-resale classifications. Toggling that filter must not change the underlying discovered population stored on the research run.
+
+## Federal sources — one pipeline (permanent)
+
+Companion: `docs/FEDERAL_UNIFIED_DISCOVERY.md`.
+
+- **SAM CSV** = primary daily discovery (screen + disposition every row; retain upload intro).
+- **NextBid** = supplemental gap discovery; dedupe/merge before create; stay locked until owner unlock.
+- **FedSift** = read-only supplemental discovery + research; **not** a qualification authority (ignore scores/NAICS/auto-assessments for gates).
+- Cross-source dedupe **before** paid calls, attachment downloads, and OpenAI.
+- One canonical opportunity record; accumulate `source_refs`; flag conflicts; official SAM solicitation controls.
+- Same research-complete → Ready for Quote standard regardless of source.

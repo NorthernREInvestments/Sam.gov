@@ -2070,6 +2070,11 @@ def promote_kept_to_opportunities(
                         try:
                             from m3.research.federal_intake import stamp_canonical_pipeline
 
+                            _list_meta = (
+                                it.get("list_meta")
+                                if isinstance(it.get("list_meta"), dict)
+                                else {}
+                            )
                             stamp_canonical_pipeline(
                                 opp,
                                 source_key=str(source_key or "sam_csv").strip().lower()
@@ -2079,6 +2084,22 @@ def promote_kept_to_opportunities(
                                     "solicitation_number": getattr(
                                         opp, "solicitation_number", None
                                     ),
+                                    "title": getattr(opp, "title", None),
+                                    "buyer_name": getattr(opp, "buyer_name", None),
+                                    "set_aside": getattr(opp, "set_aside", None),
+                                    "official_url": getattr(opp, "official_url", None),
+                                    "sam_upload": {
+                                        "filename": (
+                                            it.get("import_filename")
+                                            or it.get("sheet_filename")
+                                            or _list_meta.get("file")
+                                        ),
+                                        "file_sha256": (
+                                            it.get("import_file_sha256")
+                                            or it.get("file_sha256")
+                                            or _list_meta.get("file_sha256")
+                                        ),
+                                    },
                                 },
                                 actor="sam_free_source_keep",
                             )

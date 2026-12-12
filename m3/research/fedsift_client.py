@@ -2,7 +2,18 @@
 
 Owner unlock: ``FEDSIFT_ENABLED=true`` + ``FEDSIFT_API_TOKEN`` on Railway.
 Uses Streamable HTTP MCP at ``FEDSIFT_MCP_URL`` (default api.fedsift.app/api/mcp).
-Read-only discovery only — never propose_change / pipeline writes from M3.
+
+Roles (supplemental only):
+  - Additional federal solicitation discovery
+  - Historical award / prior-winner / competition / pricing intelligence
+  - Gap-find vs daily SAM uploads and NextBid
+
+FedSift is NOT a qualification authority. NAICS profiles, opportunity scores,
+and automated assessments must never gate M3 screening or research-complete.
+Do not auto-run FedSift compliance assessments or FedSift AI research — M3
+evaluates the official solicitation independently.
+
+Read-only discovery/research only — never propose_change / pipeline writes.
 NextBid stays separately locked.
 """
 
@@ -70,10 +81,14 @@ def fedsift_status() -> dict[str, Any]:
             "day_used": _day_count if _day_key == date.today().isoformat() else 0,
         },
         "note": (
-            "FedSift live (bearer MCP). Read-only discovery into canonical pipeline."
+            "FedSift live (bearer MCP). Read-only supplemental discovery/research "
+            "into the canonical pipeline. Not a qualification authority."
             if enabled
             else "Set FEDSIFT_ENABLED=true and FEDSIFT_API_TOKEN to unlock."
         ),
+        "not_qualification_authority": True,
+        "auto_compliance_forbidden": True,
+        "auto_ai_research_forbidden": True,
         "metered_calls_forbidden": not enabled,
         "nextbid_still_locked": True,
     }
@@ -202,18 +217,47 @@ def mcp_call(
 
 
 def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Invoke an MCP tool (read-only tools only from M3)."""
-    blocked = {"propose_change", "apply_change", "delete", "overwrite"}
-    if name in blocked or name.startswith("propose_"):
-        return {"ok": False, "error": "write_tool_forbidden_read_only"}
-    return mcp_call("tools/call", {"name": name, "arguments": arguments or {}})
+    """Invoke an MCP tool (read-only discovery/research tools only from M3)."""
+    n = str(name or "").strip()
+    n_l = n.lower()
+    blocked = {
+        "propose_change",
+        "apply_change",
+        "delete",
+        "overwrite",
+        "run_compliance",
+        "compliance_assessment",
+        "ai_research",
+        "generate_assessment",
+        "auto_qualify",
+    }
+    if (
+        n in blocked
+        or n.startswith("propose_")
+        or "compliance" in n_l
+        or n_l.endswith("_assess")
+        or "ai_research" in n_l
+        or "auto_qual" in n_l
+    ):
+        return {"ok": False, "error": "write_or_auto_assess_tool_forbidden_read_only"}
+    return mcp_call("tools/call", {"name": n, "arguments": arguments or {}})
 
 
 def normalize_fedsift_notice(raw: dict[str, Any]) -> dict[str, Any]:
-    """Map a FedSift-shaped notice into M3 opportunity-ish fields (no network)."""
+    """Map a FedSift-shaped notice into M3 opportunity-ish fields (no network).
+
+    Scores / NAICS profiles / FedSift assessments are kept as advisory evidence
+    only and must never drive M3 qualification gates.
+    """
     notice_id = str(raw.get("notice_id") or raw.get("noticeId") or raw.get("id") or "").strip()
     sol = str(raw.get("solicitation_number") or raw.get("solicitationNumber") or notice_id).strip()
     title = str(raw.get("title") or raw.get("name") or "Untitled").strip()
+    advisory = {
+        "score": raw.get("score") or raw.get("opportunity_score") or raw.get("match_score"),
+        "naics_profile": raw.get("naics_profile") or raw.get("naicsProfile") or raw.get("naics"),
+        "assessment": raw.get("assessment") or raw.get("compliance") or raw.get("ai_summary"),
+        "not_qualification_authority": True,
+    }
     return {
         "external_key": f"fedsift:{notice_id or sol}",
         "source_key": SOURCE_KEY,
@@ -229,6 +273,8 @@ def normalize_fedsift_notice(raw: dict[str, Any]) -> dict[str, Any]:
         "set_aside": raw.get("set_aside") or raw.get("setAside"),
         "official_url": raw.get("url") or raw.get("sam_url") or raw.get("link"),
         "jurisdiction": "federal",
+        "fedsift_advisory": advisory,
+        "not_qualification_authority": True,
         "source_refs": [
             {
                 "source": SOURCE_KEY,
@@ -236,6 +282,7 @@ def normalize_fedsift_notice(raw: dict[str, Any]) -> dict[str, Any]:
                 "solicitation_number": sol or None,
                 "fetched_at": _utc(),
                 "read_only": True,
+                "not_qualification_authority": True,
             }
         ],
         "raw_fedsift": {k: raw.get(k) for k in list(raw)[:40]},
@@ -372,11 +419,17 @@ def import_normalized_batch(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def merge_fedsift_ref_onto_opportunity(opp: Any, notice: dict[str, Any]) -> dict[str, Any]:
     """Attach FedSift provenance onto an existing opportunity without wiping other sources."""
+    notice = notice if isinstance(notice, dict) else {}
     raw = dict(opp.raw_evidence) if isinstance(getattr(opp, "raw_evidence", None), dict) else {}
     raw["fedsift"] = {
         "last_seen_at": _utc(),
         "notice_id": notice.get("notice_id"),
         "title": notice.get("title"),
+        "advisory_only": True,
+        "not_qualification_authority": True,
+        "advisory": notice.get("fedsift_advisory")
+        if isinstance(notice.get("fedsift_advisory"), dict)
+        else {},
     }
     opp.raw_evidence = raw
     try:
@@ -391,7 +444,7 @@ def merge_fedsift_ref_onto_opportunity(opp: Any, notice: dict[str, Any]) -> dict
     stamped = stamp_canonical_pipeline(
         opp,
         source_key=SOURCE_KEY,
-        notice=notice if isinstance(notice, dict) else {},
+        notice=notice,
         actor="fedsift_merge",
     )
     refs = (
@@ -404,6 +457,7 @@ def merge_fedsift_ref_onto_opportunity(opp: Any, notice: dict[str, Any]) -> dict
         "source_refs": len(refs),
         "pipeline": stamped,
         "downstream": stamped.get("downstream"),
+        "not_qualification_authority": True,
     }
 
 
@@ -414,32 +468,29 @@ def admit_discovered_notices(
     owner: Any,
     enqueue: bool = True,
 ) -> dict[str, Any]:
-    """Persist FedSift notices into canonical opportunities (dedupe by external_key)."""
-    from m3.research.auto_pipeline import enqueue_auto_pipeline
-    from m3.research.federal_intake import prepare_save_item_from_notice, stamp_canonical_pipeline
-    from m3.services import save_opportunity
+    """Admit FedSift notices with cross-source dedupe (merge into SAM/NextBid rows)."""
+    from m3.research.federal_intake import admit_or_merge_federal_notice
 
-    created = updated = enqueued = 0
+    created = merged = enqueued = 0
     errors: list[str] = []
     for notice in notices:
         if not isinstance(notice, dict):
             continue
         try:
-            item = prepare_save_item_from_notice(notice)
-            opp = save_opportunity(db, item, owner, data_origin="operator")
-            stamp_canonical_pipeline(
-                opp,
+            out = admit_or_merge_federal_notice(
+                db,
+                notice,
+                owner=owner,
                 source_key=SOURCE_KEY,
-                notice=notice,
+                enqueue=enqueue,
                 actor="fedsift_admit",
             )
-            merge_fedsift_ref_onto_opportunity(opp, notice)
-            db.add(opp)
-            if enqueue:
-                enqueue_auto_pipeline(opp, reason="fedsift_discover_admit")
-                enqueued += 1
-            db.commit()
-            created += 1
+            if out.get("created"):
+                created += 1
+                if out.get("enqueued"):
+                    enqueued += 1
+            else:
+                merged += 1
         except Exception as exc:  # noqa: BLE001
             db.rollback()
             errors.append(f"{type(exc).__name__}:{exc}"[:160])
@@ -447,7 +498,11 @@ def admit_discovered_notices(
                 break
     return {
         "ok": True,
-        "created_or_updated": created + updated,
+        "created": created,
+        "merged": merged,
+        "created_or_updated": created + merged,
         "enqueued": enqueued,
         "errors": errors,
+        "dedupe_before_create": True,
+        "not_qualification_authority": True,
     }

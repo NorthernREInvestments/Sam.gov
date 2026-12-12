@@ -3,7 +3,8 @@
 **Status:** Permanent operating standard  
 **Adopted:** Build 002Q (2026-11-22)  
 **Applies to:** All future procurement builds unless explicitly superseded by owner written authorization  
-**Strategy companion (2026-12-04):** `M3_PROCUREMENT_STRATEGY_AND_QUALIFICATION_DIRECTIVE.md` — business selection, research-complete vs documents-read, Worth Reviewing package, weekend operating objective. Owner threshold override (`$10k and up, no top limit`) in that file supersedes any `$100k` pursuit-gate wording.
+**Strategy companion (2026-12-04):** `M3_PROCUREMENT_STRATEGY_AND_QUALIFICATION_DIRECTIVE.md` — business selection, research-complete vs documents-read, Worth Reviewing package, weekend operating objective. Owner threshold override (`$10k and up, no top limit`) in that file supersedes any `$100k` pursuit-gate wording.  
+**Federal discovery companion:** `FEDERAL_UNIFIED_DISCOVERY.md` — daily SAM uploads (primary) + NextBid + FedSift into one deduped canonical pipeline; FedSift not a qualification authority; dedupe before paid work.
 
 ## Primary business objective
 

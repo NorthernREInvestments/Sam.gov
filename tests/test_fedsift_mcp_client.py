@@ -23,7 +23,10 @@ def test_write_tools_blocked(monkeypatch, tmp_path):
     assert fedsift_enabled() is True
     blocked = call_tool("propose_change", {"id": "x"})
     assert blocked["ok"] is False
-    assert blocked["error"] == "write_tool_forbidden_read_only"
+    assert "forbidden" in blocked["error"]
+    assess = call_tool("run_compliance", {})
+    assert assess["ok"] is False
+    assert "forbidden" in assess["error"]
 
 
 def test_discover_uses_search_tool(monkeypatch, tmp_path):

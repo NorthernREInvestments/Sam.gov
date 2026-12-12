@@ -893,6 +893,17 @@ def run_sheet_import_file(
 
     from m3.research.free_source_step_pipeline import continue_free_source_steps_after_list
 
+    # Stamp which daily upload introduced each shortlisted row (retained on admit).
+    for it in shortlist:
+        if not isinstance(it, dict):
+            continue
+        it.setdefault("import_filename", filename)
+        it.setdefault("import_file_sha256", content_sha)
+        it.setdefault(
+            "list_meta",
+            {"file": filename, "file_sha256": content_sha, "strategy": "owner_uploaded_sam_sheet"},
+        )
+
     pipeline = (
         continue_free_source_steps_after_list(
             shortlist,

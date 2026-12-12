@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Unified federal discovery contract (SAM + NextBid + FedSift)
+
+- Canonical doc: `docs/FEDERAL_UNIFIED_DISCOVERY.md` (SAM primary; NextBid/FedSift supplemental; one pipeline).
+- Cross-source `find_canonical_federal_opportunity` + `admit_or_merge_federal_notice` — dedupe by notice ID / solicitation / external_key **before** create; merge evidence on match; flag `source_conflicts` (SAM controlling).
+- FedSift scores/NAICS/assessments stored as advisory only; auto compliance/AI tools blocked; not a qualification gate.
+- SAM sheet stamps `sam_upload_intro` (which daily upload introduced the row).
+- NextBid offline promote uses the same canonical finder. NextBid spend remains locked; planning $3/day figures are not live authorization.
+
 ## 2026-12-12 — FedSift live unlock (read-only MCP bearer)
 
 - Owner Railway vars: `FEDSIFT_ENABLED`, `FEDSIFT_API_TOKEN`, `FEDSIFT_MCP_URL`.

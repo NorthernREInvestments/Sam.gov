@@ -7,10 +7,13 @@ from types import SimpleNamespace
 from m3.research.federal_intake import (
     CANONICAL_DOWNSTREAM,
     federal_intake_status,
+    find_canonical_federal_opportunity,
+    flag_source_field_conflicts,
     merge_normalized_into_canonical,
     normalize_nextbid_notice,
     prepare_save_item_from_notice,
     record_sam_attachment_fallback,
+    record_sam_upload_intro,
     resolve_notice_id_for_sam_attachments,
     should_attempt_sam_attachment_fallback,
     stamp_canonical_pipeline,
@@ -104,16 +107,107 @@ def test_unison_status_and_locks_unchanged():
     assert st["unison"]["shared_quote_ready_underwriting_lender"] is True
     assert st["unison"]["nextbid_and_fedsift_use_stamp_canonical_pipeline"] is True
     assert st["unison"]["sam_api_attachment_fallback_when_source_lacks_docs"] is True
+    assert st["unison"]["dedupe_before_paid_calls"] is True
+    assert st["unison"]["fedsift_not_qualification_authority"] is True
     assert st["attachment_policy"]["if_nextbid_or_fedsift_lack_attachments"] == "use_sam_gov_api"
     assert st["locks_preserved"]["nextbid_locked"] is True
-    assert st["locks_preserved"]["fedsift_off"] is True
-    assert st["sources"]["nextbid"]["enters_canonical_via"] == "stamp_canonical_pipeline"
-    assert st["sources"]["fedsift"]["enters_canonical_via"] == "stamp_canonical_pipeline"
+    assert st["sources"]["sam_csv_import"]["role"] == "primary_discovery"
+    assert st["sources"]["nextbid"]["enters_canonical_via"] == "admit_or_merge_federal_notice"
+    assert st["sources"]["fedsift"]["enters_canonical_via"] == "admit_or_merge_federal_notice"
+    assert st["sources"]["fedsift"]["not_qualification_authority"] is True
     assert st["sources"]["nextbid"]["attachment_fallback"] == "sam_gov_api_when_missing"
     snap = nextbid_safeguard_snapshot()
     assert snap["unlocked"] is False
     pre = preflight_metered_call(endpoint="opportunity_detail")
     assert pre["ok"] is False
+
+
+def test_fedsift_scores_are_advisory_only():
+    n = normalize_fedsift_notice(
+        {
+            "noticeId": "abc",
+            "solicitationNumber": "SPE4AK27Q0001",
+            "title": "Kit",
+            "score": 99,
+            "naics_profile": ["334111"],
+            "assessment": "auto-pass",
+        }
+    )
+    assert n["not_qualification_authority"] is True
+    assert n["fedsift_advisory"]["score"] == 99
+    assert n["fedsift_advisory"]["not_qualification_authority"] is True
+    plan = merge_normalized_into_canonical(n)
+    assert "fedsift_score_as_qualification_gate" in plan["forbidden"]
+
+
+def test_find_canonical_by_solicitation_and_conflicts(monkeypatch):
+    class _Q:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def filter_by(self, **kwargs):
+            ek = kwargs.get("external_key")
+            self._rows = [r for r in self._rows if getattr(r, "external_key", None) == ek]
+            return self
+
+        def filter(self, *args, **kwargs):
+            return self
+
+        def order_by(self, *args, **kwargs):
+            return self
+
+        def limit(self, n):
+            self._rows = self._rows[:n]
+            return self
+
+        def one_or_none(self):
+            return self._rows[0] if len(self._rows) == 1 else (self._rows[0] if self._rows else None)
+
+        def all(self):
+            return list(self._rows)
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+    sam = SimpleNamespace(
+        id="1",
+        external_key="sam:SPE4AK27Q0001",
+        solicitation_number="SPE4AK27Q0001",
+        source_key="sam_csv",
+        title="Official SAM Title",
+        buyer_name="DLA",
+        set_aside="None",
+        official_url="https://sam.gov/opp/x",
+        created_at="2026-01-01",
+        raw_evidence={"notice_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "source_refs": [{"source": "sam_csv"}]},
+    )
+
+    class _DB:
+        def query(self, model):
+            return _Q([sam])
+
+    found, reason = find_canonical_federal_opportunity(
+        _DB(),
+        {"external_key": "fedsift:other", "solicitation_number": "SPE4AK27Q0001", "notice_id": "z"},
+    )
+    assert found is sam
+    assert reason in {"solicitation_number", "cross_source_external_key", "solicitation_norm"}
+
+    conflicts = flag_source_field_conflicts(
+        sam,
+        {"title": "Different FedSift Title", "buyer_name": "DLA", "solicitation_number": "SPE4AK27Q0001"},
+        source_key="fedsift",
+    )
+    assert any(c["field"] == "title" for c in conflicts)
+    assert sam.raw_evidence["source_conflicts"]
+    assert conflicts[0]["controlling"] == "official_government_solicitation"
+
+    intro = record_sam_upload_intro(sam, filename="Contract_Notice_Details_2026-12-12.csv", file_sha256="abc")
+    assert intro["filename"].startswith("Contract_Notice")
+    assert sam.raw_evidence["sam_upload_intro"]["source"] == "sam_csv"
+    # Second call must not overwrite intro filename
+    record_sam_upload_intro(sam, filename="later.csv", file_sha256="def", only_if_absent=True)
+    assert sam.raw_evidence["sam_upload_intro"]["filename"].startswith("Contract_Notice")
 
 
 def test_sam_attachment_fallback_gate_for_nextbid_and_fedsift():
