@@ -463,10 +463,16 @@ HISTORICAL_AWARD_JSON_SCHEMA = (
     "EXACT_VERIFIED_PRODUCT_IDENTIFIER_MATCH|VERIFIED_BRAND_OR_EQUAL_MATCH|"
     'VERIFIED_SPECIFICATION_MATCH|GENERAL_MARKET_CONTEXT_ONLY|NO_RELIABLE_MATCH",'
     '"match_reason":"1-3 sentences explaining why the historical product does or does not match",'
+    '"product_similarities":[],'
+    '"material_differences":[],'
+    '"includes_installation":"",'
+    '"includes_services":"",'
+    '"includes_freight":"",'
     '"pricing_type":"awarded_unit_price|awarded_extended_price|unsuccessful_competitor_bid|'
     "contract_authorized_catalog_price|purchase_order_price|government_expenditure|"
     'total_contract_award_amount|estimated_contract_value|contract_ceiling|government_estimate|intent_to_award|unknown_pricing_type",'
     '"award_date":"",'
+    '"award_id":"",'
     '"awardee":"",'
     '"quantity":"",'
     '"quantity_source":"",'
@@ -478,6 +484,7 @@ HISTORICAL_AWARD_JSON_SCHEMA = (
     '"competing_bids":"",'
     '"bidder_count":"",'
     '"source_url":"",'
+    '"confidence_level":"high|medium|low|none",'
     '"notes":""'
     "}]}"
 )
@@ -499,9 +506,14 @@ def historical_award_prompt(
         + (f"Part number / MPN: {part_number}. " if part_number else "")
         + (f"NSN: {nsn}. " if nsn else "")
         + "Prefer bid tabs, council/board packets, award notices, and public contract documents. "
-        "For EVERY award row you MUST set match_class AND match_reason. "
-        "match_reason must explain the product comparison in plain language "
-        "(same NSN/MPN/spec differences, packaging, configuration). "
+        "Prefer exact manufacturer/model/part matches with comparable quantities, then exact "
+        "with different quantities, then technically equivalent other manufacturers, then "
+        "closely comparable with documented spec differences, then similar-scope procurements. "
+        "Exact matches are preferred but NOT required — return strongest available comparables. "
+        "For EVERY award row you MUST set match_class AND match_reason, plus product_similarities, "
+        "material_differences, includes_installation/services/freight when known, award_id/date, "
+        "awardee, quantity, total_award_value, bidder_count/competing_bids, confidence_level, source_url. "
+        "Do not compare supply-only buys to install/service-inclusive awards without stating that difference. "
         "Use NO_RELIABLE_MATCH when evidence is unrelated. "
         "Distinguish pricing_type carefully: never treat a multi-line contract total or ceiling "
         "as an awarded_unit_price. Never compute or guess a unit price yourself. "
@@ -509,6 +521,6 @@ def historical_award_prompt(
         "set quantity_source to the document you saw it in, and set single_product to true/false "
         "for whether the award covers one product. The system derives the per-unit price itself "
         "by dividing the award total by a verified single-product quantity. "
-        "If no reliable historical pricing exists, return {\"awards\":[]}. "
+        "If no reliable historical pricing exists after search, return {\"awards\":[]} — do not invent. "
         "Cite source URLs. Return JSON only."
     )

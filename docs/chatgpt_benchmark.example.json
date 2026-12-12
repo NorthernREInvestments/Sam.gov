@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "label": "chatgpt_manual_benchmark",
+  "notes": "Fill after M3 blind screen. Independent ChatGPT shortlist — not fed into screening.",
+  "as_of": null,
+  "source_csv_hint": "Contract_Notice_Details.csv",
+  "preliminary_candidates": [
+    {"id": "EXAMPLE-SOL-001", "title": "Example product RFQ", "notes": "ranked preliminary"}
+  ],
+  "go_list": [
+    {"id": "EXAMPLE-GO-001", "title": "Example GO pursuit", "notes": "not all supplier-qualified"}
+  ],
+  "hold_list": [
+    {"id": "EXAMPLE-HOLD-001", "title": "Example HOLD", "notes": "specialized inspection/testing"}
+  ],
+  "rules_snapshot": {
+    "min_lead_days": 5,
+    "specialized_inspection": "hold_not_nogo",
+    "value_bands": "rank_preference_only",
+    "bid_ready_pretax_usd": 3000
+  }
+}

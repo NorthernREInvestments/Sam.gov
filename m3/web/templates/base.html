@@ -17,6 +17,7 @@
       <nav class="navlinks" aria-label="Primary">
         {% if user.role == 'supplier_manager' %}
         <a href="/ops" class="{% if nav=='ops' and (not ops_nav is defined or ops_nav=='dashboard') %}active{% endif %}">Operations</a>
+        <a href="/ops/quote-ready" class="{% if ops_nav is defined and ops_nav=='quote_ready' %}active{% endif %}">Quote Ready Contracts</a>
         <a href="/ops/suppliers" class="{% if ops_nav is defined and ops_nav=='suppliers' %}active{% endif %}">Suppliers</a>
         <a href="/ops/financing" class="{% if ops_nav is defined and ops_nav=='financing' %}active{% endif %}">Financing</a>
         <a href="/ops/fulfillment" class="{% if ops_nav is defined and ops_nav=='fulfillment' %}active{% endif %}">Opportunities</a>

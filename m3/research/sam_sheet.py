@@ -93,29 +93,42 @@ def _alias(field: str, *headers: str) -> None:
 _alias("notice_id", "notice id", "noticeid", "notice id number", "opportunity id")
 _alias("solicitation_number", "solicitation number", "solicitation no", "sol number", "sol no", "solicitation", "solnum", "sol")
 _alias("title", "title", "opportunity title", "notice title", "description title")
-_alias("buyer_name", "department ind agency", "department agency", "department", "agency", "full parent path name", "sub tier", "office", "organization")
-_alias("posted_date", "posted date", "posteddate", "posted", "publish date", "date posted", "created date")
-_alias("deadline", "current response date", "response date", "response deadline", "responsedeadline", "deadline", "offers due date", "due date", "close date", "closing date")
+_alias(
+    "buyer_name",
+    "department ind agency",
+    "department agency",
+    "department",
+    "agency",
+    "full parent path name",
+    "sub tier",
+    "sub tier name",
+    "office",
+    "organization",
+    "contracting office",
+)
+_alias("posted_date", "posted date", "posteddate", "posted", "publish date", "date posted", "created date", "last published date", "last updated date")
+_alias("deadline", "current response date", "response date", "response deadline", "responsedeadline", "deadline", "offers due date", "due date", "close date", "closing date", "inactive date")
 _alias("naics", "naics code", "naicscode", "naics code s", "naics", "naics codes")
-_alias("set_aside", "set aside", "set aside type", "type of set aside", "type of set aside description", "setaside")
+_alias("set_aside", "set aside", "set aside type", "type of set aside", "type of set aside description", "setaside", "current set aside")
 _alias("set_aside_code", "set aside code", "setasidecode", "set aside type code")
 _alias("notice_type", "contract opportunity type", "opportunity type", "notice type", "type", "base type", "basetype")
 _alias("classification_code", "classification code", "classificationcode", "psc code", "fsc code", "psc", "classification")
-_alias("place", "place of performance", "place of performance city", "pop city", "popcity")
-_alias("geo_state", "place of performance state", "pop state", "popstate")
+_alias("place", "place of performance", "place of performance city", "pop city", "popcity", "place of performance - city")
+_alias("geo_state", "place of performance state", "pop state", "popstate", "place of performance - state")
 _alias("pop_street", "pop street address", "popstreetaddress", "place of performance street", "place of performance street address", "street address")
-_alias("pop_zip", "pop zip", "popzip", "place of performance zip", "place of performance zipcode")
-_alias("contact_name", "primary contact fullname", "primarycontactfullname", "contact name", "primary contact name")
-_alias("contact_email", "primary contact email", "primarycontactemail", "contact email")
+_alias("pop_zip", "pop zip", "popzip", "place of performance zip", "place of performance zipcode", "place of performance - zip")
+_alias("contact_name", "primary contact fullname", "primarycontactfullname", "contact name", "primary contact name", "poc name")
+_alias("contact_email", "primary contact email", "primarycontactemail", "contact email", "poc email")
 _alias("contact_phone", "primary contact phone", "primarycontactphone", "contact phone")
 _alias("award_number", "award number", "awardnumber", "award no")
 _alias("award_date", "award date", "awarddate")
 _alias("award_amount", "award", "award amount", "award value", "awardamount")
-_alias("awardee", "awardee", "awardee name", "winner")
+_alias("awardee", "awardee", "awardee name", "winner", "legal business name")
 _alias("description_text", "description")
 _alias("detail_link", "additional info link", "additionalinfolink", "ui link", "uilink")
 _alias("notice_link", "link")
-_alias("active_flag", "active")
+_alias("active_flag", "active", "status")
+_alias("attachment_count", "package attachment count public", "package attachment count (public)", "attachment count")
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -482,9 +495,32 @@ def _cell(row: dict[str, Any], inv: dict[str, str], field: str) -> str:
     return "" if v is None else str(v).strip()
 
 
+def _normalize_sheet_ids(notice_raw: str, sol_raw: str) -> tuple[str, str, str | None]:
+    """Handle both 32-hex SAM notice IDs and Contract_Notice_Details sol-style Notice IDs.
+
+    Returns (external_key_id, solicitation_number, hex_notice_id_or_none).
+    Sol-style IDs are stored as solicitation_number; hex resolve happens later
+    via SAM search before attachment download.
+    """
+    notice_id = (notice_raw or "").strip()
+    sol = (sol_raw or "").strip() or notice_id
+    hex_id: str | None = None
+    if _HEX32_RE.match(notice_id) or _UUID_RE.match(notice_id):
+        hex_id = notice_id.replace("-", "") if len(notice_id) == 36 else notice_id
+        key_id = hex_id
+    else:
+        # e.g. SPE4AK27Q0002 — not a SAM resources notice id
+        key_id = notice_id or sol
+        if not sol:
+            sol = notice_id
+    return key_id, sol, hex_id
+
+
 def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description: bool = True) -> dict[str, Any]:
-    notice_id = _cell(row, inv, "notice_id")  # keep SAM's id verbatim (32-hex or UUID)
-    sol = _cell(row, inv, "solicitation_number") or notice_id
+    notice_raw = _cell(row, inv, "notice_id")
+    sol_raw = _cell(row, inv, "solicitation_number")
+    key_id, sol, hex_id = _normalize_sheet_ids(notice_raw, sol_raw)
+    notice_id = hex_id or notice_raw  # keep raw for sol-style; hex when known
     title = _cell(row, inv, "title") or "Untitled"
     buyer = _cell(row, inv, "buyer_name")
     deadline = _parse_date(_cell(row, inv, "deadline"))
@@ -531,11 +567,18 @@ def row_to_item(row: dict[str, Any], inv: dict[str, str], *, include_description
     public_link = notice_link.replace(
         "sam.gov/workspace/contract/opp/", "sam.gov/opp/"
     ) if notice_link else ""
+    att_count_raw = _cell(row, inv, "attachment_count")
+    try:
+        att_count = int(float(att_count_raw)) if att_count_raw else None
+    except ValueError:
+        att_count = None
     return {
-        "external_key": f"sam:{notice_id}" if notice_id else (f"sam:{sol}" if sol else None),
+        "external_key": f"sam:{key_id}" if key_id else (f"sam:{sol}" if sol else None),
         "notice_id": notice_id or None,
+        "sam_notice_id_hex": hex_id,
         "title": title,
         "solicitation_number": sol or None,
+        "package_attachment_count": att_count,
         "buyer_name": buyer or None,
         "geo_state": (_cell(row, inv, "geo_state")[:8] or None),
         "geo_location": ", ".join(place_bits) or None,
@@ -800,6 +843,43 @@ def run_sheet_import_file(
 
     delta, merged_fps, new_n, changed_n = filter_changed_solicitations(skeletons, prior_fps)
     unchanged_skipped = max(0, len(skeletons) - len(delta))
+    # Row-level disposition log for full-file audit (cheap screen; unknown ≠ reject).
+    disposition_path = None
+    disposition_summary: dict[str, Any] = {}
+    try:
+        from m3.research.disposition import (
+            RESULT_DUPLICATE,
+            append_disposition,
+            cheap_screen_item,
+            new_disposition_path,
+            summarize_disposition_file,
+        )
+        from m3.research.free_source_step_pipeline import min_lead_days
+
+        disposition_path = new_disposition_path(content_sha[:16])
+        seen_keys: set[str] = set()
+        for it in skeletons:
+            key = str(it.get("external_key") or "")
+            if key and key in seen_keys:
+                append_disposition(
+                    disposition_path,
+                    {
+                        "result": RESULT_DUPLICATE,
+                        "reason": "duplicate_external_key",
+                        "external_key": key,
+                        "solicitation_number": it.get("solicitation_number"),
+                        "title": str(it.get("title") or "")[:160],
+                    },
+                )
+                continue
+            if key:
+                seen_keys.add(key)
+            disp = cheap_screen_item(it, min_lead_days=min_lead_days())
+            append_disposition(disposition_path, disp)
+            it["disposition"] = disp
+        disposition_summary = summarize_disposition_file(disposition_path)
+    except Exception as exc:  # noqa: BLE001
+        disposition_summary = {"error": f"{type(exc).__name__}:{exc}"[:200]}
     try:
         delta, removed_stats = apply_removed_contract_policy(delta)
     except Exception as exc:  # noqa: BLE001
@@ -874,6 +954,8 @@ def run_sheet_import_file(
         "mapping": mapping,
         "notice_ids_synced": hygiene.get("notice_ids_synced"),
         "exact_title_duplicates_archived": hygiene.get("exact_title_duplicates_archived"),
+        "disposition": disposition_summary,
+        "disposition_path": str(disposition_path) if disposition_path else None,
         **removed_stats,
     }
     last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")

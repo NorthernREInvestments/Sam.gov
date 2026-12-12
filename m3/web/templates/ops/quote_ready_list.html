@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Quote Ready Contracts · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Quote Ready Contracts</h1>
+<p class="lead">
+  Research-complete contracts ready for written supplier quotes. Get quotes from <strong>multiple</strong> suppliers —
+  include estimated lead time and shipping every time. Best price is useless if they cannot deliver on time.
+</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+{% if items %}
+<div class="list">
+  {% for it in items %}
+  <article class="item">
+    <h2 style="margin:0 0 .25rem; font-size:1.1rem">
+      <a href="{{ it.href }}">{{ it.product }}</a>
+    </h2>
+    <p class="muted" style="margin:0">
+      {{ it.solicitation_number or '—' }}
+      {% if it.deadline_at %} · due {{ it.deadline_at[:10] }}{% endif %}
+      {% if it.quote_count %} · <span class="badge">{{ it.quote_count }} quote{% if it.quote_count != 1 %}s{% endif %}</span>{% elif it.quotes_received %} · <span class="badge">quote on file</span>{% endif %}
+      {% if it.stage == 'ready_for_financing' %} · underwriting{% endif %}
+    </p>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<p class="muted">No Quote Ready contracts yet. When research hits 100% for quote-ready, they appear here by product name.</p>
+{% endif %}
+{% endblock %}

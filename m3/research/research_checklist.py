@@ -1,0 +1,603 @@
+"""Persistent research-completion checklist — highest-priority redesign gate.
+
+Owner rule (2026-12-12): M3 never stops researching because it has enough for a
+preliminary recommendation. Full research requires every checklist item to reach
+a terminal status with evidence. Application logic enforces completeness — an
+AI claim that research is done is never enough.
+
+Statuses (exact owner vocabulary):
+  Not Started | In Progress | Verified | Not Applicable | Pending External Confirmation
+  | Information Unavailable | Disqualifying Requirement Found
+
+GO (supplier-quote-ready) requires every *mandatory* item Verified or
+Not Applicable (with explanation). Information Unavailable is allowed only for
+non-blocking items (e.g. historical pricing) when potential profitability can
+otherwise be established. Budget/time exhaustion never implies GO.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm.attributes import flag_modified
+
+from m3.models import Opportunity
+
+STATUS_NOT_STARTED = "Not Started"
+STATUS_IN_PROGRESS = "In Progress"
+STATUS_VERIFIED = "Verified"
+STATUS_NA = "Not Applicable"
+STATUS_PENDING_EXT = "Pending External Confirmation"
+STATUS_UNAVAILABLE = "Information Unavailable"
+STATUS_DISQUALIFYING = "Disqualifying Requirement Found"
+
+TERMINAL_OK = frozenset({STATUS_VERIFIED, STATUS_NA})
+# Historical pricing alone may be unavailable without blocking GO.
+NON_BLOCKING_IF_UNAVAILABLE = frozenset(
+    {
+        "historical_award_pricing",
+        "previous_winning_contractor",
+        "commercial_pricing_research",
+    }
+)
+
+# (key, label, mandatory_for_go)
+CHECKLIST_SPEC: list[tuple[str, str, bool]] = [
+    ("solicitation_and_attachments", "Complete solicitation and all attachments", True),
+    ("amendments_and_qa", "All amendments and government Q&A", True),
+    ("openai_every_page", "OpenAI evaluation of every page of every applicable document", True),
+    ("sb_reseller_eligibility", "Small-business and reseller eligibility", True),
+    ("nonmanufacturer_rule", "Nonmanufacturer Rule applicability", True),
+    ("licensing", "Licensing requirements", True),
+    ("insurance_bonding", "Insurance and bonding requirements", True),
+    ("inspection_testing_install", "Inspection, testing and installation requirements", True),
+    ("country_of_origin", "Country-of-origin and compliance requirements", True),
+    ("product_specs_models", "Exact product specifications and model numbers", True),
+    ("quantities_accessories", "Quantities and required accessories", True),
+    ("shipping_destinations", "Exact shipping addresses and quantities per destination", True),
+    ("delivery_deadlines", "Delivery deadlines and lead-time requirements", True),
+    ("packaging_freight", "Packaging, freight and unloading requirements", True),
+    ("acceptance_payment", "Government acceptance and payment terms", True),
+    ("submission_and_co", "Submission instructions and contracting officer information", True),
+    ("historical_award_pricing", "Historical award pricing and competition research", True),
+    ("previous_winning_contractor", "Previous winning contractor identification", True),
+    ("commercial_pricing_research", "Commercial pricing research", True),
+    ("verified_suppliers", "Verified supplier identification and contact information", True),
+    ("potential_profitability", "Potential profitability", True),
+    ("prelim_financing_feasibility", "Preliminary financing feasibility", True),
+]
+
+_KEY = "research_checklist"
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _raw(opp: Opportunity) -> dict[str, Any]:
+    return opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+
+
+def _blank_item(key: str, label: str, mandatory: bool) -> dict[str, Any]:
+    return {
+        "key": key,
+        "label": label,
+        "mandatory_for_go": mandatory,
+        "status": STATUS_NOT_STARTED,
+        "explanation": "",
+        "evidence": [],
+        "sources": [],
+        "search_attempts": [],
+        "updated_at": None,
+    }
+
+
+def ensure_checklist_skeleton(opp: Opportunity) -> dict[str, Any]:
+    """Create durable checklist structure without wiping prior item evidence."""
+    raw = _raw(opp)
+    prior = raw.get(_KEY) if isinstance(raw.get(_KEY), dict) else {}
+    items_in = prior.get("items") if isinstance(prior.get("items"), dict) else {}
+    items: dict[str, dict[str, Any]] = {}
+    for key, label, mandatory in CHECKLIST_SPEC:
+        base = _blank_item(key, label, mandatory)
+        old = items_in.get(key) if isinstance(items_in.get(key), dict) else {}
+        if old:
+            base.update({k: old[k] for k in old if k not in {"key", "label", "mandatory_for_go"}})
+            base["key"] = key
+            base["label"] = label
+            base["mandatory_for_go"] = mandatory
+        items[key] = base
+    out = {
+        "version": 1,
+        "updated_at": prior.get("updated_at"),
+        "paused_reason": prior.get("paused_reason"),
+        "resume_cursor": prior.get("resume_cursor"),
+        "items": items,
+        "last_audit": prior.get("last_audit"),
+    }
+    return out
+
+
+def set_item(
+    checklist: dict[str, Any],
+    key: str,
+    *,
+    status: str,
+    explanation: str = "",
+    evidence: list[Any] | None = None,
+    sources: list[Any] | None = None,
+    search_attempts: list[Any] | None = None,
+) -> None:
+    items = checklist.setdefault("items", {})
+    row = items.get(key) if isinstance(items.get(key), dict) else None
+    if row is None:
+        for k, label, mandatory in CHECKLIST_SPEC:
+            if k == key:
+                row = _blank_item(k, label, mandatory)
+                break
+        if row is None:
+            row = _blank_item(key, key, True)
+    row["status"] = status
+    if explanation:
+        row["explanation"] = str(explanation)[:2000]
+    if evidence is not None:
+        row["evidence"] = list(evidence)[:40]
+    if sources is not None:
+        row["sources"] = list(sources)[:40]
+    if search_attempts is not None:
+        row["search_attempts"] = list(search_attempts)[:40]
+    row["updated_at"] = _utc()
+    items[key] = row
+    checklist["updated_at"] = _utc()
+
+
+def _map_legacy_status(legacy: str, *, detail: str = "") -> str:
+    s = str(legacy or "").strip().lower()
+    if s in {"pass", "verified", "ok"}:
+        return STATUS_VERIFIED
+    if s in {"not_applicable", "na", "n/a"}:
+        return STATUS_NA
+    if s in {"exhausted"}:
+        return STATUS_UNAVAILABLE
+    if s in {"incomplete", "in_progress", "running"}:
+        return STATUS_IN_PROGRESS
+    if s in {"blocked", "disqualifying"}:
+        return STATUS_DISQUALIFYING
+    if s in {"pending", "pending_external"}:
+        return STATUS_PENDING_EXT
+    if s in {"missing", "not_started", ""}:
+        return STATUS_NOT_STARTED
+    if detail and "disqualif" in detail.lower():
+        return STATUS_DISQUALIFYING
+    return STATUS_IN_PROGRESS
+
+
+def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
+    """Derive checklist statuses from existing raw_evidence + research_complete checks.
+
+    Preserves manual overrides marked ``owner_locked`` on an item.
+    Does not invent findings — only maps what is already stored.
+    """
+    from m3.research.research_complete import evaluate_research_completion
+
+    checklist = ensure_checklist_skeleton(opp)
+    raw = _raw(opp)
+    completion = evaluate_research_completion(opp)
+    checks = completion.get("checks") if isinstance(completion.get("checks"), dict) else {}
+
+    def _set(key: str, legacy_check: dict[str, Any] | None, *, na_ok: bool = False) -> None:
+        item = checklist["items"].get(key) or {}
+        if item.get("owner_locked"):
+            return
+        lc = legacy_check if isinstance(legacy_check, dict) else {}
+        status = _map_legacy_status(str(lc.get("status") or ""), detail=str(lc.get("detail") or ""))
+        if na_ok and status == STATUS_UNAVAILABLE and lc.get("not_applicable"):
+            status = STATUS_NA
+        explanation = str(lc.get("detail") or lc.get("note") or lc.get("reason") or item.get("explanation") or "")
+        evidence = []
+        for k in ("evidence", "pages_analyzed", "documents_downloaded", "amount", "usable_unit_prices"):
+            if lc.get(k) not in (None, "", [], {}):
+                evidence.append({k: lc.get(k)})
+        sources = list(lc.get("sources_checked") or lc.get("sources") or [])
+        attempts = list(lc.get("errors") or lc.get("search_attempts") or [])
+        set_item(
+            checklist,
+            key,
+            status=status,
+            explanation=explanation,
+            evidence=evidence or None,
+            sources=sources or None,
+            search_attempts=attempts or None,
+        )
+
+    # Package / docs / OpenAI pages — attachments require durable bytes (not docs-read alone).
+    docs_dl = checks.get("documents_downloaded") if isinstance(checks.get("documents_downloaded"), dict) else {}
+    if docs_dl.get("status") == "pass" and int(docs_dl.get("durable_files") or docs_dl.get("downloaded_count") or 0) > 0:
+        _set(
+            "solicitation_and_attachments",
+            {
+                **docs_dl,
+                "detail": "durable_document_bytes_on_volume",
+                "evidence": [
+                    {
+                        "durable_files": docs_dl.get("durable_files"),
+                        "downloaded_count": docs_dl.get("downloaded_count"),
+                        "package_id": docs_dl.get("package_id"),
+                    }
+                ],
+            },
+        )
+    else:
+        _set(
+            "solicitation_and_attachments",
+            {
+                "status": docs_dl.get("status") or "missing",
+                "detail": docs_dl.get("detail") or "durable_document_bytes_required",
+                "downloaded_count": docs_dl.get("downloaded_count") or 0,
+            },
+        )
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    amends = dual.get("amendments") or raw.get("amendment_alert") or {}
+    if isinstance(amends, dict) and amends and (
+        amends.get("items") or amends.get("count") or amends.get("summary") or amends.get("checked")
+    ):
+        _set(
+            "amendments_and_qa",
+            {
+                "status": "pass",
+                "detail": "amendments_tracked",
+                "evidence": [{"amendments": True, "keys": list(amends.keys())[:12]}],
+            },
+        )
+    elif checks.get("package_coverage", {}).get("status") == "pass":
+        _set(
+            "amendments_and_qa",
+            {
+                "status": "incomplete",
+                "detail": "amendments_not_confirmed_separately",
+            },
+        )
+    else:
+        _set("amendments_and_qa", {"status": "missing", "detail": "amendments_not_checked"})
+
+    _set("openai_every_page", checks.get("documents_read"))
+
+    # Eligibility / requirements from dual-pass / research_complete
+    elig = checks.get("set_aside_eligibility") or checks.get("mandatory_requirements") or {}
+    _set("sb_reseller_eligibility", elig if elig else {"status": "missing", "detail": "eligibility_not_evaluated"})
+
+    reqs = dual.get("critical_requirements") if isinstance(dual.get("critical_requirements"), dict) else {}
+    ledger = dual.get("coverage_ledger") if isinstance(dual.get("coverage_ledger"), dict) else {}
+
+    def _req_status(name: str) -> dict[str, Any]:
+        blob = reqs.get(name) or ledger.get(name) or {}
+        if not isinstance(blob, dict):
+            return {"status": "missing", "detail": f"{name}_not_extracted"}
+        if blob.get("disqualifying") or blob.get("status") == "fail":
+            return {
+                "status": "disqualifying",
+                "detail": str(blob.get("detail") or blob.get("evidence") or name)[:500],
+                "evidence": [blob],
+            }
+        if blob.get("not_applicable") or blob.get("status") in {"na", "not_applicable"}:
+            return {"status": "not_applicable", "detail": str(blob.get("detail") or "not_applicable")[:500], "not_applicable": True}
+        if blob.get("status") in {"pass", "clear", "ok"} or blob.get("evidence"):
+            return {"status": "pass", "detail": str(blob.get("detail") or "")[:500], "evidence": [blob]}
+        if blob.get("unknown") or blob.get("status") == "unknown":
+            return {"status": "incomplete", "detail": str(blob.get("detail") or "unknown")[:500]}
+        return {"status": "missing", "detail": f"{name}_not_extracted"}
+
+    for key, req_name in (
+        ("nonmanufacturer_rule", "nonmanufacturer_rule"),
+        ("licensing", "licensing"),
+        ("insurance_bonding", "insurance_bonding"),
+        ("inspection_testing_install", "inspection_testing"),
+        ("country_of_origin", "country_of_origin"),
+    ):
+        _set(key, _req_status(req_name), na_ok=True)
+
+    # Product / logistics from dual-pass line items / shipping
+    lines = dual.get("line_items") if isinstance(dual.get("line_items"), list) else []
+    if lines:
+        set_item(
+            checklist,
+            "product_specs_models",
+            status=STATUS_VERIFIED if any(isinstance(x, dict) and (x.get("description") or x.get("mpn")) for x in lines) else STATUS_IN_PROGRESS,
+            explanation="from dual_pass.line_items",
+            evidence=[{"line_count": len(lines)}],
+            sources=["dual_pass"],
+        )
+        qty_ok = any(isinstance(x, dict) and x.get("quantity") not in (None, "", "unknown") for x in lines)
+        set_item(
+            checklist,
+            "quantities_accessories",
+            status=STATUS_VERIFIED if qty_ok else STATUS_IN_PROGRESS,
+            explanation="quantities from line items" if qty_ok else "quantities incomplete",
+            evidence=[{"line_count": len(lines)}],
+            sources=["dual_pass"],
+        )
+    else:
+        _set("product_specs_models", {"status": "missing", "detail": "line_items_missing"})
+        _set("quantities_accessories", {"status": "missing", "detail": "line_items_missing"})
+
+    ship = dual.get("shipping_delivery") if isinstance(dual.get("shipping_delivery"), dict) else {}
+    ship_check = checks.get("shipping_delivery") or {
+        "status": "pass" if ship else "missing",
+        "detail": "shipping_from_dual_pass" if ship else "shipping_missing",
+        "evidence": [ship] if ship else [],
+    }
+    _set("shipping_destinations", ship_check, na_ok=True)
+    _set("delivery_deadlines", ship_check if ship.get("delivery_days") or ship.get("delivery_date") else {"status": "incomplete", "detail": "delivery_deadline_unknown"}, na_ok=True)
+    _set("packaging_freight", ship_check, na_ok=True)
+
+    award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
+    _set(
+        "acceptance_payment",
+        {
+            "status": "pass" if (dual.get("payment_terms") or award) else "missing",
+            "detail": "payment_or_award_basis" if (dual.get("payment_terms") or award) else "acceptance_payment_missing",
+        },
+    )
+    _set(
+        "submission_and_co",
+        {
+            "status": "pass"
+            if (opp.contact_email or dual.get("contracting_officer") or dual.get("submission_instructions"))
+            else "incomplete",
+            "detail": "co_or_submission",
+            "evidence": [{"contact_email": opp.contact_email}],
+        },
+    )
+
+    _set("historical_award_pricing", checks.get("historical"))
+    _set("previous_winning_contractor", checks.get("competitive"))
+    _set("commercial_pricing_research", checks.get("supplier") or checks.get("value"))
+    _set("verified_suppliers", checks.get("supplier"))
+    _set("potential_profitability", checks.get("prelim_financial") or checks.get("value"))
+    _set("prelim_financing_feasibility", checks.get("prelim_financial"))
+
+    # Pause / resume metadata from advanced queue + package budget
+    paused = None
+    adv = raw.get("advanced_research") if isinstance(raw.get("advanced_research"), dict) else {}
+    pkg = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    if pkg.get("error") or pkg.get("budget_paused"):
+        paused = str(pkg.get("error") or "sam_pdf_budget_or_package_pause")[:240]
+    elif completion.get("blockers"):
+        # Do not treat ordinary incomplete research as "paused"
+        pass
+    if adv.get("paused_reason"):
+        paused = str(adv.get("paused_reason"))[:240]
+    checklist["paused_reason"] = paused
+    if adv.get("stage"):
+        checklist["resume_cursor"] = {
+            "stage": adv.get("stage"),
+            "admitted_at": adv.get("admitted_at"),
+            "updated_at": _utc(),
+        }
+
+    return checklist
+
+
+def persist_checklist(opp: Opportunity, checklist: dict[str, Any] | None = None) -> dict[str, Any]:
+    cl = checklist or sync_checklist_from_evidence(opp)
+    raw = _raw(opp)
+    raw[_KEY] = cl
+    opp.raw_evidence = raw
+    try:
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
+    return cl
+
+
+def completion_stats(checklist: dict[str, Any]) -> dict[str, Any]:
+    items = checklist.get("items") if isinstance(checklist.get("items"), dict) else {}
+    total = len(CHECKLIST_SPEC)
+    verified = 0
+    na = 0
+    unresolved_mandatory = []
+    outstanding = []
+    blockers = []
+    disqualifying = []
+    for key, label, mandatory in CHECKLIST_SPEC:
+        row = items.get(key) if isinstance(items.get(key), dict) else {}
+        status = str(row.get("status") or STATUS_NOT_STARTED)
+        if status == STATUS_VERIFIED:
+            verified += 1
+        elif status == STATUS_NA:
+            na += 1
+        else:
+            outstanding.append({"key": key, "label": label, "status": status})
+        if status == STATUS_DISQUALIFYING:
+            disqualifying.append({"key": key, "label": label, "explanation": row.get("explanation")})
+            blockers.append(f"disqualifying:{key}")
+        if mandatory and status not in TERMINAL_OK:
+            if status == STATUS_UNAVAILABLE and key in NON_BLOCKING_IF_UNAVAILABLE:
+                # Allowed for GO only if potential profitability otherwise established —
+                # completion_audit decides; still counts against 100% display.
+                pass
+            else:
+                unresolved_mandatory.append({"key": key, "label": label, "status": status})
+                if status not in {STATUS_UNAVAILABLE} or key not in NON_BLOCKING_IF_UNAVAILABLE:
+                    blockers.append(f"incomplete:{key}")
+
+    done_like = verified + na
+    # Never report 100% while mandatory unresolved (including unavailable on
+    # non-exempt items, or unavailable historical when profit also missing).
+    pct = int(round(100.0 * done_like / total)) if total else 0
+    if unresolved_mandatory:
+        pct = min(pct, 99)
+    if disqualifying:
+        pct = min(pct, 99)
+
+    return {
+        "total": total,
+        "verified": verified,
+        "not_applicable": na,
+        "percent": pct,
+        "outstanding": outstanding,
+        "unresolved_mandatory": unresolved_mandatory,
+        "disqualifying": disqualifying,
+        "blockers": blockers,
+        "paused_reason": checklist.get("paused_reason"),
+    }
+
+
+def completion_audit(opp: Opportunity, *, persist: bool = True) -> dict[str, Any]:
+    """Mandatory pre-GO audit: every requirement vs evidence. Application-enforced."""
+    checklist = sync_checklist_from_evidence(opp)
+    stats = completion_stats(checklist)
+    conflicts: list[str] = []
+    unsupported: list[str] = []
+    missing_docs: list[str] = []
+
+    items = checklist.get("items") or {}
+    for key, _label, mandatory in CHECKLIST_SPEC:
+        row = items.get(key) if isinstance(items.get(key), dict) else {}
+        status = str(row.get("status") or STATUS_NOT_STARTED)
+        # Verified requires real evidence blobs — sources[] alone is not enough.
+        ev = row.get("evidence")
+        has_real_evidence = isinstance(ev, list) and any(
+            isinstance(x, dict)
+            and any(
+                k in x and x.get(k) not in (None, "", [], {}, 0)
+                for k in (
+                    "durable_files",
+                    "downloaded_count",
+                    "path",
+                    "storage_path",
+                    "sha256",
+                    "unit_price",
+                    "amount",
+                    "quote",
+                    "line_items",
+                    "mpn",
+                    "pages_analyzed",
+                    "usable_unit_prices",
+                    "amendments",
+                    "supplier",
+                    "award_id",
+                    "chars",
+                )
+            )
+            for x in ev
+        )
+        if status == STATUS_VERIFIED and not has_real_evidence:
+            unsupported.append(key)
+        if key in {"solicitation_and_attachments", "openai_every_page"} and status not in TERMINAL_OK:
+            missing_docs.append(key)
+
+        if mandatory and status == STATUS_NOT_STARTED:
+            conflicts.append(f"never_started:{key}")
+
+    # Historical unavailable is OK only with potential profitability Verified/NA
+    hist = items.get("historical_award_pricing") or {}
+    profit = items.get("potential_profitability") or {}
+    hist_status = str(hist.get("status") or "")
+    profit_ok = str(profit.get("status") or "") in TERMINAL_OK
+    if hist_status == STATUS_UNAVAILABLE and not profit_ok:
+        stats["unresolved_mandatory"].append(
+            {
+                "key": "historical_award_pricing",
+                "label": "Historical award pricing",
+                "status": hist_status,
+                "note": "unavailable_without_potential_profitability",
+            }
+        )
+        stats["blockers"].append("historical_unavailable_without_profit_signal")
+        stats["percent"] = min(int(stats["percent"]), 99)
+
+    go_ready = (
+        not stats["disqualifying"]
+        and not unsupported
+        and not missing_docs
+        and not any(
+            u["key"] not in NON_BLOCKING_IF_UNAVAILABLE
+            or (
+                u["key"] in NON_BLOCKING_IF_UNAVAILABLE
+                and not profit_ok
+            )
+            for u in stats["unresolved_mandatory"]
+            if str(u.get("status")) != STATUS_UNAVAILABLE
+            or u["key"] not in NON_BLOCKING_IF_UNAVAILABLE
+            or not profit_ok
+        )
+    )
+    # Stricter: every mandatory must be Verified/NA, except NON_BLOCKING unavailable with profit_ok
+    for key, _label, mandatory in CHECKLIST_SPEC:
+        if not mandatory:
+            continue
+        row = items.get(key) or {}
+        status = str(row.get("status") or STATUS_NOT_STARTED)
+        if status in TERMINAL_OK:
+            continue
+        if status == STATUS_UNAVAILABLE and key in NON_BLOCKING_IF_UNAVAILABLE and profit_ok:
+            continue
+        go_ready = False
+        break
+
+    audit = {
+        "at": _utc(),
+        "go_ready": bool(go_ready),
+        "percent": stats["percent"],
+        "stats": stats,
+        "conflicts": conflicts,
+        "unsupported_assumptions": unsupported,
+        "incomplete_document_coverage": missing_docs,
+        "note": "Application-enforced audit — not an AI completeness claim.",
+    }
+    checklist["last_audit"] = audit
+    if persist:
+        persist_checklist(opp, checklist)
+    return {
+        "ok": bool(go_ready),
+        "checklist": checklist,
+        "audit": audit,
+        **stats,
+        "research_complete_for_go": bool(go_ready),
+    }
+
+
+def ui_payload(opp: Opportunity, *, refresh: bool = True) -> dict[str, Any]:
+    """Shape for opportunity detail: percent, items, blockers, costs, pause."""
+    checklist = sync_checklist_from_evidence(opp) if refresh else ensure_checklist_skeleton(opp)
+    stats = completion_stats(checklist)
+    cost = None
+    try:
+        from m3.research.budget import opportunity_cost_rollup
+
+        # Rollup needs a session — caller may attach later; best-effort skip.
+        cost = None
+    except Exception:
+        cost = None
+    items_out = []
+    items = checklist.get("items") or {}
+    for key, label, mandatory in CHECKLIST_SPEC:
+        row = items.get(key) if isinstance(items.get(key), dict) else _blank_item(key, label, mandatory)
+        items_out.append(
+            {
+                "key": key,
+                "label": label,
+                "mandatory_for_go": mandatory,
+                "status": row.get("status") or STATUS_NOT_STARTED,
+                "explanation": row.get("explanation") or "",
+                "evidence": row.get("evidence") or [],
+                "sources": row.get("sources") or [],
+                "search_attempts": row.get("search_attempts") or [],
+            }
+        )
+    return {
+        "percent": stats["percent"],
+        "total": stats["total"],
+        "verified": stats["verified"],
+        "items": items_out,
+        "outstanding": stats["outstanding"],
+        "blockers": stats["blockers"],
+        "disqualifying": stats["disqualifying"],
+        "paused_reason": checklist.get("paused_reason"),
+        "resume_cursor": checklist.get("resume_cursor"),
+        "last_audit": checklist.get("last_audit"),
+        "cost": cost,
+        "never_100_with_gaps": True,
+    }

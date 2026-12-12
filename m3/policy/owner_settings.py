@@ -16,8 +16,11 @@ from typing import Any
 from m3.config import get_settings
 from m3.policy.qualification import (
     AFTER_FINANCING_PROFIT_FLOOR_USD,
+    BID_READY_PRETAX_PROFIT_FLOOR_USD,
     GROSS_MARGIN_MIN_BEFORE_FINANCING,
     INITIAL_MIN_COMMITTED_AWARD_USD,
+    RANK_PREFER_VALUE_HIGH_USD,
+    RANK_PREFER_VALUE_USD,
 )
 
 
@@ -40,6 +43,10 @@ def default_owner_settings() -> dict[str, Any]:
         "gross_margin_min_before_financing": float(GROSS_MARGIN_MIN_BEFORE_FINANCING),
         "estimated_financing_pct_of_revenue": float(DEFAULT_ESTIMATED_FINANCING_PCT),
         "after_financing_profit_floor_usd": float(AFTER_FINANCING_PROFIT_FLOOR_USD),
+        # Bid Ready hard floor (owner 2026-12-12); ranking prefs are not reject floors.
+        "bid_ready_pretax_profit_floor_usd": float(BID_READY_PRETAX_PROFIT_FLOOR_USD),
+        "rank_prefer_value_usd": float(RANK_PREFER_VALUE_USD),
+        "rank_prefer_value_high_usd": float(RANK_PREFER_VALUE_HIGH_USD),
         "openai_daily_budget_usd": float(os.getenv("RESEARCH_DAILY_BUDGET_USD") or "1.0"),
         "openai_per_job_budget_usd": float(os.getenv("RESEARCH_PER_JOB_BUDGET_USD") or "0.50"),
         "openai_paid_web_search_authorized": False,
@@ -47,7 +54,8 @@ def default_owner_settings() -> dict[str, Any]:
         # value-blocked opportunities only (owner, 2026-12-09).
         "openai_web_price_lookup_authorized": False,
         "default_search": {
-            "jurisdictions": ["federal", "state", "local"],
+            # Federal-only until financing unlocks state/local (code preserved).
+            "jurisdictions": ["federal"],
             "product_only": True,
             "firm_quantities_required": True,
             "prioritize_short_fulfillment": True,
@@ -56,8 +64,9 @@ def default_owner_settings() -> dict[str, Any]:
         "source_preferences": {
             "sam_gov": True,
             "dla_public": False,  # pending activation
-            "free_state_local": True,
+            "free_state_local": False,  # parked — re-enable with financing
             "nextbid": False,  # emergency lock
+            "fedsift": False,  # not production-enabled
         },
         "updated_at": None,
         "updated_by": None,

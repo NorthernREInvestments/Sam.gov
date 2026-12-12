@@ -314,7 +314,29 @@ _wire_sam_gov_spec()
 
 
 def free_only_source_keys() -> list[str]:
-    """Keys for unpaid public portals (excludes SAM / other paid_api specs)."""
+    """Keys for unpaid public portals (excludes SAM / other paid_api specs).
+
+    When federal-only / state-local discovery is parked, returns an empty list
+    so schedulers no-op without deleting adapter code.
+    """
+    try:
+        from m3.config import get_settings
+
+        s = get_settings()
+        if bool(getattr(s, "federal_only_mode", True)) and not bool(
+            getattr(s, "state_local_discovery_enabled", False)
+        ):
+            return []
+    except Exception:
+        pass
+    try:
+        from m3.policy.owner_settings import load_owner_settings
+
+        prefs = (load_owner_settings().get("source_preferences") or {})
+        if prefs.get("free_state_local") is False:
+            return []
+    except Exception:
+        pass
     return [k for k, spec in FREE_SOURCE_SPECS.items() if not spec.get("paid_api")]
 
 # Listing link IS the solicitation document (PDF/DOCX package).
@@ -594,7 +616,8 @@ def apply_deadline_from_evidence(item: dict[str, Any]) -> dict[str, Any]:
 
 def min_lead_days() -> int:
     """Owner rule: fewer days than this to close leaves no time for quotes + underwriting."""
-    return int(os.getenv("M3_MIN_LEAD_DAYS") or "7")
+    # Owner 2026-12-12: ≥5 calendar days for quote → finance underwrite → bid.
+    return int(os.getenv("M3_MIN_LEAD_DAYS") or "5")
 
 
 def past_deadline_scrap_reason(item: dict[str, Any]) -> str | None:
@@ -2044,6 +2067,23 @@ def promote_kept_to_opportunities(
                         }
                         if prior not in protected:
                             persist_readiness(db, opp, ready)
+                        try:
+                            from m3.research.federal_intake import stamp_canonical_pipeline
+
+                            stamp_canonical_pipeline(
+                                opp,
+                                source_key=str(source_key or "sam_csv").strip().lower()
+                                or "sam_csv",
+                                notice={
+                                    "notice_id": nid or None,
+                                    "solicitation_number": getattr(
+                                        opp, "solicitation_number", None
+                                    ),
+                                },
+                                actor="sam_free_source_keep",
+                            )
+                        except Exception:
+                            pass
                         enqueue_auto_pipeline(
                             opp,
                             reason="openai_product_keep" if openai_kept else "ui_ready_keep",

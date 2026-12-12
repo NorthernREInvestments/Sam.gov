@@ -1,0 +1,277 @@
+{
+  "audit": {
+    "at": "2026-12-12T19:56:42.085584+00:00",
+    "rows_in_file": 2256,
+    "unique_after_dedupe": 2240,
+    "counts": {
+      "retain": 1644,
+      "hold": 0,
+      "pending_verification": 171,
+      "reject": 425,
+      "duplicate": 13
+    },
+    "file_sha256": "047344f0c4d78f10144b48e795be67202fe8e1b01ff99df8231366ab5f039597",
+    "benchmark_used_during_screen": false,
+    "shortlist_top_20": [
+      {
+        "solicitation_number": "SPRHA2-27-Q-0043",
+        "notice_id": "SPRHA2-27-Q-0043",
+        "title": "ICBM STRAP,SLIPPER NSN: 1420016887163",
+        "score": 85.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "W912CN27QA018",
+        "notice_id": "W912CN27QA018",
+        "title": "Tactical Communication Equipment",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "W912D027QA004",
+        "notice_id": "W912D027QA004",
+        "title": "JBER Range Control Sound System Repair & Upgrade (Record, Newton, Zero, & Grezellka Ranges)",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "36C24427Q0097",
+        "notice_id": "36C24427Q0097",
+        "title": "Food Steam Table",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "36C24527Q0052",
+        "notice_id": "36C24527Q0052",
+        "title": "6830--Beckley VAMC Bulk Oxygen",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "69056727Q000013",
+        "notice_id": "69056727Q000013",
+        "title": "Brand Name or Equal Forney F-450-VFD Automatic Compression Testing Machine",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "693C73-27-B-000005",
+        "notice_id": "693C73-27-B-000005",
+        "title": "NJ-NY ERFO FW WARI 2019-1(1) - Wallkill River National Wildlife Refuge",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "6973GH-27-R-00042",
+        "notice_id": "6973GH-27-R-00042",
+        "title": "Morales, TX (QNA) ARSR - Repair/Replace Building and Exterior Items to Correct Water Damage, Prevent Water Intrusion",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "697DCK-27-R-00033",
+        "notice_id": "697DCK-27-R-00033",
+        "title": "Road Paving IAH (Houston Bush) Airport",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "697DCK-27-R-00048",
+        "notice_id": "697DCK-27-R-00048",
+        "title": "Mobile Asset Deployment Center (MADC) Fencing, Landscaping and Paving",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "697DCK-27-R-00064",
+        "notice_id": "697DCK-27-R-00064",
+        "title": "Albuquerque ARTCC - Cooling Tower Secondary Water Source",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "6982AF27B000009",
+        "notice_id": "6982AF27B000009",
+        "title": "CO BR UCPO Blue Mesa Road(1) Blue Mesa Road",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "19AQMM27Q0008",
+        "notice_id": "19AQMM27Q0008",
+        "title": "IT Solution for UIN",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "19AQMM27Q0059",
+        "notice_id": "19AQMM27Q0059",
+        "title": "Compensation Tool and Data Reports",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "15A00027Q00000002",
+        "notice_id": "15A00027Q00000002",
+        "title": "Detection Canines",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "HM047627R0002-Shield_2-0",
+        "notice_id": "HM047627R0002-Shield_2-0",
+        "title": "RFP Release Notice: SHIELD 2.0",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "70Z03827QJ0000041",
+        "notice_id": "70Z03827QJ0000041",
+        "title": "Purchase of Channel",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "52080PR270000004",
+        "notice_id": "52080PR270000004",
+        "title": "Shore Power Units for Base Alameda",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "3030127RFQ000002",
+        "notice_id": "3030127RFQ000002",
+        "title": "Station Wachapreague Armory Alarm",
+        "score": 75.0,
+        "result": "retain"
+      },
+      {
+        "solicitation_number": "140LL027Q0036",
+        "notice_id": "140LL027Q0036",
+        "title": "Y--FY 2027 Walk-In Tree Cooler Repair and System Upgr",
+        "score": 75.0,
+        "result": "retain"
+      }
+    ],
+    "hold_list": [],
+    "pending_top_15": [
+      {
+        "solicitation_number": "36C24527Q0066",
+        "notice_id": "36C24527Q0066",
+        "title": "Rehabilitative Driving Services | Request for Quote | Indefinite Delivery Requirements Contract",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "36C24627Q0092",
+        "notice_id": "36C24627Q0092",
+        "title": "J066--GRECC Preventive Maintenance Contract, Durham VAMC",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "36C25527Q0047",
+        "notice_id": "36C25527Q0047",
+        "title": "J091--Aboveground Fuel Tank Inspection Services - Kansas City VAMC",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "36C25627Q0187",
+        "notice_id": "36C25627Q0187",
+        "title": "S209-- Fisher House Linen Laundry Service",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "36C26026Q0827",
+        "notice_id": "36C26026Q0827",
+        "title": "Grout Maintenance for the Puget Sound VA",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "36C26127Q0200",
+        "notice_id": "36C26127Q0200",
+        "title": "VAPIHCS Biohazard and Infectious Waste Disposal Services",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "697DCK-27-R-00021",
+        "notice_id": "697DCK-27-R-00021",
+        "title": "Elevator Refurbish and Maintenance, SLC ATCT, Salt Lake City, UT",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "1240LP27Q0017",
+        "notice_id": "1240LP27Q0017",
+        "title": "Nederland Insulated Garage Door Install",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "70ZL1227Q3047500002",
+        "notice_id": "70ZL1227Q3047500002",
+        "title": "USCG STA CAPE DISAPPOINTMENT HOUSING TRASH SERVICES",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "70ZL26-27-ASCW-CylinderRentalServices",
+        "notice_id": "70ZL26-27-ASCW-CylinderRentalServices",
+        "title": "USCG Air Station Clearwater Cylinder Rental Services",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "70ZL26-27-ASCW-RapidGateServices",
+        "notice_id": "70ZL26-27-ASCW-RapidGateServices",
+        "title": "USCG Air Station Clearwater Rapid Gate Services",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "70ZL26-27-BMBPoolServices",
+        "notice_id": "70ZL26-27-BMBPoolServices",
+        "title": "USCG Base Miami Beach Recurring Pool Maintenance Services",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "70ZL26-27-SectorKWCoolingTower",
+        "notice_id": "70ZL26-27-SectorKWCoolingTower",
+        "title": "USCG Sector Key West Closed Loop Cooling Towers Recurring Services",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "70ZL26-27-SectorKWLandscaping",
+        "notice_id": "70ZL26-27-SectorKWLandscaping",
+        "title": "USCG Sector Key West Recurring Landscaping Maintenance Services",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      },
+      {
+        "solicitation_number": "1240LS27Q0007",
+        "notice_id": "1240LS27Q0007",
+        "title": "Bridger-Teton HVAC Preventative Maintenance Service - Jackson Ranger District",
+        "reason": "title_may_be_services_needs_review",
+        "score": 55.0
+      }
+    ]
+  },
+  "comparison": {
+    "benchmark_empty": true,
+    "note": "Benchmark empty \u2014 fill data_root/sam_sheet/benchmarks/chatgpt_benchmark.json with ChatGPT IDs, then re-run compare. Blind screen does not use that file.",
+    "benchmark_counts": {
+      "preliminary": 0,
+      "go": 0,
+      "hold": 0,
+      "all_unique": 0
+    }
+  },
+  "next_step": "Owner fills data_root/sam_sheet/benchmarks/chatgpt_benchmark.json with ChatGPT ~45 prelim + ~5 GO + ~3 HOLD IDs, then re-run compare."
+}

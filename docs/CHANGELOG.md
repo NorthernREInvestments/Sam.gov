@@ -2,6 +2,142 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Pre-ops readiness bar (commercial + docs + checklist)
+
+- Commercial market pricing: opportunity-specific benchmarks (catalogs if available, public manufacturer/distributor/retailer, comparables); small per-MPN reuse cache; **not** acquisition cost; exhausted → document limitation, do not auto-reject; no bulk catalog downloads.
+- Research complete requires durable document **bytes** on volume (phantoms / text excerpts alone fail). Package incremental reuse re-acquires phantoms; retryable SAM download failures may retry after cooldown.
+- Checklist `solicitation_and_attachments` maps to durable downloads; Verified needs real evidence (not `sources` alone). Sticky Quote Ready blocked without docs.
+- Locks unchanged (NextBid / FedSift / budgets). Lender brief remains download-only.
+
+## 2026-12-12 — Lender brief is download-only (no auto-send)
+
+- Approve builds a downloadable brief (.txt / .docx). Nothing is emailed or sent automatically.
+- Awaiting Lender UI: download first; “mark sent” is optional owner tracker after you send it yourself.
+
+## 2026-12-12 — Historical comparison policy (exact preferred, not required)
+
+- Preference order: exact+comparable qty → exact different qty → tech equivalent → closely comparable → similar scope.
+- Comparison records capture award #/date/amount, qty, unit $, winner, offers, similarities/differences, install/services/freight, confidence, source.
+- Supply-only vs install/service comps gated until differences accounted; no unit $ without verified qty/line costs.
+- Exact award not required for research-complete or Ready for Quote; unavailable after documented search ≠ fabricate or auto-reject.
+- Prior award winners excluded from Quote Ready supplier outreach (enforced, not advisory only).
+
+## 2026-12-12 — SAM.gov API attachment fallback (NextBid/FedSift)
+
+- When NextBid or FedSift (or any federal row) lacks durable attachment bytes, package retrieval resolves the hex noticeId and pulls files via the SAM.gov API under `SAM_PDF_DOWNLOAD_BUDGET`.
+- Prefer source attachments when present; SAM is backfill only (targeted, never bulk mirror). Records `sam_attachment_fallback` on the opportunity.
+
+## 2026-12-12 — Federal unison: SAM + NextBid + FedSift → one pipeline
+
+- Shared `stamp_canonical_pipeline` admits every federal source into the same downstream (disposition → Quote Ready → underwriting → lender → bid).
+- NextBid offline promote and FedSift merge stamp `source_refs` + `federal_pipeline` without unlocking spend.
+- SAM free-source keeps also stamp. Multi-source rows merge provenance; later workflow stages never regress.
+- Locks unchanged (NextBid locked, FedSift off, OpenAI ceilings).
+
+## 2026-12-12 — Flow audit fixes (solicitation → lender → bid)
+
+- Draft quotes no longer sync into Ready for Underwriting (`firm_received` required).
+- Ready to Bid requires lender yay (readiness alone cannot skip financing).
+- Underwriting numbers readable while Awaiting Lender; firm quote handoff → underwriting; lender yay → Opportunities Ready to Bid.
+- Completeness assess no longer recurses through underwriting package; explicit overall bid required on approve.
+
+## 2026-12-12 — Find facts; never invent (lender gaps → find-plan)
+
+- Incompleteness is unfinished research, not a reason to invent. Every lender-package gap maps to a **find-task** (sources + method).
+- Underwriting shows the find plan when the brief is not ready. Philosophy: the information is out there — M3 must be excellent at finding it.
+
+## 2026-12-12 — Transparent lender partnership brief
+
+- Brief framed for lender **trust/partnership**: give what they need to decide; hide nothing material.
+- Includes selected path, **all other quotes**, dated comps, overall bid, and a **risks/unknowns** section (cheaper alternatives, thin profit, unknown delivery, etc.).
+- Completeness gate unchanged — incomplete/inaccurate packages refused; unknowns labeled, never invented.
+
+## 2026-12-12 — Short lender brief (complete & accurate only)
+
+- Lender package is a **1–2 page brief**: solicitation, our costs, dated comparable history, overall bid, yay/nay ask.
+- Completeness gate refuses build if supplier costs, lead time, dated comps, or overall bid are missing — no invented figures.
+- Undated historical prices excluded from comps. Underwriting UI shows readiness + missing fields.
+
+## 2026-12-12 — Lender gate: package → yay/nay → bid
+
+- After owner underwriting approve: build finance-company package (txt/docx) → **Awaiting Lender**.
+- Record package sent; lender **yay** → Ready to Bid; **nay** → back to underwriting.
+- Ready to Bid no longer available from owner underwriting alone (lender approval required).
+
+## 2026-12-12 — Ready for Underwriting + multi-quote lead time
+
+- Ops tab **Ready for Underwriting** (`/ops/underwriting`): money + delivery breakdown vs contract window; quote comparison table (price, freight, lead time, meets delivery?, pretax).
+- Sam quote form: **estimated lead time required**; shows quotes already on file; keeps adding competing quotes after the first firm quote.
+- Firm quote = product total + shipping + lead time → underwriting. Best price flagged unusable when lead time misses contract delivery days.
+- Workflow tab label: Ready for Financing → Ready for Underwriting. Locks unchanged.
+
+## 2026-12-12 — P5–P7 offline (FedSift/NextBid locked; finance review; trim)
+
+- **P5:** `fedsift_client` + `federal_intake` status (flagged off); `nextbid_safeguards` preflight wired into `metered_request` (still locked). Config `fedsift_enabled=false`; company-policy FedSift checkbox kept off.
+- **P6:** `/ops/finance-review` owner queue after firm Sam quotes — chase / finance-ready / bid path / skip; no profit/margin filter. Underwriting text report on decision.
+- **P7:** `blimp_trim` + `docs/acceptance_archive/P7_TRIM_AND_LOCKS_REPORT.md` — park/supersede only; records never deleted. Locks unchanged (NextBid, FedSift, OpenAI ceilings, PAUSE).
+
+## 2026-12-12 — No profit/margin gates on Sam quotes (owner decides)
+
+- Firm quote + shipping always advances to Ready for Financing for owner review.
+- Pretax / $3k / margin % still calculated and shown as info only — not used to hide or block chase decisions.
+
+## 2026-12-12 — Quote Ready Contracts (Samantha in-app quotes; no Suppliers Word)
+
+- Renamed product language: **Quote Ready** (not GO). Workflow tab label “Quote Ready”.
+- Sam Operations: **Quote Ready Contracts** list (product titles) → fillable quote form matching Example Supplier Quote (requirement, ship-to, delivery, ask-for).
+- Form requires shipping accountability (freight cost and/or freight terms); submit writes `SupplierQuote` + `raw_evidence.supplier_quotes`, runs pretax economics; pass → Ready for Financing.
+- Suppliers.docx retired for outreach; Finance.docx optional/legacy. Locks unchanged.
+
+## 2026-12-12 — P4 Stage C deep GO path + Word docs (locks preserved)
+
+- `notice_resolve`: sol-style Notice ID → 32-hex via cache or SAM `solnum` search (paid=kept reuse); persists `sam_hex_notice_id`.
+- `stage_c_go`: advanced-queue admit; free `list_resources`; budgeted download via existing `sam_documents`; HOLD/stop-spend blocks; completion_audit sync; dual-pass remains on existing lanes after admit.
+- `go_word_docs`: `{Product} - Suppliers.docx` + `{Product} - Finance.docx` only after completion audit GO; max allowable supplier cost; prior winners labeled not suppliers.
+- Opportunity detail: Stage C panel + generate/download Word (existing UI preserved). Network download not exposed in UI while freeze holds.
+- NextBid lock, live OpenAI ceilings, FedSift off, Railway PAUSE unchanged.
+
+## 2026-12-12 — P3 blind CSV audit vs ChatGPT benchmark (locks preserved)
+
+- `csv_blind_audit`: full-file Stage A+B disposition without reading ChatGPT IDs; then optional compare to `chatgpt_benchmark.json`.
+- Diff report: coverage, missed-by-M3, extra M3 keeps, HOLD agreement, evidence samples. Manual list is not an answer key.
+- Settings → Research: “Run blind audit + compare” (uses inbox `Contract_Notice_Details.csv`). Example schema in `docs/chatgpt_benchmark.example.json`.
+- First blind run on owner CSV (2,256 rows): retain 1,644 · pending 171 · reject 425 · hold 0 (title/description-level; package HOLD comes later). Benchmark file empty until owner pastes ~45+5 GO+3 HOLD IDs.
+- NextBid lock, live OpenAI ceilings, FedSift off, Railway PAUSE unchanged.
+
+## 2026-12-12 — P2 eligibility / ranking / HOLD / Bid Ready $3k (locks preserved)
+
+- Stage B module `eligibility_rank`: eligibility screen, multi-factor rank (eligibility → suppliers → ease → potential profit → value prefs → deadline), specialized inspection/testing → **HOLD** (stop spend) not NO-GO; ordinary receiving/acceptance does not HOLD.
+- Ranking preferences **$20k / $50k** only — not auto-reject floors. Configurable via `M3_RANK_PREFER_VALUE_USD` / `_HIGH_`.
+- Bid Ready hard floor **$3,000 pre-tax profit** after written quotes (`M3_BID_READY_PRETAX_PROFIT_FLOOR_USD`); GO / quote-worthy does **not** require $3k. Max allowable supplier cost helper when bid evidence exists.
+- Advanced queue refuses admit when HOLD/stop-spend; opportunity detail shows eligibility/rank/HOLD panel (existing UI preserved).
+- NextBid lock, live OpenAI ceilings, FedSift off, Railway PAUSE unchanged.
+
+## 2026-12-12 — P1 CSV + business workflow tabs (locks preserved)
+
+- `Contract_Notice_Details` CSV headers aliased; sol-style Notice IDs kept as solicitation # (hex resolve later for attachments).
+- Full-file row disposition JSONL on import (retain / reject / hold / pending / duplicate); unknown ≠ automatic reject.
+- `source_refs` + research/workflow blobs preserved on opportunity merge.
+- Opportunities UI: eight backend workflow tabs with live counts (Worth Investigating → Rejected); In Pipeline shows research %; Ready for Quote gated by completion audit; manual status cannot invent Ready for Quote / Ready to Bid.
+- NextBid lock, live OpenAI ceilings, FedSift off, Railway PAUSE unchanged.
+
+## 2026-12-12 — Research completeness checklist (highest priority)
+
+- Persistent `raw_evidence.research_checklist` with owner statuses (Not Started → Disqualifying).
+- 22 mandatory full-research requirements; completion % never 100% while mandatory gaps remain.
+- Application-enforced `completion_audit` before supplier-quote GO (`go_supplier_ready`); AI “complete” is not enough.
+- Historical pricing Unavailable alone does not auto-kill GO when potential profitability is otherwise established.
+- Opportunity detail UI: percent, outstanding tasks, blockers, pause reason, cost, full requirement list (existing UI kept).
+- Resume metadata (`paused_reason`, `resume_cursor`) on checklist; pairs with bounded advanced queue from P0.
+
+## 2026-12-12 — P0 federal funnel safeguards (offline; locks preserved)
+
+- Federal-only mode parks state/local free-portal discovery (adapters kept; `state_local_discovery_enabled=false`).
+- Lead floor default **5 calendar days** (`M3_MIN_LEAD_DAYS`) for quote → underwrite → bid.
+- Bounded advanced research queue (`advanced_research_queue_limit`, default 25): finish in-flight before admitting more into SAM PDF / OpenAI hist-review lanes.
+- Spend ledger attribution: stage / provider / opportunity_id on reserves/commits; rollups on Research settings (UI preserved). Planning $3/day and $100/mo hard ceiling documented only — **live budgets unchanged** ($1/day, $0.50/job).
+- NextBid emergency lock, FedSift production off, Railway PAUSE unchanged (separate owner approval).
+
 ## 2026-12-10 — OpenAI budget (owner-authorized) + web price batch
 
 - Budget is $1/day, $0.50/job (owner). A $5/day setting briefly applied 07:03–07:35 CT was a misread and was reverted; ~$0.35 over $1 was spent that budget day.

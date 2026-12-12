@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}{{ pkg.product }} · Quote Ready{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="muted" style="margin:0 0 .5rem"><a href="/ops/quote-ready">← Quote Ready Contracts</a>
+  {% if pkg.quote_count % · <a href="{{ pkg.underwriting_href }}">Owner underwriting ({{ pkg.quote_count }} quote{% if pkg.quote_count != 1 %}s{% endif %})</a>{% endif %}
+</p>
+<h1>{{ pkg.product }}</h1>
+<p class="muted">{{ pkg.rfq_line }}</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Suppliers to call</h2>
+  {% if pkg.suppliers_to_call %}
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for s in pkg.suppliers_to_call %}
+    <li><strong>{{ s.name }}</strong>{% if s.contact %} — {{ s.contact }}{% endif %}{% if s.note %}<span class="muted"> · {{ s.note }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">No researched supplier contacts on file yet — ask the owner/research team before outreach.</p>
+  {% endif %}
+
+  <h2>Exact requirement</h2>
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for r in pkg.exact_requirement %}
+    <li>{{ r }}</li>
+    {% endfor %}
+  </ul>
+
+  <h2>Ship to</h2>
+  <p style="margin:.25rem 0">{{ pkg.ship_to }}</p>
+
+  <h2>Delivery / shipping (contract)</h2>
+  <p style="margin:.25rem 0">
+    {{ pkg.delivery }}{% if pkg.fob %} · FOB: {{ pkg.fob }}{% endif %}
+    {% if pkg.contract_delivery_days is not none %}
+      · <strong>Must deliver within {{ pkg.contract_delivery_days }} days</strong> — supplier lead time must meet this
+    {% endif %}
+  </p>
+
+  <h2>Ask for</h2>
+  <p style="margin:.25rem 0">{{ pkg.ask_for }}</p>
+  <h2>For every quote</h2>
+  <p style="margin:.25rem 0">{{ pkg.for_every_quote }}</p>
+</section>
+
+{% if pkg.quotes_on_file %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Quotes already on file ({{ pkg.quote_count }})</h2>
+  <p class="muted">Get more than one. Best price does no good if they cannot deliver on time.</p>
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for q in pkg.quotes_on_file %}
+    <li>
+      <strong>{{ q.supplier_name or 'Supplier' }}</strong>
+      {% if q.total_delivered is not none %} · delivered ${{ '%.0f'|format(q.total_delivered) }}{% endif %}
+      {% if q.lead_time or q.lead_time_days %} · lead {{ q.lead_time or (q.lead_time_days ~ ' days') }}{% else %} · <span class="badge warn">no lead time</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2 style="margin-top:0">Add supplier quote</h2>
+  <p class="muted" style="margin:.25rem 0 1rem">
+    One form per supplier. Shipping and <strong>estimated lead time</strong> are required so we can check delivery against the contract.
+  </p>
+  <form method="post" action="/ops/quote-ready/{{ pkg.opportunity_id }}/submit" class="form-grid cols-2">
+    <label class="field"><span>Supplier name</span><input name="supplier_name" required placeholder="Company name"></label>
+    <label class="field"><span>Contact / date</span><input name="contact_name" placeholder="Rep name · quote date"></label>
+    <label class="field"><span>Phone</span><input name="phone" type="tel"></label>
+    <label class="field"><span>Email</span><input name="email" type="email"></label>
+    <label class="field"><span>Quote date</span><input name="quote_date" type="date"></label>
+    <label class="field"><span>Unit price (if single unit)</span><input name="unit_price" inputmode="decimal" placeholder="0.00"></label>
+    <label class="field form-span-all"><span>Extended product total</span><input name="extended_product_total" inputmode="decimal" placeholder="All units, product only" required></label>
+
+    <label class="field"><span>Freight cost</span><input name="freight_cost" inputmode="decimal" placeholder="0.00"></label>
+    <label class="field"><span>Unloading / accessorial</span><input name="unloading_cost" inputmode="decimal" placeholder="0.00"></label>
+    <label class="field"><span>Freight / shipping terms</span><input name="freight_terms" placeholder="FOB destination, prepaid, etc."></label>
+    <label class="field"><span>Shipping method</span><input name="shipping_method" placeholder="LTL, parcel, white glove…"></label>
+    <label class="field"><span>FOB</span><input name="fob" value="{{ pkg.fob or '' }}" placeholder="Origin / destination"></label>
+    <label class="field"><span>Other fees</span><input name="other_fees" inputmode="decimal" placeholder="0.00"></label>
+
+    <label class="field"><span>Stock / availability</span><input name="stock_status" placeholder="In stock / build time"></label>
+    <label class="field"><span>Estimated lead time (required)</span>
+      <input name="lead_time" required placeholder="e.g. 14 days — must meet contract window">
+    </label>
+    <label class="field"><span>Earliest delivery date</span><input name="delivery_date" placeholder="YYYY-MM-DD or firm window"></label>
+    <label class="field"><span>Payment terms</span><input name="payment_terms" placeholder="Net 30, etc."></label>
+    <label class="field"><span>Credit limit</span><input name="credit_limit"></label>
+    <label class="field"><span>Deposit / fees</span><input name="deposit" inputmode="decimal" placeholder="0.00"></label>
+    <label class="field form-span-all"><span>Can lender pay supplier directly?</span>
+      <select name="lender_can_pay_supplier">
+        <option value="">Unknown</option>
+        <option value="yes">Yes</option>
+        <option value="no">No</option>
+        <option value="maybe">Maybe / needs setup</option>
+      </select>
+    </label>
+
+    <label class="field form-span-all"><span>Warranty / authorization / origin / compliance</span>
+      <textarea name="authorization_origin_compliance" rows="3" placeholder="Warranty, ACR/VPAT, country of origin, authorized dealer…"></textarea>
+    </label>
+    <label class="field form-span-all"><span>Exceptions / notes / follow-up</span>
+      <textarea name="exceptions_notes" rows="3"></textarea>
+    </label>
+    <label class="field"><span>Proposed bid value (optional)</span>
+      <input name="proposed_bid_value" inputmode="decimal" placeholder="{% if pkg.estimated_value %}{{ '%.2f'|format(pkg.estimated_value) }}{% else %}if known{% endif %}">
+    </label>
+    <div class="form-actions form-span-all">
+      <button type="submit">Submit quote</button>
+      <a class="btn secondary" href="/ops/quote-ready">Cancel</a>
+      {% if pkg.quote_count %}<a class="btn secondary" href="{{ pkg.underwriting_href }}">View underwriting</a>{% endif %}
+    </div>
+  </form>
+</section>
+{% endblock %}

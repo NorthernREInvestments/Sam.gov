@@ -1,0 +1,212 @@
+{% extends "base.html" %}
+{% block title %}{{ pkg.product }} · Underwriting{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="muted"><a href="/ops/underwriting">← Ready for Underwriting</a>
+  · <a href="{{ pkg.add_quote_href }}">Add another supplier quote</a></p>
+<h1>{{ pkg.product }}</h1>
+<p class="muted">
+  {{ pkg.solicitation_number or '—' }}
+  {% if pkg.deadline_at %} · bid due {{ pkg.deadline_at[:10] }}{% endif %}
+  · {{ pkg.quote_count }} quote{% if pkg.quote_count != 1 %}s{% endif %} on file
+</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+{% if read_only %}
+<p class="muted">Read-only numbers (workflow: {{ workflow_stage }}). Decisions happen in Underwriting or Awaiting Lender.</p>
+{% endif %}
+<p>{{ pkg.note }}</p>
+
+<section class="panel">
+  <h2 style="margin-top:0">Contract delivery requirements</h2>
+  <dl class="kv">
+    <dt>Required delivery</dt>
+    <dd>
+      {% if pkg.contract.delivery_days_required is not none %}
+        Within <strong>{{ pkg.contract.delivery_days_required }} days</strong>
+      {% else %}
+        <span class="badge warn">Window not confirmed in research</span>
+      {% endif %}
+      {% if pkg.contract.delivery_summary %}<div class="muted">{{ pkg.contract.delivery_summary }}</div>{% endif %}
+    </dd>
+    <dt>Ship to</dt><dd>{{ pkg.contract.ship_to or '—' }}</dd>
+    <dt>FOB / freight</dt><dd>{{ pkg.contract.fob or '—' }}{% if pkg.contract.freight_paid_by %} · {{ pkg.contract.freight_paid_by }}{% endif %}</dd>
+  </dl>
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Can we make money?</h2>
+  <p style="margin:.25rem 0">
+    {% if pkg.money.can_make_money %}
+      <span class="badge">Yes — at least one quote shows pretax profit (info only)</span>
+    {% else %}
+      <span class="badge warn">Not yet — no quote shows pretax profit with current bid estimate</span>
+    {% endif %}
+    {% if pkg.money.any_above_bid_ready_floor %}
+      · some above ${{ '%.0f'|format(pkg.money.bid_ready_floor_usd) }} Bid Ready floor
+    {% else %}
+      · none above ${{ '%.0f'|format(pkg.money.bid_ready_floor_usd) }} Bid Ready floor (still chaseable if you want)
+    {% endif %}
+  </p>
+  {% if pkg.money.best_profit_quote %}
+  <p class="muted" style="margin:.25rem 0">
+    Best pretax (info): {{ pkg.money.best_profit_quote.supplier_name }}
+    · ${{ '%.0f'|format(pkg.money.best_profit_quote.projected_pre_tax_profit) }}
+  </p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Can we deliver on time?</h2>
+  <p style="margin:.25rem 0">
+    {% if pkg.delivery.can_deliver_on_time %}
+      <span class="badge">Yes — {{ pkg.delivery.quotes_meeting_delivery }} quote(s) meet the window</span>
+    {% else %}
+      <span class="badge warn">No confirmed on-time quote yet</span>
+    {% endif %}
+  </p>
+  {% if pkg.delivery.warning %}<p class="muted">{{ pkg.delivery.warning }}</p>{% endif %}
+  {% if pkg.delivery.best_on_time_price %}
+  <p class="muted" style="margin:.25rem 0">
+    Best on-time delivered cost: {{ pkg.delivery.best_on_time_price.supplier_name }}
+    · ${{ '%.0f'|format(pkg.delivery.best_on_time_price.total_delivered) }}
+    · lead {{ pkg.delivery.best_on_time_price.lead_time_days }}d
+    {% if pkg.delivery.best_on_time_price.projected_pre_tax_profit is not none %}
+      · pretax ${{ '%.0f'|format(pkg.delivery.best_on_time_price.projected_pre_tax_profit) }}
+    {% endif %}
+  </p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Quote comparison</h2>
+  {% if pkg.quotes %}
+  <div style="overflow-x:auto">
+    <table class="table" style="width:100%; border-collapse:collapse">
+      <thead>
+        <tr>
+          <th align="left">Supplier</th>
+          <th align="right">Product</th>
+          <th align="right">Freight</th>
+          <th align="right">Delivered</th>
+          <th align="right">Lead time</th>
+          <th align="left">Meets delivery?</th>
+          <th align="right">Pretax (info)</th>
+          <th align="right">Margin %</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for q in pkg.quotes %}
+        <tr>
+          <td>{{ q.supplier_name }}</td>
+          <td align="right">{% if q.extended_product_total is not none %}${{ '%.0f'|format(q.extended_product_total) }}{% else %}—{% endif %}</td>
+          <td align="right">{% if q.freight_total is not none %}${{ '%.0f'|format(q.freight_total) }}{% else %}—{% endif %}</td>
+          <td align="right">{% if q.total_delivered is not none %}${{ '%.0f'|format(q.total_delivered) }}{% else %}—{% endif %}</td>
+          <td align="right">{% if q.lead_time_days is not none %}{{ q.lead_time_days }}d{% elif q.lead_time %}{{ q.lead_time }}{% else %}—{% endif %}</td>
+          <td>
+            {% if q.meets_contract_delivery is true %}<span class="badge">Yes</span>
+            {% elif q.meets_contract_delivery is false %}<span class="badge warn">No — too slow</span>
+            {% else %}<span class="muted">Unknown</span>{% endif %}
+          </td>
+          <td align="right">{% if q.economics.projected_pre_tax_profit is not none %}${{ '%.0f'|format(q.economics.projected_pre_tax_profit) }}{% else %}—{% endif %}</td>
+          <td align="right">{% if q.economics.gross_margin_pct is not none %}{{ '%.1f'|format(q.economics.gross_margin_pct) }}%{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No quotes on file yet.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Lender package readiness</h2>
+  <p class="muted" style="margin:.25rem 0">
+    The facts are out there — M3’s job is to <strong>find</strong> them accurately. We never invent numbers for the lender.
+    The brief builds only when required facts are found; risks are disclosed so we earn trust.
+  </p>
+  {% if pkg.package_completeness and pkg.package_completeness.complete %}
+  <p><span class="badge">Ready to build</span> · {{ pkg.comparable_count }} dated comparable(s) found</p>
+  {% else %}
+  <p><span class="badge warn">Still finding facts</span> — not ready to send (and we will not invent the gaps)</p>
+  {% if pkg.find_plan and pkg.find_plan.philosophy %}
+  <p class="muted">{{ pkg.find_plan.philosophy }}</p>
+  {% endif %}
+  <h3 style="margin:1rem 0 .25rem; font-size:1rem">Find plan</h3>
+  <ol style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for t in (pkg.find_plan.tasks if pkg.find_plan else []) %}
+    <li>
+      <strong>{{ t.title }}</strong>
+      <div class="muted">{{ t.find }}</div>
+      {% if t.sources %}<div class="muted">Sources: {{ t.sources|join(', ') }}</div>{% endif %}
+    </li>
+    {% else %}
+    <li class="muted">No mapped find-tasks (check missing codes).</li>
+    {% endfor %}
+  </ol>
+  {% for t in (pkg.find_plan.warning_find_tasks if pkg.find_plan else []) %}
+  <p class="muted" style="margin:.5rem 0 0"><strong>Also find:</strong> {{ t.title }} — {{ t.find }}</p>
+  {% endfor %}
+  {% endif %}
+  {% if pkg.comparables %}
+  <h3 style="margin:1rem 0 .25rem; font-size:1rem">Dated comparables found</h3>
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for c in pkg.comparables[:6] %}
+    <li>
+      {{ c.award_date }}
+      {% if c.unit_price is not none %} · unit ${{ '%.2f'|format(c.unit_price) }}{% endif %}
+      {% if c.total_award_value is not none %} · total ${{ '%.0f'|format(c.total_award_value) }}{% endif %}
+      {% if c.awardee %} · {{ c.awardee }}{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">No dated comparables found yet — keep searching USAspending / SAM history until prices with dates are attached.</p>
+  {% endif %}
+</section>
+
+{% if can_write %}
+<section class="panel">
+  <h2 style="margin-top:0">Owner decision</h2>
+  <p class="muted" style="margin:.25rem 0 1rem">
+    Approve builds a downloadable lender brief (costs, all quotes, dated comps, overall bid, risks/unknowns).
+    Nothing is emailed or sent automatically — you download it from Awaiting Lender and send it yourself.
+    Only a lender <strong>yay</strong> moves to Ready to Bid.
+  </p>
+  <form method="post" action="/ops/underwriting/{{ pkg.opportunity_id }}/decide" class="form-grid">
+    <label class="field">
+      <span>Decision</span>
+      <select name="decision" required>
+        <option value="approve_for_finance">Approve — build downloadable lender brief</option>
+        <option value="need_more_quotes">Need more quotes — send Sam back</option>
+        <option value="chase">Chase — keep working numbers</option>
+        <option value="skip">Skip — do not chase</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Quote to put in the brief</span>
+      <select name="selected_quote_id">
+        <option value="">Best on-time / preferred</option>
+        {% for q in pkg.quotes %}
+        <option value="{{ q.quote_id or '' }}">{{ q.supplier_name }}{% if q.total_delivered is not none %} · ${{ '%.0f'|format(q.total_delivered) }}{% endif %}{% if q.lead_time_days is not none %} · {{ q.lead_time_days }}d{% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="field">
+      <span>Overall bid amount (required to approve package)</span>
+      <input name="overall_bid" inputmode="decimal"
+             placeholder="{% if pkg.economics.proposed_bid_value %}{{ '%.2f'|format(pkg.economics.proposed_bid_value) }}{% else %}e.g. 48500{% endif %}"
+             value="">
+    </label>
+    <label class="field form-span-all">
+      <span>Note for the package / yourself</span>
+      <textarea name="note" rows="3" placeholder="Why this quote / what the lender should know">{{ (pkg.finance_review.note if pkg.finance_review else '') or '' }}</textarea>
+    </label>
+    <div class="form-actions form-span-all">
+      <button type="submit">Save decision</button>
+      <a class="btn secondary" href="{{ pkg.add_quote_href }}">Add another quote</a>
+    </div>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

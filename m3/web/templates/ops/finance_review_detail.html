@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ pkg.product }} · Finance Review{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="muted"><a href="/ops/finance-review">← Finance Review</a></p>
+<h1>{{ pkg.product }}</h1>
+<p class="muted">
+  {{ pkg.solicitation_number or '—' }}
+  {% if pkg.deadline_at %} · due {{ pkg.deadline_at[:10] }}{% endif %}
+</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+<section class="panel">
+  <h2 style="margin-top:0">Quote + shipping</h2>
+  <dl class="kv">
+    <dt>Supplier</dt><dd>{{ pkg.quote.supplier_name or '—' }}</dd>
+    <dt>Product total</dt><dd>{% if pkg.quote.extended_product_total is not none %}${{ '%.2f'|format(pkg.quote.extended_product_total) }}{% else %}—{% endif %}</dd>
+    <dt>Freight total</dt><dd>{% if pkg.shipping.freight_total is not none %}${{ '%.2f'|format(pkg.shipping.freight_total) }}{% else %}—{% endif %}</dd>
+    <dt>Delivered total</dt><dd>{% if pkg.quote.total_delivered is not none %}${{ '%.2f'|format(pkg.quote.total_delivered) }}{% else %}—{% endif %}</dd>
+    <dt>Freight terms</dt><dd>{{ pkg.shipping.freight_terms or '—' }}</dd>
+    <dt>Method / FOB</dt><dd>{{ pkg.shipping.shipping_method or '—' }} · {{ pkg.shipping.fob or '—' }}</dd>
+    <dt>Payment terms</dt><dd>{{ pkg.quote.payment_terms or '—' }}</dd>
+    <dt>Lender can pay supplier</dt><dd>{{ pkg.quote.lender_can_pay_supplier or '—' }}</dd>
+  </dl>
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Economics (informational)</h2>
+  <p class="muted" style="margin-top:0">Not used to hide or block chase. You decide.</p>
+  <dl class="kv">
+    <dt>Proposed bid</dt><dd>{% if pkg.economics.proposed_bid_value is not none %}${{ '%.0f'|format(pkg.economics.proposed_bid_value) }}{% else %}—{% endif %}</dd>
+    <dt>Projected pretax</dt><dd>{% if pkg.economics.projected_pre_tax_profit is not none %}${{ '%.0f'|format(pkg.economics.projected_pre_tax_profit) }}{% else %}—{% endif %}</dd>
+    <dt>Gross margin %</dt><dd>{% if pkg.economics.gross_margin_pct is not none %}{{ '%.1f'|format(pkg.economics.gross_margin_pct) }}%{% else %}—{% endif %}</dd>
+  </dl>
+</section>
+
+{% if can_write %}
+<section class="panel">
+  <h2 style="margin-top:0">Owner decision</h2>
+  <form method="post" action="/ops/finance-review/{{ pkg.opportunity_id }}/decide" class="form-grid">
+    <label class="field">
+      <span>Decision</span>
+      <select name="decision" required>
+        <option value="chase">Chase — keep working</option>
+        <option value="finance_ready">Finance ready — numbers look fundable</option>
+        <option value="bid_ready_path">Approve bid path — Ready to Bid</option>
+        <option value="skip">Skip — do not chase</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Note</span>
+      <textarea name="note" rows="3" placeholder="Optional">{{ (pkg.finance_review.note if pkg.finance_review else '') or '' }}</textarea>
+    </label>
+    <div class="form-actions">
+      <button type="submit">Save decision</button>
+    </div>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

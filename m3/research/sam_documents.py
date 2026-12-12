@@ -77,6 +77,22 @@ def _should_skip_failed_resource(rec: dict[str, Any] | None) -> bool:
         return not bool(rec.get("cleared"))
     if rec.get("permanent_resource") or rec.get("permanent"):
         return True
+    # Retryable failures may be retried after a short backoff (auto recovery).
+    if rec.get("retryable") and not rec.get("cleared"):
+        try:
+            from datetime import datetime, timezone
+
+            at = str(rec.get("at") or "")
+            if at:
+                when = datetime.fromisoformat(at.replace("Z", "+00:00"))
+                age_s = (datetime.now(timezone.utc) - when.astimezone(timezone.utc)).total_seconds()
+                if age_s < 3600:
+                    return True  # cool down 1h
+                return False  # allow retry
+        except Exception:
+            return False
+        return False
+    # Unknown / non-retryable prior fail: skip to avoid hammering.
     return True
 
 

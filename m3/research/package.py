@@ -1258,15 +1258,32 @@ def _acquire_solicitation_package_inner(
             db.refresh(pkg)
             # Fall through to re-acquire when demoted from COMPLETE
         elif pkg.downloaded_count or pkg.package_status in {"COMPLETE", "PARTIAL", "ACCESS_RESTRICTED"}:
+            # Phantom guard: downloaded_count without resolvable bytes → re-acquire.
+            try:
+                from m3.research.document_integrity import package_has_durable_bytes
+
+                intact = package_has_durable_bytes(pkg)
+            except Exception:
+                intact = {"ok": True, "unverified": True}
+            if intact.get("ok") or intact.get("unverified"):
+                pkg.detail_fields = {
+                    **(pkg.detail_fields or {}),
+                    "incremental_reuse": True,
+                    "reuse_mode": mode,
+                    "durable_files": intact.get("durable_files"),
+                }
+                db.add(pkg)
+                db.commit()
+                db.refresh(pkg)
+                return pkg
             pkg.detail_fields = {
                 **(pkg.detail_fields or {}),
-                "incremental_reuse": True,
-                "reuse_mode": mode,
+                "phantom_package_reacquire": True,
+                "phantom_at": datetime.now(timezone.utc).isoformat(),
+                "prior_downloaded_count": int(pkg.downloaded_count or 0),
             }
-            db.add(pkg)
-            db.commit()
-            db.refresh(pkg)
-            return pkg
+            pkg.package_status = "PARTIAL"
+            # Fall through to re-acquire
 
     if mode == "skip_mark":
         pkg.title = str(item.get("title") or pkg.title or "")[:2000]

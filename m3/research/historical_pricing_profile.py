@@ -26,6 +26,10 @@ EVIDENCE_TIERS = (
     "tier6_general_market_context",
 )
 
+# Owner preference (see historical_comparison_policy): exact+comparable qty →
+# exact different qty → tech equivalent → closely comparable → similar scope.
+# Exact awards are preferred but never required for research-complete / Quote Ready.
+
 
 def _money(v: Decimal) -> Decimal:
     return v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -173,13 +177,31 @@ def build_historical_pricing_profile(
     awards: list[dict[str, Any]] | None = None,
     commercial_prices: list[dict[str, Any]] | None = None,
     proposed_bid_value: float | None = None,
+    current_is_supply_only: bool | None = None,
 ) -> dict[str, Any]:
+    from m3.research.historical_comparison_policy import (
+        enrich_award_with_comparison_policy,
+        historical_policy_stamp,
+        sort_awards_by_preference,
+    )
+
     raw = dedupe_historical_rows(list(awards or []))
     normalized = [
         normalize_award_record(r, current_nsn=current_nsn, current_mpn=current_mpn) for r in raw
     ]
+    enriched: list[dict[str, Any]] = []
     for row in normalized:
         row["evidence_tier"] = classify_evidence_tier(row, current_buyer=current_buyer)
+        enriched.append(
+            enrich_award_with_comparison_policy(
+                row,
+                current_quantity=current_quantity,
+                current_is_supply_only=current_is_supply_only,
+            )
+        )
+    normalized = sort_awards_by_preference(
+        enriched, current_quantity=current_quantity
+    )
 
     exact = [
         r
@@ -307,6 +329,32 @@ def build_historical_pricing_profile(
         u["adjusted_unit_price"] for u in (exact_adj or {}).get("prices", [])
     ]
 
+    preference_counts = {
+        "exact_comparable_qty": sum(1 for r in normalized if r.get("preference_rank") == 1),
+        "exact_different_qty": sum(1 for r in normalized if r.get("preference_rank") == 2),
+        "tech_equivalent": sum(1 for r in normalized if r.get("preference_rank") == 3),
+        "closely_comparable": sum(1 for r in normalized if r.get("preference_rank") == 4),
+        "similar_scope": sum(1 for r in normalized if r.get("preference_rank") == 5),
+    }
+    comparisons = [
+        r.get("comparison")
+        for r in normalized
+        if isinstance(r.get("comparison"), dict)
+    ]
+    policy = historical_policy_stamp(
+        searched=True,
+        usable_unit_prices=len(unit_prices) + len(comp_prices),
+        award_count=len(normalized),
+        comparable_count=len(comparable) + preference_counts["closely_comparable"]
+        + preference_counts["similar_scope"]
+        + preference_counts["tech_equivalent"],
+        research_outcome=(
+            "usable_evidence"
+            if (unit_prices or comp_prices)
+            else ("search_complete_no_relevant_results" if not normalized else "partial")
+        ),
+    )
+
     return {
         "ok": True,
         "observations": len(normalized),
@@ -337,6 +385,10 @@ def build_historical_pricing_profile(
         "bidder_count_unavailable_is_not_low_competition": True,
         "commercial_prices": commercial_prices or [],
         "awards": normalized,
+        "comparisons": comparisons,
+        "preference_counts": preference_counts,
+        "owner_comparison_policy": policy,
+        "exact_historical_match_not_required": True,
         "research_angles": {
             "same_buyer_exact": any(r.get("evidence_tier") == "tier1_exact_same_buyer" for r in normalized),
             "other_agency_exact": any(r.get("evidence_tier") == "tier2_exact_other_buyer" for r in normalized),

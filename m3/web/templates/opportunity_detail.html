@@ -26,7 +26,103 @@
   </form>
   {% endif %}
 </section>
-{% elif research_completion %}
+{% endif %}
+{% if stage_b %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Eligibility &amp; ranking</h2>
+  <p class="muted" style="margin:.25rem 0">Stage B screen. $20k/$50k are rank preferences only. $3k pre-tax profit is hard only at Bid Ready after written quotes — not a Quote Ready gate. Specialized inspection → HOLD (spend stopped), not NO-GO.</p>
+  <dl class="kv" style="margin:.5rem 0 0">
+    <dt>Eligibility</dt>
+    <dd><span class="badge">{{ stage_b.eligibility_result or '—' }}</span>
+      {% if stage_b.eligibility_reasons %}<span class="muted"> — {{ stage_b.eligibility_reasons|join('; ') }}</span>{% endif %}
+    </dd>
+    <dt>Rank score</dt>
+    <dd>{{ stage_b.rank_score if stage_b.rank_score is not none else '—' }}
+      {% if stage_b.value_amount %}<span class="muted"> · est. value ${{ '%.0f'|format(stage_b.value_amount) }}{% if stage_b.value_source %} ({{ stage_b.value_source }}){% endif %}</span>{% endif %}
+    </dd>
+    <dt>Potential profit / max supplier cost</dt>
+    <dd>
+      {% if stage_b.potential_profit is not none %}${{ '%.2f'|format(stage_b.potential_profit) }}{% else %}<span class="muted">unknown until cost evidence</span>{% endif %}
+      {% if stage_b.max_supplier_cost is not none %}<span class="muted"> · max supplier ${{ '%.2f'|format(stage_b.max_supplier_cost) }}</span>{% endif %}
+      <span class="muted"> · Bid Ready floor ${{ '%.0f'|format(stage_b.bid_ready_floor_usd or 3000) }}</span>
+    </dd>
+    {% if stage_b.stop_spend or stage_b.hold %}
+    <dt>HOLD</dt>
+    <dd><span class="badge warn">Stop spend</span>
+      {% if stage_b.hold %}{{ stage_b.hold.reason }}{% if stage_b.hold.matched %} ({{ stage_b.hold.matched }}){% endif %}{% endif %}
+    </dd>
+    {% endif %}
+  </dl>
+</section>
+{% endif %}
+{% if stage_c or can_write %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Stage C — deep path to Quote Ready</h2>
+  <p class="muted" style="margin:.25rem 0">Advanced-queue only. Resolves sol-style Notice ID → hex, lists attachments (free), downloads only with SAM budget. When research is complete, the contract appears under Quote Ready Contracts for Samantha. HOLD stops spend.</p>
+  {% if stage_c %}
+  <dl class="kv" style="margin:.5rem 0 0">
+    <dt>Status</dt><dd><span class="badge">{{ stage_c.status or '—' }}</span></dd>
+    <dt>Hex notice ID</dt><dd>{{ stage_c.hex_notice_id or 'unresolved' }}</dd>
+    {% if stage_c.resource_inventory %}
+    <dt>Attachments listed</dt>
+    <dd>{{ stage_c.resource_inventory.file_count or 0 }}{% if stage_c.resource_inventory.from_cache %} (cache){% endif %}</dd>
+    {% endif %}
+    {% if stage_c.completion_audit %}
+    <dt>Completion audit</dt>
+    <dd>{% if stage_c.completion_audit.ok %}<span class="badge">Quote Ready</span>{% else %}<span class="badge warn">incomplete</span>{% endif %}
+      {% if stage_c.completion_audit.percent is not none %} · {{ stage_c.completion_audit.percent }}%{% endif %}
+    </dd>
+    {% endif %}
+  </dl>
+  {% endif %}
+  {% if can_write and saved_id %}
+  <form method="post" action="/opportunities/{{ saved_id }}/stage-c" class="form-actions" style="margin-top:.75rem">
+    <button type="submit">Run Stage C (offline / cache)</button>
+  </form>
+  {% endif %}
+  {% if stage_c and stage_c.completion_audit and stage_c.completion_audit.ok and saved_id %}
+  <p style="margin:.75rem 0 0"><a href="/ops/quote-ready/{{ saved_id }}">Open Quote Ready form (Samantha)</a></p>
+  {% endif %}
+  {% if request.query_params.get('stage_c') == 'ok' %}<p class="flash ok" style="margin-top:.5rem">Stage C step finished.</p>{% endif %}
+</section>
+{% endif %}
+{% if research_checklist %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Research completeness — {{ research_checklist.percent }}%</h2>
+  <p class="muted" style="margin:.25rem 0">Mandatory checklist for full research. Never shows 100% while required items are unresolved. Quote Ready (Samantha can collect written quotes) requires Verified or Not Applicable on every mandatory item (historical pricing may be Unavailable only when potential profitability is otherwise established).</p>
+  {% if research_checklist.paused_reason %}
+  <p style="margin:.4rem 0"><span class="badge warn">Research paused</span> {{ research_checklist.paused_reason }}</p>
+  {% endif %}
+  {% if research_checklist.cost and research_checklist.cost.total_usd is defined %}
+  <p class="muted" style="margin:.25rem 0">Research cost (est.): ${{ '%.4f'|format(research_checklist.cost.total_usd) }}</p>
+  {% endif %}
+  {% if research_checklist.blockers %}
+  <p style="margin:.4rem 0"><strong>Current blockers</strong>: {{ research_checklist.blockers|join(', ') }}</p>
+  {% endif %}
+  {% if research_checklist.outstanding %}
+  <p style="margin:.4rem 0"><strong>Outstanding</strong></p>
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for o in research_checklist.outstanding[:12] %}
+    <li>{{ o.label }} — {{ o.status }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <details style="margin-top:.75rem">
+    <summary>All research requirements ({{ research_checklist.total or research_checklist.items|length }})</summary>
+    <dl class="kv" style="margin-top:.5rem">
+      {% for it in research_checklist.items %}
+      <dt>{{ it.label }}{% if it.mandatory_for_go %} *{% endif %}</dt>
+      <dd>
+        <span class="badge">{{ it.status }}</span>
+        {% if it.explanation %}<span class="muted"> — {{ it.explanation }}</span>{% endif %}
+        {% if it.sources %}<span class="muted"> · sources: {{ it.sources|join(', ') }}</span>{% endif %}
+      </dd>
+      {% endfor %}
+    </dl>
+  </details>
+</section>
+{% endif %}
+{% if research_completion and not openai_pursuit %}
 <section class="panel" style="margin-bottom:1rem">
   <p style="margin:0">
     {% if research_completion.research_complete %}<span class="badge">Research-complete</span> Automated research exhausted — commercial evidence not yet sufficient for Worth Reviewing.

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Awaiting Lender · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Awaiting Lender</h1>
+<p class="lead">
+  Owner-approved deals with a lender brief ready to <strong>download</strong>.
+  Nothing is emailed or sent automatically — you download, send it yourself when ready,
+  then record their <strong>yay</strong> or <strong>nay</strong>. Only yay moves to Ready to Bid.
+</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+{% if items %}
+<div class="list">
+  {% for it in items %}
+  <article class="item">
+    <h2 style="margin:0 0 .25rem; font-size:1.1rem">
+      <a href="{{ it.href }}">{{ it.product }}</a>
+    </h2>
+    <p class="muted" style="margin:0">
+      {{ it.solicitation_number or '—' }}
+      {% if it.deadline_at %} · due {{ it.deadline_at[:10] }}{% endif %}
+      {% if it.selected_supplier %} · quote: {{ it.selected_supplier }}{% endif %}
+      {% if it.package_status %} · <span class="badge">{{ it.package_status }}</span>{% endif %}
+      {% if it.finance_company %} · {{ it.finance_company }}{% endif %}
+    </p>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<p class="muted">Nothing waiting on a lender. Approve a deal in Ready for Underwriting to build a package.</p>
+{% endif %}
+{% endblock %}

@@ -183,14 +183,15 @@ def test_sheet_duplicates_keep_distinct_solicitations_and_amendments():
     assert _is_removed(eliminated) and not _is_removed(dup) and not _is_removed(expired)
 
 
-def test_seven_day_lead_window_scraps_close_deadlines():
+def test_five_day_lead_window_scraps_close_deadlines(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
 
+    monkeypatch.delenv("M3_MIN_LEAD_DAYS", raising=False)
     now = datetime.now(timezone.utc)
     assert past_deadline_scrap_reason({"deadline_at": (now - timedelta(days=1)).isoformat()}).startswith("past_deadline")
-    assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=5)).isoformat()}).startswith("closes_within_7_days")
+    assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=3)).isoformat()}).startswith("closes_within_5_days")
     assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=10)).isoformat()}) is None
     assert past_deadline_scrap_reason({}) is None
 

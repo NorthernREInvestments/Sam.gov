@@ -1,6 +1,9 @@
 <nav class="subnav" aria-label="Sam Operations">
   <a href="/ops" class="{% if ops_nav=='dashboard' %}active{% endif %}">Overview</a>
   <a href="/ops/command-center" class="{% if ops_nav=='command_center' %}active{% endif %}">AI command center</a>
+  <a href="/ops/quote-ready" class="{% if ops_nav=='quote_ready' %}active{% endif %}">Quote Ready Contracts</a>
+  <a href="/ops/underwriting" class="{% if ops_nav=='underwriting' or ops_nav=='finance_review' %}active{% endif %}">Ready for Underwriting</a>
+  <a href="/ops/awaiting-lender" class="{% if ops_nav=='awaiting_lender' %}active{% endif %}">Awaiting Lender</a>
   <a href="/ops/suppliers" class="{% if ops_nav=='suppliers' %}active{% endif %}">Suppliers</a>
   <a href="/ops/financing" class="{% if ops_nav=='financing' %}active{% endif %}">Financing</a>
   <a href="/ops/fulfillment" class="{% if ops_nav=='fulfillment' %}active{% endif %}">Opportunities</a>

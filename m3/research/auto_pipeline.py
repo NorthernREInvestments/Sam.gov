@@ -441,6 +441,12 @@ def sync_historical_pricing_into_opportunity(
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     if not nsn:
         nsn = dual.get("nsn")
+    from m3.research.historical_comparison_policy import (
+        collect_prior_award_winners,
+        historical_policy_stamp,
+        infer_current_supply_only,
+    )
+
     profile = build_historical_pricing_profile(
         current_quantity=qty,
         current_buyer=opp.buyer_name,
@@ -448,6 +454,7 @@ def sync_historical_pricing_into_opportunity(
         current_mpn=_opportunity_mpn(opp),
         awards=profile_awards,
         commercial_prices=list(prior_profile.get("commercial_prices") or []),
+        current_is_supply_only=infer_current_supply_only(raw),
     )
     hist["awards"] = awards_list
     hist["pricing_profile"] = profile
@@ -459,6 +466,19 @@ def sync_historical_pricing_into_opportunity(
         hist["research_outcome"] = "partial"
     hist["pricing_synced_at"] = _utc()
     hist["quantity_gap_summary"] = _historical_quantity_gap_summary(awards_list)
+    hist["owner_comparison_policy"] = historical_policy_stamp(
+        searched=True,
+        usable_unit_prices=usable,
+        award_count=len(awards_list),
+        comparable_count=int(profile.get("comparable_product_observations") or 0),
+        research_outcome=str(hist.get("research_outcome") or "") or None,
+    )
+    hist["exact_historical_match_not_required"] = True
+    winners = collect_prior_award_winners(
+        hist, raw.get("competitive_intel") if isinstance(raw.get("competitive_intel"), dict) else {}
+    )
+    if winners:
+        hist["prior_winners"] = winners
     raw["historical_research"] = hist
     opp.raw_evidence = raw
 
@@ -1812,6 +1832,20 @@ def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
         blockers.append("deadline_not_open")
     if not completion.get("research_complete") and "research_not_complete" not in blockers:
         blockers.append("research_not_complete")
+    # Persistent checklist audit — application-enforced GO gate (not Worth alone).
+    # AI "research complete" is never enough for supplier-quote GO.
+    checklist_audit = None
+    go_supplier_ready = False
+    try:
+        from m3.research.research_checklist import completion_audit
+
+        checklist_audit = completion_audit(opp, persist=True)
+        go_supplier_ready = bool(checklist_audit.get("research_complete_for_go"))
+        if not go_supplier_ready and "research_checklist_incomplete" not in blockers:
+            blockers.append("research_checklist_incomplete")
+    except Exception:
+        checklist_audit = None
+        go_supplier_ready = False
     worth = (
         bool(decision.get("promising"))
         and bool(completion.get("research_complete"))
@@ -1821,9 +1855,11 @@ def evaluate_worth_reviewing(opp: Opportunity) -> dict[str, Any]:
     return {
         **decision,
         "worth_reviewing": worth,
+        "go_supplier_ready": go_supplier_ready,
         "blockers": blockers,
         "prerequisites": prereq,
         "research_completion": completion,
+        "research_checklist_audit": checklist_audit,
         "documents_read": bool(completion.get("documents_read")),
         "research_complete": bool(completion.get("research_complete")),
         "research_package": package,
@@ -4478,37 +4514,98 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         detail="priced" if priced else ("identified_only" if identified_only else outcome),
     )
     # Promote live prices into dual_pass commercial_prices for value research.
-    if priced:
-        commercial = list(dual.get("commercial_prices") or []) if isinstance(dual, dict) else []
-        for h in site_hits:
-            if h.get("unit_price") in (None, ""):
-                continue
-            commercial.append(
+    # Public/API/catalog prices are market **benchmarks**, not acquisition costs.
+    from m3.research.commercial_market_pricing import (
+        commercial_research_stamp,
+        label_as_benchmark,
+        merge_cached_into_hits,
+        persist_benchmark_hit,
+    )
+
+    commercial = list(dual.get("commercial_prices") or []) if isinstance(dual, dict) else []
+    mpns_seen: list[str] = []
+    for h in site_hits:
+        if h.get("unit_price") in (None, ""):
+            continue
+        mpn = str(h.get("query") or h.get("mpn") or "")
+        if mpn:
+            mpns_seen.append(mpn)
+        row = label_as_benchmark(
+            {
+                "unit_price": h.get("unit_price"),
+                "source": h.get("source") or "public_supplier_site",
+                "supplier": h.get("supplier"),
+                "mpn": mpn or None,
+                "url": h.get("url"),
+                "channel": "public_distributor_pricing",
+                "at": _utc(),
+            }
+        )
+        commercial.append(row)
+        if mpn:
+            persist_benchmark_hit(
+                mpn=mpn,
+                unit_price=h.get("unit_price"),
+                source=str(row.get("source") or ""),
+                supplier=str(h.get("supplier") or "") or None,
+                url=str(h.get("url") or "") or None,
+                channel="public_distributor_pricing",
+            )
+    for h in api_price_hits:
+        if h.get("ok") and h.get("unit_price") not in (None, ""):
+            mpn = str(h.get("mpn") or "")
+            if mpn:
+                mpns_seen.append(mpn)
+            row = label_as_benchmark(
                 {
                     "unit_price": h.get("unit_price"),
-                    "source": h.get("source") or "public_supplier_site",
-                    "supplier": h.get("supplier"),
-                    "mpn": h.get("query"),
-                    "firm_quote": bool(h.get("firm_quote")),
+                    "source": h.get("source") or "td_synnex_api",
+                    "supplier": h.get("name"),
+                    "mpn": mpn or None,
+                    "channel": "existing_supplier_catalog",
                     "at": _utc(),
                 }
             )
-        for h in api_price_hits:
-            if h.get("ok") and h.get("unit_price") not in (None, ""):
-                commercial.append(
-                    {
-                        "unit_price": h.get("unit_price"),
-                        "source": h.get("source") or "td_synnex_api",
-                        "supplier": h.get("name"),
-                        "mpn": h.get("mpn"),
-                        "firm_quote": False,
-                        "at": _utc(),
-                    }
+            commercial.append(row)
+            if mpn:
+                persist_benchmark_hit(
+                    mpn=mpn,
+                    unit_price=h.get("unit_price"),
+                    source=str(row.get("source") or ""),
+                    supplier=str(h.get("name") or "") or None,
+                    channel="existing_supplier_catalog",
                 )
-        if commercial:
-            dual = dict(dual or {})
-            dual["commercial_prices"] = commercial[:30]
-            raw["dual_pass"] = dual
+    # Reuse prior opp benchmarks for same MPNs (small cache, not a bulk catalog).
+    if mpns_seen or commercial:
+        commercial = merge_cached_into_hits(mpns=mpns_seen, existing=commercial)
+    priced = priced or any(c.get("unit_price") not in (None, "") for c in commercial)
+    prices_found = sum(1 for c in commercial if c.get("unit_price") not in (None, ""))
+    channels_tried = []
+    if catalog_matches:
+        channels_tried.append("existing_supplier_catalog")
+    if api_price_hits:
+        channels_tried.append("existing_supplier_catalog")
+    if site_hits:
+        channels_tried.append("public_distributor_pricing")
+    if online_sources:
+        channels_tried.append("public_manufacturer_website")
+    stamp = commercial_research_stamp(
+        attempted=True,
+        prices_found=prices_found,
+        channels_tried=channels_tried,
+    )
+    raw["commercial_market_pricing"] = stamp
+    if commercial:
+        dual = dict(dual or {})
+        dual["commercial_prices"] = commercial[:30]
+        raw["dual_pass"] = dual
+    # Refresh supplier_research note when exhausted without prices — not a reject.
+    sr = dict(raw.get("supplier_research") or {}) if isinstance(raw.get("supplier_research"), dict) else {}
+    sr["commercial_market_pricing"] = stamp
+    if stamp.get("commercial_pricing_unavailable"):
+        sr["limitation"] = stamp.get("limitation")
+        sr["do_not_auto_reject_when_unavailable"] = True
+    raw["supplier_research"] = sr
     opp.raw_evidence = raw
     return {
         "ok": outcome != TECH_FAILURE,
@@ -4520,6 +4617,8 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         "api_price_lookups": len(api_price_hits),
         "api_price_ok_count": api_ok,
         "public_prices_obtained": prices_found,
+        "benchmark_only": True,
+        "commercial_pricing_unavailable": stamp.get("commercial_pricing_unavailable"),
         "research_outcome": outcome,
         "mark_complete": mark_complete_for_outcome(outcome)
         or outcome in {PARTIAL, SEARCH_NO_RESULTS, USABLE_EVIDENCE},
@@ -5356,11 +5455,19 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                     break
         except Exception:
             _real_pkg_bytes = bool(pkg.downloaded_count or 0)
-        if (opp.source_key or "") == "sam_gov" and not _real_pkg_bytes:
-            # The portal package engine cannot see SAM.gov attachments. Pull
-            # them through the SAM document API (PDF-budgeted, bytes kept on
-            # the volume first) and register the bytes into the package so
-            # dual-pass can read them.
+        from m3.research.federal_intake import (
+            record_sam_attachment_fallback,
+            resolve_notice_id_for_sam_attachments,
+            should_attempt_sam_attachment_fallback,
+        )
+
+        _use_sam_docs = should_attempt_sam_attachment_fallback(
+            opp, has_real_package_bytes=_real_pkg_bytes
+        )
+        if _use_sam_docs:
+            # Federal rows (SAM / NextBid / FedSift) with no durable attachment
+            # bytes: pull via SAM.gov API (PDF-budgeted). NextBid/FedSift may
+            # discover a notice without files — SAM is the attachment backfill.
             #
             # If we already have a stored resources listing that is link-only
             # (or stored portal URLs and no pending SAM files), do not call
@@ -5372,7 +5479,14 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             # Persist package row work, then drop the txn before HTTP.
             _release_db_txn_before_io(db)
             notice_id = _sam_notice_id(opp)
+            if not notice_id:
+                # NextBid/FedSift often only carry solicitation # — resolve hex.
+                resolved = resolve_notice_id_for_sam_attachments(
+                    opp, allow_network=True
+                )
+                notice_id = str(resolved.get("notice_id") or "").strip()
             raw0 = _raw(opp)
+            primary_src = str(opp.source_key or "federal").strip().lower() or "federal"
             sam_item = {
                 **item,
                 "notice_id": notice_id,
@@ -5388,14 +5502,39 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 else {},
                 "docs_fetch_gate": {
                     "authorized": True,
-                    "reason": "auto_pipeline_product_verified",
+                    "reason": (
+                        "auto_pipeline_sam_attachment_fallback"
+                        if primary_src in {"nextbid", "fedsift"}
+                        else "auto_pipeline_product_verified"
+                    ),
                 },
             }
             # Always go through download_docs_for_pipeline_item: it is
             # cache-first (no re-list for link-only) and reuses sam_keep bytes
             # so we do not leave packages empty while files already sit on disk.
             sam_attempted = True
-            dl = download_docs_for_pipeline_item(sam_item)
+            if not notice_id:
+                dl = {
+                    "ok": False,
+                    "saved_documents": [],
+                    "failed_documents": [
+                        {"error": "sam_attachment_fallback_hex_unresolved"}
+                    ],
+                    "pending": True,
+                }
+            else:
+                dl = download_docs_for_pipeline_item(sam_item)
+            if primary_src in {"nextbid", "fedsift"} or primary_src != "sam_gov":
+                try:
+                    record_sam_attachment_fallback(
+                        opp,
+                        primary_source=primary_src,
+                        notice_id=notice_id,
+                        result=dl if isinstance(dl, dict) else {},
+                        reason="source_lacked_attachments",
+                    )
+                except Exception:
+                    pass
             sam_failed = [
                 f for f in (dl.get("failed_documents") or []) if isinstance(f, dict)
             ]
@@ -5539,7 +5678,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             err = "sam_document_download_failed"
             if sam_failed:
                 err = str(sam_failed[0].get("error") or err)[:200]
-            elif (opp.source_key or "") != "sam_gov":
+            elif not _use_sam_docs:
                 err = "package_downloaded_count_zero"
             raw["package_retrieval"]["ok"] = False
             raw["package_retrieval"]["error"] = err
@@ -6593,6 +6732,40 @@ def run_parallel_doc_capture_batch(
                 budget=max(1, int(limit)) - len(ids),
             )
             ids.extend(extra)
+        # Bounded advanced queue: finish in-flight first; admit only into free slots
+        # for expensive SAM PDF downloads (portal HTML stays uncapped / free).
+        if lane_key == "sam_files" and ids:
+            try:
+                from m3.research import advanced_queue as _aq
+
+                ids = _aq.prefer_in_flight_first(db, ids)
+                kept: list[str] = []
+                deferred = 0
+                for oid in ids:
+                    opp_q = db.get(Opportunity, UUID(oid))
+                    if opp_q is None:
+                        continue
+                    if _aq.is_in_flight(opp_q):
+                        kept.append(oid)
+                        continue
+                    adm = _aq.admit_opportunity(db, opp_q, reason="sam_pdf_doc_capture")
+                    if adm.get("ok"):
+                        kept.append(oid)
+                    else:
+                        deferred += 1
+                if deferred:
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                else:
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                ids = kept
+            except Exception:
+                pass
     finally:
         db.close()
 
@@ -7551,7 +7724,10 @@ def run_historical_validation_batch(*, limit: int = 3) -> dict[str, Any]:
                 """
             )
         ).fetchall()
-        for (oid,) in rows:
+        from m3.research import advanced_queue as _aq
+
+        ordered_ids = _aq.prefer_in_flight_first(db, [r[0] for r in rows])
+        for oid in ordered_ids:
             if out["reviewed"] >= int(limit):
                 break
             opp = db.get(Opportunity, UUID(oid))
@@ -7581,6 +7757,13 @@ def run_historical_validation_batch(*, limit: int = 3) -> dict[str, Any]:
             blockers = evaluate_worth_reviewing(opp).get("blockers") or []
             if any(str(b).startswith(_WEB_PRICE_HOPELESS_BLOCKERS) for b in blockers) or _idiq_blocker(opp):
                 continue
+            if not _aq.is_in_flight(opp):
+                adm = _aq.admit_opportunity(db, opp, reason="historical_validation")
+                if not adm.get("ok"):
+                    out["queue_deferred"] = int(out.get("queue_deferred") or 0) + 1
+                    continue
+                db.commit()
+            _aq.mark_stage(opp, stage="historical_validation")
             lines = [li for li in _web_price_lines(raw)] or [
                 {"description": opp.display_title or opp.title, "quantity": opp.quantity, "mpn": _opportunity_mpn(opp)}
             ]

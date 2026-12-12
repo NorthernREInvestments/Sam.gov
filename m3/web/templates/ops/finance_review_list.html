@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Finance Review · Sam Operations{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<h1>Finance Review</h1>
+<p class="lead">
+  Firm quotes with shipping, ready for your chase decision. Numbers are shown as-is — no profit or margin filter hides a deal.
+</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+{% if items %}
+<div class="list">
+  {% for it in items %}
+  <article class="item">
+    <h2 style="margin:0 0 .25rem; font-size:1.1rem">
+      <a href="{{ it.href }}">{{ it.product }}</a>
+    </h2>
+    <p class="muted" style="margin:0">
+      {{ it.solicitation_number or '—' }}
+      {% if it.deadline_at %} · due {{ it.deadline_at[:10] }}{% endif %}
+      {% if it.supplier_name %} · {{ it.supplier_name }}{% endif %}
+      {% if it.total_delivered is not none %} · delivered ${{ '%.0f'|format(it.total_delivered) }}{% endif %}
+      {% if it.projected_pre_tax_profit is not none %} · pretax (info) ${{ '%.0f'|format(it.projected_pre_tax_profit) }}{% endif %}
+      {% if it.owner_decision %} · <span class="badge">{{ it.owner_decision }}</span>{% endif %}
+    </p>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<p class="muted">No contracts waiting for finance review. When Sam submits a firm quote with shipping, they land here.</p>
+{% endif %}
+{% endblock %}

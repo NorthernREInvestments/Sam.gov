@@ -194,7 +194,14 @@ def evaluate_readiness(
     if not bid_docs_complete:
         blockers.append("bid_documentation_incomplete")
 
-    # Bid-ready: commercial + pre-award qualification + docs — NOT final financing
+    # Bid-ready: commercial + pre-award qualification + docs — NOT final financing.
+    # Owner 2026-12-12 (update): no profit/margin limits for now — show all Sam quotes;
+    # pretax/$3k and margin % are informational for owner chase decisions only.
+    from m3.research.eligibility_rank import bid_ready_pretax_profit_ok
+
+    pretax_info = bid_ready_pretax_profit_ok(economics.get("projected_pre_tax_profit"))
+    # Do not add pretax/margin gaps as blockers while owner-review mode is on.
+
     bid_ready = bool(
         stage in {"financeable_candidate", "commercially_verified"}
         and pre_award_ok
@@ -204,7 +211,6 @@ def evaluate_readiness(
         and bid_docs_complete
         and has_firm_supplier_quote
         and not quote_expired
-        and economics.get("gross_margin", {}).get("meets_minimum") is True
         and (owner_cash_required is None or owner_cash_required == 0)
         and not binding.get("escalate_to_owner_before_submission")
     )
@@ -265,6 +271,8 @@ def evaluate_readiness(
         "financing_checkpoint_status": checkpoint,
         "lane_evaluation": pre_award.get("lane"),
         "economics": economics,
+        "bid_ready_pretax_profit": pretax_info,
+        "profit_margin_gates_enforced": False,
         "award_threshold": award_gate,
         "automatic_submission": False,
         "final_financing_required_for_bid_ready": False,

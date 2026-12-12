@@ -422,6 +422,10 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             "award_count": len(awards),
             "research_outcome": outcome or None,
             "errors": hist.get("errors") or [],
+            # Owner policy: research is mandatory; exact award is not.
+            "exact_match_required": False,
+            "exact_historical_match_not_required": True,
+            "do_not_auto_reject_when_unavailable": True,
         }
 
     # --- Competitive intel ---
@@ -508,12 +512,24 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             )
 
     # --- Package / documents downloaded ---
-    # Durable local evidence counts even when the SAM list-resources ledger was
-    # never updated (budget exhaust on re-list, duplicate opp rows, etc.).
+    # Owner bar: missing documents prevent research completion. Status flags /
+    # text excerpts alone are not enough — need resolvable non-empty bytes.
     downloaded = int(pkg.get("downloaded_count") or 0)
     case = raw.get("case") if isinstance(raw.get("case"), dict) else {}
     package_docs = case.get("package_docs") if isinstance(case.get("package_docs"), list) else []
-    local_docs = sum(
+    try:
+        from m3.research.document_integrity import opportunity_has_durable_document_bytes
+
+        integrity = opportunity_has_durable_document_bytes(opp)
+    except Exception as exc:
+        integrity = {
+            "ok": False,
+            "durable_files": 0,
+            "reason": f"{type(exc).__name__}:{exc}"[:120],
+        }
+    durable_files = int(integrity.get("durable_files") or 0)
+    # Soft legacy signal only for diagnostics — does not grant a pass.
+    local_meta_docs = sum(
         1
         for row in package_docs
         if isinstance(row, dict)
@@ -523,28 +539,30 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
             or int(row.get("chars") or 0) > 0
         )
     )
-    local_text = str(raw.get("package_text") or case.get("source_text") or "")
-    durable_local = bool(
-        local_docs > 0
-        or len(local_text) >= 400
-        or (dual.get("verified_local_schedule") and _usable_line_items(dual))
-    )
-    if (pkg.get("ok") and downloaded > 0) or durable_local:
+    if integrity.get("ok") and durable_files > 0:
         checks["documents_downloaded"] = {
             "status": "pass",
-            "downloaded_count": max(downloaded, local_docs, 1 if durable_local else 0),
+            "downloaded_count": max(downloaded, durable_files),
             "identified_count": pkg.get("identified_count"),
             "package_id": pkg.get("package_id"),
-            "durable_local_package": durable_local,
+            "durable_files": durable_files,
+            "integrity": integrity,
         }
     else:
         checks["documents_downloaded"] = {
             "status": "missing" if not pkg else "incomplete",
             "ok": bool(pkg.get("ok")),
             "downloaded_count": downloaded,
+            "durable_files": durable_files,
+            "meta_docs_without_bytes": local_meta_docs,
+            "phantom_claimed": bool(integrity.get("phantom_claimed")),
+            "integrity": integrity,
+            "detail": "durable_document_bytes_required",
         }
         missing.append("solicitation_documents")
         blockers.append("documents_not_downloaded")
+        if integrity.get("phantom_claimed"):
+            blockers.append("phantom_package_no_bytes")
 
     # --- Documents read (OpenAI dual-pass coverage) ---
     docs_read = _documents_read(dual)

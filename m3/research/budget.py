@@ -520,6 +520,156 @@ def _period_sums(db: Session, *, user_id: uuid.UUID | None = None) -> dict[str, 
     }
 
 
+def normalize_spend_meta(
+    meta: dict | None,
+    *,
+    opportunity_id: str | None = None,
+    stage: str | None = None,
+    provider: str | None = None,
+    call_outcome: str | None = None,
+    identity_key: str | None = None,
+) -> dict[str, Any]:
+    """Stamp attribution fields used for per-opp / stage / provider rollups."""
+    out = dict(meta or {})
+    oid = opportunity_id or out.get("opportunity_id") or out.get("identity_key") or identity_key
+    if oid:
+        out["opportunity_id"] = str(oid)
+        out.setdefault("identity_key", str(oid))
+    if stage or out.get("stage"):
+        out["stage"] = str(stage or out.get("stage") or "")[:64]
+    if provider or out.get("provider"):
+        out["provider"] = str(provider or out.get("provider") or "openai")[:64]
+    else:
+        out.setdefault("provider", "openai")
+    if call_outcome:
+        out["call_outcome"] = str(call_outcome)[:32]
+    return out
+
+
+def record_provider_call_outcome(
+    db: Session,
+    *,
+    provider: str,
+    objective: str,
+    call_outcome: str,
+    opportunity_id: str | None = None,
+    stage: str | None = None,
+    estimated_cost_usd: float = 0.0,
+    meta: dict | None = None,
+) -> ResearchSpendEvent:
+    """Record duplicate / failed / skipped provider calls (cost may be zero)."""
+    ev = ResearchSpendEvent(
+        spend_date=date.today(),
+        objective=str(objective or "provider_call")[:64],
+        model=str(provider or "provider")[:64],
+        status="committed" if call_outcome == "ok" else "released",
+        estimated_cost_usd=float(estimated_cost_usd or 0),
+        meta=normalize_spend_meta(
+            meta,
+            opportunity_id=opportunity_id,
+            stage=stage,
+            provider=provider,
+            call_outcome=call_outcome,
+        ),
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+    return ev
+
+
+def _meta_get(row: ResearchSpendEvent, key: str) -> str:
+    meta = row.meta if isinstance(row.meta, dict) else {}
+    return str(meta.get(key) or "").strip()
+
+
+def opportunity_cost_rollup(
+    db: Session,
+    opportunity_id: str,
+    *,
+    since: date | None = None,
+) -> dict[str, Any]:
+    """Sum committed spend for one opportunity, by stage and provider."""
+    q = db.query(ResearchSpendEvent).filter(ResearchSpendEvent.status == "committed")
+    if since is not None:
+        q = q.filter(ResearchSpendEvent.spend_date >= since)
+    by_stage: dict[str, float] = {}
+    by_provider: dict[str, float] = {}
+    total = 0.0
+    events = 0
+    rejected_spend = 0.0
+    for row in q.all():
+        meta = row.meta if isinstance(row.meta, dict) else {}
+        oid = str(meta.get("opportunity_id") or meta.get("identity_key") or "")
+        if oid != str(opportunity_id):
+            continue
+        amt = float(row.estimated_cost_usd or 0)
+        total += amt
+        events += 1
+        stage = str(meta.get("stage") or row.objective or "unknown")[:64]
+        provider = str(meta.get("provider") or "openai")[:64]
+        by_stage[stage] = by_stage.get(stage, 0.0) + amt
+        by_provider[provider] = by_provider.get(provider, 0.0) + amt
+        if meta.get("opportunity_later_rejected") or meta.get("rejected_after_spend"):
+            rejected_spend += amt
+    return {
+        "opportunity_id": str(opportunity_id),
+        "total_usd": round(total, 6),
+        "events": events,
+        "by_stage": by_stage,
+        "by_provider": by_provider,
+        "rejected_after_spend_usd": round(rejected_spend, 6),
+        "cost_basis": "application_estimate_not_invoice",
+    }
+
+
+def attribution_snapshot(db: Session, *, days: int = 30) -> dict[str, Any]:
+    """Owner-facing rollup: spend by stage/provider and top opportunities."""
+    from datetime import timedelta
+
+    since = date.today() - timedelta(days=max(1, int(days)))
+    q = (
+        db.query(ResearchSpendEvent)
+        .filter(ResearchSpendEvent.status == "committed")
+        .filter(ResearchSpendEvent.spend_date >= since)
+    )
+    by_stage: dict[str, float] = {}
+    by_provider: dict[str, float] = {}
+    by_opp: dict[str, float] = {}
+    outcomes: dict[str, int] = {}
+    total = 0.0
+    for row in q.all():
+        meta = row.meta if isinstance(row.meta, dict) else {}
+        amt = float(row.estimated_cost_usd or 0)
+        total += amt
+        stage = str(meta.get("stage") or row.objective or "unknown")[:64]
+        provider = str(meta.get("provider") or "openai")[:64]
+        by_stage[stage] = by_stage.get(stage, 0.0) + amt
+        by_provider[provider] = by_provider.get(provider, 0.0) + amt
+        oid = str(meta.get("opportunity_id") or meta.get("identity_key") or "")
+        if oid:
+            by_opp[oid] = by_opp.get(oid, 0.0) + amt
+        outcome = str(meta.get("call_outcome") or "ok")[:32]
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    top = sorted(by_opp.items(), key=lambda kv: kv[1], reverse=True)[:20]
+    settings = get_settings()
+    return {
+        "since": since.isoformat(),
+        "total_usd": round(total, 6),
+        "by_stage": {k: round(v, 6) for k, v in sorted(by_stage.items(), key=lambda kv: -kv[1])[:30]},
+        "by_provider": {k: round(v, 6) for k, v in sorted(by_provider.items(), key=lambda kv: -kv[1])},
+        "call_outcomes": outcomes,
+        "top_opportunities": [{"opportunity_id": k, "usd": round(v, 6)} for k, v in top],
+        "live_daily_budget_usd": float(settings.research_daily_budget_usd),
+        "planning_daily_usd": float(getattr(settings, "planning_openai_daily_usd", 3.0) or 3.0),
+        "planning_monthly_hard_ceiling_usd": float(
+            getattr(settings, "planning_openai_monthly_hard_ceiling_usd", 100.0) or 100.0
+        ),
+        "planning_note": "Planning ceilings are not live until owner approves a raise.",
+        "cost_basis": "application_estimate_not_invoice",
+    }
+
+
 def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[str, Any]:
     policy = ensure_budget_policy(db)
     sums = _period_sums(db, user_id=user_id)
@@ -527,6 +677,7 @@ def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[
     monthly = _d(policy.monthly_budget_usd)
     temp = load_temporary_daily_budget(db) or {}
     temp_active = bool(temp.get("active") and not temp.get("reverted"))
+    settings = get_settings()
     return {
         "paid_research_enabled": bool(policy.paid_research_enabled),
         "daily_budget_usd": float(daily),
@@ -543,6 +694,11 @@ def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[
         "month_remaining_usd": float(max(Decimal("0"), monthly - sums["month"])),
         "temporary_daily_budget_active": temp_active,
         "temporary_daily_budget_until": temp.get("until_local") if temp_active else None,
+        "planning_openai_daily_usd": float(getattr(settings, "planning_openai_daily_usd", 3.0) or 3.0),
+        "planning_openai_monthly_hard_ceiling_usd": float(
+            getattr(settings, "planning_openai_monthly_hard_ceiling_usd", 100.0) or 100.0
+        ),
+        "planning_note": "Planning ceilings are not live until owner approves a raise.",
         "cost_basis": "application_estimate_not_invoice",
         "note": "Estimated costs enforce budgets; OpenAI invoices may differ.",
     }
@@ -629,7 +785,12 @@ def _reserve_budget_locked(
         status="reserved",
         estimated_cost_usd=float(est),
         spend_date=date.today(),
-        meta=meta or {},
+        meta=normalize_spend_meta(
+            meta,
+            stage=str((meta or {}).get("stage") or objective or "")[:64],
+            provider=str((meta or {}).get("provider") or "openai"),
+            identity_key=str((meta or {}).get("identity_key") or "") or None,
+        ),
     )
     db.add(ev)
     db.commit()
@@ -655,7 +816,12 @@ def commit_spend(
         reservation.output_tokens = int(output_tokens or 0)
         reservation.web_search_calls = int(web_search_calls or 0)
         reservation.response_id = response_id
-        reservation.meta = {**(reservation.meta or {}), **(meta or {}), "cost_basis": "application_estimate_not_invoice"}
+        reservation.meta = normalize_spend_meta(
+            {**(reservation.meta or {}), **(meta or {}), "cost_basis": "application_estimate_not_invoice"},
+            call_outcome="ok",
+            stage=str((meta or {}).get("stage") or reservation.objective or "")[:64],
+            provider=str((meta or {}).get("provider") or "openai"),
+        )
         db.add(reservation)
         db.commit()
         db.refresh(reservation)

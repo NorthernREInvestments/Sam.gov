@@ -1,131 +1,79 @@
 ﻿{% extends "base.html" %}
-{% block title %}Saved opportunities · M3{% endblock %}
+{% block title %}Opportunities · M3{% endblock %}
 {% block content %}
 {% include "_opp_subnav.html" %}
-<h1>Saved opportunities</h1>
-<p class="lead">Only contracts you explicitly saved. Missing fields show status reasons on the detail page.</p>
-<nav class="subnav" aria-label="Saved status">
-  <a href="/opportunities?status=active&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='active' %}active{% endif %}">Active</a>
-  <a href="/opportunities?status=saved&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='saved' %}active{% endif %}">Saved</a>
-  <a href="/opportunities?status=pursuing&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='pursuing' %}active{% endif %}">Pursuing</a>
-  <a href="/opportunities?status=archived&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='archived' %}active{% endif %}">Archived</a>
-  <a href="/opportunities?status=not_interested&scope={{ scope_filter|default('all') }}" class="{% if status_filter=='not_interested' %}active{% endif %}">Not Interested</a>
+<h1>Opportunities</h1>
+<p class="muted" style="margin:.25rem 0 .75rem">Business workflow — what is waiting, what is being researched, what is ready, and what needs attention. Research is preserved when stages change.</p>
+
+<nav class="subnav" aria-label="Workflow" style="flex-wrap:wrap; gap:.35rem">
+  {% for t in workflow_tabs %}
+  <a href="/opportunities?wf={{ t.key }}&sort={{ sort_filter|default('deadline') }}" class="{% if workflow_filter==t.key %}active{% endif %}">{{ t.label }} <span class="badge">{{ t.count }}</span></a>
+  {% endfor %}
 </nav>
-<nav class="subnav" aria-label="Jurisdiction">
-  <a href="/opportunities?status={{ status_filter }}&scope=all" class="{% if scope_filter|default('all')=='all' and not priority_filter %}active{% endif %}">All</a>
-  <a href="/opportunities?status={{ status_filter }}&scope=federal" class="{% if scope_filter=='federal' and not priority_filter %}active{% endif %}">Federal</a>
-  <a href="/opportunities?status={{ status_filter }}&scope=state_local" class="{% if scope_filter=='state_local' and not priority_filter %}active{% endif %}">State &amp; Local</a>
-  <a href="/opportunities?status={{ status_filter }}&scope={{ scope_filter|default('all') }}&priority=pursuit" class="{% if priority_filter=='pursuit' %}active{% endif %}">Worth reviewing</a>
-</nav>
-{% if rows %}
-<div class="panel" style="margin-bottom:1rem;padding:.75rem 1rem">
-  <label for="minValueSlider" style="display:block;font-weight:600">Minimum ballpark value: <span id="minValueLabel">$10,000</span></label>
-  <input type="range" id="minValueSlider" min="0" max="1000" value="0" step="1" style="width:100%" aria-label="Minimum ballpark value">
-  <div style="display:flex;gap:1.25rem;align-items:center;flex-wrap:wrap;margin-top:.35rem">
-    <span class="badge">Known ≥ threshold: <strong id="countAbove">0</strong></span>
-    <span class="badge warn">Known &lt; threshold: <strong id="countBelow">0</strong></span>
-    <label><input type="checkbox" id="showPartialValues" checked> Partial valuation: <strong>{{ value_state_counts.partial }}</strong></label>
-    <label><input type="checkbox" id="showUnknownValues" checked> Value unknown: <strong>{{ value_state_counts.unknown }}</strong></label>
-    <span id="valueFilterCount" class="muted" role="status"></span>
-  </div>
-  <p class="muted" style="margin:.35rem 0 0">Ballpark = quantity × sourced unit price (historical, catalog, commercial, or buyer-published — source shown on the detail page). Value-unknown contracts stay visible for research; hiding them is your choice, never the default. Threshold $10,000 and up · no top limit.</p>
-</div>
-<div class="table-wrap">
-<table class="result-table">
+
+<p class="muted" style="margin:.5rem 0">
+  Sort:
+  <a href="/opportunities?wf={{ workflow_filter }}&sort=deadline" class="{% if sort_filter=='deadline' %}active{% endif %}">Deadline</a> ·
+  <a href="/opportunities?wf={{ workflow_filter }}&sort=value" class="{% if sort_filter=='value' %}active{% endif %}">Value</a> ·
+  <a href="/opportunities?wf={{ workflow_filter }}&sort=completion" class="{% if sort_filter=='completion' %}active{% endif %}">Updated</a>
+</p>
+
+{% if not rows %}
+<p class="muted">Nothing in this tab right now.</p>
+{% else %}
+<table class="data">
   <thead>
     <tr>
-      <th>Title</th><th>Solicitation</th><th>Level</th><th>Buyer / Location</th><th>Closes</th><th>Value</th><th>Category</th><th>Actions</th>
+      <th>Opportunity</th>
+      <th>Deadline</th>
+      <th>Value</th>
+      {% if workflow_filter=='in_pipeline' %}<th>Research</th>{% endif %}
+      {% if workflow_filter in ['on_hold','rejected'] %}<th>Reason</th>{% endif %}
+      <th></th>
     </tr>
   </thead>
   <tbody>
-  {% for row in rows %}
-    <tr data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}" data-state="{{ row.value_state }}">
-      <td class="title">{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.worth_new %} <span class="badge ok">NEW</span>{% endif %}{% if row.amended %} <span class="badge warn">AMENDED</span>{% elif row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}{% if row.worth_since %}<br><span class="muted">In Worth since {% if row.worth_since_estimated %}~{% endif %}{{ row.worth_since }}</span>{% endif %}</td>
-      <td>{{ row.display.solicitation_number }}</td>
-      <td>{{ row.display.jurisdiction }}</td>
-      <td>{{ row.display.buyer }}<br><span class="muted">{{ row.display.city }}, {{ row.display.state }}</span></td>
-      <td>{{ row.display.closes }}</td>
-      <td>{{ row.display.value }}{% if row.value_state == 'partial' %} <span class="badge warn">partial</span>{% elif row.value_state == 'unknown' %} <span class="badge warn">{{ 'researched — no price found' if row.value_researched else 'not yet fully researched' }}</span>{% endif %}</td>
-      <td>{{ row.display.product_category }}</td>
-      <td class="actions-cell">
-        <a class="btn secondary small" href="/opportunities/{{ row.saved_id }}">View Details</a>
-        {% if row.official_url %}<a class="btn secondary small" href="{{ row.official_url }}" target="_blank" rel="noopener">Official Solicitation</a>{% endif %}
+    {% for row in rows %}
+    <tr>
+      <td class="title">
+        {{ row.display.title }}
+        {% if row.amended %}<span class="badge warn">AMENDED</span>{% endif %}
       </td>
+      <td>{{ row.display.closes or '—' }}</td>
+      <td>{% if row.estimate_amount %}${{ '{:,.0f}'.format(row.estimate_amount) }}{% else %}—{% endif %}</td>
+      {% if workflow_filter=='in_pipeline' %}
+      <td>
+        {% if row.research_percent is not none %}{{ row.research_percent }}%{% else %}—{% endif %}
+        {% if row.research_activity %}<br><span class="muted">{{ row.research_activity }}</span>{% endif %}
+        {% if row.paused_reason %}<br><span class="badge warn">paused</span>{% endif %}
+      </td>
+      {% endif %}
+      {% if workflow_filter in ['on_hold','rejected'] %}
+      <td class="muted">{{ row.workflow_reason or '—' }}</td>
+      {% endif %}
+      <td><a class="btn secondary small" href="/opportunities/{{ row.saved_id }}?return_to=/opportunities?wf={{ workflow_filter }}">Open</a></td>
     </tr>
-  {% endfor %}
+    {% endfor %}
   </tbody>
 </table>
-</div>
-<div class="result-cards">
+
+<div class="card-list">
   {% for row in rows %}
-  <article class="result-card" data-estimate="{{ row.estimate_amount if row.estimate_amount is not none else '' }}" data-state="{{ row.value_state }}">
-    <h3>{{ row.display.title }}{% if row.pursuit %} <span class="badge">Worth reviewing</span>{% endif %}{% if row.worth_new %} <span class="badge ok">NEW</span>{% endif %}{% if row.amended %} <span class="badge warn">AMENDED</span>{% elif row.gov_change %} <span class="badge warn">Gov update</span>{% endif %}</h3>
+  <article class="card">
+    <h3>{{ row.display.title }}</h3>
     <dl class="kv">
-      {% if row.worth_since %}<dt>In Worth since</dt><dd>{% if row.worth_since_estimated %}~{% endif %}{{ row.worth_since }}</dd>{% endif %}
-      <dt>Solicitation #</dt><dd>{{ row.display.solicitation_number }}</dd>
-      <dt>Level</dt><dd>{{ row.display.jurisdiction }}</dd>
-      <dt>Buyer</dt><dd>{{ row.display.buyer }}</dd>
-      <dt>Location</dt><dd>{{ row.display.city }}, {{ row.display.state }}</dd>
-      <dt>Closes</dt><dd>{{ row.display.closes }}</dd>
-      <dt>Est. value</dt><dd>{{ row.display.value }}</dd>
-      <dt>Category</dt><dd>{{ row.display.product_category }}</dd>
+      <dt>Deadline</dt><dd>{{ row.display.closes or '—' }}</dd>
+      <dt>Value</dt><dd>{% if row.estimate_amount %}${{ '{:,.0f}'.format(row.estimate_amount) }}{% else %}—{% endif %}</dd>
+      {% if workflow_filter=='in_pipeline' %}
+      <dt>Research</dt><dd>{% if row.research_percent is not none %}{{ row.research_percent }}%{% else %}—{% endif %}{% if row.research_activity %} · {{ row.research_activity }}{% endif %}</dd>
+      {% endif %}
+      {% if row.workflow_reason and workflow_filter in ['on_hold','rejected'] %}
+      <dt>Reason</dt><dd>{{ row.workflow_reason }}</dd>
+      {% endif %}
     </dl>
-    <div class="actions">
-      <a class="btn secondary small" href="/opportunities/{{ row.saved_id }}">View Details</a>
-      {% if row.official_url %}<a class="btn secondary small" href="{{ row.official_url }}" target="_blank" rel="noopener">Official Solicitation</a>{% endif %}
-    </div>
+    <a class="btn secondary small" href="/opportunities/{{ row.saved_id }}?return_to=/opportunities?wf={{ workflow_filter }}">Open</a>
   </article>
   {% endfor %}
 </div>
-{% else %}
-<div class="empty">No saved opportunities yet. Use Filter to find contracts and save what matters.</div>
 {% endif %}
-<script>
-(function () {
-  var slider = document.getElementById('minValueSlider');
-  if (!slider) return;
-  var label = document.getElementById('minValueLabel');
-  var unk = document.getElementById('showUnknownValues');
-  var part = document.getElementById('showPartialValues');
-  var count = document.getElementById('valueFilterCount');
-  var cAbove = document.getElementById('countAbove');
-  var cBelow = document.getElementById('countBelow');
-  function threshold() {
-    // Log scale: $10,000 (left) to $5,000,000 (right).
-    return Math.round(10000 * Math.pow(500, slider.value / 1000));
-  }
-  function fmt(n) { return '$' + n.toLocaleString('en-US'); }
-  function apply() {
-    var t = threshold();
-    label.textContent = fmt(t);
-    var els = document.querySelectorAll('[data-estimate]');
-    var tableRows = document.querySelectorAll('tr[data-estimate]');
-    var shown = 0, above = 0, below = 0;
-    els.forEach(function (r) {
-      var raw = r.getAttribute('data-estimate');
-      var state = r.getAttribute('data-state');
-      var vis;
-      if (state === 'unknown' || raw === '' || raw === null) { vis = unk.checked; }
-      else if (state === 'partial') { vis = part.checked && parseFloat(raw) >= 0; }
-      else { vis = parseFloat(raw) >= t; }
-      r.style.display = vis ? '' : 'none';
-    });
-    var countEls = tableRows.length ? tableRows : els;
-    countEls.forEach(function (r) {
-      if (r.style.display !== 'none') shown++;
-      var raw = r.getAttribute('data-estimate');
-      if (r.getAttribute('data-state') === 'known' && raw !== '' && raw !== null) {
-        if (parseFloat(raw) >= t) above++; else below++;
-      }
-    });
-    if (cAbove) cAbove.textContent = above;
-    if (cBelow) cBelow.textContent = below;
-    count.textContent = 'Showing ' + shown + ' of ' + countEls.length + ' contracts (threshold ' + fmt(t) + ')';
-  }
-  slider.addEventListener('input', apply);
-  unk.addEventListener('change', apply);
-  if (part) part.addEventListener('change', apply);
-  apply();
-})();
-</script>
 {% endblock %}

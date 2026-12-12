@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}{{ view.product }} · Awaiting Lender{% endblock %}
+{% block content %}
+{% include "ops/_subnav.html" %}
+<p class="muted"><a href="/ops/awaiting-lender">← Awaiting Lender</a>
+  · <a href="/ops/underwriting/{{ view.opportunity_id }}">Underwriting numbers</a></p>
+<h1>{{ view.product }}</h1>
+<p class="muted">
+  {{ view.solicitation_number or '—' }}
+  {% if view.deadline_at %} · bid due {{ view.deadline_at[:10] }}{% endif %}
+</p>
+{% if flash %}<div class="flash {{ flash.kind }}">{{ flash.message }}</div>{% endif %}
+
+<section class="panel">
+  <h2 style="margin-top:0">Lender partnership brief</h2>
+  <p style="margin:.25rem 0">
+    Status: <span class="badge">{{ view.package.status or '—' }}</span>
+    {% if view.package.selected_supplier %} · Supplier: {{ view.package.selected_supplier }}{% endif %}
+    {% if view.package.overall_bid is not none %} · Bid ${{ '%.0f'|format(view.package.overall_bid) }}{% endif %}
+    {% if view.package.comparable_count %} · {{ view.package.comparable_count }} dated comps{% endif %}
+    {% if view.package.disclosure_count %} · {{ view.package.disclosure_count }} disclosure(s){% endif %}
+  </p>
+  <p><strong>Download only — nothing is emailed or sent automatically.</strong></p>
+  <p class="muted">{{ view.owner_instruction or 'You download the brief, send it yourself when ready, then record the lender reply here.' }}</p>
+  <p class="muted">Full disclosure brief — risks and unknowns included. {{ view.package.owner_note or '' }}</p>
+  {% if view.package.disclosures %}
+  <ul style="margin:.5rem 0 0; padding-left:1.2rem">
+    {% for d in view.package.disclosures %}
+    <li>{{ d }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <p>
+    <a class="btn" href="{{ view.download_href }}">Download brief (.txt)</a>
+    {% if view.package.docx_path %}
+    <a class="btn secondary" href="{{ view.download_href }}?fmt=docx">Download .docx</a>
+    {% endif %}
+  </p>
+</section>
+
+{% if can_write %}
+<section class="panel">
+  <h2 style="margin-top:0">After you send it yourself</h2>
+  <p class="muted">Optional tracker only — this button does not email anyone. Use it when you have already sent the downloaded brief.</p>
+  <form method="post" action="/ops/awaiting-lender/{{ view.opportunity_id }}/sent" class="form-grid cols-2">
+    <label class="field"><span>Finance company</span>
+      <input name="finance_company" value="{{ view.package.finance_company or view.lender_decision.finance_company or '' }}" placeholder="Who you sent it to">
+    </label>
+    <div class="form-actions">
+      <button type="submit">I sent it — mark as sent</button>
+    </div>
+  </form>
+</section>
+
+<section class="panel">
+  <h2 style="margin-top:0">Lender decision</h2>
+  <p class="muted">When they reply, record it here. Yay → Ready to Bid. Nay → back to underwriting.</p>
+  <form method="post" action="/ops/awaiting-lender/{{ view.opportunity_id }}/decide" class="form-grid">
+    <label class="field">
+      <span>Decision</span>
+      <select name="decision" required>
+        <option value="approved">Yay — approved (Ready to Bid)</option>
+        <option value="declined">Nay — declined</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Finance company</span>
+      <input name="finance_company" value="{{ view.package.finance_company or '' }}">
+    </label>
+    <label class="field form-span-all">
+      <span>Their note / terms</span>
+      <textarea name="note" rows="3" placeholder="Any conditions, fees, or reasons"></textarea>
+    </label>
+    <div class="form-actions form-span-all">
+      <button type="submit">Record lender decision</button>
+    </div>
+  </form>
+</section>
+{% endif %}
+
+{% if view.underwriting and view.underwriting.quotes %}
+<section class="panel">
+  <h2 style="margin-top:0">Quote snapshot in package</h2>
+  <ul style="margin:.25rem 0 0; padding-left:1.2rem">
+    {% for q in view.underwriting.quotes %}
+    <li>
+      {{ q.supplier_name }}
+      {% if q.total_delivered is not none %} · ${{ '%.0f'|format(q.total_delivered) }}{% endif %}
+      {% if q.lead_time_days is not none %} · {{ q.lead_time_days }}d{% endif %}
+      · meets delivery:
+      {% if q.meets_contract_delivery is true %}yes{% elif q.meets_contract_delivery is false %}no{% else %}unknown{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endblock %}

@@ -187,6 +187,7 @@ def save_opportunity(
                     "value_research",
                     "commercial_promise",
                     "historical_pricing",
+                    "historical_research",
                     "competitive_intel",
                     "supplier_research",
                     "prelim_financial",
@@ -198,12 +199,35 @@ def save_opportunity(
                     "paid_nextbid_reuse",
                     "notice_id",
                     "sam_notice_id",
+                    "research_checklist",
+                    "advanced_research",
+                    "workflow",
+                    "disposition",
+                    "source_refs",
+                    "federal_pipeline",
+                    "sam_attachment_fallback",
                 ):
                     if preserve_key in prior and (
                         preserve_key not in incoming
                         or incoming.get(preserve_key) in (None, "", {}, [])
                     ):
                         merged[preserve_key] = prior[preserve_key]
+                # Accumulate source provenance — never overwrite the list
+                prior_refs = prior.get("source_refs") if isinstance(prior.get("source_refs"), list) else []
+                inc_refs = incoming.get("source_refs") if isinstance(incoming.get("source_refs"), list) else []
+                if prior_refs or inc_refs:
+                    seen = set()
+                    out_refs = []
+                    for r in list(prior_refs) + list(inc_refs):
+                        if not isinstance(r, dict):
+                            continue
+                        key = (str(r.get("source") or ""), str(r.get("id") or r.get("external_key") or ""))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        out_refs.append(r)
+                    if out_refs:
+                        merged["source_refs"] = out_refs[:40]
                 setattr(existing, k, merged)
                 continue
             setattr(existing, k, v)

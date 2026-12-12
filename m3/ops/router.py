@@ -1240,3 +1240,443 @@ def ops_quick_log_call_post(
         db=db,
         user=user,
     )
+
+
+@router.get("/quote-ready", response_class=HTMLResponse)
+def ops_quote_ready_list(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.policy.qualification import BID_READY_PRETAX_PROFIT_FLOOR_USD
+    from m3.research.quote_ready import list_quote_ready_contracts
+
+    items = list_quote_ready_contracts(db, limit=100)
+    return TEMPLATES.TemplateResponse(
+        "ops/quote_ready_list.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="quote_ready",
+            items=items,
+            bid_ready_floor_usd=float(BID_READY_PRETAX_PROFIT_FLOOR_USD),
+            flash=_flash_from_query(request),
+        ),
+    )
+
+
+@router.get("/quote-ready/{opportunity_id}", response_class=HTMLResponse)
+def ops_quote_ready_form(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.quote_ready import build_quote_package, is_quote_ready
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/quote-ready", "Contract not found.", "err")
+    if not is_quote_ready(opp):
+        return _redir(
+            "/ops/quote-ready",
+            "That contract is not Quote Ready yet (research incomplete).",
+            "err",
+        )
+    pkg = build_quote_package(opp)
+    return TEMPLATES.TemplateResponse(
+        "ops/quote_ready_form.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="quote_ready",
+            pkg=pkg,
+            flash=_flash_from_query(request),
+            can_write=_can_ops(user),
+        ),
+    )
+
+
+@router.post("/quote-ready/{opportunity_id}/submit")
+async def ops_quote_ready_submit(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/quote-ready", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.quote_ready import submit_supplier_quote
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/quote-ready", "Contract not found.", "err")
+    form = await request.form()
+    payload = {k: form.get(k) for k in form.keys()}
+    result = submit_supplier_quote(db, opp, payload, actor_id=user.id)
+    db.commit()
+    if not result.get("ok"):
+        return _redir(
+            f"/ops/quote-ready/{opportunity_id}",
+            result.get("error") or "Could not save quote.",
+            "err",
+        )
+    if result.get("firm"):
+        count = result.get("quote_count") or 1
+        msg = (
+            f"Quote #{count} saved (shipping + lead time). "
+            "In Ready for Underwriting — add more quotes anytime from Quote Ready."
+        )
+        return _redir(f"/ops/underwriting/{opportunity_id}", msg, "ok")
+    missing = []
+    if not result.get("shipping_accounted"):
+        missing.append("shipping")
+    if not result.get("lead_time_recorded"):
+        missing.append("estimated lead time")
+    need = " and ".join(missing) if missing else "product total, shipping, and lead time"
+    return _redir(
+        f"/ops/quote-ready/{opportunity_id}",
+        f"Quote saved as draft — add {need} to complete.",
+        "ok",
+    )
+
+
+@router.get("/underwriting", response_class=HTMLResponse)
+@router.get("/finance-review", response_class=HTMLResponse)
+def ops_underwriting_list(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.research.underwriting import list_underwriting_queue
+
+    items = list_underwriting_queue(db, limit=100)
+    return TEMPLATES.TemplateResponse(
+        "ops/underwriting_list.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="underwriting",
+            items=items,
+            flash=_flash_from_query(request),
+        ),
+    )
+
+
+@router.get("/underwriting/{opportunity_id}", response_class=HTMLResponse)
+@router.get("/finance-review/{opportunity_id}", response_class=HTMLResponse)
+def ops_underwriting_detail(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.underwriting import build_underwriting_package
+    from m3.research.workflow import (
+        STAGE_AWAITING_LENDER,
+        STAGE_READY_FOR_FINANCING,
+        STAGE_READY_TO_BID,
+    )
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/underwriting", "Contract not found.", "err")
+
+    raw = dict(opp.raw_evidence) if isinstance(opp.raw_evidence, dict) else {}
+    wf = raw.get("workflow") if isinstance(raw.get("workflow"), dict) else {}
+    stage = str(wf.get("stage") or "")
+    # Allow read-only numbers while awaiting lender / after bid path; decisions only for underwriting stage.
+    if stage not in {STAGE_READY_FOR_FINANCING, STAGE_AWAITING_LENDER, STAGE_READY_TO_BID}:
+        return _redir(
+            "/ops/underwriting",
+            "That contract is not Ready for Underwriting yet (need a firm quote with lead time).",
+            "err",
+        )
+    pkg = build_underwriting_package(opp)
+    read_only = stage != STAGE_READY_FOR_FINANCING
+    return TEMPLATES.TemplateResponse(
+        "ops/underwriting_detail.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="underwriting",
+            pkg=pkg,
+            flash=_flash_from_query(request),
+            can_write=_can_ops(user) and not read_only,
+            read_only=read_only,
+            workflow_stage=stage,
+        ),
+    )
+
+
+@router.post("/underwriting/{opportunity_id}/decide")
+@router.post("/finance-review/{opportunity_id}/decide")
+async def ops_underwriting_decide(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/underwriting", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.underwriting import owner_underwriting_decision
+    from m3.research.underwriting_report import write_underwriting_report
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/underwriting", "Contract not found.", "err")
+    form = await request.form()
+    decision = str(form.get("decision") or "").strip()
+    note = str(form.get("note") or "").strip()
+    selected = str(form.get("selected_quote_id") or "").strip()
+    overall_bid = str(form.get("overall_bid") or "").strip()
+    result = owner_underwriting_decision(
+        opp,
+        decision=decision,
+        note=note,
+        selected_quote_id=selected,
+        overall_bid=overall_bid or None,
+        actor=getattr(user, "email", None) or "owner",
+    )
+    if result.get("ok"):
+        try:
+            write_underwriting_report(opp)
+        except Exception:
+            pass
+        db.commit()
+        if decision == "skip":
+            return _redir("/ops/underwriting", "Marked skip — moved to Rejected.", "ok")
+        if decision == "need_more_quotes":
+            return _redir(
+                f"/ops/quote-ready/{opportunity_id}",
+                "Need more supplier quotes — open the form and add another.",
+                "ok",
+            )
+        if decision in {"approve_for_finance", "finance_ready", "bid_ready_path", "approve"}:
+            return _redir(
+                f"/ops/awaiting-lender/{opportunity_id}",
+                "Approved — lender brief ready to download. Nothing was sent automatically.",
+                "ok",
+            )
+        return _redir(
+            f"/ops/underwriting/{opportunity_id}",
+            f"Decision saved: {decision}.",
+            "ok",
+        )
+    if result.get("error") == "incomplete_package":
+        missing = ", ".join(result.get("missing") or []) or "required fields"
+        return _redir(
+            f"/ops/underwriting/{opportunity_id}",
+            f"Package not built — still finding: {missing}. Use the find plan (never invent).",
+            "err",
+        )
+    return _redir(
+        f"/ops/underwriting/{opportunity_id}",
+        result.get("error") or "Could not save decision.",
+        "err",
+    )
+
+
+@router.get("/awaiting-lender", response_class=HTMLResponse)
+def ops_awaiting_lender_list(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.research.finance_package import list_awaiting_lender
+
+    items = list_awaiting_lender(db, limit=100)
+    return TEMPLATES.TemplateResponse(
+        "ops/awaiting_lender_list.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="awaiting_lender",
+            items=items,
+            flash=_flash_from_query(request),
+        ),
+    )
+
+
+@router.get("/awaiting-lender/{opportunity_id}", response_class=HTMLResponse)
+def ops_awaiting_lender_detail(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.finance_package import get_lender_package_view
+    from m3.research.workflow import STAGE_AWAITING_LENDER
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/awaiting-lender", "Contract not found.", "err")
+    raw = dict(opp.raw_evidence) if isinstance(opp.raw_evidence, dict) else {}
+    wf = raw.get("workflow") if isinstance(raw.get("workflow"), dict) else {}
+    if str(wf.get("stage") or "") != STAGE_AWAITING_LENDER:
+        return _redir(
+            "/ops/awaiting-lender",
+            "That contract is not awaiting a lender decision.",
+            "err",
+        )
+    view = get_lender_package_view(opp)
+    return TEMPLATES.TemplateResponse(
+        "ops/awaiting_lender_detail.html",
+        _ctx(
+            request,
+            user,
+            ops_nav="awaiting_lender",
+            view=view,
+            flash=_flash_from_query(request),
+            can_write=_can_ops(user),
+        ),
+    )
+
+
+@router.get("/awaiting-lender/{opportunity_id}/download")
+def ops_awaiting_lender_download(
+    opportunity_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+    fmt: str = Query("txt"),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_read_ops(user):
+        return _redir("/ops", "Permission denied.", "err")
+    from fastapi.responses import FileResponse
+    from m3.models import Opportunity
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/awaiting-lender", "Not found.", "err")
+    raw = dict(opp.raw_evidence) if isinstance(opp.raw_evidence, dict) else {}
+    pkg = raw.get("finance_package") if isinstance(raw.get("finance_package"), dict) else {}
+    path = pkg.get("docx_path") if fmt == "docx" and pkg.get("docx_path") else pkg.get("path")
+    if not path:
+        return _redir(f"/ops/awaiting-lender/{opportunity_id}", "Package file missing.", "err")
+    from pathlib import Path as _P
+
+    p = _P(str(path))
+    if not p.is_file():
+        return _redir(f"/ops/awaiting-lender/{opportunity_id}", "Package file not on disk.", "err")
+    media = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        if p.suffix.lower() == ".docx"
+        else "text/plain"
+    )
+    return FileResponse(p, filename=p.name, media_type=media)
+
+
+@router.post("/awaiting-lender/{opportunity_id}/sent")
+async def ops_awaiting_lender_sent(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/awaiting-lender", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.finance_package import mark_package_sent
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/awaiting-lender", "Not found.", "err")
+    form = await request.form()
+    result = mark_package_sent(
+        opp,
+        finance_company=str(form.get("finance_company") or "").strip(),
+        actor=getattr(user, "email", None) or "owner",
+    )
+    db.commit()
+    if not result.get("ok"):
+        return _redir(
+            f"/ops/awaiting-lender/{opportunity_id}",
+            result.get("error") or "Could not mark sent.",
+            "err",
+        )
+    return _redir(
+        f"/ops/awaiting-lender/{opportunity_id}",
+        "Noted: you sent it yourself — waiting on yay/nay. (Nothing was emailed by M3.)",
+        "ok",
+    )
+
+
+@router.post("/awaiting-lender/{opportunity_id}/decide")
+async def ops_awaiting_lender_decide(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not _can_ops(user):
+        return _redir("/ops/awaiting-lender", "Permission denied.", "err")
+    from m3.models import Opportunity
+    from m3.research.finance_package import record_lender_decision
+
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return _redir("/ops/awaiting-lender", "Not found.", "err")
+    form = await request.form()
+    result = record_lender_decision(
+        opp,
+        decision=str(form.get("decision") or "").strip(),
+        note=str(form.get("note") or "").strip(),
+        finance_company=str(form.get("finance_company") or "").strip(),
+        actor=getattr(user, "email", None) or "owner",
+    )
+    if not result.get("ok"):
+        return _redir(
+            f"/ops/awaiting-lender/{opportunity_id}",
+            result.get("error") or "Could not save lender decision.",
+            "err",
+        )
+    db.commit()
+    if result.get("decision") == "approved":
+        return RedirectResponse(
+            "/opportunities?wf=ready_to_bid&flash=Lender%20yay%20%E2%80%94%20Ready%20to%20Bid&flash_kind=ok",
+            status_code=303,
+        )
+    return _redir(
+        f"/ops/underwriting/{opportunity_id}",
+        "Lender nay — back to underwriting to pick another path or skip.",
+        "ok",
+    )

@@ -46,9 +46,17 @@ GROSS_MARGIN_MIN_BEFORE_FINANCING = _decimal_env("M3_GROSS_MARGIN_MIN", "0.20")
 HISTORICAL_PRICE_ESCALATION_PCT_PER_YEAR = _decimal_env(
     "M3_HISTORICAL_PRICE_ESCALATION_PCT", "0.04"
 )
-# After-financing projected profit floor — configurable; default $0 means "must be > 0 profit"
-# Owner must approve any mandatory percentage beyond this.
+# After-financing projected profit floor — used as advisory / lane check.
+# Bid-ready hard floor is BID_READY_PRETAX_PROFIT_FLOOR_USD ($3k owner rule 2026-12-12).
 AFTER_FINANCING_PROFIT_FLOOR_USD = _decimal_env("M3_AFTER_FINANCING_PROFIT_FLOOR_USD", "0")
+# Hard pre-tax profit only at Bid Ready after written quotes + financing terms.
+# Not a GO / quote-worthy gate. Not used to auto-reject Stage A/B candidates.
+BID_READY_PRETAX_PROFIT_FLOOR_USD = _decimal_env(
+    "M3_BID_READY_PRETAX_PROFIT_FLOOR_USD", "3000"
+)
+# Ranking preferences only (not hard reject floors). Prefer larger contracts.
+RANK_PREFER_VALUE_USD = _decimal_env("M3_RANK_PREFER_VALUE_USD", "20000")
+RANK_PREFER_VALUE_HIGH_USD = _decimal_env("M3_RANK_PREFER_VALUE_HIGH_USD", "50000")
 
 OWNER_HARD_REQUIREMENTS: dict[str, Any] = {
     "owner_cash_required_upfront": Decimal("0"),

@@ -19,7 +19,18 @@
     <dt>Today (est.)</dt><dd>${{ '%.4f'|format(spend.today_spent_usd) }} · remaining ${{ '%.4f'|format(spend.today_remaining_usd) }}</dd>
     <dt>This month (est.)</dt><dd>${{ '%.4f'|format(spend.month_spent_usd) }} · remaining ${{ '%.4f'|format(spend.month_remaining_usd) }}</dd>
     <dt>Paid research</dt><dd>{% if spend.paid_research_enabled %}Enabled{% else %}Disabled{% endif %}</dd>
+    <dt>Planning ceilings</dt><dd class="muted">${{ '%.2f'|format(spend.planning_openai_daily_usd or 3) }}/day · ${{ '%.0f'|format(spend.planning_openai_monthly_hard_ceiling_usd or 100) }}/mo hard — not live until you approve a raise</dd>
   </dl>
+  {% if advanced_queue %}
+  <p class="muted" style="margin:.75rem 0 .25rem">Advanced research queue (finish in-flight before admitting more): <strong>{{ advanced_queue.in_flight }}</strong> / {{ advanced_queue.limit }} · {{ advanced_queue.slots_remaining }} slots free · state/local {% if advanced_queue.state_local_discovery_enabled %}on{% else %}parked{% endif %} · NextBid {% if advanced_queue.nextbid_emergency_stop %}locked{% else %}unlocked{% endif %}</p>
+  {% endif %}
+  {% if cost_attribution and cost_attribution.total_usd is defined %}
+  <p class="muted" style="margin:.25rem 0">30-day attributed spend (est.): ${{ '%.4f'|format(cost_attribution.total_usd) }}
+    {% if cost_attribution.by_provider %}· by provider
+      {% for p, amt in cost_attribution.by_provider.items() %}{{ p }} ${{ '%.4f'|format(amt) }}{% if not loop.last %}, {% endif %}{% endfor %}
+    {% endif %}
+  </p>
+  {% endif %}
   <form method="post" action="/settings/research" class="form-grid cols-2" style="margin-top:1rem">
     <label class="checks form-span-all"><input type="checkbox" name="paid_research_enabled" value="1" {% if spend.paid_research_enabled %}checked{% endif %}> Enable paid OpenAI web research</label>
     <label class="field"><span>Daily ceiling (USD)</span><input type="number" step="0.01" min="0" name="daily_budget_usd" value="{{ spend.daily_budget_usd }}"></label>
@@ -132,6 +143,45 @@
     <dt>Rows in file</dt><dd>{{ sam_sheet_last.rows_in_file }} · into research {{ sam_sheet_last.shortlisted }}{% if sam_sheet_last.duplicates_removed %} · duplicates merged {{ sam_sheet_last.duplicates_removed }}{% endif %}{% if sam_sheet_last.deferred_low_priority %} · deferred {{ sam_sheet_last.deferred_low_priority }}{% endif %}{% if sam_sheet_last.award_records_kept %} · award records kept as intel {{ sam_sheet_last.award_records_kept }} (ledger total {{ sam_sheet_last.award_ledger_total }}){% endif %}</dd>
     <dt>Result</dt><dd>kept {{ sam_sheet_last.kept_count }} · screened out {{ sam_sheet_last.trashed_count }} · SAM search calls used: {{ sam_sheet_last.sam_search_calls_used }}</dd>
   </dl>
+  {% endif %}
+</section>
+
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Blind CSV audit (P3)</h2>
+  <p class="muted" style="margin:.25rem 0">Runs Stage A+B on the inbox CSV <strong>without</strong> reading the ChatGPT list. Comparison to the ~45+5 GO / 3 HOLD benchmark happens only after the blind screen. Fill <code>chatgpt_benchmark.json</code> with solicitation IDs when ready.</p>
+  <form method="post" action="/settings/research/blind-csv-audit" style="margin-top:.75rem">
+    <div class="form-actions"><button type="submit">Run blind audit + compare</button></div>
+  </form>
+  {% if blind_csv_audit %}
+  <dl class="kv" style="margin-top:1rem">
+    <dt>Last blind audit</dt><dd>{{ blind_csv_audit.at }} · sha {{ blind_csv_audit.file_sha256[:12] if blind_csv_audit.file_sha256 else '—' }}…</dd>
+    <dt>Counts</dt>
+    <dd>
+      {% if blind_csv_audit.counts %}
+      retain {{ blind_csv_audit.counts.retain }} · hold {{ blind_csv_audit.counts.hold }} · pending {{ blind_csv_audit.counts.pending_verification }} · reject {{ blind_csv_audit.counts.reject }}
+      {% else %}—{% endif %}
+    </dd>
+  </dl>
+  {% endif %}
+  {% if blind_csv_compare %}
+  <dl class="kv" style="margin-top:.5rem">
+    <dt>Benchmark compare</dt>
+    <dd>
+      {% if blind_csv_compare.benchmark_empty %}
+      <span class="badge warn">Benchmark empty</span> — add ChatGPT IDs to the benchmark file, then re-run.
+      {% else %}
+      coverage {{ blind_csv_compare.coverage.coverage_pct if blind_csv_compare.coverage else '—' }}%
+      · missed {{ blind_csv_compare.coverage.benchmark_ids_missed_by_m3 if blind_csv_compare.coverage else '—' }}
+      {% endif %}
+      <span class="muted"> · {{ blind_csv_compare.at }}</span>
+    </dd>
+  </dl>
+  {% endif %}
+  {% if request.query_params.get('blind_audit') == 'ok' %}
+  <p class="flash ok" style="margin-top:.75rem">Blind CSV audit finished. ChatGPT list was not used during screening.</p>
+  {% endif %}
+  {% if request.query_params.get('blind_audit') == 'err' %}
+  <p class="flash err" style="margin-top:.75rem">Blind audit failed — place Contract_Notice_Details.csv in the SAM sheet inbox first.</p>
   {% endif %}
 </section>
 

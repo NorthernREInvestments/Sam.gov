@@ -328,6 +328,20 @@ def promote_kept_nextbid_packages(
             elif (opp.status or "").lower() in {"", "researching", "open", "active"}:
                 opp.status = "saved"
 
+            from m3.research.federal_intake import stamp_canonical_pipeline
+
+            stamp_canonical_pipeline(
+                opp,
+                source_key="nextbid",
+                notice={
+                    "nb_id": getattr(pkg, "nb_id", None) or item.get("nb_id"),
+                    "solicitation_number": item.get("solicitation_number")
+                    or getattr(opp, "solicitation_number", None),
+                    "notice_id": item.get("notice_id"),
+                },
+                actor="nextbid_offline_package_promote",
+            )
+
             pkg.opportunity_id = opp.id
             db.add(pkg)
             db.add(opp)
@@ -687,6 +701,21 @@ def promote_paid_nextbid_into_free_funnel(
                 opp.status = "researching"
             elif (opp.status or "").lower() in {"", "researching", "open", "active"}:
                 opp.status = "saved"
+
+            from m3.research.federal_intake import stamp_canonical_pipeline
+
+            stamp_canonical_pipeline(
+                opp,
+                source_key="nextbid",
+                notice={
+                    "nb_id": hit.get("nb_id") if isinstance(hit, dict) else None,
+                    "solicitation_number": item.get("solicitation_number")
+                    or getattr(opp, "solicitation_number", None),
+                    "notice_id": item.get("notice_id"),
+                },
+                actor="paid_nextbid_into_free_funnel",
+            )
+
             db.add(opp)
             enqueue_auto_pipeline(opp, reason="paid_nextbid_into_free_funnel")
             db.commit()
@@ -871,6 +900,21 @@ def promote_verified_fits_to_funnel(
                 opp.status = "researching"
             elif (opp.status or "").lower() in {"", "researching", "open", "active"}:
                 opp.status = "saved"
+
+            from m3.research.federal_intake import stamp_canonical_pipeline
+
+            stamp_canonical_pipeline(
+                opp,
+                source_key="nextbid",
+                notice={
+                    "nb_id": nb,
+                    "solicitation_number": item.get("solicitation_number")
+                    or getattr(opp, "solicitation_number", None),
+                    "notice_id": item.get("notice_id"),
+                },
+                actor="nextbid_stage_c_fit_promote",
+            )
+
             db.add(opp)
             enqueue_auto_pipeline(opp, reason="nextbid_stage_c_fit_promote")
             db.commit()

@@ -864,126 +864,87 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
         return _login_redirect()
     if not has_perm(user.role, user.extra_permissions, "opportunities.read"):
         return RedirectResponse("/", status_code=303)
-    status_filter = (request.query_params.get("status") or "active").lower()
-    scope_filter = (request.query_params.get("scope") or "all").lower()
-    priority_filter = (request.query_params.get("priority") or "").lower()
-    if scope_filter not in {"all", "federal", "state_local"}:
-        scope_filter = "all"
-    if priority_filter not in {"", "pursuit"}:
-        priority_filter = ""
-    q = db.query(Opportunity)
-    if status_filter == "active":
-        q = q.filter(Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)))
-        # Unknown Closes = FAIL — government postings have deadlines; missing means we failed.
-        q = q.filter(Opportunity.deadline_at.isnot(None))
-    elif status_filter in {"saved", "pursuing", "archived", "not_interested"}:
-        q = q.filter(Opportunity.status == status_filter)
-    # Newest contracts first: posted date, then most recently updated/saved.
-    # The Worth reviewing (pursuit) view must scan the whole active pool —
-    # gate-passed contracts are often older postings and a 300-row newest-first
-    # window silently hid every one of them.
-    if priority_filter == "pursuit":
-        # JSONB flag filter — do not pull 5k rows and re-gate in Python.
-        items = (
-            q.filter(
-                or_(
-                    Opportunity.raw_evidence.contains({"worth_reviewing_commercial": True}),
-                    Opportunity.raw_evidence.contains({"owner_pursuit_review": True}),
-                    Opportunity.readiness_stage.in_(
-                        ["bid_ready", "owner_approved", "submitted", "awarded"]
-                    ),
-                )
-            )
-            .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
-            .limit(200)
-            .all()
-        )
-    else:
-        items = (
-            q.order_by(
-                Opportunity.posted_at.desc().nulls_last(),
-                Opportunity.updated_at.desc(),
-                Opportunity.created_at.desc(),
-            )
-            .limit(300)
-            .all()
-        )
-    rows = []
-    from m3.research.opportunity_ui_ready import opportunity_ui_ready
-    from m3.web.display import opportunity_jurisdiction
 
+    from m3.research.workflow import (
+        TAB_DEFS,
+        STAGE_IN_PIPELINE,
+        STAGE_WORTH_INVESTIGATING,
+        list_for_stage,
+        sync_workflow_stage,
+        tab_counts,
+    )
+
+    # Business workflow tab (backend stages). Legacy status/scope kept as optional filters.
+    wf = (request.query_params.get("wf") or STAGE_WORTH_INVESTIGATING).strip().lower()
+    valid_wf = {k for k, _ in TAB_DEFS}
+    if wf not in valid_wf:
+        wf = STAGE_WORTH_INVESTIGATING
+    sort = (request.query_params.get("sort") or "deadline").strip().lower()
+    if sort not in {"deadline", "value", "completion"}:
+        sort = "deadline"
+
+    counts = tab_counts(db)
+    items = list_for_stage(db, wf, limit=80, sort=sort)
+
+    # Light sync for unlabeled rows in this page only (keeps list fast)
+    synced = 0
+    for o in items:
+        ev = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
+        if not (isinstance(ev.get("workflow"), dict) and ev["workflow"].get("stage")):
+            try:
+                sync_workflow_stage(o)
+                db.add(o)
+                synced += 1
+            except Exception:
+                pass
+        if synced >= 25:
+            break
+    if synced:
+        try:
+            db.commit()
+            counts = tab_counts(db)
+            items = list_for_stage(db, wf, limit=80, sort=sort)
+        except Exception:
+            db.rollback()
+
+    rows = []
     for o in items:
         item = _opp_item_from_model(o)
-        if status_filter == "active":
-            ready, _reasons = opportunity_ui_ready(item)
-            if not ready:
-                continue
-        jurisdiction = opportunity_jurisdiction(o.source_key, item=item)
-        if scope_filter == "federal" and jurisdiction != "federal":
-            continue
-        if scope_filter == "state_local" and jurisdiction != "state_local":
-            continue
         ev = o.raw_evidence if isinstance(o.raw_evidence, dict) else {}
-        # Use persisted supplier_research — exact MPN catalog scans per row
-        # were an N+1 that made /opportunities crawl.
         _sup = ev.get("supplier_research") if isinstance(ev.get("supplier_research"), dict) else {}
         catalog_n = int(_sup.get("match_count") or 0)
-        if _sup.get("catalog_matches"):
-            catalog_n = max(catalog_n, len(_sup.get("catalog_matches") or []))
         row = enrich_discovery_item(item, saved=True, catalog_matches=catalog_n)
         _amt = ((ev.get("value_research") or {}).get("amount"))
         if _amt is None:
             _amt = o.estimated_value_max if o.estimated_value_max is not None else o.estimated_value_min
-        # Sanity: NSN/part numbers have been ingested as dollar figures
-        # (e.g. a $5.9T "estimate"). Anything implausible is not an estimate.
-        # This is a junk guard only — owner policy is no top limit on value.
         if _amt is not None and not (0 < float(_amt) <= 10_000_000_000):
             _amt = None
         row["estimate_amount"] = float(_amt) if _amt is not None else None
-        _vr = ev.get("value_research") or {}
-        if row["estimate_amount"] is not None and _vr.get("estimate_partial"):
-            row["value_state"] = "partial"
-        elif row["estimate_amount"] is not None:
-            row["value_state"] = "known"
-        else:
-            row["value_state"] = "unknown"
-        _checked = _vr.get("sources_checked") or []
-        row["value_researched"] = bool(_checked) and all(
-            c.get("status") != "not_searched_yet" for c in _checked
-        )
+        row["value_state"] = "known" if row["estimate_amount"] is not None else "unknown"
         row["saved_id"] = str(o.id)
         row["official_url"] = o.official_url
         row["status_label"] = label(o.status)
-        lc = ev.get("listing_change_watch") or {}
-        row["gov_change"] = bool(
-            lc.get("change_unresolved") or ev.get("needs_owner_review") or ev.get("material_change_detected")
-        )
-        row["amended"] = bool(ev.get("amendment_alert") and lc.get("change_unresolved"))
-        stage = (o.readiness_stage or "").strip()
-        advanced = stage in {
-            "quote_worthy",
-            "commercially_verified",
-            "financeable_candidate",
-            "bid_ready",
-            "owner_approved",
-        }
-        commercial = bool(ev.get("worth_reviewing_commercial") or ev.get("owner_pursuit_review"))
-        # Trust persisted Worth flags on list views (funnel gate already ran).
-        row["pursuit"] = bool(commercial or advanced) and not (
-            ev.get("pursuit_dismissed_at") and not commercial and not advanced
-        )
-        row["readiness_stage"] = o.readiness_stage
-        from m3.web.display import worth_entered_display
+        wf_blob = ev.get("workflow") if isinstance(ev.get("workflow"), dict) else {}
+        row["workflow_stage"] = wf_blob.get("stage") or wf
+        row["workflow_reason"] = wf_blob.get("reason") or wf_blob.get("hold_reason") or wf_blob.get("reject_reason") or ""
+        cl = ev.get("research_checklist") if isinstance(ev.get("research_checklist"), dict) else {}
+        audit = cl.get("last_audit") if isinstance(cl.get("last_audit"), dict) else {}
+        row["research_percent"] = audit.get("percent")
+        if row["research_percent"] is None:
+            try:
+                from m3.research.research_checklist import completion_stats, ensure_checklist_skeleton
 
-        row["worth_since"], row["worth_new"] = (
-            worth_entered_display(ev.get("worth_entered_at")) if row["pursuit"] else (None, False)
-        )
-        row["worth_since_estimated"] = bool(ev.get("worth_entered_at_estimated"))
-        if priority_filter == "pursuit" and not row["pursuit"]:
-            continue
+                row["research_percent"] = completion_stats(ensure_checklist_skeleton(o)).get("percent")
+            except Exception:
+                row["research_percent"] = None
+        adv = ev.get("advanced_research") if isinstance(ev.get("advanced_research"), dict) else {}
+        row["research_activity"] = adv.get("stage") or (ev.get("auto_pipeline") or {}).get("next_action") or ""
+        row["paused_reason"] = (cl.get("paused_reason") if isinstance(cl, dict) else None) or ""
+        if wf == STAGE_IN_PIPELINE:
+            row["show_pipeline_meta"] = True
         rows.append(row)
-        if len(rows) >= 100:
-            break
+
+    tabs = [{"key": k, "label": lab, "count": int(counts.get(k) or 0)} for k, lab in TAB_DEFS]
     return TEMPLATES.TemplateResponse(
         "opportunities_list.html",
         _ctx(
@@ -991,15 +952,15 @@ def opportunities_list(request: Request, db: Session = Depends(get_db), user: Us
             user,
             "opportunities",
             rows=rows,
+            opp_tab="saved",
+            workflow_tabs=tabs,
+            workflow_filter=wf,
+            sort_filter=sort,
             value_state_counts={
                 "known": sum(1 for r in rows if r.get("value_state") == "known"),
-                "partial": sum(1 for r in rows if r.get("value_state") == "partial"),
+                "partial": 0,
                 "unknown": sum(1 for r in rows if r.get("value_state") == "unknown"),
             },
-            opp_tab="saved",
-            status_filter=status_filter,
-            scope_filter=scope_filter,
-            priority_filter=priority_filter,
         ),
     )
 
@@ -1469,6 +1430,95 @@ def opportunity_detail(
             ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
 
     research_completion = evaluate_research_completion(opp)
+    research_checklist_ui = None
+    try:
+        from m3.research.budget import opportunity_cost_rollup
+        from m3.research.research_checklist import (
+            completion_stats,
+            persist_checklist,
+            sync_checklist_from_evidence,
+            ui_payload,
+        )
+
+        cl = sync_checklist_from_evidence(opp)
+        persist_checklist(opp, cl)
+        db.add(opp)
+        db.commit()
+        research_checklist_ui = ui_payload(opp, refresh=False)
+        st = completion_stats(cl)
+        research_checklist_ui.update(
+            {
+                "percent": st["percent"],
+                "outstanding": st["outstanding"],
+                "blockers": st["blockers"],
+                "disqualifying": st["disqualifying"],
+                "paused_reason": cl.get("paused_reason"),
+                "items": research_checklist_ui.get("items") or [],
+            }
+        )
+        # Refresh item statuses from persisted checklist
+        items_map = (cl.get("items") or {}) if isinstance(cl.get("items"), dict) else {}
+        for row in research_checklist_ui.get("items") or []:
+            src = items_map.get(row.get("key")) if isinstance(items_map.get(row.get("key")), dict) else {}
+            if src:
+                row["status"] = src.get("status") or row.get("status")
+                row["explanation"] = src.get("explanation") or ""
+                row["evidence"] = src.get("evidence") or []
+                row["sources"] = src.get("sources") or []
+        try:
+            research_checklist_ui["cost"] = opportunity_cost_rollup(db, str(opp.id))
+        except Exception:
+            research_checklist_ui["cost"] = None
+    except Exception:
+        research_checklist_ui = None
+    stage_b_ui = None
+    try:
+        from m3.research.eligibility_rank import apply_stage_b, should_stop_spend
+
+        sb = ev.get("stage_b") if isinstance(ev.get("stage_b"), dict) else None
+        if not sb:
+            sb = apply_stage_b(opp, persist=True)
+            db.add(opp)
+            db.commit()
+            ev = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else ev
+        stage_b_ui = {
+            "eligibility_result": (sb.get("eligibility") or {}).get("result"),
+            "eligibility_reasons": (sb.get("eligibility") or {}).get("reasons") or [],
+            "rank_score": ((sb.get("ranking") or {}).get("score")),
+            "value_amount": (sb.get("value") or {}).get("amount"),
+            "value_source": (sb.get("value") or {}).get("source"),
+            "stop_spend": bool(sb.get("stop_spend") or should_stop_spend(opp)),
+            "hold": ev.get("stage_b_hold") if isinstance(ev.get("stage_b_hold"), dict) else None,
+            "potential_profit": (sb.get("potential_profitability") or {}).get("potential_pretax_profit"),
+            "max_supplier_cost": (sb.get("potential_profitability") or {}).get(
+                "max_allowable_supplier_cost"
+            ),
+            "bid_ready_floor_usd": sb.get("bid_ready_profit_floor_usd"),
+            "rank_prefer_usd": sb.get("rank_prefer_value_usd"),
+            "rank_prefer_high_usd": sb.get("rank_prefer_value_high_usd"),
+        }
+    except Exception:
+        stage_b_ui = None
+    stage_c_ui = None
+    go_docs_ui = None
+    try:
+        from m3.research.go_word_docs import load_go_docs_meta
+        from m3.research.notice_resolve import extract_hex_from_opportunity
+        from m3.research.stage_c_go import stage_c_state
+
+        sc = stage_c_state(opp)
+        stage_c_ui = {
+            "status": sc.get("status"),
+            "hex_notice_id": sc.get("hex_notice_id") or extract_hex_from_opportunity(opp),
+            "steps": sc.get("steps") or [],
+            "completion_audit": sc.get("completion_audit"),
+            "download": sc.get("download"),
+            "resource_inventory": sc.get("resource_inventory"),
+        }
+        go_docs_ui = load_go_docs_meta(opp)
+    except Exception:
+        stage_c_ui = None
+        go_docs_ui = None
     research_package = ev.get("research_package")
     if not isinstance(research_package, dict):
         research_package = build_research_package(opp)
@@ -1529,8 +1579,94 @@ def opportunity_detail(
             value_profile=value_profile,
             research_completion=research_completion,
             research_package=research_package,
+            research_checklist=research_checklist_ui,
+            stage_b=stage_b_ui,
+            stage_c=stage_c_ui,
+            go_docs=go_docs_ui,
             **pkg_view,
         ),
+    )
+
+
+@app.post("/opportunities/{opportunity_id}/stage-c")
+async def opportunity_stage_c(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    """Admit advanced queue + resolve hex + list attachments (network only if SAM unlocked)."""
+    if not user:
+        return _login_redirect()
+    if not has_perm(user.role, user.extra_permissions, "opportunities.write"):
+        return RedirectResponse(f"/opportunities/{opportunity_id}", status_code=303)
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return RedirectResponse("/opportunities", status_code=303)
+    form = await request.form()
+    allow_network = str(form.get("allow_network") or "") == "1"
+    download = str(form.get("download") or "") == "1"
+    from m3.research.stage_c_go import run_stage_c_pipeline
+
+    result = run_stage_c_pipeline(
+        db, opp, allow_network=allow_network, download=download and allow_network
+    )
+    db.add(opp)
+    db.commit()
+    q = "stage_c=ok" if result.get("ok") else "stage_c=err"
+    return RedirectResponse(f"/opportunities/{opportunity_id}?{q}", status_code=303)
+
+
+@app.post("/opportunities/{opportunity_id}/go-docs")
+async def opportunity_go_docs(
+    opportunity_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    if not has_perm(user.role, user.extra_permissions, "opportunities.write"):
+        return RedirectResponse(f"/opportunities/{opportunity_id}", status_code=303)
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return RedirectResponse("/opportunities", status_code=303)
+    from m3.research.go_word_docs import generate_go_word_docs
+
+    result = generate_go_word_docs(opp, require_audit=True)
+    db.add(opp)
+    db.commit()
+    q = "go_docs=ok" if result.get("ok") else "go_docs=err"
+    return RedirectResponse(f"/opportunities/{opportunity_id}?{q}", status_code=303)
+
+
+@app.get("/opportunities/{opportunity_id}/go-docs/{kind}")
+def opportunity_go_docs_download(
+    opportunity_id: uuid.UUID,
+    kind: str,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user:
+        return _login_redirect()
+    opp = db.get(Opportunity, opportunity_id)
+    if not opp:
+        return RedirectResponse("/opportunities", status_code=303)
+    from pathlib import Path as _P
+
+    from m3.research.go_word_docs import load_go_docs_meta
+
+    meta = load_go_docs_meta(opp) or {}
+    path = meta.get("suppliers_path") if kind == "suppliers" else meta.get("finance_path")
+    if kind not in {"suppliers", "finance"} or not path:
+        return RedirectResponse(f"/opportunities/{opportunity_id}?go_docs=err", status_code=303)
+    fp = _P(str(path))
+    if not fp.is_file():
+        return RedirectResponse(f"/opportunities/{opportunity_id}?go_docs=err", status_code=303)
+    return FileResponse(
+        fp,
+        filename=fp.name,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
 
@@ -2056,6 +2192,13 @@ def opportunity_set_status(
     if opp:
         before = {"status": opp.status}
         opp.status = status
+        try:
+            from m3.research.workflow import sync_workflow_stage
+
+            # Archive / not_interested map to Rejected; cannot invent Ready for Quote via status.
+            sync_workflow_stage(opp, actor=user.email or "user")
+        except Exception:
+            pass
         db.add(opp)
         record_audit(
             db,
@@ -3741,6 +3884,7 @@ def settings_company_policy_update(
     source_dla_public: str = Form("0"),
     source_free_state_local: str = Form("0"),
     source_nextbid: str = Form("0"),
+    source_fedsift: str = Form("0"),
     search_product_only: str = Form("0"),
     search_firm_qty: str = Form("0"),
     search_short_fulfillment: str = Form("0"),
@@ -3775,6 +3919,7 @@ def settings_company_policy_update(
                 "dla_public": source_dla_public == "1",
                 "free_state_local": source_free_state_local == "1",
                 "nextbid": source_nextbid == "1",
+                "fedsift": source_fedsift == "1",
             },
             "default_search": {
                 "product_only": search_product_only == "1",
@@ -3844,6 +3989,37 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
     except Exception:
         pass
 
+    advanced_queue = None
+    cost_attribution = None
+    try:
+        from m3.research.advanced_queue import queue_snapshot
+        from m3.research.budget import attribution_snapshot
+
+        advanced_queue = queue_snapshot(db)
+        cost_attribution = attribution_snapshot(db, days=30)
+    except Exception:
+        advanced_queue = None
+        cost_attribution = None
+
+    blind_csv_audit = None
+    blind_csv_compare = None
+    try:
+        from m3.research.csv_blind_audit import load_last_benchmark_compare, load_last_blind_audit
+
+        blind_csv_audit = load_last_blind_audit()
+        blind_csv_compare = load_last_benchmark_compare()
+        if blind_csv_compare and blind_csv_compare.get("report_path"):
+            # Prefer full comparison payload when pointer exists
+            from pathlib import Path
+            import json as _json
+
+            rp = Path(str(blind_csv_compare.get("report_path")))
+            if rp.is_file():
+                blind_csv_compare = _json.loads(rp.read_text(encoding="utf-8"))
+    except Exception:
+        blind_csv_audit = None
+        blind_csv_compare = None
+
     return TEMPLATES.TemplateResponse(
         "settings_research.html",
         _ctx(
@@ -3858,8 +4034,32 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
             can_manage_users=True,
             sam_sheet_last=load_last_import(),
             sam_sheet_import=load_import_status(),
+            advanced_queue=advanced_queue,
+            cost_attribution=cost_attribution,
+            blind_csv_audit=blind_csv_audit,
+            blind_csv_compare=blind_csv_compare,
         ),
     )
+
+
+@app.post("/settings/research/blind-csv-audit")
+def blind_csv_audit_run(
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return RedirectResponse("/settings", status_code=303)
+    from m3.research.csv_blind_audit import resolve_default_csv, run_blind_audit_and_compare
+
+    csv_path = resolve_default_csv()
+    if csv_path is None:
+        return RedirectResponse("/settings/research?blind_audit=err", status_code=303)
+    try:
+        result = run_blind_audit_and_compare(csv_path)
+        if not result.get("ok"):
+            return RedirectResponse("/settings/research?blind_audit=err", status_code=303)
+    except Exception:
+        return RedirectResponse("/settings/research?blind_audit=err", status_code=303)
+    return RedirectResponse("/settings/research?blind_audit=ok", status_code=303)
 
 
 @app.post("/settings/research/sam-sheet/upload")

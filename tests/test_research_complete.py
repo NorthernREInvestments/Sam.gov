@@ -1,12 +1,38 @@
 """P0: Documents read ≠ research-complete ≠ Worth Reviewing."""
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 from m3.research.research_complete import (
     build_research_package,
     evaluate_research_completion,
 )
+
+
+def _attach_durable_pdf(raw: dict, tmp_path: Path) -> dict:
+    """Owner bar: research_complete requires resolvable document bytes."""
+    doc = tmp_path / "sol.pdf"
+    if not doc.exists():
+        doc.write_bytes(b"%PDF-1.4 test solicitation bytes for research_complete")
+    out = dict(raw)
+    case = dict(out.get("case") or {})
+    case["package_docs"] = [
+        {
+            "name": "sol.pdf",
+            "download_status": "downloaded",
+            "storage_path": str(doc),
+            "chars": 200,
+        }
+    ]
+    out["case"] = case
+    out["package_retrieval"] = {
+        **(out.get("package_retrieval") or {}),
+        "ok": True,
+        "downloaded_count": max(1, int((out.get("package_retrieval") or {}).get("downloaded_count") or 0)),
+    }
+    return out
+
 
 
 def _opp(**kw):
@@ -144,8 +170,8 @@ def test_verified_local_schedule_alone_is_not_documents_read():
     assert "documents_not_openai_reviewed" in c["blockers"]
 
 
-def test_durable_local_package_counts_when_ledger_says_zero():
-    """SAM list-budget exhaust must not erase already-kept local package bytes."""
+def test_durable_local_package_counts_when_ledger_says_zero(tmp_path):
+    """Kept local package bytes still count when SAM list ledger was never updated."""
     dual = {
         **_PROFILE,
         "verified_local_schedule": True,
@@ -156,24 +182,38 @@ def test_durable_local_package_counts_when_ledger_says_zero():
         package_retrieval={"ok": False, "downloaded_count": 0, "error": "list_resources_budget"},
     )
     raw["package_text"] = "x" * 500
+    raw = _attach_durable_pdf(raw, tmp_path)
+    # Force ledger claim to zero — bytes on disk still pass.
+    raw["package_retrieval"] = {"ok": False, "downloaded_count": 0, "error": "list_resources_budget"}
+    c = evaluate_research_completion(_opp(raw_evidence=raw))
+    assert "documents_not_downloaded" not in c["blockers"]
+    assert c["checks"]["documents_downloaded"]["status"] == "pass"
+    assert int(c["checks"]["documents_downloaded"].get("durable_files") or 0) >= 1
+
+
+def test_text_excerpt_alone_is_not_documents_downloaded(tmp_path):
+    """Owner bar: package text / meta status without bytes must not pass."""
+    raw = _full_raw(
+        package_retrieval={"ok": True, "downloaded_count": 2},
+    )
+    raw["package_text"] = "x" * 500
     raw["case"] = {
         "package_docs": [{"name": "sol.pdf", "download_status": "downloaded", "chars": 500}],
         "source_text": "x" * 500,
     }
     c = evaluate_research_completion(_opp(raw_evidence=raw))
-    assert "documents_not_downloaded" not in c["blockers"]
-    assert c["checks"]["documents_downloaded"]["status"] == "pass"
-    assert c["checks"]["documents_downloaded"]["durable_local_package"] is True
+    assert c["checks"]["documents_downloaded"]["status"] != "pass"
+    assert "documents_not_downloaded" in c["blockers"]
 
 
-def test_full_channels_exhausted_is_research_complete():
-    c = evaluate_research_completion(_opp(raw_evidence=_full_raw()))
+def test_full_channels_exhausted_is_research_complete(tmp_path):
+    c = evaluate_research_completion(_opp(raw_evidence=_attach_durable_pdf(_full_raw(), tmp_path)))
     assert c["documents_read"] is True
     assert c["research_complete"] is True
     assert "no_supplier_or_catalog_match_yet" in c["exhausted_incomplete"]
 
 
-def test_legacy_unresolved_equals_identified_is_not_owner_todo():
+def test_legacy_unresolved_equals_identified_is_not_owner_todo(tmp_path):
     """Legacy not_yet_reviewed ledger ≠ Sam outreach; buying profile still gates."""
     dual = {
         "ok": True,
@@ -191,7 +231,9 @@ def test_legacy_unresolved_equals_identified_is_not_owner_todo():
         },
         **_PROFILE,
     }
-    c = evaluate_research_completion(_opp(raw_evidence=_full_raw(dual_pass=dual)))
+    c = evaluate_research_completion(
+        _opp(raw_evidence=_attach_durable_pdf(_full_raw(dual_pass=dual), tmp_path))
+    )
     assert c["documents_read"] is True
     # Buying profile present → research can complete; ledger N/N is an artifact.
     assert c["research_complete"] is True

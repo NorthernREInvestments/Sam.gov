@@ -525,9 +525,12 @@ def _call_openai_json(
     reserve_usd = Decimal("0.01")
     meta = {
         "objective": objective,
+        "stage": str(objective or "dual_pass")[:64],
+        "provider": "openai",
         "analysis_version": ANALYSIS_VERSION,
         "content_hash": content_hash,
         "identity_key": identity_key,
+        "opportunity_id": identity_key,
     }
     if db is not None:
         try:

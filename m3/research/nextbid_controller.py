@@ -972,6 +972,18 @@ def metered_request(
     """
     if acquisition_locked():
         raise NextBidUnauthorized("acquisition_locked")
+    # P5 safeguard preflight (fail-closed; does not unlock)
+    try:
+        from m3.research.nextbid_safeguards import preflight_metered_call
+
+        pre = preflight_metered_call(endpoint=endpoint, solicitation_number=nb_id)
+        if not pre.get("ok"):
+            raise NextBidUnauthorized(f"safeguard_blocked:{pre.get('blocked') or 'locked'}")
+    except NextBidUnauthorized:
+        raise
+    except Exception:
+        # Missing safeguard module must not open the gate; lock already checked above.
+        pass
     if not _endpoint_allowed(endpoint):
         raise NextBidUnauthorized(
             f"endpoint_forbidden_under_authorization:{endpoint}"

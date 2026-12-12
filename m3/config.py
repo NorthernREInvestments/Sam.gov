@@ -63,15 +63,26 @@ class Settings(BaseSettings):
     openai_search_context_size: str = "low"
     # Research budget ceilings (owner-overridable in DB policy; not spending targets)
     # Restored operating defaults after one-time $5 acceptance-test allowance.
-    # Owner ceiling: $1/day, $0.50 per job.
+    # LIVE owner ceiling until separately raised: $1/day, $0.50 per job, $30/month.
+    # Do not treat planning_* fields as live enforcement.
     research_daily_budget_usd: float = 1.0
     research_monthly_budget_usd: float = 30.0
     research_per_job_budget_usd: float = 0.50
     research_per_user_daily_budget_usd: float = 1.0
+    # Planning targets only (owner-approved redesign). Not applied to live spend
+    # until the owner explicitly raises live ceilings.
+    planning_openai_daily_usd: float = 3.0
+    planning_openai_monthly_usd: float = 100.0
+    planning_openai_monthly_hard_ceiling_usd: float = 100.0
     # Daily OpenAI window (Denver time): opens at start with this ceiling, closes 23:59.
     # 17:00 Denver = 00:00 UTC, the start of the spend-counter day.
     openai_window_daily_usd: float = 1.0
     openai_window_start: str = "17:00"
+    # Federal-only operating mode: park state/local discovery (code preserved).
+    federal_only_mode: bool = True
+    state_local_discovery_enabled: bool = False
+    # Bounded advanced (expensive) research queue — finish in-flight before admitting more.
+    advanced_research_queue_limit: int = 25
     research_max_depth: int = 2
     # Four-phase research (Find / Understand / Research / Decide). Default off
     # so the legacy ladder remains the production path until the owner enables it.
@@ -87,6 +98,8 @@ class Settings(BaseSettings):
     research_max_retries: int = 2
     # General attachment ceiling. Catalog price lists use catalog_max_bytes() (512 MB).
     upload_max_bytes: int = 50 * 1024 * 1024
+    # FedSift (read-only supplemental federal). Default OFF — owner unlock separate.
+    fedsift_enabled: bool = False
     # NextBid Data API (paid; never log the key)
     nextbid_api_key: str = ""
     # Default OFF + emergency stop ON (Build 002J fail-closed)

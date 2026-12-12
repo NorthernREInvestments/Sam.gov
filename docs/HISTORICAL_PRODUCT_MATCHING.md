@@ -1,6 +1,18 @@
 # Historical Product Matching
 
-Code: `m3/research/historical_match.py`
+Code: `m3/research/historical_match.py`, `m3/research/historical_comparison_policy.py`
+
+## Owner preference (exact preferred, not required)
+
+Historical research is **mandatory to attempt**. An exact historical award is **not** required to complete research or advance to Ready for Quote.
+
+1. Exact manufacturer / model / part with comparable quantities  
+2. Exact product with different purchase quantities  
+3. Technically equivalent products from other manufacturers  
+4. Closely comparable products with documented specification differences  
+5. Similar government procurements with comparable scope  
+
+Every comparison records award #/date/amount, quantity, unit $ (only when verified), winner, competing offers, similarities, material differences, install/services/freight inclusion, confidence, and source. Supply-only buys are not compared directly to install/service-inclusive awards without accounting for that difference. Prior award winners are excluded from supplier outreach. After documented limited search with no reliable awards → mark unavailable; do not fabricate; do not auto-reject.
 
 ## Match classes
 

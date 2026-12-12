@@ -474,9 +474,14 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
 
     No bundled SAM.gov. OpenAI analysis runs after deterministic screening within
     research budget ceilings; public docs may still be fetched.
+
+    Federal-only mode parks state/local discovery (adapters preserved).
     """
     global _free_last_result, _free_ran_slots
-    from m3.research.free_source_step_pipeline import archive_past_deadline_actives
+    from m3.research.free_source_step_pipeline import (
+        archive_past_deadline_actives,
+        free_only_source_keys,
+    )
     from m3.research.schedule_policy import is_acquisition_weekday
 
     now_local = local_now()
@@ -484,6 +489,17 @@ def run_scheduled_free_sources_daily(*, force: bool = False) -> dict[str, Any]:
     _hydrate_free_ran_slots(day)
 
     past_hide = archive_past_deadline_actives()
+
+    if not free_only_source_keys():
+        return {
+            "ok": True,
+            "skipped": "state_local_discovery_parked",
+            "day": day,
+            "past_deadline_hide": past_hide,
+            "ran_slots_today": sorted(_free_ran_slots),
+            "note": "Federal-only mode: state/local free portals preserved but not scheduled.",
+            "schedule": schedule_summary(),
+        }
 
     if not force and not is_acquisition_weekday(now_local):
         return {
