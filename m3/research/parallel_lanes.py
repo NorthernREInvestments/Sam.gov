@@ -355,15 +355,16 @@ def _reset_db_pool() -> None:
 # rewrote the same rows other lanes were working.
 OFFLINE_PROMOTE_EVERY_SEC = 600.0
 FEDSIFT_EVERY_SEC = 90.0
+# Avoid "due next N days" phrasing — FedSift treats it as near-term deadline bias.
 FEDSIFT_QUERIES = (
-    "equipment supplies due next 30 days",
-    "commodities product solicitation due next 30 days",
-    "industrial supplies equipment due next 30 days",
-    "medical supplies equipment due next 30 days",
-    "furniture appliances equipment due next 30 days",
-    "safety equipment PPE supplies due next 30 days",
-    "tools hardware electrical supplies due next 30 days",
-    "generator pump trailer equipment due next 30 days",
+    "product procurement commodities",
+    "equipment supplies solicitation",
+    "industrial supplies equipment",
+    "medical supplies equipment",
+    "furniture appliances equipment",
+    "safety equipment PPE supplies",
+    "tools hardware electrical supplies",
+    "generator pump trailer equipment",
 )
 
 
