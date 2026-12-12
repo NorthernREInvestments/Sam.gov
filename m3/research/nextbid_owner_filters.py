@@ -3,7 +3,7 @@
 Current stack (one search call — no extras):
 1) open=true
 2) tradelines=commodities
-3) sources=state/local portals only (excludes sam.gov / dibbs federal)
+3) sources=sam.gov when federal_only_mode (default); else state/local portals
 
 After search (same credit, before get_opportunity): drop non-competitive notices
 and obvious service titles — no extra API call.
@@ -14,13 +14,37 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Non-federal portals only. InstantMarkets omitted for now — can syndicate federal notices.
+# Federal supplemental (SAM sheet is primary; NextBid finds open federal seats
+# not already in the daily CSV / DB). DIBBS stays out until separately unlocked.
+OWNER_FEDERAL_SOURCES = "sam.gov"
+
+# Non-federal portals only — used when federal_only_mode is off.
+# InstantMarkets omitted for now — can syndicate federal notices.
 OWNER_NON_FEDERAL_SOURCES = "opengov,bonfire,planetbids,calprocure,publicpurchase"
 
+
+def owner_discovery_sources() -> str:
+    """Active NextBid ``sources`` filter for the current operating mode."""
+    from m3.config import get_settings
+
+    if bool(getattr(get_settings(), "federal_only_mode", True)):
+        return OWNER_FEDERAL_SOURCES
+    return OWNER_NON_FEDERAL_SOURCES
+
+
+def owner_product_search_filters() -> dict[str, Any]:
+    return {
+        "open": "true",
+        "tradelines": "commodities",
+        "sources": owner_discovery_sources(),
+    }
+
+
+# Back-compat snapshot (tests / callers that read the constant). Prefer helpers.
 OWNER_PRODUCT_SEARCH_FILTERS: dict[str, Any] = {
     "open": "true",
     "tradelines": "commodities",
-    "sources": OWNER_NON_FEDERAL_SOURCES,
+    "sources": OWNER_FEDERAL_SOURCES,
 }
 
 # Not open competitive product bids — do not spend get_opportunity on these.
@@ -81,7 +105,7 @@ PRODUCT_LISTING_HINT_RE = re.compile(
 
 def owner_product_search_params(*, page: int = 1, page_size: int = 25, sort: str = "deadline") -> dict[str, Any]:
     return {
-        **OWNER_PRODUCT_SEARCH_FILTERS,
+        **owner_product_search_filters(),
         "page": page,
         "page_size": page_size,
         "sort": sort,

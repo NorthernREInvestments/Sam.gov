@@ -557,6 +557,33 @@ def admit_or_merge_federal_notice(
     source = str(source_key or notice.get("source_key") or "unknown").strip().lower() or "unknown"
     existing, match_reason = find_canonical_federal_opportunity(db, notice)
 
+    if existing is None:
+        # Do not create past-due / short-lead / out-of-scope seats.
+        from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
+        from m3.research.product_discovery_config import excluded_scope_reason
+
+        past = past_deadline_scrap_reason(notice)
+        if past:
+            return {
+                "ok": False,
+                "action": "rejected",
+                "reason": past,
+                "created": False,
+                "opportunity_id": None,
+            }
+        scope = excluded_scope_reason(
+            str(notice.get("title") or ""),
+            notice.get("notice_type") or notice.get("opp_kind"),
+        )
+        if scope:
+            return {
+                "ok": False,
+                "action": "rejected",
+                "reason": scope,
+                "created": False,
+                "opportunity_id": None,
+            }
+
     if existing is not None:
         conflicts = flag_source_field_conflicts(existing, notice, source_key=source)
         stamped = stamp_canonical_pipeline(

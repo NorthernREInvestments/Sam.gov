@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — NextBid federal search + FedSift lane
+
+- NextBid under `federal_only_mode` searches open `sam.gov` commodities (not empty state/local deep pages). Cursor resets when sources fingerprint changes.
+- FedSift discover→admit loop wired into `parallel_lanes` (read-only MCP).
+- Federal create admit rejects past-due / short-lead / fuel-chem scope before new rows.
+
 ## 2026-12-12 — Streamlined ops UI (owner + Sam)
 
 - Owner nav: Dashboard · Opportunities · Settings · More. Sam: New Suppliers · Quote Ready · Bid follow-ups.

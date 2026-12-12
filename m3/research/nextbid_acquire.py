@@ -1,7 +1,9 @@
-"""NextBid targeted acquisition for M3 Build 002I.
+"""NextBid targeted acquisition for M3.
 
-Prioritizes state/local portals. Prefers original government documents.
-Never fabricates opportunities. Checkpoints every batch.
+Federal-only mode: search open SAM.gov commodities via NextBid (supplemental
+to the daily SAM CSV). Non-federal mode: state/local portals.
+Prefers original government documents. Never fabricates opportunities.
+Checkpoints every batch.
 """
 
 from __future__ import annotations
@@ -36,8 +38,16 @@ PRIORITY_SOURCES = (
     "publicpurchase",
     "instantmarkets",
 )
-# Keep independent SAM/DLA acquisition disabled until CAGE
-EXCLUDED_SOURCES = {"sam.gov", "dibbs"}
+# DLA/DIBBS stays locked until separately authorized. sam.gov is excluded only
+# when federal_only_mode is off (state/local campaign).
+EXCLUDED_SOURCES = {"dibbs"}
+
+
+def _excluded_sources() -> set[str]:
+    excluded = set(EXCLUDED_SOURCES)
+    if not bool(getattr(get_settings(), "federal_only_mode", True)):
+        excluded.add("sam.gov")
+    return excluded
 
 PRODUCT_QUERIES = [
     "commodities",
@@ -220,16 +230,17 @@ def _normalize_listing(row: dict[str, Any]) -> dict[str, Any]:
 
 def _is_priority_candidate(item: dict[str, Any]) -> bool:
     src = (item.get("nextbid_source") or "").lower()
-    if src in EXCLUDED_SOURCES:
+    if src in _excluded_sources():
         return False
-    # Owner non-federal portals only for paid NextBid intake.
-    from m3.research.nextbid_owner_filters import OWNER_NON_FEDERAL_SOURCES
+    from m3.research.nextbid_owner_filters import owner_discovery_sources
 
-    allowed = {s.strip() for s in OWNER_NON_FEDERAL_SOURCES.split(",") if s.strip()}
+    allowed = {s.strip() for s in owner_discovery_sources().split(",") if s.strip()}
     if src in allowed:
         return True
-    if src in PRIORITY_SOURCES and src != "instantmarkets":
-        return True
+    # State/local campaign only: also accept other priority portals.
+    if not bool(getattr(get_settings(), "federal_only_mode", True)):
+        if src in PRIORITY_SOURCES and src != "instantmarkets":
+            return True
     return False
 
 
@@ -291,7 +302,7 @@ def discover_opportunities(
     checkpoint_name: str = "nextbid_acquire_v1",
     refresh_queries: bool = False,
 ) -> dict[str, Any]:
-    """Paged keyword/tradeline discovery across priority state/local sources."""
+    """Paged discovery: federal sam.gov (default) or owner state/local portals."""
     ck = load_checkpoint(checkpoint_name)
     state = ck.get("state") or {}
     seen_ids: set[str] = set(state.get("seen_nb_ids") or [])
@@ -303,11 +314,19 @@ def discover_opportunities(
     discovery_calls = 0
     duplicates = 0
 
-    from m3.research.nextbid_owner_filters import owner_product_search_params
+    from m3.research.nextbid_owner_filters import owner_discovery_sources, owner_product_search_params
     from m3.research.nextbid_response_store import lookup_cached_response
 
+    sources_fp = owner_discovery_sources()
+    if str(state.get("owner_sources_fp") or "") != sources_fp:
+        # Mode / source filter changed — restart pagination (old page cursor
+        # was burning empty non-federal deep pages under federal_only).
+        state["owner_deadline_next_page"] = 1
+        completed_queries = set()
+        state["owner_sources_fp"] = sources_fp
+
     queries: list[dict[str, Any]] = []
-    # Owner efficiency path: ONE filter shape (open + commodities + non-federal),
+    # Owner efficiency path: ONE filter shape (open + commodities + active sources),
     # soonest deadline first. Each page is one credit — no shotgun keyword burn.
     # Resume past already-paid search pages so burns actually spend NEW credits
     # instead of replaying durable/cache hits on pages 1..N forever.
@@ -386,7 +405,7 @@ def discover_opportunities(
                 if not isinstance(row, dict):
                     continue
                 src = str(row.get("source") or "").lower()
-                if src in EXCLUDED_SOURCES:
+                if src in _excluded_sources():
                     continue
                 nb_id = str(row.get("nb_id") or "")
                 if not nb_id:
@@ -417,6 +436,7 @@ def discover_opportunities(
             "seen_nb_ids": sorted(seen_ids),
             "listings": list(items_by_id.values()),
             "completed_queries": sorted(completed_queries),
+            "owner_sources_fp": sources_fp,
             "discovery_calls": discovery_calls,
             "duplicates_skipped": duplicates,
             "errors": errors[-50:],

@@ -471,8 +471,9 @@ def admit_discovered_notices(
     """Admit FedSift notices with cross-source dedupe (merge into SAM/NextBid rows)."""
     from m3.research.federal_intake import admit_or_merge_federal_notice
 
-    created = merged = enqueued = 0
+    created = merged = enqueued = rejected = 0
     errors: list[str] = []
+    reject_reasons: list[str] = []
     for notice in notices:
         if not isinstance(notice, dict):
             continue
@@ -485,6 +486,12 @@ def admit_discovered_notices(
                 enqueue=enqueue,
                 actor="fedsift_admit",
             )
+            if out.get("action") == "rejected" or not out.get("ok", True):
+                rejected += 1
+                why = str(out.get("reason") or "rejected")[:120]
+                if why and why not in reject_reasons and len(reject_reasons) < 12:
+                    reject_reasons.append(why)
+                continue
             if out.get("created"):
                 created += 1
                 if out.get("enqueued"):
@@ -500,6 +507,8 @@ def admit_discovered_notices(
         "ok": True,
         "created": created,
         "merged": merged,
+        "rejected": rejected,
+        "reject_reasons": reject_reasons,
         "created_or_updated": created + merged,
         "enqueued": enqueued,
         "errors": errors,

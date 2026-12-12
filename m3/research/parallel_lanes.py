@@ -1,4 +1,4 @@
-"""In-app supervised parallel lanes (classify / funnel / NextBid / PDF).
+"""In-app supervised parallel lanes (classify / funnel / NextBid / FedSift / PDF).
 
 Why this exists
 ---------------
@@ -8,12 +8,13 @@ memory reclaim). Orphans outside uvicorn do not come back.
 
 This module runs **inside the app process**, started from ``app.py`` boot:
 - one supervisor thread
-- four lane workers; any dead lane is restarted
+- lane workers; any dead lane is restarted
 - durable heartbeat under ``/data/ops_overnight/status.json``
 - PDF burns when ledger remaining > 0 (or soft-cap ignore after midnight burn)
 
 Owner cadence: free classify + portal always; funnel drain always; NextBid
-metered until daily cap then offline promote; PDF when credits available.
+metered until daily cap then offline promote; FedSift read-only discovery;
+PDF when credits available.
 """
 from __future__ import annotations
 
@@ -353,6 +354,17 @@ def _reset_db_pool() -> None:
 # Re-promoting paid NextBid bodies every 20s rescanned the whole paid store and
 # rewrote the same rows other lanes were working.
 OFFLINE_PROMOTE_EVERY_SEC = 600.0
+FEDSIFT_EVERY_SEC = 90.0
+FEDSIFT_QUERIES = (
+    "equipment supply solicitation",
+    "product procurement commodities",
+    "industrial supplies equipment",
+    "medical supplies equipment",
+    "furniture appliances equipment",
+    "safety equipment PPE supplies",
+    "tools hardware electrical supplies",
+    "generator pump trailer equipment",
+)
 
 
 def _nextbid_loop(stop: threading.Event) -> None:
@@ -365,7 +377,10 @@ def _nextbid_loop(stop: threading.Event) -> None:
         write_owner_authorization,
     )
     from m3.research.nextbid_acquire import run_nextbid_acquisition
-    from m3.research.nextbid_owner_filters import owner_product_search_params
+    from m3.research.nextbid_owner_filters import (
+        owner_discovery_sources,
+        owner_product_search_params,
+    )
     from m3.research.nextbid_response_store import lookup_cached_response
     from m3.research.nextbid_client import load_checkpoint, save_checkpoint
     from m3.research.nextbid_offline_promote import promote_paid_nextbid_into_free_funnel
@@ -402,19 +417,25 @@ def _nextbid_loop(stop: threading.Event) -> None:
 
     start = 1
     try:
-        for p in range(1, 500):
-            params = owner_product_search_params(page=p, page_size=25, sort="deadline")
-            if not lookup_cached_response("GET", "/opportunities", params):
-                start = p
-                break
-        else:
-            start = 500
+        sources_fp = owner_discovery_sources()
         ck = load_checkpoint("nextbid_acquire_parallel_burn")
         st = dict(ck.get("state") or {})
+        if str(st.get("owner_sources_fp") or "") != sources_fp:
+            start = 1
+            _log(f"nextbid_sources_reset fp={sources_fp}")
+        else:
+            for p in range(1, 500):
+                params = owner_product_search_params(page=p, page_size=25, sort="deadline")
+                if not lookup_cached_response("GET", "/opportunities", params):
+                    start = p
+                    break
+            else:
+                start = 500
         st["owner_deadline_next_page"] = start
         st["completed_queries"] = []
+        st["owner_sources_fp"] = sources_fp
         save_checkpoint(st, "nextbid_acquire_parallel_burn")
-        _log(f"nextbid_seed_page={start}")
+        _log(f"nextbid_seed_page={start} sources={sources_fp}")
     except Exception as exc:
         _log(f"nextbid_seed_err {type(exc).__name__}:{exc}"[:200])
 
@@ -492,6 +513,76 @@ def _nextbid_loop(stop: threading.Event) -> None:
             if "b2b" in str(exc).lower() or "quota" in str(exc).lower():
                 metered_done = True
             time.sleep(10)
+
+
+def _fedsift_loop(stop: threading.Event) -> None:
+    """Read-only FedSift discover → admit into canonical federal pipeline."""
+    from m3.db import SessionLocal
+    from m3.models import User
+    from m3.research.fedsift_client import (
+        admit_discovered_notices,
+        discover_federal_matches,
+        fedsift_enabled,
+        fedsift_status,
+    )
+
+    q_i = 0
+    n = 0
+    while not stop.is_set():
+        n += 1
+        try:
+            if not fedsift_enabled():
+                if n % 20 == 1:
+                    st = fedsift_status()
+                    _log(
+                        f"fedsift_parked enabled={st.get('enabled')} "
+                        f"flag={st.get('config_flag')} token={st.get('token_configured')}"
+                    )
+                time.sleep(30)
+                continue
+            query = FEDSIFT_QUERIES[q_i % len(FEDSIFT_QUERIES)]
+            q_i += 1
+            disc = discover_federal_matches(query=query, limit=25, allow_network=True)
+            items = list(disc.get("items") or []) if isinstance(disc, dict) else []
+            if not disc.get("ok"):
+                _log(
+                    f"fedsift#{n} discover_fail q={query!r} "
+                    f"err={disc.get('error') or disc.get('skipped')}"[:220]
+                )
+                time.sleep(FEDSIFT_EVERY_SEC)
+                continue
+            db = SessionLocal()
+            try:
+                owner = (
+                    db.query(User)
+                    .filter(User.is_primary_owner.is_(True), User.is_active.is_(True))
+                    .order_by(User.created_at.asc())
+                    .first()
+                )
+                if owner is None:
+                    owner = (
+                        db.query(User)
+                        .filter(User.is_active.is_(True))
+                        .order_by(User.created_at.asc())
+                        .first()
+                    )
+                if owner is None:
+                    _log(f"fedsift#{n} no_owner")
+                    time.sleep(FEDSIFT_EVERY_SEC)
+                    continue
+                adm = admit_discovered_notices(db, items, owner=owner, enqueue=True)
+            finally:
+                db.close()
+            day_used = ((disc.get("status") or {}).get("rate_limits") or {}).get("day_used")
+            _log(
+                f"fedsift#{n} q={query!r} found={len(items)} "
+                f"created={adm.get('created')} merged={adm.get('merged')} "
+                f"rejected={adm.get('rejected')} day_used~={day_used}"
+            )
+            time.sleep(FEDSIFT_EVERY_SEC)
+        except Exception as exc:
+            _log(f"fedsift_err {type(exc).__name__}:{exc}"[:300])
+            time.sleep(20)
 
 
 def _pdf_loop(stop: threading.Event) -> None:
@@ -610,6 +701,7 @@ def _supervisor_main() -> None:
         ("classify", lambda: _classify_loop(stop)),
         ("funnel", lambda: _funnel_loop(stop)),
         ("nextbid", lambda: _nextbid_loop(stop)),
+        ("fedsift", lambda: _fedsift_loop(stop)),
         ("pdf", lambda: _pdf_loop(stop)),
         ("repair", lambda: _repair_loop(stop)),
         ("openai_proc", lambda: _openai_proc_loop(stop)),
