@@ -2,6 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Unblock PDF burn for inventored file seats
+
+- Advanced-queue cap (25) was blocking hundreds of `queued_retrieval_pending` PDF downloads. Ready file seats now download without waiting for free deep-research slots.
+
 ## 2026-12-12 — Title screen covers researching + tighter construction/rental kills
 
 - Free title screen now includes `researching` (was saved/pursuing only — Research queue skipped).

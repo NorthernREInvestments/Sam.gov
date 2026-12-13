@@ -656,9 +656,13 @@ def _pdf_loop(stop: threading.Event) -> None:
             # Soft only while under hard 1000; keep workers modest so classify/
             # funnel/OpenAI are not starved (PDF runs beside — not over — them).
             _apply_pdf_soft_cap(used >= int(sb.pdf_daily_budget() or 0))
+            # Tonight burn: larger batches while credits remain under soft ceiling.
+            remain = max(0, int(sb.pdf_daily_budget() or 0) - used)
+            batch_lim = 80 if remain >= 50 else 40
+            batch_workers = 10 if remain >= 50 else 6
             r = run_parallel_doc_capture_batch(
-                limit=40,
-                max_workers=6,
+                limit=batch_lim,
+                max_workers=batch_workers,
                 max_steps_per_opp=2,
                 lane="sam_files",
             )

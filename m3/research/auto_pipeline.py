@@ -6757,8 +6757,10 @@ def run_parallel_doc_capture_batch(
                 budget=max(1, int(limit)) - len(ids),
             )
             ids.extend(extra)
-        # Bounded advanced queue: finish in-flight first; admit only into free slots
-        # for expensive SAM PDF downloads (portal HTML stays uncapped / free).
+        # Advanced-queue capacity must NOT block inventored PDF downloads.
+        # Owner: burn remaining PDF credits on known file seats tonight; deep
+        # OpenAI admits stay capacity-gated elsewhere. Prefer in-flight first,
+        # then take ready queued_retrieval rows without waiting for free slots.
         if lane_key == "sam_files" and ids:
             try:
                 from m3.research import advanced_queue as _aq
@@ -6766,11 +6768,29 @@ def run_parallel_doc_capture_batch(
                 ids = _aq.prefer_in_flight_first(db, ids)
                 kept: list[str] = []
                 deferred = 0
+                soft_admitted = 0
                 for oid in ids:
                     opp_q = db.get(Opportunity, UUID(oid))
                     if opp_q is None:
                         continue
+                    raw_q = _raw(opp_q)
+                    cap_q = (
+                        raw_q.get("doc_capture")
+                        if isinstance(raw_q.get("doc_capture"), dict)
+                        else {}
+                    )
+                    ready_pdf = (
+                        str(cap_q.get("status") or "") == "queued_retrieval_pending"
+                        and _sam_files_lane_eligible(opp_q, raw_q)
+                    )
                     if _aq.is_in_flight(opp_q):
+                        kept.append(oid)
+                        continue
+                    if ready_pdf:
+                        # Soft-admit when capacity allows; never drop ready PDF work.
+                        adm = _aq.admit_opportunity(db, opp_q, reason="sam_pdf_doc_capture")
+                        if not adm.get("ok"):
+                            soft_admitted += 1
                         kept.append(oid)
                         continue
                     adm = _aq.admit_opportunity(db, opp_q, reason="sam_pdf_doc_capture")
@@ -6778,16 +6798,16 @@ def run_parallel_doc_capture_batch(
                         kept.append(oid)
                     else:
                         deferred += 1
-                if deferred:
-                    try:
-                        db.commit()
-                    except Exception:
-                        db.rollback()
-                else:
-                    try:
-                        db.commit()
-                    except Exception:
-                        db.rollback()
+                try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                if deferred or soft_admitted:
+                    print(
+                        f"sam_files_queue kept={len(kept)} deferred={deferred} "
+                        f"ready_pdf_without_slot={soft_admitted}",
+                        flush=True,
+                    )
                 ids = kept
             except Exception:
                 pass
