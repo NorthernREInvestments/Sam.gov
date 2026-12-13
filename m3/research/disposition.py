@@ -233,9 +233,10 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
     """Archive clear out-of-wheelhouse titles using sheet fields only (no attachments).
 
     Owner rule: title/notice type/deadline/set-aside/PoP are enough to reject
-    services, construction, sources-sought, fuel/chem, mil-spec/aircraft parts,
-    overseas-only ship-to, and short-lead seats before burning doc-capture
-    credits. Commercial commodity parts (e.g. general O-rings) stay in.
+    services, construction, sources-sought, fuel/chem, hard-to-source parts
+    (mil-spec / aircraft-platform / source-controlled), overseas-only ship-to,
+    and short-lead seats before burning doc-capture credits. Commercially
+    available commodity parts (e.g. general O-rings) stay in.
     Ambiguous → stamp pending, leave active.
     """
     from sqlalchemy.orm.attributes import flag_modified
@@ -291,7 +292,8 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
                 "lim": lim,
                 "mil_air": (
                     r"(C-?130|C-?17|F-?15|F-?16|F-?35|airframe|aircraft\s+parts?|"
-                    r"mil[\s-]?spec|mil[\s-]?std|QPL\b|helicopter\s+parts?)"
+                    r"mil[\s-]?spec|mil[\s-]?std|QPL\b|helicopter\s+parts?|"
+                    r"source[\s-]?controlled|no\s+commercial\s+equivalent)"
                 ),
                 "overseas": (
                     r"(OCONUS|overseas|Ramstein|Kadena|Yokota|APO\s+AE|FPO\s+AP|"

@@ -2,10 +2,10 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
-## 2026-12-12 — No mil-spec/aircraft parts; no overseas-only ship-to
+## 2026-12-12 — Commercially available in; hard-to-source parts out
 
-- Cheap title/sheet screen rejects mil-spec and aircraft-platform parts (e.g. C-130) and clear OCONUS/overseas destinations.
-- Commercial commodity parts (general O-rings, COTS seals/gaskets) stay in when no mil/aircraft markers.
+- Owner rule: commercially available products stay in; very specific / hard-to-source parts are out (mil-spec, aircraft-platform, source-controlled, no commercial equivalent).
+- Also rejects clear OCONUS/overseas-only ship-to. General O-rings / COTS commodity parts stay in.
 - Re-screens prior retains that match these patterns so they stop burning paid work.
 
 ## 2026-12-12 — Unblock PDF burn for inventored file seats

@@ -161,16 +161,22 @@ _FUEL_HARDWARE_RE = _re.compile(
 )
 
 
-# Owner 2026-12-12: mil-spec / aircraft-platform parts are out. Commercial
-# commodity parts (general O-rings, COTS seals/gaskets) stay in.
-_MILSPEC_PART_RE = _re.compile(
+# Owner 2026-12-12: commercially available products are in; very specific /
+# hard-to-source parts are out (mil-spec, aircraft-platform, source-controlled).
+# General O-rings / COTS commodity parts stay in.
+_HARD_TO_SOURCE_PART_RE = _re.compile(
     r"(?i)("
     r"\bmil[\s-]?spec(?:ification)?s?\b|"
     r"\bmil[\s-]?std(?:ard)?[\s-]?\d+\b|"
     r"\bmil[\s-]?prf[\s-]?\d+\b|"
     r"\bmil[\s-]?dtl[\s-]?\d+\b|"
     r"\bqpl\b|\bqualified\s+products?\s+list\b|"
-    r"\bdscc\s+drawing\b|\bms\s*\d{4,5}\b"
+    r"\bdscc\s+drawing\b|\bms\s*\d{4,5}\b|"
+    r"\bsource[\s-]?controlled\b|"
+    r"\bno\s+commercial\s+(?:equivalent|substitute|alt(?:ernate)?)\b|"
+    r"\boe?m[\s-]?only\b|\bproprietary\s+part\b|"
+    r"\bexact\s+(?:oem|manufacturer)\s+part\s+only\b|"
+    r"\bcritical\s+application\s+item\b|\bcsi\b"
     r")"
 )
 _AIRCRAFT_PLATFORM_RE = _re.compile(
@@ -216,20 +222,30 @@ _DOMESTIC_SHIP_RE = _re.compile(
 )
 
 
-def excluded_milspec_aircraft_reason(*texts: Any) -> str | None:
-    """Reject mil-spec / aircraft-platform parts; keep commercial commodity parts."""
+def hard_to_source_part_reason(*texts: Any) -> str | None:
+    """Reject very specific / hard-to-source parts; keep commercially available.
+
+    Owner rule: if a normal supplier can buy it commercially, stay in. Platform-
+    unique aircraft parts, mil-spec / source-controlled drawings, and “no
+    commercial equivalent” language are out — too hard to source for M3.
+    """
     blob = " ".join(str(t or "") for t in texts)
     if not blob.strip():
         return None
     air = _AIRCRAFT_PLATFORM_RE.search(blob)
     if air:
-        return f"milspec_aircraft:{air.group(0).lower()}"
-    mil = _MILSPEC_PART_RE.search(blob)
-    if mil:
-        # Plain commercial O-ring / COTS wording without mil callout nearby is OK;
-        # an explicit mil-spec / MS drawing still kills even for seals.
-        return f"milspec_aircraft:{mil.group(0).lower()}"
+        return f"hard_to_source:{air.group(0).lower()}"
+    hard = _HARD_TO_SOURCE_PART_RE.search(blob)
+    if hard:
+        # Explicit commercial-available wording does not override mil-spec /
+        # source-controlled / OEM-only — those are still too specific.
+        return f"hard_to_source:{hard.group(0).lower()}"
     return None
+
+
+def excluded_milspec_aircraft_reason(*texts: Any) -> str | None:
+    """Backward-compatible alias for hard_to_source_part_reason."""
+    return hard_to_source_part_reason(*texts)
 
 
 def overseas_shipping_reject_reason(*texts: Any) -> str | None:
@@ -256,11 +272,11 @@ def overseas_shipping_reject_reason(*texts: Any) -> str | None:
 
 
 def excluded_scope_reason(*texts: Any) -> str | None:
-    """Owner commodity scope: no chemical, bulk-fuel, mil-spec/aircraft, or overseas-only."""
+    """Owner commodity scope: commercial OK; no hard-to-source, chem/fuel, overseas-only."""
     blob = " ".join(str(t or "") for t in texts)
-    mil = excluded_milspec_aircraft_reason(blob)
-    if mil:
-        return mil
+    hard = hard_to_source_part_reason(blob)
+    if hard:
+        return hard
     overseas = overseas_shipping_reject_reason(blob)
     if overseas:
         return overseas
