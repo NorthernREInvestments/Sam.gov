@@ -19,21 +19,21 @@ from typing import Any
 from m3.models import Opportunity
 
 # --- Quantity / vehicle -------------------------------------------------------
+# Do not match SF-30 "BPA NO." or FAR clause menus (52.204-15 … Indefinite-Delivery).
 _IDIQ_RE = re.compile(
-    r"(?i)\b("
-    r"IDIQ|ID/IQ|"
-    r"indefinite[\s-]+delivery|"
-    r"indefinite[\s-]+quantity|"
-    r"blanket\s+purchase\s+agreement|\bBPA\b|"
+    r"(?i)("
+    r"\bIDIQ\b|\bID/IQ\b|"
+    r"indefinite[\s-]+delivery[\s,/-]+indefinite[\s-]+quantity|"
+    r"indefinite[\s-]+quantity\s+contract|"
+    r"blanket\s+purchase\s+agreement|"
     r"basic\s+ordering\s+agreement|"
-    r"requirements\s+contract|"
-    r"52\.216-22|52\.216-19|"
+    r"\brequirements\s+contract\b|"
     r"guaranteed\s+minimum|"
     r"minimum\s+guarantee|"
-    r"estimated\s+(?:quantit|order|annual)|"
+    r"estimated\s+(?:quantities|quantity)|"
     r"quantities?\s+are\s+(?:estimates?|not\s+guaranteed)|"
     r"not\s+guaranteed\s+purchases?"
-    r")\b"
+    r")"
 )
 # --- Whole-contract construction ---------------------------------------------
 _CONSTRUCTION_RE = re.compile(
@@ -80,9 +80,8 @@ _PAST_PERF_RE = re.compile(
 _JCP_RE = re.compile(
     r"(?i)("
     r"\bDD\s*2345\b|"
-    r"\bJCP\b|"
     r"joint\s+certification\s+program|"
-    r"export[\s-]?controlled\s+(?:tdp|technical\s+data|drawings?)|"
+    r"export[\s-]?controlled\s+TDP|"
     r"militarily\s+critical\s+technical\s+data"
     r")"
 )

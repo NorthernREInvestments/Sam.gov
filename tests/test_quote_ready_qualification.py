@@ -171,6 +171,24 @@ def test_completion_audit_does_not_go_on_construction():
     assert any(str(b).startswith("qualification:") for b in (audit.get("blockers") or []))
 
 
+def test_far_clause_menu_is_not_idiq():
+    opp = _opp(
+        title="Lochinvar gas heater spare parts",
+        set_aside="SMALL BUSINESS SET-ASIDE",
+        raw_evidence={
+            "doc_capture": {
+                "extracted_text": (
+                    "(8) 52.204-15, Service Contract Reporting Requirements for "
+                    "Indefinite-Delivery Contracts (Oct 2016). X (9) 52.204-27. "
+                    "10A. MODIFICATION OF CONTRACT/ORDER NUMBER 10B. DATED BPA NO. 1."
+                )
+            }
+        },
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert not any(x["code"] == "idiq_not_pursued" for x in q["nogo"])
+
+
 def test_sticky_quote_ready_cleared_by_qualification():
     opp = _opp(
         title="Sealing Compound PR-1664D",
