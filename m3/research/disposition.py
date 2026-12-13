@@ -11,7 +11,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator  # Any used by opp screen helpers
 
 from m3.config import get_settings
 
@@ -156,3 +156,212 @@ def iter_dispositions(path: Path) -> Iterator[dict[str, Any]]:
                 yield json.loads(line)
             except Exception:
                 continue
+
+
+def _opp_screen_item(opp: Any) -> dict[str, Any]:
+    raw = opp.raw_evidence if isinstance(getattr(opp, "raw_evidence", None), dict) else {}
+    return {
+        "title": getattr(opp, "title", None) or getattr(opp, "display_title", None) or "",
+        "deadline_at": (
+            opp.deadline_at.isoformat()
+            if getattr(opp, "deadline_at", None) is not None
+            else None
+        ),
+        "solicitation_number": getattr(opp, "solicitation_number", None),
+        "notice_id": raw.get("notice_id") or getattr(opp, "notice_id", None),
+        "external_key": getattr(opp, "external_key", None),
+        "notice_type": raw.get("notice_type") or getattr(opp, "procurement_type", None),
+        "procurement_type": getattr(opp, "procurement_type", None),
+        "set_aside": getattr(opp, "set_aside", None) or raw.get("set_aside"),
+        "description_text": raw.get("description_text") or raw.get("body_text") or "",
+    }
+
+
+def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
+    """Archive clear out-of-wheelhouse titles using sheet fields only (no attachments).
+
+    Owner rule: title/notice type/deadline/set-aside are enough to reject services,
+    construction, sources-sought, fuel/chem, and short-lead seats before burning
+    doc-capture credits. Ambiguous → stamp pending, leave active.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from m3.audit import record_audit
+    from m3.db import SessionLocal
+    from m3.models import Opportunity
+    from m3.provenance import ACTIVE_OPP_STATUSES
+    from m3.research.commercial_criteria import listing_title_hard_reject
+    from m3.research.free_source_step_pipeline import min_lead_days, past_deadline_scrap_reason
+
+    lim = max(1, min(int(limit or 250), 800))
+    db = SessionLocal()
+    screened = archived = retained = pending = held = 0
+    reasons: dict[str, int] = {}
+    try:
+        from sqlalchemy import text as _sql_text
+
+        active = tuple(str(s) for s in ACTIVE_OPP_STATUSES)
+        id_rows = db.execute(
+            _sql_text(
+                """
+                select id
+                from opportunities
+                where coalesce(status, '') = any(:active)
+                  and deadline_at is not null
+                  and coalesce(raw_evidence->'title_screen'->>'at', '') = ''
+                order by deadline_at asc nulls last
+                limit :lim
+                """
+            ),
+            {"active": list(active), "lim": lim},
+        ).fetchall()
+        ids = [r[0] for r in id_rows if r and r[0]]
+        rows = (
+            db.query(Opportunity).filter(Opportunity.id.in_(ids)).all() if ids else []
+        )
+        # Preserve deadline order
+        by_id = {o.id: o for o in rows}
+        ordered = [by_id[i] for i in ids if i in by_id]
+        for opp in ordered:
+            raw = dict(opp.raw_evidence) if isinstance(opp.raw_evidence, dict) else {}
+
+            item = _opp_screen_item(opp)
+            title = str(item.get("title") or "")
+            hard = listing_title_hard_reject(title)
+            past = past_deadline_scrap_reason(item)
+            disp = cheap_screen_item(item, min_lead_days=min_lead_days())
+
+            reject_reason = hard or past
+            if not reject_reason and disp.get("result") == RESULT_REJECT:
+                reject_reason = str(disp.get("reason") or "cheap_screen_reject")
+
+            stamp = {
+                "at": _utc(),
+                "result": RESULT_RETAIN,
+                "reason": "passed_title_wheelhouse_screen",
+                "source": "title_sheet_fields",
+                "attachments_required": False,
+            }
+
+            if reject_reason:
+                stamp["result"] = RESULT_REJECT
+                stamp["reason"] = reject_reason
+                screened += 1
+                reasons[str(reject_reason).split(":")[0][:80]] = (
+                    reasons.get(str(reject_reason).split(":")[0][:80], 0) + 1
+                )
+                # Never auto-archive owner pursuing — stamp only.
+                if str(opp.status or "") == "pursuing":
+                    raw["title_screen"] = stamp
+                    raw["disposition"] = {**disp, **stamp, "result": RESULT_REJECT}
+                    opp.raw_evidence = raw
+                    try:
+                        flag_modified(opp, "raw_evidence")
+                    except Exception:
+                        pass
+                    db.add(opp)
+                    pending += 1
+                    continue
+                prev = opp.status
+                opp.status = "archived"
+                hist = list(raw.get("status_history") or [])
+                hist.append(
+                    {
+                        "at": _utc(),
+                        "from": prev,
+                        "to": "archived",
+                        "reason": f"title_screen:{reject_reason}"[:160],
+                    }
+                )
+                raw["status_history"] = hist[-30:]
+                raw["archived_reason"] = f"title_screen:{reject_reason}"[:160]
+                raw["title_screen"] = stamp
+                raw["disposition"] = {**disp, **stamp}
+                # Account the row so classify backlog does not keep counting it.
+                cap = dict(raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {})
+                if not cap.get("classified_at"):
+                    cap.update(
+                        {
+                            "classified_at": _utc(),
+                            "resource_class": "empty",
+                            "link_only": False,
+                            "has_pending_files": False,
+                            "title_screen_reject": True,
+                        }
+                    )
+                    raw["doc_capture"] = cap
+                opp.raw_evidence = raw
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                if not getattr(opp, "requirement_class", None):
+                    if "service" in str(reject_reason).lower() or "construction" in str(
+                        reject_reason
+                    ).lower():
+                        opp.requirement_class = "services"
+                db.add(opp)
+                record_audit(
+                    db,
+                    action="opportunity.title_wheelhouse_reject",
+                    entity_type="opportunity",
+                    entity_id=str(opp.id),
+                    actor_label="system:title_screen",
+                    before={"status": prev, "title": title[:120]},
+                    after={"status": "archived", "reason": reject_reason},
+                )
+                archived += 1
+                continue
+
+            if disp.get("result") == RESULT_HOLD:
+                stamp["result"] = RESULT_HOLD
+                stamp["reason"] = str(disp.get("reason") or "hold")
+                stamp["stop_spend"] = True
+                held += 1
+            elif disp.get("result") == RESULT_PENDING:
+                stamp["result"] = RESULT_PENDING
+                stamp["reason"] = str(disp.get("reason") or "pending")
+                pending += 1
+            else:
+                stamp["result"] = RESULT_RETAIN
+                stamp["reason"] = str(disp.get("reason") or "passed_cheap_screen")
+                retained += 1
+                # Clear product signal from title alone — mark for downstream.
+                if re.search(
+                    r"(?i)\b(suppl(?:y|ies)|equipment|furniture|appliance|generator|"
+                    r"pump|trailer|materials?|commodit|vehicle|truck|parts?\b|tools?\b)\b",
+                    title,
+                ):
+                    stamp["product_title_signal"] = True
+                    if not getattr(opp, "requirement_class", None):
+                        opp.requirement_class = "product"
+
+            screened += 1
+            reasons[str(stamp["reason"]).split(":")[0][:80]] = (
+                reasons.get(str(stamp["reason"]).split(":")[0][:80], 0) + 1
+            )
+            raw["title_screen"] = stamp
+            raw["disposition"] = {**disp, **stamp}
+            opp.raw_evidence = raw
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+
+        if screened:
+            db.commit()
+        return {
+            "ok": True,
+            "screened": screened,
+            "archived": archived,
+            "retained": retained,
+            "pending": pending,
+            "held": held,
+            "reasons": reasons,
+        }
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+    finally:
+        db.close()

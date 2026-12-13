@@ -136,11 +136,21 @@ def _classify_loop(stop: threading.Event) -> None:
         run_free_resource_classify_batch,
         run_parallel_doc_capture_batch,
     )
+    from m3.research.disposition import run_title_wheelhouse_screen_batch
 
     n = 0
     while not stop.is_set():
         n += 1
         try:
+            # Title/sheet wheelhouse screen first — no attachments required.
+            ts = run_title_wheelhouse_screen_batch(limit=300)
+            if n == 1 or n % 5 == 0 or int(ts.get("archived") or 0) > 0:
+                _log(
+                    f"title_screen#{n} screened={ts.get('screened')} "
+                    f"archived={ts.get('archived')} retained={ts.get('retained')} "
+                    f"pending={ts.get('pending')} held={ts.get('held')} "
+                    f"ok={ts.get('ok')}"
+                )
             # Every cycle: locally re-tag classified limbo so nothing sits unaccounted.
             if n == 1 or n % 3 == 0:
                 rt = retag_classified_limbo_batch(limit=800)

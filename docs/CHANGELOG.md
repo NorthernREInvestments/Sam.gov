@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Title/sheet wheelhouse screen (no attachments)
+
+- Classify lane runs `run_title_wheelhouse_screen_batch` before doc inventory: clear service/construction/sources-sought/fuel-chem/short-lead titles archive from sheet fields alone.
+- Ambiguous titles stamp pending; product-ish retains get `requirement_class=product` when empty.
+
 ## 2026-12-12 — NextBid federal search + FedSift lane
 
 - NextBid under `federal_only_mode` searches open `sam.gov` commodities (not empty state/local deep pages). Cursor resets when sources fingerprint changes.
