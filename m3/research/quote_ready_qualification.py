@@ -68,10 +68,13 @@ _REPAIR_KIT_OK_RE = re.compile(
 _PAST_PERF_RE = re.compile(
     r"(?i)("
     r"(?:at\s+least|minimum\s+of|no\s+fewer\s+than)\s+"
-    r"(?:two|three|four|five|2|3|4|5)\s+"
+    r"(?:two|three|four|five|2|3|\(\s*3\s*\)|\(\s*2\s*\))\s+"
     r"(?:similar|comparable|relevant|like)\s+contracts?|"
+    r"experience\s+in\s+at\s+least\s+(?:two|three|2|3|\(\s*3\s*\))\s+"
+    r"contracts?\s+of\s+similar|"
+    r"contracts?\s+of\s+similar\s+or\s+superior\s+characteristics|"
     r"similar\s+contracts?\s+(?:exceeding|over|valued\s+(?:at\s+)?more\s+than)\s+\$|"
-    r"past\s+performance.{0,50}(?:mandatory|required|evaluation\s+factor)|"
+    r"value\s+greater\s+than\s+USD\s*\$?\s*\d{2},000|"
     r"offeror\s+must\s+(?:have|demonstrate|submit).{0,80}(?:similar|past\s+performance)"
     r")"
 )
@@ -130,7 +133,43 @@ def qualification_corpus(opp: Any) -> str:
             parts.append(json.dumps(crit, default=str)[:20000])
         except Exception:
             parts.append(str(crit)[:8000])
-    return "\n".join(p for p in parts if p)
+    # Dual-pass extracts are truncated; mandatory experience/JCP often sit later.
+    joined = "\n".join(p for p in parts if p)
+    if len(joined) < 120000:
+        joined = joined + "\n" + _durable_pdf_text(opp, limit_chars=120000 - len(joined))
+    return joined
+
+
+def _durable_pdf_text(opp: Any, *, limit_chars: int = 80000) -> str:
+    try:
+        from pathlib import Path
+
+        from m3.research.document_integrity import opportunity_has_durable_document_bytes
+        from pypdf import PdfReader
+
+        durable = opportunity_has_durable_document_bytes(opp)
+        bits: list[str] = []
+        n = 0
+        for raw_path in durable.get("sample_paths") or []:
+            p = Path(str(raw_path))
+            if not p.is_file() or p.suffix.lower() != ".pdf":
+                continue
+            try:
+                reader = PdfReader(str(p))
+                for pg in reader.pages:
+                    t = pg.extract_text() or ""
+                    if t.strip():
+                        bits.append(t)
+                        n += len(t)
+                    if n >= limit_chars:
+                        break
+            except Exception:
+                continue
+            if n >= limit_chars:
+                break
+        return "\n".join(bits)[:limit_chars]
+    except Exception:
+        return ""
 
 
 def _hit(rx: re.Pattern[str], text: str) -> str | None:
@@ -161,6 +200,14 @@ def evaluate_quote_ready_qualification(opp: Any) -> dict[str, Any]:
     chem = _hit(_CHEMICAL_PRODUCT_RE, text)
     if chem:
         nogo.append({"code": "chemical_commodity", "detail": "sealant_or_chemical_compound", "snippet": chem})
+    try:
+        from m3.research.product_discovery_config import overseas_shipping_reject_reason
+
+        ov = overseas_shipping_reject_reason(text[:25000])
+        if ov:
+            nogo.append({"code": "overseas_shipping", "detail": str(ov)[:180], "snippet": str(ov)[:180]})
+    except Exception:
+        pass
 
     # Construction / whole-contract work vs a material CLIN.
     cons = _hit(_CONSTRUCTION_RE, text)

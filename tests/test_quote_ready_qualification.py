@@ -89,6 +89,23 @@ def test_mandatory_similar_contracts_nogo():
     assert any(x["code"] == "mandatory_past_performance" for x in q["nogo"])
 
 
+def test_experience_in_three_similar_contracts_nogo():
+    opp = _opp(
+        title="K9 gear",
+        raw_evidence={
+            "doc_capture": {
+                "extracted_text": (
+                    "vendors must also demonstrate experience in at least three (3) contracts "
+                    "of similar or superior characteristics to those of this project, with a "
+                    "value greater than USD $50,000 each."
+                )
+            }
+        },
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert any(x["code"] == "mandatory_past_performance" for x in q["nogo"])
+
+
 def test_repair_service_not_repair_kit():
     repair = _opp(
         title="FEEDER,AMMUNITION,M",
