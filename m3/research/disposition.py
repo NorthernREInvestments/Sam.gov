@@ -22,6 +22,26 @@ RESULT_RETAIN = "retain"
 RESULT_HOLD = "hold"
 RESULT_PENDING = "pending_verification"
 
+# Metered / network-heavy work only after cheap title/sheet screen.
+# hold = stop_spend; reject/unscreened must never burn SAM/NextBid/OpenAI.
+TITLE_SCREEN_PAID_OK = frozenset({RESULT_RETAIN, RESULT_PENDING})
+
+
+def title_screen_allows_paid(raw: Any) -> bool:
+    """True only when cheap title/sheet screen cleared the seat for paid work."""
+    blob = raw if isinstance(raw, dict) else {}
+    ts = blob.get("title_screen") if isinstance(blob.get("title_screen"), dict) else {}
+    return str(ts.get("result") or "") in TITLE_SCREEN_PAID_OK
+
+
+def title_screen_paid_sql_clause(alias: str = "") -> str:
+    """SQL fragment: require title_screen retain/pending before paid/API work."""
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"coalesce({prefix}raw_evidence->'title_screen'->>'result','') "
+        f"in ('{RESULT_RETAIN}','{RESULT_PENDING}')"
+    )
+
 _SERVICES_RE = re.compile(
     r"(?i)\b(services?|construction|renovation|roof(?:ing)?|install(?:ation)?|"
     r"maintenance|training|consulting|overhaul(?!\s+parts))\b"

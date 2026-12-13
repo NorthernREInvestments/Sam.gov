@@ -6633,6 +6633,12 @@ def run_parallel_doc_capture_batch(
                 req = (opp.requirement_class or "").lower()
                 if req in {"services", "service", "construction"}:
                     continue
+                from m3.research.disposition import title_screen_allows_paid
+
+                if not title_screen_allows_paid(_raw(opp)):
+                    # Cheap title/sheet screen first — no PDF/portal burn on
+                    # unscreened, rejected, or hold seats.
+                    continue
                 # Owner 2026-12-07: SAM PDF + free portal doc lanes must burn the
                 # daily allotment across the product backlog (soonest deadline),
                 # not stall when the 500-seat Worth funnel is full. Cohort still
@@ -7870,6 +7876,8 @@ def run_free_resource_classify_batch(
                 where deadline_at > now()
                   and coalesce(status,'') in ('saved','pursuing','researching')
                   and coalesce(requirement_class,'') not in ('services','service','construction')
+                  and coalesce(raw_evidence->'title_screen'->>'result','')
+                      in ('retain','pending_verification')
                   and coalesce(raw_evidence->'auto_pipeline'->>'next_action','doc_capture')
                       in ('doc_capture','package_retrieval','dual_pass_review','')
                   and (
@@ -9435,6 +9443,17 @@ def advance_one(
         raw["case"] = raw_case
         opp.raw_evidence = raw
 
+    from m3.research.disposition import title_screen_allows_paid
+
+    if not title_screen_allows_paid(raw):
+        return {
+            "ok": True,
+            "opportunity_id": str(getattr(opp, "id", "")),
+            "action": ACTION_DONE,
+            "advanced": False,
+            "skipped": "awaiting_title_wheelhouse_screen",
+        }
+
     if get_settings().four_phase_research_enabled:
         from m3.research.case_flow import advance_four_phase
 
@@ -10141,6 +10160,10 @@ def run_auto_pipeline_pass(
         if not cohort_gate_allows(opp, cohort_full=_cohort_full, member_ids=_member_ids):
             continue
         raw = _raw(opp)
+        from m3.research.disposition import title_screen_allows_paid
+
+        if not title_screen_allows_paid(raw):
+            continue
         state = raw.get(PIPELINE_KEY)
         eligible = bool(
             state

@@ -6,6 +6,7 @@ Concise running log of material product changes. Prefer updating this file over 
 
 - Classify lane runs `run_title_wheelhouse_screen_batch` before doc inventory: clear service/construction/sources-sought/fuel-chem/short-lead titles archive from sheet fields alone.
 - Ambiguous titles stamp pending; product-ish retains get `requirement_class=product` when empty.
+- Paid/API gate: SAM inventory, PDF/portal doc capture, and OpenAI advance require `title_screen` retain/pending — unscreened, reject, and hold never burn credits.
 
 ## 2026-12-12 — NextBid federal search + FedSift lane
 
