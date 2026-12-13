@@ -238,6 +238,16 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             },
         )
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    # Early coverage signal for amendment handling (full_doc_review refined below).
+    _cov_early = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if not _cov_early and isinstance(dual.get("summary"), dict):
+        _sum_cov = dual.get("summary").get("coverage")
+        _cov_early = _sum_cov if isinstance(_sum_cov, dict) else {}
+    _full_review_early = bool(
+        dual.get("review_complete")
+        or dual.get("complete")
+        or _cov_early.get("complete_document_review")
+    )
     amends = dual.get("amendments") or raw.get("amendment_alert") or {}
     if isinstance(amends, dict) and amends and (
         amends.get("items") or amends.get("count") or amends.get("summary") or amends.get("checked")
@@ -248,6 +258,20 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
                 "status": "pass",
                 "detail": "amendments_tracked",
                 "evidence": [{"amendments": True, "keys": list(amends.keys())[:12]}],
+            },
+        )
+    elif _full_review_early:
+        _set(
+            "amendments_and_qa",
+            {
+                "status": "pass",
+                "detail": "no_amendments_or_qa_found_after_full_document_review",
+                "evidence": [
+                    {
+                        "complete_document_review": True,
+                        "pages_analyzed": _cov_early.get("pages_analyzed"),
+                    }
+                ],
             },
         )
     elif checks.get("package_coverage", {}).get("status") == "pass":
@@ -269,10 +293,66 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
 
     reqs = dual.get("critical_requirements") if isinstance(dual.get("critical_requirements"), dict) else {}
     ledger = dual.get("coverage_ledger") if isinstance(dual.get("coverage_ledger"), dict) else {}
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if not cov and isinstance(dual.get("summary"), dict):
+        cov = dual.get("summary").get("coverage") if isinstance(dual.get("summary").get("coverage"), dict) else {}
+    # Full dual-pass document review finished — absent optional compliance topics
+    # are Not Applicable (searched, not found), not permanent Not Started.
+    full_doc_review = bool(
+        dual.get("review_complete")
+        or dual.get("complete")
+        or cov.get("complete_document_review")
+        or (
+            cov.get("pass1_complete")
+            and cov.get("pass2_complete")
+            and int(cov.get("requirements_unresolved") or 0) == 0
+            and int(cov.get("pages_analyzed") or 0) > 0
+        )
+    )
+    _REQ_ALIASES = {
+        "inspection_testing": ("inspection_testing", "testing_inspection", "inspection_testing_install"),
+        "nonmanufacturer_rule": ("nonmanufacturer_rule", "nmr", "non_manufacturer_rule"),
+        "licensing": ("licensing", "licenses"),
+        "insurance_bonding": ("insurance_bonding", "bonding", "insurance"),
+        "country_of_origin": ("country_of_origin", "coo", "buy_american", "taa"),
+    }
+
+    def _req_blob(name: str) -> Any:
+        for alias in _REQ_ALIASES.get(name, (name,)):
+            if alias in reqs:
+                return reqs.get(alias)
+            if alias in ledger:
+                return ledger.get(alias)
+        return None
 
     def _req_status(name: str) -> dict[str, Any]:
-        blob = reqs.get(name) or ledger.get(name) or {}
-        if not isinstance(blob, dict):
+        blob = _req_blob(name)
+        if isinstance(blob, list):
+            if not blob:
+                return {
+                    "status": "not_applicable",
+                    "detail": f"{name}_none_found_after_full_review",
+                    "not_applicable": True,
+                    "evidence": [{"empty_list": True, "full_doc_review": full_doc_review}],
+                }
+            return {
+                "status": "pass",
+                "detail": f"{name}_findings",
+                "evidence": [{"findings": blob[:8], "count": len(blob)}],
+            }
+        if not isinstance(blob, dict) or not blob:
+            if full_doc_review:
+                return {
+                    "status": "not_applicable",
+                    "detail": f"{name}_not_stated_after_full_document_review",
+                    "not_applicable": True,
+                    "evidence": [
+                        {
+                            "pages_analyzed": cov.get("pages_analyzed"),
+                            "complete_document_review": True,
+                        }
+                    ],
+                }
             return {"status": "missing", "detail": f"{name}_not_extracted"}
         if blob.get("disqualifying") or blob.get("status") == "fail":
             return {
@@ -286,6 +366,13 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             return {"status": "pass", "detail": str(blob.get("detail") or "")[:500], "evidence": [blob]}
         if blob.get("unknown") or blob.get("status") == "unknown":
             return {"status": "incomplete", "detail": str(blob.get("detail") or "unknown")[:500]}
+        if full_doc_review:
+            return {
+                "status": "not_applicable",
+                "detail": f"{name}_not_stated_after_full_document_review",
+                "not_applicable": True,
+                "evidence": [blob],
+            }
         return {"status": "missing", "detail": f"{name}_not_extracted"}
 
     for key, req_name in (
@@ -327,8 +414,28 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         "detail": "shipping_from_dual_pass" if ship else "shipping_missing",
         "evidence": [ship] if ship else [],
     }
+    if ship and (ship.get("destination") or ship.get("fob")):
+        ship_check = {
+            "status": "pass",
+            "detail": "shipping_from_dual_pass",
+            "evidence": [ship],
+        }
     _set("shipping_destinations", ship_check, na_ok=True)
-    _set("delivery_deadlines", ship_check if ship.get("delivery_days") or ship.get("delivery_date") else {"status": "incomplete", "detail": "delivery_deadline_unknown"}, na_ok=True)
+    if ship.get("delivery_days") or ship.get("delivery_date"):
+        _set("delivery_deadlines", {"status": "pass", "detail": "delivery_deadline_from_dual_pass", "evidence": [ship]}, na_ok=True)
+    elif full_doc_review and ship:
+        _set(
+            "delivery_deadlines",
+            {
+                "status": "not_applicable",
+                "detail": "delivery_deadline_not_stated_after_full_document_review",
+                "not_applicable": True,
+                "evidence": [ship],
+            },
+            na_ok=True,
+        )
+    else:
+        _set("delivery_deadlines", {"status": "incomplete", "detail": "delivery_deadline_unknown"}, na_ok=True)
     _set("packaging_freight", ship_check, na_ok=True)
 
     award = dual.get("award_basis") if isinstance(dual.get("award_basis"), dict) else {}
@@ -337,6 +444,7 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         {
             "status": "pass" if (dual.get("payment_terms") or award) else "missing",
             "detail": "payment_or_award_basis" if (dual.get("payment_terms") or award) else "acceptance_payment_missing",
+            "evidence": [{"award_basis": award}] if award else [],
         },
     )
     # Opportunity has no contact_email column — pull from listing/raw/dual-pass.
@@ -362,7 +470,28 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
     _set("historical_award_pricing", checks.get("historical"))
     _set("previous_winning_contractor", checks.get("competitive"))
     _set("commercial_pricing_research", checks.get("supplier") or checks.get("value"))
-    _set("verified_suppliers", checks.get("supplier"))
+    # Supplier identification leads (name + contact/catalog) count as verified ID;
+    # firm quotes are Sam's Quote Ready step, not this gate.
+    supplier_research = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
+    matches = supplier_research.get("matches") if isinstance(supplier_research.get("matches"), list) else []
+    usable_suppliers = [
+        m
+        for m in matches
+        if isinstance(m, dict)
+        and (m.get("name") or m.get("supplier_id"))
+        and (m.get("catalog_url") or m.get("email") or m.get("phone") or m.get("website"))
+    ]
+    if usable_suppliers:
+        _set(
+            "verified_suppliers",
+            {
+                "status": "pass",
+                "detail": "supplier_leads_identified",
+                "evidence": [{"supplier": usable_suppliers[0], "count": len(usable_suppliers)}],
+            },
+        )
+    else:
+        _set("verified_suppliers", checks.get("supplier"))
     _set("potential_profitability", checks.get("prelim_financial") or checks.get("value"))
     _set("prelim_financing_feasibility", checks.get("prelim_financial"))
 

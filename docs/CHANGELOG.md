@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Quote Ready checklist after full dual-pass
+
+- After complete OpenAI document review, absent licensing/NMR/insurance/COO map to Not Applicable (searched, not found) — not permanent Not Started.
+- Maps dual-pass `testing_inspection` findings; amendments “none found” after full review; supplier leads with contact/catalog count as verified ID.
+- Owner same-day OpenAI ceiling $2.50 until 23:00 Denver (baseline $1) to finish Quote Ready push — spend counters not reset.
+
 ## 2026-12-13 — Quote Ready audit crash (contact_email)
 
 - `completion_audit` / checklist sync crashed on missing `Opportunity.contact_email`, so finished research never promoted to Quote Ready. Fixed to read contact from raw/buyer fields.

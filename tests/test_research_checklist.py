@@ -62,3 +62,40 @@ def test_completion_audit_blocks_go_when_incomplete():
     assert audit["ok"] is False
     assert audit["research_complete_for_go"] is False
     assert audit["percent"] < 100
+
+
+def test_full_dual_pass_review_marks_absent_compliance_na():
+    """After complete document review, missing licensing/NMR are N/A — not Not Started."""
+    from m3.research.research_checklist import STATUS_NA, STATUS_VERIFIED
+
+    opp = _opp(
+        raw_evidence={
+            "dual_pass": {
+                "review_complete": True,
+                "complete": True,
+                "coverage": {
+                    "complete_document_review": True,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "pages_analyzed": 12,
+                    "requirements_unresolved": 0,
+                },
+                "critical_requirements": {
+                    "testing_inspection": [
+                        {"page": "1", "text": "Certificate of conformance required", "mandatory": True}
+                    ]
+                },
+                "line_items": [{"description": "Sealant", "quantity": 10, "mpn": "ABC"}],
+                "shipping_delivery": {
+                    "destination": "Chambersburg, PA",
+                    "fob": "destination",
+                },
+                "award_basis": {"type": "lpta", "evidence": "lowest price"},
+            }
+        }
+    )
+    cl = sync_checklist_from_evidence(opp)
+    assert cl["items"]["licensing"]["status"] == STATUS_NA
+    assert cl["items"]["nonmanufacturer_rule"]["status"] == STATUS_NA
+    assert cl["items"]["inspection_testing_install"]["status"] == STATUS_VERIFIED
+    assert cl["items"]["amendments_and_qa"]["status"] == STATUS_VERIFIED
