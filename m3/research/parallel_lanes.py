@@ -151,6 +151,18 @@ def _classify_loop(stop: threading.Event) -> None:
                     f"pending={ts.get('pending')} held={ts.get('held')} "
                     f"ok={ts.get('ok')}"
                 )
+            # Stamp attachment counts / descriptions from the on-volume CSV so
+            # zero-file seats clear without SAM API (sol-style Notice ID fix).
+            if n == 1 or n % 4 == 0:
+                from m3.research.sam_sheet import backfill_sheet_fields_from_inbox
+
+                bf = backfill_sheet_fields_from_inbox(limit=500)
+                if int(bf.get("updated") or 0) or n == 1:
+                    _log(
+                        f"sheet_backfill#{n} updated={bf.get('updated')} "
+                        f"empty={bf.get('stamped_empty')} file={bf.get('file')} "
+                        f"ok={bf.get('ok')}"
+                    )
             # Every cycle: locally re-tag classified limbo so nothing sits unaccounted.
             if n == 1 or n % 3 == 0:
                 rt = retag_classified_limbo_batch(limit=800)

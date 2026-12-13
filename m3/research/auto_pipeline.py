@@ -3722,22 +3722,43 @@ def reopen_portal_attachment_debt(
 
 
 def _notice_id_from_opp(opp: Opportunity) -> str | None:
+    """Return a real SAM 32-hex notice id only — never sol-style sheet IDs.
+
+    Contract_Notice_Details ``Notice ID`` is often a solicitation number
+    (e.g. SPE7M527Q0276). Passing that to listResources fails every time and
+    stalls the CSV backlog. Hex resolve lives in ``notice_resolve``.
+    """
     import re
 
+    from m3.research.notice_resolve import extract_hex_from_opportunity, normalize_hex_notice_id
+
+    hx = extract_hex_from_opportunity(opp)
+    if hx:
+        return hx
+
+    raw = _raw(opp) or {}
     for candidate in (
         getattr(opp, "official_url", None),
-        (_raw(opp) or {}).get("official_url"),
-        (_raw(opp) or {}).get("ui_link"),
+        raw.get("official_url"),
+        raw.get("ui_link"),
+        raw.get("notice_link"),
         getattr(opp, "external_key", None),
     ):
         s = str(candidate or "").strip()
         if not s:
             continue
-        m = re.search(r"(?i)/opp/([0-9a-f-]{16,})/?", s)
+        m = re.search(r"(?i)/opp/([0-9a-f]{32})(?:/|$)", s)
         if m:
-            return m.group(1)
-        if s.lower().startswith("sam:") and len(s) > 4:
-            return s.split(":", 1)[1].strip() or None
+            return m.group(1).lower()
+        m = re.search(
+            r"(?i)/opp/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)",
+            s,
+        )
+        if m:
+            return normalize_hex_notice_id(m.group(1))
+        # sam:<hex> only — never sam:<solicitation>
+        if s.lower().startswith("sam:"):
+            return normalize_hex_notice_id(s.split(":", 1)[1].strip())
     return None
 
 
@@ -7926,10 +7947,14 @@ def run_free_resource_classify_batch(
             opp = sdb.get(Opportunity, UUID(oid))
             if opp is None:
                 return {"ok": False, "error": "missing"}
-            notice_id = _notice_id_from_opp(opp)
-            if not notice_id:
-                # Permanent account: no SAM notice id → empty resource, stop retry-failing.
-                raw = _raw(opp)
+            raw = _raw(opp)
+            # Sheet said zero public attachments — account empty without SAM API.
+            att_raw = raw.get("package_attachment_count")
+            try:
+                att_n = int(att_raw) if att_raw is not None and str(att_raw).strip() != "" else None
+            except Exception:
+                att_n = None
+            if att_n is not None and att_n <= 0:
                 cap = dict(
                     raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
                 )
@@ -7940,8 +7965,47 @@ def run_free_resource_classify_batch(
                         "link_only": False,
                         "has_pending_files": False,
                         "no_downloadable_files": True,
-                        "status": "classified_no_sam_notice_id",
-                        "failure_reason": "no_notice_id",
+                        "status": "classified_sheet_zero_attachments",
+                        "failure_reason": "sheet_zero_attachments",
+                        "package_attachment_count": att_n,
+                    }
+                )
+                raw["doc_capture"] = cap
+                opp.raw_evidence = raw
+                try:
+                    from sqlalchemy.orm.attributes import flag_modified
+
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                sdb.add(opp)
+                sdb.commit()
+                return {"ok": True, "kind": "empty", "listed": False, "sheet_zero": True}
+
+            notice_id = _notice_id_from_opp(opp)
+            if not notice_id:
+                # Sol-style CSV Notice IDs need a one-time SAM search resolve.
+                from m3.research.federal_intake import resolve_notice_id_for_sam_attachments
+
+                resolved = resolve_notice_id_for_sam_attachments(opp, allow_network=True)
+                notice_id = str(resolved.get("notice_id") or "").strip() or None
+                if notice_id:
+                    sdb.add(opp)
+                    sdb.commit()
+            if not notice_id:
+                # Stop retry-failing the same sol-style id forever.
+                cap = dict(
+                    raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+                )
+                cap.update(
+                    {
+                        "classified_at": _utc(),
+                        "resource_class": "empty",
+                        "link_only": False,
+                        "has_pending_files": False,
+                        "no_downloadable_files": True,
+                        "status": "classified_hex_unresolved",
+                        "failure_reason": "hex_notice_unresolved",
                     }
                 )
                 raw["doc_capture"] = cap

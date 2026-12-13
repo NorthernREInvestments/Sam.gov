@@ -1532,3 +1532,142 @@ def apply_post_import_hygiene(items: list[dict[str, Any]] | None = None) -> dict
         "exact_title_duplicates_archived": archived,
         "protected_rows_amendment_linked": amendment_linked,
     }
+
+
+def backfill_sheet_fields_from_inbox(*, limit: int = 400) -> dict[str, Any]:
+    """Stamp attachment counts + descriptions from the on-volume SAM CSV.
+
+    Contract_Notice_Details rows were admitted without these sheet fields, so
+    classify could not skip zero-attachment seats locally and spun on sol-style
+    Notice IDs. This is free local I/O — no SAM API.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from m3.db import SessionLocal
+    from m3.models import Opportunity
+
+    inbox = sheet_store_dir() / "inbox"
+    paths = sorted(
+        [p for p in inbox.glob("*.csv") if p.is_file()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not paths:
+        return {"ok": False, "error": "no_inbox_csv"}
+    path = paths[0]
+
+    # Build Notice ID → sheet fields (stream; cap memory).
+    by_notice: dict[str, dict[str, Any]] = {}
+    try:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                if not isinstance(row, dict):
+                    continue
+                nid = str(row.get("Notice ID") or row.get("NoticeId") or "").strip()
+                if not nid or nid in by_notice:
+                    continue
+                att_raw = (
+                    row.get("Package Attachment Count (Public)")
+                    or row.get("Package Attachment Count")
+                    or row.get("Attachments")
+                    or ""
+                )
+                try:
+                    att = int(float(str(att_raw).strip())) if str(att_raw).strip() else None
+                except ValueError:
+                    att = None
+                desc = str(row.get("Description") or "")[:_DESCRIPTION_CAP]
+                by_notice[nid] = {
+                    "package_attachment_count": att,
+                    "description_text": desc or None,
+                    "notice_type": str(row.get("Contract Opportunity Type") or "").strip() or None,
+                }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+
+    lim = max(1, min(int(limit or 400), 2000))
+    db = SessionLocal()
+    updated = stamped_empty = 0
+    try:
+        rows = (
+            db.query(Opportunity)
+            .filter(
+                Opportunity.source_key == SOURCE_KEY,
+                Opportunity.status.in_(["saved", "pursuing", "researching"]),
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(lim * 3)
+            .all()
+        )
+        for opp in rows:
+            if updated >= lim:
+                break
+            raw = dict(opp.raw_evidence) if isinstance(opp.raw_evidence, dict) else {}
+            if raw.get("package_attachment_count") is not None and (
+                raw.get("description_text") or raw.get("sheet_fields_backfilled_at")
+            ):
+                continue
+            sol = str(opp.solicitation_number or "").strip()
+            notice = str(raw.get("notice_id") or raw.get("notice_id_sol_style") or "").strip()
+            sheet = by_notice.get(sol) or by_notice.get(notice)
+            if not sheet:
+                ek = str(opp.external_key or "")
+                if ek.lower().startswith("sam:"):
+                    sheet = by_notice.get(ek.split(":", 1)[1].strip())
+            if not sheet:
+                continue
+            raw["package_attachment_count"] = sheet.get("package_attachment_count")
+            if sheet.get("description_text") and not raw.get("description_text"):
+                raw["description_text"] = sheet["description_text"]
+                raw["body_text"] = sheet["description_text"]
+            if sheet.get("notice_type") and not raw.get("notice_type"):
+                raw["notice_type"] = sheet["notice_type"]
+            raw["sheet_fields_backfilled_at"] = datetime.now(timezone.utc).isoformat()
+            raw["sheet_fields_backfill_file"] = path.name
+
+            # Zero public attachments → account empty immediately (no SAM API).
+            att = sheet.get("package_attachment_count")
+            cap = dict(raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {})
+            if (
+                att is not None
+                and int(att) <= 0
+                and not cap.get("classified_at")
+            ):
+                cap.update(
+                    {
+                        "classified_at": datetime.now(timezone.utc).isoformat(),
+                        "resource_class": "empty",
+                        "link_only": False,
+                        "has_pending_files": False,
+                        "no_downloadable_files": True,
+                        "status": "classified_sheet_zero_attachments",
+                        "failure_reason": "sheet_zero_attachments",
+                        "package_attachment_count": int(att),
+                    }
+                )
+                raw["doc_capture"] = cap
+                stamped_empty += 1
+
+            opp.raw_evidence = raw
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            updated += 1
+        if updated:
+            db.commit()
+        return {
+            "ok": True,
+            "file": path.name,
+            "sheet_rows_indexed": len(by_notice),
+            "updated": updated,
+            "stamped_empty": stamped_empty,
+        }
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+    finally:
+        db.close()
+

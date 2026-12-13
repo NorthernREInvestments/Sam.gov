@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — CSV backlog speed (sol-style Notice ID)
+
+- Contract_Notice_Details uses solicitation-style Notice IDs; classify no longer treats those as SAM hex (was failing 80/80 instantly).
+- Resolve real hex before inventory; backfill attachment counts/descriptions from the on-volume CSV; zero-attachment seats stamp empty with no API.
+
 ## 2026-12-12 — Title/sheet wheelhouse screen (no attachments)
 
 - Classify lane runs `run_title_wheelhouse_screen_batch` before doc inventory: clear service/construction/sources-sought/fuel-chem/short-lead titles archive from sheet fields alone.
