@@ -134,6 +134,7 @@ def opportunity_has_durable_document_bytes(opp: Any) -> dict[str, Any]:
         raw.get("sam_hex_notice_id")
         or raw.get("hex_notice_id")
         or raw.get("notice_id")
+        or raw.get("sam_notice_id")
         or ""
     ).strip()
     if notice and len(notice) >= 32:
@@ -159,8 +160,79 @@ def opportunity_has_durable_document_bytes(opp: Any) -> dict[str, Any]:
         except Exception:
             pass
 
+    # Free-source keep by solicitation number (paid/saved SAM PDFs often land here).
+    if durable <= 0:
+        try:
+            from m3.config import get_settings
+
+            sn = str(
+                getattr(opp, "solicitation_number", None)
+                or raw.get("solicitation_number")
+                or ""
+            ).strip()
+            if sn:
+                free_dir = (
+                    get_settings().data_root()
+                    / "free_source_keep"
+                    / "by_source"
+                    / "sam_gov"
+                    / sn
+                )
+                if free_dir.is_dir():
+                    for f in free_dir.iterdir():
+                        if f.is_file() and f.stat().st_size > 0 and f.suffix.lower() in {
+                            ".pdf",
+                            ".html",
+                            ".htm",
+                            ".docx",
+                            ".zip",
+                        }:
+                            durable += 1
+                            checked.append(str(f)[:160])
+                            if durable >= 3:
+                                break
+        except Exception:
+            pass
+
+    # Filename / hash-prefix fallback: doc_capture names like 11805a7523d1_Solicitation….pdf
+    # map to package_blobs or sam_keep files even when storage_path was never written back.
+    if durable <= 0:
+        try:
+            from m3.config import get_settings
+
+            root = get_settings().data_root()
+            names: list[str] = []
+            for blob in (
+                raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            ).get("documents") or []:
+                if isinstance(blob, dict) and blob.get("name"):
+                    names.append(str(blob.get("name")))
+            for row in case.get("package_docs") or []:
+                if isinstance(row, dict) and row.get("name"):
+                    names.append(str(row.get("name")))
+            for name in names[:12]:
+                prefix = name.split("_", 1)[0].strip()
+                if len(prefix) >= 8 and all(c in "0123456789abcdef" for c in prefix.lower()):
+                    # package_blobs/ab/cd/<fullhash>.pdf layout uses first 2+2 of hash
+                    blob_dir = root / "package_blobs" / prefix[:2] / prefix[2:4]
+                    if blob_dir.is_dir():
+                        for f in blob_dir.iterdir():
+                            if (
+                                f.is_file()
+                                and f.stat().st_size > 0
+                                and f.name.lower().startswith(prefix.lower())
+                            ):
+                                durable += 1
+                                checked.append(str(f)[:160])
+                                break
+                if durable >= 3:
+                    break
+        except Exception:
+            pass
+
     pkg_meta = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
-    claimed = int(pkg_meta.get("downloaded_count") or 0)
+    sam_docs = raw.get("sam_documents") if isinstance(raw.get("sam_documents"), dict) else {}
+    claimed = int(pkg_meta.get("downloaded_count") or sam_docs.get("saved") or 0)
     return {
         "ok": durable > 0,
         "durable_files": durable,

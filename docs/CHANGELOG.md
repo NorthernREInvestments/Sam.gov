@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Quote Ready GO: evidence unwrap + durable PDF lookup
+
+- Checklist sync no longer wraps real evidence under `{"evidence": ...}` (that made Verified items look unsupported).
+- `completion_audit` accepts nested/flat POC, winner-intel, value, and line_count evidence shapes.
+- Durable-doc check finds paid SAM PDFs under `free_source_keep/.../{solicitation}` and `package_blobs` hash prefixes when `storage_path` was never written back.
+- Prior award winners remain competitive intel only — never Quote Ready supplier contacts.
+
 ## 2026-12-13 — Quote Ready checklist after full dual-pass
 
 - After complete OpenAI document review, absent licensing/NMR/insurance/COO map to Not Applicable (searched, not found) — not permanent Not Started.

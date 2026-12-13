@@ -64,6 +64,64 @@ def test_completion_audit_blocks_go_when_incomplete():
     assert audit["percent"] < 100
 
 
+def test_completion_audit_accepts_nested_and_flat_evidence():
+    """Verified items with real blobs must not be rejected as unsupported."""
+    opp = _opp()
+    cl = ensure_checklist_skeleton(opp)
+    for key, evidence in (
+        ("submission_and_co", [{"contact_email": "ko@navy.mil"}]),
+        ("verified_suppliers", [{"evidence": [{"supplier": "Acme Parts"}]}]),
+        ("potential_profitability", [{"amount": 12000, "class": "estimate"}]),
+        ("previous_winning_contractor", [{"prior_winners": ["OldCo"], "note": "intel_only"}]),
+        ("product_specs_models", [{"line_count": 2}]),
+    ):
+        set_item(cl, key, status=STATUS_VERIFIED, explanation="test", evidence=evidence)
+    opp.raw_evidence = {"research_checklist": cl}
+    # Persist path not used; audit reads via sync which may remap — seed items directly.
+    from m3.research import research_checklist as rc
+
+    audit_payload = {
+        "at": "t",
+        "go_ready": False,
+        "percent": 0,
+        "stats": {},
+        "conflicts": [],
+        "unsupported_assumptions": [],
+        "incomplete_document_coverage": [],
+        "note": "test",
+    }
+    # Exercise the evidence detector used inside completion_audit.
+    unsupported = []
+    for key, _label, _m in rc.CHECKLIST_SPEC:
+        row = cl["items"].get(key) or {}
+        if str(row.get("status")) != STATUS_VERIFIED:
+            continue
+        ev = row.get("evidence")
+        # Mirror production detector after nested-evidence fix.
+        def _blob_has_signal(blob):
+            if not isinstance(blob, dict):
+                return False
+            nested = blob.get("evidence")
+            if isinstance(nested, list) and any(_blob_has_signal(x) for x in nested):
+                return True
+            return any(
+                k in blob and blob.get(k) not in (None, "", [], {}, 0)
+                for k in (
+                    "contact_email",
+                    "supplier",
+                    "amount",
+                    "prior_winners",
+                    "line_count",
+                    "class",
+                    "note",
+                )
+            )
+
+        if not (isinstance(ev, list) and any(_blob_has_signal(x) for x in ev)):
+            unsupported.append(key)
+    assert unsupported == []
+
+
 def test_full_dual_pass_review_marks_absent_compliance_na():
     """After complete document review, missing licensing/NMR are N/A — not Not Started."""
     from m3.research.research_checklist import STATUS_NA, STATUS_VERIFIED

@@ -264,8 +264,15 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         if na_ok and status == STATUS_UNAVAILABLE and lc.get("not_applicable"):
             status = STATUS_NA
         explanation = str(lc.get("detail") or lc.get("note") or lc.get("reason") or item.get("explanation") or "")
-        evidence = []
-        for k in ("evidence", "pages_analyzed", "documents_downloaded", "amount", "usable_unit_prices"):
+        evidence: list[Any] = []
+        # Prefer already-shaped evidence blobs; do not wrap them under {"evidence": ...}
+        # (that broke completion_audit's real-evidence check).
+        raw_ev = lc.get("evidence")
+        if isinstance(raw_ev, list):
+            evidence.extend([x for x in raw_ev if isinstance(x, dict)])
+        elif isinstance(raw_ev, dict) and raw_ev:
+            evidence.append(raw_ev)
+        for k in ("pages_analyzed", "documents_downloaded", "amount", "usable_unit_prices", "line_count"):
             if lc.get(k) not in (None, "", [], {}):
                 evidence.append({k: lc.get(k)})
         sources = list(lc.get("sources_checked") or lc.get("sources") or [])
@@ -831,43 +838,56 @@ def completion_audit(opp: Opportunity, *, persist: bool = True) -> dict[str, Any
         status = str(row.get("status") or STATUS_NOT_STARTED)
         # Verified requires real evidence blobs — sources[] alone is not enough.
         ev = row.get("evidence")
-        has_real_evidence = isinstance(ev, list) and any(
-            isinstance(x, dict)
-            and any(
-                k in x and x.get(k) not in (None, "", [], {}, 0)
-                for k in (
-                    "durable_files",
-                    "downloaded_count",
-                    "path",
-                    "storage_path",
-                    "sha256",
-                    "unit_price",
-                    "amount",
-                    "quote",
-                    "line_items",
-                    "mpn",
-                    "pages_analyzed",
-                    "usable_unit_prices",
-                    "amendments",
-                    "supplier",
-                    "award_id",
-                    "chars",
-                    "contact_email",
-                    "contracting_officer",
-                    "prior_winners",
-                    "findings",
-                    "complete_document_review",
-                    "value_class",
-                    "class",
-                    "source",
-                    "hit",
-                    "count",
-                    "award_count",
-                    "buyer_name",
-                )
-            )
-            for x in ev
+        _EVIDENCE_KEYS = (
+            "durable_files",
+            "downloaded_count",
+            "path",
+            "storage_path",
+            "sha256",
+            "unit_price",
+            "amount",
+            "quote",
+            "line_items",
+            "line_count",
+            "mpn",
+            "pages_analyzed",
+            "usable_unit_prices",
+            "amendments",
+            "supplier",
+            "award_id",
+            "chars",
+            "contact_email",
+            "contracting_officer",
+            "prior_winners",
+            "findings",
+            "complete_document_review",
+            "value_class",
+            "class",
+            "source",
+            "hit",
+            "count",
+            "award_count",
+            "buyer_name",
+            "note",
+            "searched",
+            "detail",
         )
+
+        def _blob_has_signal(blob: Any) -> bool:
+            if not isinstance(blob, dict):
+                return False
+            # Unwrap accidental {"evidence": [...]} nesting from older syncs.
+            nested = blob.get("evidence")
+            if isinstance(nested, list) and any(_blob_has_signal(x) for x in nested):
+                return True
+            if isinstance(nested, dict) and _blob_has_signal(nested):
+                return True
+            return any(
+                k in blob and blob.get(k) not in (None, "", [], {}, 0)
+                for k in _EVIDENCE_KEYS
+            )
+
+        has_real_evidence = isinstance(ev, list) and any(_blob_has_signal(x) for x in ev)
         if status == STATUS_VERIFIED and not has_real_evidence:
             unsupported.append(key)
         if key in {"solicitation_and_attachments", "openai_every_page"} and status not in TERMINAL_OK:
