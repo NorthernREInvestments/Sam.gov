@@ -183,9 +183,23 @@ def _classify_loop(stop: threading.Event) -> None:
                 )
             # Keep worker depth modest — 20+ concurrent sessions held open across
             # SAM HTTP starved the web pool and hung login (2026-12-08).
-            c = run_free_resource_classify_batch(limit=80, max_workers=6)
+            # When PDF credits are exhausted, lean harder into free portal HTML.
+            pdf_parked = False
+            try:
+                from m3.research import sam_budget as _sb
+
+                pdf_parked = int(_sb.used_today(_sb.KIND_PDF) or 0) >= _SAM_PDF_HARD_DAILY
+            except Exception:
+                pdf_parked = False
+            c = run_free_resource_classify_batch(
+                limit=120 if pdf_parked else 80,
+                max_workers=8 if pdf_parked else 6,
+            )
             p = run_parallel_doc_capture_batch(
-                limit=40, max_workers=6, max_steps_per_opp=2, lane="portal_links"
+                limit=80 if pdf_parked else 40,
+                max_workers=10 if pdf_parked else 6,
+                max_steps_per_opp=2,
+                lane="portal_links",
             )
             if n % 5 == 0:
                 snap = accounting_doc_capture_snapshot()
@@ -276,32 +290,46 @@ def openai_process_main() -> None:
     while os.getppid() == parent and parallel_lanes_enabled():
         n += 1
         advanced = 0
+        allowed = False
         db = SessionLocal()
         try:
             snap = spending_snapshot(db)
-            allowed = bool(snap.get("paid_research_enabled")) and float(
-                snap.get("today_remaining_usd") or 0
-            ) >= 0.05
+            remain = float(snap.get("today_remaining_usd") or 0)
+            allowed = bool(snap.get("paid_research_enabled")) and remain >= 0.05
+            # Owner rule: everything free first, then OpenAI.
+            r_free = run_auto_pipeline_pass(
+                db,
+                limit=120,
+                max_steps_per_opp=3,
+                allow_openai=False,
+                focus_limit=120,
+                worth_path_only=False,
+                stop_at_monotonic=time.monotonic() + 120.0,
+            )
+            advanced = int(r_free.get("advanced_steps") or 0)
+            oai_adv = 0
             if allowed:
-                r = run_auto_pipeline_pass(
+                r_oai = run_auto_pipeline_pass(
                     db,
                     limit=80,
-                    max_steps_per_opp=3,
+                    max_steps_per_opp=4,
                     allow_openai=True,
                     focus_limit=80,
-                    worth_path_only=False,
+                    worth_path_only=True,
                     stop_at_monotonic=time.monotonic() + 180.0,
                 )
-                advanced = int(r.get("advanced_steps") or 0)
+                oai_adv = int(r_oai.get("advanced_steps") or 0)
+                advanced += oai_adv
             _log(
-                f"openai#{n} allowed={allowed} advanced={advanced} "
-                f"remain_usd={snap.get('today_remaining_usd')}"
+                f"openai#{n} allowed={allowed} free_adv={r_free.get('advanced_steps')} "
+                f"oai_adv={oai_adv} remain_usd={remain}"
             )
         except Exception as exc:
             _log(f"openai_err {type(exc).__name__}:{exc}"[:240])
         finally:
             db.close()
-        if time.monotonic() - last_web >= 180:
+        # Paid hist/web only after free work this cycle, and only with budget.
+        if allowed and time.monotonic() - last_web >= 180:
             last_web = time.monotonic()
             try:
                 h = run_historical_validation_batch(limit=3)

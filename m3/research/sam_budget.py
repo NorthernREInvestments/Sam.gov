@@ -188,9 +188,10 @@ def remaining_today(kind: str, *, ceiling: int) -> int:
 def can_spend(kind: str, units: int, *, ceiling: int) -> bool:
     if units <= 0:
         return True
-    # Owner: ignore soft-cap so file downloads continue until SAM 429.
+    # Soft-cap ignore continues past the internal 900 ledger, but never past
+    # the hard SAM pool of 1000/day (shared with search).
     if kind == KIND_PDF and pdf_soft_cap_ignored():
-        return True
+        return used_today(kind) + units <= 1000
     if ceiling <= 0:
         return False
     return used_today(kind) + units <= ceiling
