@@ -147,6 +147,14 @@ def _durable_pdf_text(opp: Any, *, limit_chars: int = 80000) -> str:
         from m3.research.document_integrity import opportunity_has_durable_document_bytes
         from pypdf import PdfReader
 
+        watch = (
+            _PAST_PERF_RE,
+            _IDIQ_RE,
+            _JCP_RE,
+            _CONSTRUCTION_RE,
+            _REPAIR_SERVICE_RE,
+            _CHEMICAL_PRODUCT_RE,
+        )
         durable = opportunity_has_durable_document_bytes(opp)
         bits: list[str] = []
         n = 0
@@ -156,9 +164,12 @@ def _durable_pdf_text(opp: Any, *, limit_chars: int = 80000) -> str:
                 continue
             try:
                 reader = PdfReader(str(p))
-                for pg in reader.pages:
+                for i, pg in enumerate(reader.pages):
                     t = pg.extract_text() or ""
-                    if t.strip():
+                    if not t.strip():
+                        continue
+                    keep = i < 8 or any(rx.search(t) for rx in watch)
+                    if keep:
                         bits.append(t)
                         n += len(t)
                     if n >= limit_chars:

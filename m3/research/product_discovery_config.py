@@ -229,7 +229,8 @@ _OVERSEAS_SHIP_RE = _re.compile(
     r"\bitaly\b|\bunited\s+kingdom\b|\bengland\b|"
     r"\bguam\b|\bokinawa\b|\bdjibouti\b|"
     r"\bbahrain\b|\bqatar\b|\bkuwait\b|\biraq\b|\bafghanistan\b|"
-    r"\bphilippines\b|\bsingapore\b|\baustralia\b|\bcanada\b"
+    r"\bphilippines\b|\bsingapore\b|\baustralia\b|\bcanada\b|"
+    r"\bcolombia\b|\bbogot[aá]\b|\boconus\b"
     r")"
 )
 # Domestic US signal — when present with overseas ambiguity, prefer retain/pending.
