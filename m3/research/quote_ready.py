@@ -116,26 +116,42 @@ def mark_quote_ready(opp: Opportunity, *, reason: str = "completion_audit") -> N
 
 def list_quote_ready_contracts(db: Session, *, limit: int = 100) -> list[dict[str, Any]]:
     """Product-titled queue for Samantha. Quote Ready + awaiting quotes without firm receipt."""
+    from sqlalchemy import or_, text
+
+    # Prefer SQL stage/sticky filter — a plain 500-row deadline scan misses seats
+    # when thousands of saved rows sort ahead of ready_for_quote.
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.status.in_(("saved", "pursuing", "researching")))
+        .filter(
+            or_(
+                text("raw_evidence->'workflow'->>'stage' IN ('ready_for_quote','awaiting_quotes','ready_for_financing')"),
+                text("(raw_evidence->>'quote_ready') = 'true'"),
+                text("(raw_evidence->>'go_supplier_ready') = 'true'"),
+                text("raw_evidence->'research_checklist'->'last_audit'->>'go_ready' = 'true'"),
+            )
+        )
         .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
-        .limit(500)
+        .limit(max(limit * 3, 100))
         .all()
     )
     out: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for opp in rows:
         if not is_quote_ready(opp):
             continue
+        oid = str(opp.id)
+        if oid in seen:
+            continue
+        seen.add(oid)
         raw = _raw(opp)
         quotes = raw.get(SUPPLIER_QUOTES_KEY) if isinstance(raw.get(SUPPLIER_QUOTES_KEY), dict) else {}
-        wf = raw.get("workflow") if isinstance(raw.get("workflow"), dict) else {}
         # Keep showing underwriting items so Sam can add competing quotes.
         submissions = list(quotes.get("submissions") or []) if isinstance(quotes, dict) else []
         out.append(
             {
-                "id": str(opp.id),
-                "opportunity_id": str(opp.id),
+                "id": oid,
+                "opportunity_id": oid,
                 "product": product_title(opp),
                 "solicitation_number": opp.solicitation_number,
                 "deadline_at": opp.deadline_at.isoformat() if getattr(opp, "deadline_at", None) else None,
