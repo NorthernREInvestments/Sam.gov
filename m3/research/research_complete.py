@@ -299,10 +299,27 @@ _SET_ASIDE_PROGRAMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def set_aside_eligibility(set_aside: Any) -> dict[str, Any]:
-    """Required program from the listing set-aside vs Sam's configured eligibility."""
+    """Required program from the *selected* set-aside vs Sam's configured eligibility.
+
+    Owner Stage A policy: unrestricted / no set-aside / full-and-open is not
+    pursued. Missing/unknown set-aside stays blocked until evidence resolves it —
+    never treat silence as a pass.
+    """
     text = str(set_aside or "").strip()
-    if not text or re.search(r"(?i)^(?:none|n/?a|no\s+set[\s-]?aside|full\s+and\s+open|unrestricted)", text):
-        return {"status": "pass", "required_program": None, "set_aside": text or None}
+    if not text:
+        return {
+            "status": "blocked",
+            "required_program": "unknown",
+            "set_aside": None,
+            "detail": "set_aside_unknown_not_pass",
+        }
+    if re.search(r"(?i)^(?:none|n/?a|no\s+set[\s-]?aside|full\s+and\s+open|unrestricted)", text):
+        return {
+            "status": "blocked",
+            "required_program": None,
+            "set_aside": text,
+            "detail": "unrestricted_competition_not_pursued",
+        }
     required = next((name for name, rx in _SET_ASIDE_PROGRAMS if rx.search(text)), "unrecognized")
     from m3.config import get_settings
 

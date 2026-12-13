@@ -216,3 +216,129 @@ def test_sticky_quote_ready_cleared_by_qualification():
         },
     )
     assert is_quote_ready(opp) is False
+
+
+def test_pr16378658_sf18_is_not_set_aside_nogo():
+    """SAM/SF-18: THIS RFQ _ IS x IS NOT A SMALL BUSINESS SET-ASIDE → not Quote Ready."""
+    opp = _opp(
+        solicitation_number="PR16378658",
+        title="Residential Critical Equipment Spare Parts",
+        set_aside="SMALL BUSINESS SET-ASIDE",  # sticky wrong label from keyword
+        raw_evidence={
+            "doc_capture": {
+                "extracted_text": (
+                    "STANDARD FORM 18. THIS RFQ _ IS x IS NOT A SMALL BUSINESS SET-ASIDE. "
+                    "Furnish the following spare parts."
+                )
+            }
+        },
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert any(x["code"] == "unrestricted_competition" for x in q["nogo"])
+    assert q["ok"] is False
+
+
+def test_n322_unrestricted_checkbox_not_wosb_form_title():
+    """SF-1449 WOSB form title + block 10 unrestricted Yes / WOSB Off → unrestricted."""
+    opp = _opp(
+        solicitation_number="N3220527Q7065",
+        title="Commercial products",
+        set_aside="WOSB",
+        raw_evidence={
+            "doc_capture": {
+                "extracted_text": (
+                    "WOMEN-OWNED SMALL BUSINESS (WOSB) SOLICITATION/CONTRACT/ORDER "
+                    "FOR COMMERCIAL PRODUCTS AND COMMERCIAL SERVICES. "
+                    "--- PDF_FORM_FIELDS ---\n"
+                    "10unrestrictedcheckbox: Yes\n"
+                    "10smallbusinesscheckbox: Off\n"
+                    "10wosbcheckbox: Off\n"
+                    "52.219-1 Small Business Program Representations."
+                )
+            }
+        },
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert any(x["code"] == "unrestricted_competition" for x in q["nogo"])
+    assert not any(x["code"] == "set_aside_ineligible" and "wosb" in str(x.get("detail", "")).lower() for x in q["nogo"])
+
+
+def test_off_checkbox_alone_is_not_unrestricted():
+    """WOSB Off on a total SB set-aside must not invent unrestricted."""
+    from m3.research.extract_fields import extract_set_aside_decision
+
+    decision = extract_set_aside_decision(
+        "10smallbusinesscheckbox: Yes\n10wosbcheckbox: Off\nTHIS ACQUISITION IS SET ASIDE FOR SMALL BUSINESS"
+    )
+    assert decision.get("status") != "unrestricted"
+    assert "small business" in str(decision.get("set_aside") or "").lower() or decision.get("status") in {
+        "program",
+        "small_business",
+    }
+
+
+def test_legitimate_product_sb_set_aside_not_false_reject(monkeypatch):
+    monkeypatch.setenv("M3_SET_ASIDE_ELIGIBILITY", "small_business")
+    from m3.config import get_settings
+
+    if hasattr(get_settings, "cache_clear"):
+        get_settings.cache_clear()
+    opp = _opp(
+        title="200 EA — Stainless Steel Hex Bolts ASTM A193",
+        set_aside="SMALL BUSINESS SET-ASIDE",
+        raw_evidence={
+            "doc_capture": {
+                "extracted_text": (
+                    "THIS RFQ x IS _ IS NOT A SMALL BUSINESS SET-ASIDE. "
+                    "Firm quantity 200 each stainless steel hex bolts. "
+                    "FOB destination. Commercial items; no specialized testing."
+                )
+            },
+            "dual_pass": {
+                "line_items": [{"quantity": 200, "uom": "EA", "description": "Hex Bolts ASTM A193"}],
+                "award_basis": {"type": "per_line_item"},
+            },
+        },
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert q["nogo"] == []
+    assert q["holds"] == []
+    assert q["ok"] is True
+
+
+def test_missing_set_aside_evidence_is_not_pass():
+    opp = _opp(
+        title="Widgets",
+        set_aside=None,
+        raw_evidence={"doc_capture": {"extracted_text": "Buy 10 widgets FOB origin."}},
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert any(x["code"] == "set_aside_ineligible" for x in q["nogo"])
+    assert q["ok"] is False
+
+
+def test_openai_every_page_incomplete_without_full_coverage():
+    opp = _opp(
+        title="Widgets",
+        set_aside="SMALL BUSINESS SET-ASIDE",
+        raw_evidence={
+            "dual_pass": {
+                "coverage": {
+                    "pages_total": 40,
+                    "pages_analyzed": 12,
+                    "pages_independent_review": 12,
+                    "pass1_complete": False,
+                    "pass2_complete": False,
+                    "complete_document_review": False,
+                },
+                "critical_requirements": {"licensing": []},
+            }
+        },
+    )
+    from m3.research.research_checklist import sync_checklist_from_evidence
+
+    cl = sync_checklist_from_evidence(opp)
+    item = (cl.get("items") or {}).get("openai_every_page") or {}
+    assert item.get("status") != "Verified"
+    lic = (cl.get("items") or {}).get("licensing") or {}
+    assert lic.get("status") != "Not Applicable"

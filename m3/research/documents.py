@@ -33,23 +33,77 @@ _PDF_EXTRACT_TIMEOUT_SEC = 45
 _PDF_MAX_PAGES = 80
 
 
+def extract_pdf_form_fields(data: bytes) -> dict[str, Any]:
+    """Read AcroForm checkbox / field values (selected vs Off).
+
+    Printed SF-1449 titles often say WOSB while block-10 checkboxes are the
+    real acquisition selection. Text extract alone misses those marks.
+    """
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        fields = reader.get_fields() or {}
+    except Exception:
+        return {"ok": False, "fields": {}, "lines": []}
+    normalized: dict[str, str] = {}
+    lines: list[str] = []
+    for name, meta in fields.items():
+        key = str(name or "").strip()
+        if not key:
+            continue
+        if isinstance(meta, dict):
+            raw_val = meta.get("/V")
+        else:
+            raw_val = getattr(meta, "value", None) or getattr(meta, "V", None)
+        if raw_val is None:
+            continue
+        val = str(raw_val).replace("/", "").strip()
+        if not val:
+            continue
+        # Normalize common PDF checkbox tokens for downstream regexes.
+        low = val.lower()
+        if low in {"off", "no", "false", "0"}:
+            norm = "Off"
+        elif low in {"yes", "on", "true", "1", "x"}:
+            norm = "Yes"
+        else:
+            norm = val
+        flat_key = re.sub(r"[^A-Za-z0-9]+", "", key).lower()
+        normalized[flat_key] = norm
+        lines.append(f"{flat_key}: {norm}")
+        lines.append(f"{key}: {norm}")
+    return {"ok": bool(lines), "fields": normalized, "lines": lines}
+
+
+def _pdf_form_fields_blob(data: bytes) -> str:
+    extracted = extract_pdf_form_fields(data)
+    if not extracted.get("lines"):
+        return ""
+    return "\n--- PDF_FORM_FIELDS ---\n" + "\n".join(extracted["lines"][:200])
+
+
 def _pdf_text_any(data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES) -> str:
     """PDF text via pdfminer when present, else pypdf (both pure extractors).
 
     ``max_pages=None`` extracts the full document (dual-pass / package analysis).
     Classification callers keep the default cap so one corrupt PDF cannot thrash.
+    Appends AcroForm field selections so set-aside checkboxes are visible.
     """
+    form_blob = _pdf_form_fields_blob(data)
     try:
         from pdfminer.high_level import extract_text as pdf_extract
 
         if max_pages is None:
-            return pdf_extract(io.BytesIO(data)) or ""
-        # page_numbers caps work on huge/corrupt streams that otherwise thrash.
-        pages = list(range(max(1, int(max_pages))))
-        try:
-            return pdf_extract(io.BytesIO(data), page_numbers=pages) or ""
-        except TypeError:
-            return pdf_extract(io.BytesIO(data)) or ""
+            body = pdf_extract(io.BytesIO(data)) or ""
+        else:
+            # page_numbers caps work on huge/corrupt streams that otherwise thrash.
+            pages = list(range(max(1, int(max_pages))))
+            try:
+                body = pdf_extract(io.BytesIO(data), page_numbers=pages) or ""
+            except TypeError:
+                body = pdf_extract(io.BytesIO(data)) or ""
+        return f"{body}\n{form_blob}".strip() if form_blob else body
     except ImportError:
         from pypdf import PdfReader
 
@@ -60,7 +114,8 @@ def _pdf_text_any(data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES) -> str
             if i >= limit:
                 break
             out.append(page.extract_text() or "")
-        return "\n".join(out)
+        body = "\n".join(out)
+        return f"{body}\n{form_blob}".strip() if form_blob else body
 
 
 _PDF_PROC_SLOTS = threading.BoundedSemaphore(int(os.getenv("M3_PDF_EXTRACT_PROCS") or "8"))
@@ -168,6 +223,7 @@ def extract_pdf_pages_for_analysis(
     except Exception:
         pdf_page_count = None
 
+    form_blob = _pdf_form_fields_blob(data)
     try:
         text = _pdf_text_any_timed(data, max_pages=None, timeout_sec=timeout_sec)
         method = "pdfminer"
@@ -187,9 +243,14 @@ def extract_pdf_pages_for_analysis(
 
     for i, part in enumerate(parts, start=1):
         cleaned = _clean(part, limit=0)
+        # Attach AcroForm selections to page 1 so dual-pass / qualification see them.
+        if i == 1 and form_blob and "PDF_FORM_FIELDS" not in cleaned:
+            cleaned = _clean(f"{cleaned}\n{form_blob}", limit=0)
         pages[i] = cleaned
         if not cleaned.strip():
             failed_pages.append(i)
+    if not pages and form_blob:
+        pages[1] = _clean(form_blob, limit=0)
 
     thin = sum(len(v) for v in pages.values()) < 40
     if thin and allow_ocr:

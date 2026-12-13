@@ -314,15 +314,25 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             },
         )
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-    # Early coverage signal for amendment handling (full_doc_review refined below).
+    # Coverage ledger — needed for openai_every_page, amendments, and N/A gates.
     _cov_early = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
     if not _cov_early and isinstance(dual.get("summary"), dict):
-        _sum_cov = dual.get("summary").get("coverage")
-        _cov_early = _sum_cov if isinstance(_sum_cov, dict) else {}
-    _full_review_early = bool(
-        dual.get("review_complete")
-        or dual.get("complete")
-        or _cov_early.get("complete_document_review")
+        _cov_early = (
+            dual.get("summary").get("coverage")
+            if isinstance(dual.get("summary").get("coverage"), dict)
+            else {}
+        )
+    _pt_early = int(_cov_early.get("pages_total") or 0)
+    _pa_early = int(_cov_early.get("pages_analyzed") or 0)
+    _p2_early = int(_cov_early.get("pages_independent_review") or 0)
+    _coverage_complete_early = bool(
+        _pt_early > 0
+        and _pa_early >= _pt_early
+        and _p2_early >= _pt_early
+        and _cov_early.get("pass1_complete")
+        and _cov_early.get("pass2_complete")
+        and not _cov_early.get("budget_paused")
+        and not (isinstance(dual.get("package_prep"), dict) and dual["package_prep"].get("truncated"))
     )
     amends = dual.get("amendments") or raw.get("amendment_alert") or {}
     if isinstance(amends, dict) and amends and (
@@ -336,7 +346,7 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
                 "evidence": [{"amendments": True, "keys": list(amends.keys())[:12]}],
             },
         )
-    elif _full_review_early:
+    elif _coverage_complete_early:
         _set(
             "amendments_and_qa",
             {
@@ -345,7 +355,9 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
                 "evidence": [
                     {
                         "complete_document_review": True,
-                        "pages_analyzed": _cov_early.get("pages_analyzed"),
+                        "pages_analyzed": _pa_early,
+                        "pages_total": _pt_early,
+                        "pages_independent_review": _p2_early,
                     }
                 ],
             },
@@ -360,27 +372,101 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         )
     else:
         _set("amendments_and_qa", {"status": "missing", "detail": "amendments_not_checked"})
+    docs_read = checks.get("documents_read") if isinstance(checks.get("documents_read"), dict) else {}
+    _pt = int(_cov_early.get("pages_total") or 0)
+    _pa = int(_cov_early.get("pages_analyzed") or 0)
+    _p2 = int(_cov_early.get("pages_independent_review") or 0)
+    openai_ev = [
+        {
+            "pages_analyzed": _pa,
+            "pages_total": _pt,
+            "pages_independent_review": _p2,
+            "pass1_complete": _cov_early.get("pass1_complete"),
+            "pass2_complete": _cov_early.get("pass2_complete"),
+            "complete_document_review": _cov_early.get("complete_document_review"),
+            "method": dual.get("document_understanding_method"),
+            "documents_total": _cov_early.get("documents_total"),
+            "documents_retrieved": _cov_early.get("documents_retrieved"),
+        }
+    ]
+    if docs_read.get("status") == "pass" and _pt > 0 and _pa >= _pt and _p2 >= _pt:
+        _set(
+            "openai_every_page",
+            {
+                "status": "pass",
+                "detail": "openai_all_pages_both_passes",
+                "evidence": openai_ev,
+                "pages_analyzed": _pa,
+            },
+        )
+    elif _pa > 0:
+        _set(
+            "openai_every_page",
+            {
+                "status": "incomplete",
+                "detail": "openai_page_coverage_incomplete",
+                "evidence": openai_ev,
+            },
+        )
+    else:
+        _set(
+            "openai_every_page",
+            {
+                "status": "missing",
+                "detail": "openai_every_page_not_started",
+                "evidence": openai_ev,
+            },
+        )
 
-    _set("openai_every_page", checks.get("documents_read"))
-
-    # Eligibility: configured programs only — never treat dual-pass ledger as pass.
+    # Eligibility: resolve selected set-aside from package text; never FAR menus.
+    from m3.research.extract_fields import extract_set_aside_decision
     from m3.research.research_complete import set_aside_eligibility as _set_aside_eligibility
 
     _dual_summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
+    package_blob = " ".join(
+        [
+            str(raw.get("package_text") or "")[:40000],
+            str((raw.get("doc_capture") or {}).get("extracted_text") or "")[:40000]
+            if isinstance(raw.get("doc_capture"), dict)
+            else "",
+        ]
+    )
+    sa_decision = extract_set_aside_decision(package_blob) if package_blob.strip() else {}
     set_aside_val = (
-        getattr(opp, "set_aside", None)
+        sa_decision.get("set_aside")
+        or getattr(opp, "set_aside", None)
         or raw.get("set_aside")
         or dual.get("set_aside")
         or _dual_summary.get("set_aside")
     )
+    # Persist corrected extraction onto the opportunity when evidence is clear.
+    if sa_decision.get("set_aside") and sa_decision.get("source") in {
+        "sf18_or_checkbox_not_set_aside",
+        "sf1449_acquisition_unrestricted",
+        "sf18_is_set_aside",
+        "checked_program_mark",
+    }:
+        try:
+            if str(getattr(opp, "set_aside", "") or "") != str(sa_decision["set_aside"]):
+                opp.set_aside = str(sa_decision["set_aside"])[:80]
+                opp.set_aside_verified = True
+        except Exception:
+            pass
     elig_sa = _set_aside_eligibility(set_aside_val)
     if elig_sa.get("status") != "pass":
         _set(
             "sb_reseller_eligibility",
             {
                 "status": "disqualifying",
-                "detail": f"set_aside_ineligible:{elig_sa.get('required_program')}",
-                "evidence": [{"set_aside": str(set_aside_val or "")[:120], "required_program": elig_sa.get("required_program")}],
+                "detail": str(elig_sa.get("detail") or f"set_aside_ineligible:{elig_sa.get('required_program')}"),
+                "evidence": [
+                    {
+                        "set_aside": str(set_aside_val or "")[:120],
+                        "required_program": elig_sa.get("required_program"),
+                        "source": sa_decision.get("source"),
+                        "evidence": sa_decision.get("evidence"),
+                    }
+                ],
             },
         )
     elif set_aside_val:
@@ -389,16 +475,23 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             {
                 "status": "pass",
                 "detail": f"set_aside:{set_aside_val}",
-                "evidence": [{"set_aside": str(set_aside_val)[:120], "required_program": elig_sa.get("required_program")}],
+                "evidence": [
+                    {
+                        "set_aside": str(set_aside_val)[:120],
+                        "required_program": elig_sa.get("required_program"),
+                        "source": sa_decision.get("source"),
+                        "evidence": sa_decision.get("evidence"),
+                    }
+                ],
             },
         )
     else:
         _set(
             "sb_reseller_eligibility",
             {
-                "status": "pass",
-                "detail": "no_set_aside_or_full_and_open",
-                "evidence": [{"set_aside": None, "note": "full_and_open_allowed"}],
+                "status": "incomplete",
+                "detail": "set_aside_unknown_need_selected_checkbox_evidence",
+                "evidence": [{"note": "missing_evidence_not_pass"}],
             },
         )
 
@@ -407,17 +500,27 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
     cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
     if not cov and isinstance(dual.get("summary"), dict):
         cov = dual.get("summary").get("coverage") if isinstance(dual.get("summary").get("coverage"), dict) else {}
-    # Full dual-pass document review finished — absent optional compliance topics
-    # are Not Applicable (searched, not found), not permanent Not Started.
+    # Full dual-pass document review — N/A for absent topics only when every
+    # page of every document was actually analyzed (never missing→pass).
+    pages_total = int(cov.get("pages_total") or 0)
+    pages_ai = int(cov.get("pages_analyzed") or 0)
+    pages_p2 = int(cov.get("pages_independent_review") or 0)
+    coverage_complete = bool(
+        pages_total > 0
+        and pages_ai >= pages_total
+        and pages_p2 >= pages_total
+        and cov.get("pass1_complete")
+        and cov.get("pass2_complete")
+        and not cov.get("budget_paused")
+        and not (isinstance(dual.get("package_prep"), dict) and dual["package_prep"].get("truncated"))
+    )
     full_doc_review = bool(
-        dual.get("review_complete")
-        or dual.get("complete")
-        or cov.get("complete_document_review")
-        or (
-            cov.get("pass1_complete")
-            and cov.get("pass2_complete")
-            and int(cov.get("requirements_unresolved") or 0) == 0
-            and int(cov.get("pages_analyzed") or 0) > 0
+        coverage_complete
+        and (
+            dual.get("review_complete")
+            or dual.get("complete")
+            or cov.get("complete_document_review")
+            or int(cov.get("requirements_unresolved") or 0) == 0
         )
     )
     _REQ_ALIASES = {
@@ -445,11 +548,32 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         blob = _req_blob(name)
         if isinstance(blob, list):
             if not blob:
+                # Empty findings ≠ N/A unless every page of every doc was reviewed.
+                if full_doc_review and coverage_complete:
+                    return {
+                        "status": "not_applicable",
+                        "detail": f"{name}_none_found_after_full_review",
+                        "not_applicable": True,
+                        "evidence": [
+                            {
+                                "empty_list": True,
+                                "pages_analyzed": pages_ai,
+                                "pages_total": pages_total,
+                                "pages_independent_review": pages_p2,
+                            }
+                        ],
+                    }
                 return {
-                    "status": "not_applicable",
-                    "detail": f"{name}_none_found_after_full_review",
-                    "not_applicable": True,
-                    "evidence": [{"empty_list": True, "full_doc_review": full_doc_review}],
+                    "status": "incomplete",
+                    "detail": f"{name}_empty_list_missing_coverage_not_na",
+                    "evidence": [
+                        {
+                            "empty_list": True,
+                            "pages_analyzed": pages_ai,
+                            "pages_total": pages_total,
+                            "coverage_complete": coverage_complete,
+                        }
+                    ],
                 }
             blob_txt = " ".join(str(x) for x in blob[:12]).lower()
             if any(
@@ -467,19 +591,31 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
                 "evidence": [{"findings": blob[:8], "count": len(blob)}],
             }
         if not isinstance(blob, dict) or not blob:
-            if full_doc_review:
+            if full_doc_review and coverage_complete:
                 return {
                     "status": "not_applicable",
                     "detail": f"{name}_not_stated_after_full_document_review",
                     "not_applicable": True,
                     "evidence": [
                         {
-                            "pages_analyzed": cov.get("pages_analyzed"),
+                            "pages_analyzed": pages_ai,
+                            "pages_total": pages_total,
+                            "pages_independent_review": pages_p2,
                             "complete_document_review": True,
                         }
                     ],
                 }
-            return {"status": "missing", "detail": f"{name}_not_extracted"}
+            return {
+                "status": "incomplete",
+                "detail": f"{name}_not_extracted_missing_evidence_not_na",
+                "evidence": [
+                    {
+                        "pages_analyzed": pages_ai,
+                        "pages_total": pages_total,
+                        "coverage_complete": coverage_complete,
+                    }
+                ],
+            }
         if blob.get("disqualifying") or blob.get("status") == "fail":
             return {
                 "status": "disqualifying",

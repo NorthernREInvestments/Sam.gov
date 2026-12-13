@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Set-aside checkboxes + full-page coverage evidence
+
+- `extract_set_aside_decision` uses SF-18 marks and SF-1449 AcroForm selections only — not WOSB form titles, unselected Off boxes alone, or FAR 52.219 menus.
+- PDF AcroForm fields (e.g. `10unrestrictedcheckbox: Yes`) are appended into package/dual-pass text.
+- `openai_every_page` and requirement N/A require real page coverage (pass1+pass2 ≥ pages_total); missing evidence is never Verified/N/A.
+- Unrestricted / no set-aside is Stage A NO-GO; PR16378658 and N322-style unrestricted seats cannot stay Quote Ready.
+- Sealants remain chemicals per master directive (“no chemicals”).
+- Regression tests cover the seven failure modes plus legitimate SB product buys.
+
 ## 2026-12-13 — Quote Ready qualification ≠ research completeness
 
 - GO now runs `quote_ready_qualification` (IDIQ/estimated qty, construction vs CLIN, repair services, mandatory similar-contract experience, chemicals/sealants, WOSB vs configured set-aside, FAT/JCP HOLD).

@@ -115,12 +115,22 @@ def qualification_corpus(opp: Any) -> str:
     parts: list[str] = [
         str(getattr(opp, "title", "") or ""),
         str(getattr(opp, "display_title", "") or ""),
-        str(getattr(opp, "set_aside", "") or ""),
+        # Do not put sticky set_aside first — form/PDF evidence must win over
+        # WOSB form titles / wrong listing labels. Sticky value is a fallback only.
         str(raw.get("what_they_want") or ""),
-        str(raw.get("set_aside") or ""),
         str(dc.get("extracted_text") or "")[:80000],
         str(raw.get("package_text") or "")[:40000],
     ]
+    for key in ("pdf_form_fields", "form_fields", "extracted_fields"):
+        blob = raw.get(key) or dual.get(key) or dc.get(key)
+        if blob:
+            try:
+                parts.append(json.dumps(blob, default=str)[:8000])
+            except Exception:
+                parts.append(str(blob)[:4000])
+    # Sticky listing label last so SF-18 / checkbox marks dominate extract_set_aside_decision.
+    parts.append(str(getattr(opp, "set_aside", "") or ""))
+    parts.append(str(raw.get("set_aside") or ""))
     for line in dual.get("line_items") or []:
         if isinstance(line, dict):
             parts.append(str(line.get("description") or line.get("item") or "")[:300])
@@ -163,6 +173,16 @@ def _durable_pdf_text(opp: Any, *, limit_chars: int = 80000) -> str:
             if not p.is_file() or p.suffix.lower() != ".pdf":
                 continue
             try:
+                raw_bytes = p.read_bytes()
+                try:
+                    from m3.research.documents import extract_pdf_form_fields
+
+                    ff = extract_pdf_form_fields(raw_bytes)
+                    if ff.get("lines"):
+                        bits.append("--- PDF_FORM_FIELDS ---\n" + "\n".join(ff["lines"][:80]))
+                        n += sum(len(x) for x in ff["lines"][:80])
+                except Exception:
+                    pass
                 reader = PdfReader(str(p))
                 for i, pg in enumerate(reader.pages):
                     t = pg.extract_text() or ""
@@ -273,19 +293,66 @@ def evaluate_quote_ready_qualification(opp: Any) -> dict[str, Any]:
             }
         )
 
-    # Set-aside program vs configured eligibility (default: small_business).
+    # Set-aside: resolve from durable text (checkboxes), not sticky wrong labels.
+    # Owner policy (disposition Stage A): unrestricted / no set-aside is not pursued.
+    # Missing selection evidence is never a pass.
     try:
+        from m3.research.extract_fields import extract_set_aside_decision
         from m3.research.research_complete import set_aside_eligibility
 
-        elig = set_aside_eligibility(getattr(opp, "set_aside", None) or raw.get("set_aside"))
-        if elig.get("status") != "pass":
+        sa = extract_set_aside_decision(text)
+        sticky = getattr(opp, "set_aside", None) or raw.get("set_aside")
+        if sa.get("status") == "unrestricted":
             nogo.append(
                 {
-                    "code": "set_aside_ineligible",
-                    "detail": str(elig.get("required_program") or elig.get("detail") or "set_aside")[:180],
-                    "snippet": str(elig.get("set_aside") or "")[:120],
+                    "code": "unrestricted_competition",
+                    "detail": "no_set_aside_not_pursued",
+                    "snippet": str(sa.get("evidence") or "")[:180],
                 }
             )
+        elif sa.get("status") in {"small_business", "program"} and sa.get("set_aside"):
+            elig = set_aside_eligibility(sa.get("set_aside"))
+            if elig.get("status") != "pass":
+                nogo.append(
+                    {
+                        "code": "set_aside_ineligible",
+                        "detail": str(elig.get("required_program") or elig.get("detail") or "set_aside")[:180],
+                        "snippet": str(sa.get("evidence") or sa.get("set_aside") or "")[:120],
+                    }
+                )
+        elif sa.get("status") in {"unknown", None} or not sa.get("set_aside"):
+            # Fall back to sticky listing only when it is an explicit unrestricted
+            # or clearly selected program — never invent a pass from silence.
+            if sticky and re.search(
+                r"(?i)^(?:unrestricted|full\s+and\s+open|none|no\s+set)", str(sticky)
+            ):
+                nogo.append(
+                    {
+                        "code": "unrestricted_competition",
+                        "detail": "no_set_aside_not_pursued",
+                        "snippet": str(sticky)[:120],
+                    }
+                )
+            elif sticky:
+                elig = set_aside_eligibility(sticky)
+                if elig.get("status") != "pass":
+                    nogo.append(
+                        {
+                            "code": "set_aside_ineligible",
+                            "detail": str(
+                                elig.get("required_program") or elig.get("detail") or "set_aside"
+                            )[:180],
+                            "snippet": str(sticky)[:120],
+                        }
+                    )
+            else:
+                nogo.append(
+                    {
+                        "code": "set_aside_ineligible",
+                        "detail": "set_aside_unknown_missing_evidence",
+                        "snippet": str(sa.get("evidence") or "missing_selection_evidence")[:120],
+                    }
+                )
     except Exception:
         pass
 

@@ -166,6 +166,172 @@ SET_ASIDE_RE = re.compile(
     r"unrestricted|full\s+and\s+open"
     r")\b"
 )
+
+# Explicit SF-18 / SF-1449 selections — never treat FAR clause menus or form titles alone.
+# Both branches share the words "IS NOT A SMALL BUSINESS SET-ASIDE"; only the mark
+# position decides. Do NOT match bare "is not a … set-aside" — that hits both.
+# IS selected:  ``THIS RFQ x IS _ IS NOT A SMALL BUSINESS SET-ASIDE``
+# NOT selected: ``THIS RFQ _ IS x IS NOT A SMALL BUSINESS SET-ASIDE``
+_SF18_IS_SET_ASIDE_RE = re.compile(
+    r"(?i)"
+    r"(?:this\s+rfq|this\s+solicitation)\s+[xX✗☑☒✓✔]\s+is\s+(?:_+\s*)?is\s+not\s+"
+    r"a\s+small\s+business\s+set[\s-]aside|"
+    r"(?:this\s+rfq|this\s+solicitation).{0,80}is\s+a\s+small\s+business\s+set[\s-]aside"
+)
+_SF18_NOT_SET_ASIDE_RE = re.compile(
+    r"(?i)"
+    r"(?:this\s+rfq|this\s+solicitation)\s+_+\s+is\s+[xX✗☑☒✓✔]\s+is\s+not\s+"
+    r"a\s+small\s+business\s+set[\s-]aside|"
+    r"(?:this\s+rfq|this\s+solicitation).{0,40}is\s+[xX✗☑☒✓✔]\s+is\s+not\s+"
+    r"a\s+small\s+business\s+set[\s-]aside|"
+    r"not\s+set[\s-]aside\s+for\s+small\s+business|"
+    r"this\s+acquisition\s+is\s+not\s+set[\s-]aside"
+)
+_ACQUISITION_UNRESTRICTED_RE = re.compile(
+    r"(?i)(?:this\s+acquisition\s+is\s+unrestricted|"
+    r"10\.?\s*this\s+acquisition\s+is\s+unrestricted|"
+    r"10unrestrictedcheckbox\s*[:=]\s*yes|"
+    r"acquisition\s+is\s+unrestricted\s+or)"
+)
+_CHECKED_PROGRAM_RE = re.compile(
+    r"(?i)("
+    r"(?:☑|☒|✓|✔|\[\s*[xX]\s*\]|\(\s*[xX]\s*\))\s*"
+    r"(?:total\s+)?(?:small\s+business|women[\s-]owned|wosb|edwosb|hubzone|"
+    r"sdvosb|service[\s-]disabled|veteran[\s-]owned|8\s*\(\s*a\s*\))"
+    r"|"
+    r"(?:set\s+aside|set-aside)\s*[:=]\s*"
+    r"(?:total\s+)?(?:small\s+business|women[\s-]owned|wosb|edwosb|hubzone|"
+    r"sdvosb|8\s*\(\s*a\s*\))"
+    r"|"
+    r"10(?:smallbusiness|wosb|edwosb|hubzone|sdvosb|8a)checkbox\s*[:=]\s*yes"
+    r")"
+)
+_FORM_TITLE_WOSB_RE = re.compile(
+    r"(?i)women[\s-]owned\s+small\s+business\s*\(wosb\)\s*"
+    r"solicitation/contract/order\s+for\s+commercial"
+)
+_UNRESTRICTED_CHECKBOX_YES_RE = re.compile(
+    r"(?i)10unrestrictedcheckbox\s*[:=]\s*yes"
+)
+# Off marks corroborate unrestricted *only* with an unrestricted Yes / SF-18 IS NOT.
+# Never treat a lone Off (e.g. WOSB Off on a total SB set-aside) as no set-aside.
+_OFF_PROGRAM_CHECKBOX_RE = re.compile(
+    r"(?i)10(?:smallbusiness|wosb|edwosb|hubzone|sdvosb|8a)checkbox\s*[:=]\s*off"
+)
+
+
+def extract_set_aside_decision(text: Any) -> dict[str, Any]:
+    """Resolve set-aside from *selected* form marks — not FAR menus or form titles.
+
+    SF-18 often reads ``THIS RFQ _ IS x IS NOT A SMALL BUSINESS SET-ASIDE``.
+    SF-1449 often prints ``WOMEN-OWNED SMALL BUSINESS (WOSB) SOLICITATION…`` as the
+    form title while block 10 is ``UNRESTRICTED``. Keyword-first matching treated
+    those labels as the award set-aside.
+    """
+    blob = str(text or "")
+    if not blob.strip():
+        return {"status": "unknown", "set_aside": None, "evidence": None, "source": None}
+
+    # SF-18 IS mark must win before the NOT mark (shared "IS NOT … SET-ASIDE" text).
+    if _SF18_IS_SET_ASIDE_RE.search(blob):
+        m = _SF18_IS_SET_ASIDE_RE.search(blob)
+        return {
+            "status": "small_business",
+            "set_aside": "SMALL BUSINESS SET-ASIDE",
+            "evidence": (m.group(0) if m else "")[:180],
+            "source": "sf18_is_set_aside",
+        }
+    if _SF18_NOT_SET_ASIDE_RE.search(blob):
+        m = _SF18_NOT_SET_ASIDE_RE.search(blob)
+        return {
+            "status": "unrestricted",
+            "set_aside": "unrestricted",
+            "evidence": (m.group(0) if m else "")[:180],
+            "source": "sf18_or_checkbox_not_set_aside",
+        }
+    if _UNRESTRICTED_CHECKBOX_YES_RE.search(blob):
+        m = _UNRESTRICTED_CHECKBOX_YES_RE.search(blob)
+        return {
+            "status": "unrestricted",
+            "set_aside": "unrestricted",
+            "evidence": (m.group(0) if m else "")[:180],
+            "source": "sf1449_acquisition_unrestricted",
+        }
+    if _ACQUISITION_UNRESTRICTED_RE.search(blob) and not _CHECKED_PROGRAM_RE.search(blob):
+        m = _ACQUISITION_UNRESTRICTED_RE.search(blob)
+        return {
+            "status": "unrestricted",
+            "set_aside": "unrestricted",
+            "evidence": (m.group(0) if m else "")[:180],
+            "source": "sf1449_acquisition_unrestricted",
+        }
+    checked = _CHECKED_PROGRAM_RE.search(blob)
+    if checked:
+        label = checked.group(0)
+        # Map AcroForm Yes marks to a stable program label.
+        if re.search(r"(?i)10wosbcheckbox", label):
+            label = "WOSB SET-ASIDE"
+        elif re.search(r"(?i)10smallbusinesscheckbox", label):
+            label = "SMALL BUSINESS SET-ASIDE"
+        elif re.search(r"(?i)10edwosbcheckbox", label):
+            label = "EDWOSB SET-ASIDE"
+        elif re.search(r"(?i)10hubzonecheckbox", label):
+            label = "HUBZONE SET-ASIDE"
+        elif re.search(r"(?i)10sdvosbcheckbox", label):
+            label = "SDVOSB SET-ASIDE"
+        elif re.search(r"(?i)108acheckbox", label):
+            label = "8(a) SET-ASIDE"
+        return {
+            "status": "program",
+            "set_aside": label.strip()[:80],
+            "evidence": checked.group(0)[:180],
+            "source": "checked_program_mark",
+        }
+    # Off-only program boxes without an unrestricted Yes → still unknown; do not
+    # invent unrestricted from absence of a check.
+    if _OFF_PROGRAM_CHECKBOX_RE.search(blob) and not _CHECKED_PROGRAM_RE.search(blob):
+        return {
+            "status": "unknown",
+            "set_aside": None,
+            "evidence": "program_checkboxes_off_without_unrestricted_yes",
+            "source": "insufficient_selection_evidence",
+        }
+    # Strip form title / offeror-representation menus before any keyword fallback.
+    scrubbed = _FORM_TITLE_WOSB_RE.sub(" ", blob)
+    scrubbed = re.sub(
+        r"(?i)52\.219-[0-9]+.{0,400}?(?:small\s+business|women[\s-]owned|hubzone|sdvosb|8\s*\(\s*a\s*\))",
+        " ",
+        scrubbed,
+    )
+    # Offeror representation blocks are not the government's set-aside selection.
+    scrubbed = re.sub(
+        r"(?i)(?:representation|certif(?:y|ication)).{0,80}"
+        r"(?:small\s+business|women[\s-]owned|hubzone|sdvosb|veteran).{0,200}",
+        " ",
+        scrubbed,
+    )
+    m = SET_ASIDE_RE.search(scrubbed)
+    if m:
+        hit = m.group(1).strip()
+        # Bare "women-owned" after scrub usually still means form chrome — require
+        # nearby "set-aside" / "set aside for" language.
+        if re.search(r"(?i)women|wosb", hit) and not re.search(
+            r"(?i)set[\s-]aside\s+for|total\s+small\s+business|wosb\s+set",
+            scrubbed[max(0, m.start() - 80) : m.end() + 80],
+        ):
+            return {
+                "status": "unknown",
+                "set_aside": None,
+                "evidence": f"ignored_form_label:{hit}"[:180],
+                "source": "insufficient_selection_evidence",
+            }
+        return {
+            "status": "program" if "unrestricted" not in hit.lower() and "full and open" not in hit.lower() else "unrestricted",
+            "set_aside": hit[:80],
+            "evidence": m.group(0)[:180],
+            "source": "keyword_with_context",
+        }
+    return {"status": "unknown", "set_aside": None, "evidence": None, "source": "not_found"}
 SOLICITATION_NO_RE = re.compile(
     r"(?i)(?:solicitation|IFB|RFP|RFQ|ITB|bid)\s*(?:no\.?|number|#)\s*[:\s]*([A-Z0-9][A-Z0-9\-_/]{3,})"
 )
@@ -1006,10 +1172,17 @@ def extract_identity_fields(text: str, *, title: str = "") -> dict[str, Any]:
         if dest and not re.fullmatch(r"(?i)unknown|n/?a|none|not\s+known|tbd", dest):
             out["delivery_location_extracted"] = dest
             out["delivery_evidence"] = m.group(0)[:160]
-    m = SET_ASIDE_RE.search(blob)
-    if m:
-        out["set_aside_extracted"] = m.group(1).strip()[:80]
-        out["set_aside_evidence"] = m.group(0)[:120]
+    sa = extract_set_aside_decision(blob)
+    if sa.get("set_aside"):
+        out["set_aside_extracted"] = str(sa["set_aside"])[:80]
+        out["set_aside_evidence"] = str(sa.get("evidence") or "")[:160]
+        out["set_aside_status"] = sa.get("status")
+        out["set_aside_source"] = sa.get("source")
+    elif sa.get("status") == "unrestricted":
+        out["set_aside_extracted"] = "unrestricted"
+        out["set_aside_evidence"] = str(sa.get("evidence") or "")[:160]
+        out["set_aside_status"] = "unrestricted"
+        out["set_aside_source"] = sa.get("source")
     m = SOLICITATION_NO_RE.search(blob)
     if m:
         out["solicitation_number_extracted"] = m.group(1).strip()[:64]

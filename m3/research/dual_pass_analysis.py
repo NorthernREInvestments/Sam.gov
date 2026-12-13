@@ -33,7 +33,8 @@ from m3.research.openai_client import _extract_usage, _output_text, require_json
 from m3.research.valuation import extract_published_estimates
 
 # Bump when prompts / segment policy change so caches do not serve stale analysis.
-ANALYSIS_VERSION = "dual_pass_v4_20261206_thrift"
+# 2026-12-13: checkbox/clause selection rule — invalidate prior set-aside misreads.
+ANALYSIS_VERSION = "dual_pass_v5_20261213_checkbox"
 # Production avg ~$0.00073/call; pad for variance. ~3–6 pages per 20k-char segment.
 _USD_PER_CALL_PAD = 0.0015
 _SEGMENT_MAX_CHARS = 20000
@@ -263,6 +264,13 @@ Return JSON:
 }
 """ + _PROFILE_RULES + """
 Do not invent missing facts. Unknown stays unknown.
+CHECKBOX / CLAUSE RULE: Only treat a set-aside, socio-economic program, or FAR
+clause as applicable when THIS excerpt shows it is SELECTED / CHECKED / marked
+(e.g. SF-18 "x IS NOT a small business set-aside", SF-1449 block 10 unrestricted
+checked, or an explicit "set aside for …"). Printed form titles
+("WOMEN-OWNED SMALL BUSINESS (WOSB) SOLICITATION/CONTRACT/ORDER…"), unselected
+checkboxes, and FAR representation menus (52.219-*) are NOT the government's
+selected set-aside. Unselected options must not become mandatory requirements.
 """
 
 # Pass2 is an independent miss-hunt. It does NOT repeat the full buying-profile
@@ -288,6 +296,8 @@ Return JSON:
   "notes": str
 }
 Do not invent. Do not mark incomplete text as complete. Unknown stays unknown.
+CHECKBOX / CLAUSE RULE: report set-aside / eligibility only when SELECTED in this
+excerpt. Ignore form titles and unselected FAR 52.219 representation menus.
 """
 
 LINE_ITEM_PROFILE_PROMPT = """You are extracting the complete buying profile from a solicitation
