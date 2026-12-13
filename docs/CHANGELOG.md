@@ -2,12 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
-## 2026-12-13 — Quote Ready GO: evidence unwrap + durable PDF lookup
+## 2026-12-13 — Quote Ready seats in Sam’s queue
 
-- Checklist sync no longer wraps real evidence under `{"evidence": ...}` (that made Verified items look unsupported).
-- `completion_audit` accepts nested/flat POC, winner-intel, value, and line_count evidence shapes.
-- Durable-doc check finds paid SAM PDFs under `free_source_keep/.../{solicitation}` and `package_blobs` hash prefixes when `storage_path` was never written back.
-- Prior award winners remain competitive intel only — never Quote Ready supplier contacts.
+- Fixed evidence wrapping / award+set-aside evidence so `completion_audit` can GO.
+- Durable-doc check finds paid SAM PDFs under `free_source_keep` and `package_blobs` hash prefixes.
+- Quote Ready list uses workflow stage / sticky SQL (not a 500-row deadline scan).
+- Prior award winners remain competitive intel only — never supplier contacts.
+- Promoted first Quote Ready seats for Sam (e.g. N3220527Q7065 and peers).
 
 ## 2026-12-13 — Quote Ready checklist after full dual-pass
 
