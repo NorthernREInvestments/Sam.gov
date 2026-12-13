@@ -6787,10 +6787,10 @@ def run_parallel_doc_capture_batch(
                         kept.append(oid)
                         continue
                     if ready_pdf:
-                        # Soft-admit when capacity allows; never drop ready PDF work.
-                        adm = _aq.admit_opportunity(db, opp_q, reason="sam_pdf_doc_capture")
-                        if not adm.get("ok"):
-                            soft_admitted += 1
+                        # Never drop inventored PDF work, and do not call
+                        # admit_opportunity here — it scans the whole active table
+                        # per seat and starved the PDF lane for hours.
+                        soft_admitted += 1
                         kept.append(oid)
                         continue
                     adm = _aq.admit_opportunity(db, opp_q, reason="sam_pdf_doc_capture")
