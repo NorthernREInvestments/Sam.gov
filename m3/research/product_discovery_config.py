@@ -176,18 +176,20 @@ _HARD_TO_SOURCE_PART_RE = _re.compile(
     r"\bno\s+commercial\s+(?:equivalent|substitute|alt(?:ernate)?)\b|"
     r"\boe?m[\s-]?only\b|\bproprietary\s+part\b|"
     r"\bexact\s+(?:oem|manufacturer)\s+part\s+only\b|"
-    r"\bcritical\s+application\s+item\b|\bcsi\b"
+    r"\bcritical\s+application\s+item\b"
     r")"
 )
+# Require real MDS hyphens / names — bare A10/B1/P8 false-hit addresses & parks.
 _AIRCRAFT_PLATFORM_RE = _re.compile(
     r"(?i)("
-    r"\bC-?130\b|\bC-?17\b|\bC-?5\b|\bKC-?135\b|\bKC-?46\b|"
+    r"\bC-?130\b|\bC-?17\b|\bC-5\b|\bKC-?135\b|\bKC-?46\b|"
     r"\bF-?15\b|\bF-?16\b|\bF-?18\b|\bF/A-?18\b|\bF-?22\b|\bF-?35\b|"
-    r"\bB-?1\b|\bB-?2\b|\bB-?52\b|\bA-?10\b|\bUH-?60\b|\bAH-?64\b|"
-    r"\bCH-?47\b|\bV-?22\b|\bP-?8\b|\bE-?3\b|"
+    r"\bB-1B\b|\bB-2\b|\bB-52\b|\bA-10\b|\bUH-?60\b|\bAH-?64\b|"
+    r"\bCH-?47\b|\bV-22\b|\bP-8\b|\bE-3\b|"
     r"\bairframe\b|\baircraft\s+parts?\b|\bhelicopter\s+parts?\b|"
     r"\bavionics\s+(?:module|lru|box)\b|"
-    r"\bnaval\s+aircraft\b|\bmilitary\s+aircraft\b"
+    r"\bnaval\s+aircraft\b|\bmilitary\s+aircraft\b|"
+    r"\bapache\b|\bhercules\b|\bstratofortress\b|\bposeidon\b"
     r")"
 )
 # Clear overseas / OCONUS ship-to — M3 needs a US domestic delivery point.
@@ -248,9 +250,10 @@ def excluded_milspec_aircraft_reason(*texts: Any) -> str | None:
     return hard_to_source_part_reason(*texts)
 
 
-# Packaging / marking MIL-STDs appear in almost every DoD PDF — not the buy.
+# Packaging / marking standards appear in almost every DoD PDF — not the buy.
 _PACKAGING_MILSTD_RE = _re.compile(
-    r"(?i)\bmil[\s-]?std(?:ard)?[\s-]?(?:129|130|2073|1686|461|810)[a-z]?\b"
+    r"(?i)\bmil[\s-]?(?:std(?:ard)?|prf|dtl)[\s-]?(?:129|130|2073|1686|461|810|"
+    r"121|131|81705|198|197|5556)[a-z0-9]*\b"
 )
 _DOC_HARD_PART_RE = _re.compile(
     r"(?i)("

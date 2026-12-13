@@ -104,6 +104,10 @@ def test_hard_to_source_and_overseas_scope():
     assert hard_to_source_part_reason("Source Controlled Packing")
     assert hard_to_source_part_reason("No commercial equivalent seal")
     assert excluded_scope_reason("F-16 Avionics Module LRU")
+    # Ambiguous short tokens must NOT false-kill commercial titles.
+    assert hard_to_source_part_reason("Natchez Trace Parkway B-1 Campground") is None
+    assert hard_to_source_part_reason("Purchase Sweeper Truck Airport") is None
+    assert hard_to_source_part_reason("Urology Equipment Site Prep CSI project") is None
     # Commercially available commodity parts stay in.
     assert hard_to_source_part_reason("O-Ring, Packing, Commercial") is None
     assert hard_to_source_part_reason("Commercially Available Gasket Assortment") is None
@@ -140,4 +144,12 @@ def test_hard_to_source_from_free_docs_ignores_packaging_milstd():
     assert hard_to_source_from_free_docs(
         "Supplies",
         "Ship to: Ramstein AB, Germany",
+    )
+    # Packaging barrier / film specs are not the product buy.
+    assert (
+        hard_to_source_from_free_docs(
+            "Gyroscope, Rate",
+            "Preserve and pack in accordance with MIL-PRF-121. Mark per MIL-STD-129.",
+        )
+        is None
     )
