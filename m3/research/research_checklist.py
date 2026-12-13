@@ -365,7 +365,40 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
 
     # Eligibility / requirements from dual-pass / research_complete
     elig = checks.get("set_aside_eligibility") or checks.get("mandatory_requirements") or {}
-    _set("sb_reseller_eligibility", elig if elig else {"status": "missing", "detail": "eligibility_not_evaluated"})
+    _dual_summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
+    set_aside_val = (
+        getattr(opp, "set_aside", None)
+        or raw.get("set_aside")
+        or dual.get("set_aside")
+        or _dual_summary.get("set_aside")
+    )
+    if isinstance(elig, dict) and elig:
+        elig_ev = []
+        if isinstance(elig.get("evidence"), list):
+            elig_ev.extend([x for x in elig["evidence"] if isinstance(x, dict)])
+        if set_aside_val:
+            elig_ev.append({"set_aside": str(set_aside_val)[:120]})
+        if not elig_ev and elig.get("detail"):
+            elig_ev.append({"detail": str(elig.get("detail"))[:240], "note": "eligibility_evaluated"})
+        _set(
+            "sb_reseller_eligibility",
+            {
+                **elig,
+                "evidence": elig_ev
+                or [{"detail": str(elig.get("detail") or "eligibility_evaluated")[:240]}],
+            },
+        )
+    elif set_aside_val:
+        _set(
+            "sb_reseller_eligibility",
+            {
+                "status": "pass",
+                "detail": f"set_aside:{set_aside_val}",
+                "evidence": [{"set_aside": str(set_aside_val)[:120]}],
+            },
+        )
+    else:
+        _set("sb_reseller_eligibility", {"status": "missing", "detail": "eligibility_not_evaluated"})
 
     reqs = dual.get("critical_requirements") if isinstance(dual.get("critical_requirements"), dict) else {}
     ledger = dual.get("coverage_ledger") if isinstance(dual.get("coverage_ledger"), dict) else {}
@@ -871,6 +904,12 @@ def completion_audit(opp: Opportunity, *, persist: bool = True) -> dict[str, Any
             "note",
             "searched",
             "detail",
+            "award_basis",
+            "payment_terms",
+            "set_aside",
+            "type",
+            "page_ref",
+            "keys",
         )
 
         def _blob_has_signal(blob: Any) -> bool:
