@@ -7984,7 +7984,7 @@ def run_free_resource_classify_batch(
 
             notice_id = _notice_id_from_opp(opp)
             if not notice_id:
-                # Sol-style CSV Notice IDs need a one-time SAM search resolve.
+                # Sol-style CSV Notice IDs need a SAM search resolve (paid search).
                 from m3.research.federal_intake import resolve_notice_id_for_sam_attachments
 
                 resolved = resolve_notice_id_for_sam_attachments(opp, allow_network=True)
@@ -7992,8 +7992,28 @@ def run_free_resource_classify_batch(
                 if notice_id:
                     sdb.add(opp)
                     sdb.commit()
+                elif resolved.get("pending"):
+                    # Search budget / auth — do NOT permanently empty-stamp; retry later.
+                    raw["hex_resolve_pending"] = {
+                        "at": _utc(),
+                        "error": str(resolved.get("error") or "pending")[:160],
+                    }
+                    opp.raw_evidence = raw
+                    try:
+                        from sqlalchemy.orm.attributes import flag_modified
+
+                        flag_modified(opp, "raw_evidence")
+                    except Exception:
+                        pass
+                    sdb.add(opp)
+                    sdb.commit()
+                    return {
+                        "ok": False,
+                        "error": "hex_resolve_pending",
+                        "pending": True,
+                    }
             if not notice_id:
-                # Stop retry-failing the same sol-style id forever.
+                # True miss (not found) — account empty so we do not spin forever.
                 cap = dict(
                     raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
                 )
