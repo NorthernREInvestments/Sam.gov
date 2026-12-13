@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Free sol#→hex via public SAM daily CSV
+
+- Resolve solicitation numbers to real NoticeId hex by streaming GSA’s free `ContractOpportunitiesFullCSV` (0 search credits). Stamp only matched pairs; do not keep the extract.
+- Classify lane runs this before burning the 100/day search pool.
+
 ## 2026-12-12 — CSV backlog speed (sol-style Notice ID)
 
 - Contract_Notice_Details uses solicitation-style Notice IDs; classify no longer treats those as SAM hex (was failing 80/80 instantly).

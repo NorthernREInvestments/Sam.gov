@@ -163,6 +163,17 @@ def _classify_loop(stop: threading.Event) -> None:
                         f"empty={bf.get('stamped_empty')} file={bf.get('file')} "
                         f"ok={bf.get('ok')}"
                     )
+            # Free public SAM daily extract → sol#→hex map (0 search credits).
+            # Run early and periodically so PDF work is not blocked on the 100 search pool.
+            if n == 1 or n % 60 == 0:
+                from m3.research.notice_resolve import run_public_extract_hex_resolve_batch
+
+                hx = run_public_extract_hex_resolve_batch(limit=2500)
+                _log(
+                    f"hex_public#{n} needed={hx.get('needed')} matched={hx.get('matched')} "
+                    f"stamped={hx.get('stamped')} scanned={hx.get('rows_scanned')} "
+                    f"api={hx.get('api_credits')} ok={hx.get('ok')} err={hx.get('error')}"
+                )
             # Every cycle: locally re-tag classified limbo so nothing sits unaccounted.
             if n == 1 or n % 3 == 0:
                 rt = retag_classified_limbo_batch(limit=800)

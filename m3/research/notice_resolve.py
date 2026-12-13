@@ -149,7 +149,7 @@ def resolve_hex_notice_id(
         return {
             "ok": True,
             "hex_notice_id": normalize_hex_notice_id(cached.get("hex_notice_id")),
-            "source": "local_cache",
+            "source": str(cached.get("source") or "local_cache"),
             "solnum": sol,
             "network": False,
             "cached_at": cached.get("at"),
@@ -163,6 +163,10 @@ def resolve_hex_notice_id(
             "hex_notice_id": None,
             "solnum": sol,
         }
+
+    # Prefer free public daily extract over burning a search credit per sol#.
+    # Single-sol stream of the whole file is too heavy — use batch helper instead.
+    # If a prior batch already cached this sol, load_cached_resolve above hits.
 
     try:
         from m3.research import sam_budget as budget
@@ -301,3 +305,154 @@ def resolve_for_opportunity(opp: Any, *, allow_network: bool = True) -> dict[str
             source=str(result.get("source") or ""),
         )
     return result
+
+
+def _norm_sol(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]+", "", str(value or "").upper())
+
+
+def stream_public_daily_sol_to_hex(
+    needed_sols: set[str],
+    *,
+    timeout: float = 600.0,
+) -> dict[str, Any]:
+    """Stream GSA's free daily Contract Opportunities CSV → sol# → hex map.
+
+    Zero SAM API credits. Streams only; does not keep the full extract.
+    ``needed_sols`` should be normalized (A-Z0-9 only) solicitation numbers.
+    """
+    import csv
+    import io
+
+    import httpx
+
+    from m3.research.sam_archive_extract import SAM_DAILY_URL, UA
+
+    need = {s for s in needed_sols if s}
+    if not need:
+        return {"ok": True, "mapped": {}, "matched": 0, "rows_scanned": 0, "network": False}
+
+    mapped: dict[str, str] = {}
+    rows_scanned = 0
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": UA}) as client:
+            with client.stream("GET", SAM_DAILY_URL) as resp:
+                resp.raise_for_status()
+                # Mixed encoding in falextracts — decode line-by-line.
+                text_lines = (
+                    line.decode("utf-8", errors="replace")
+                    if isinstance(line, (bytes, bytearray))
+                    else str(line)
+                    for line in resp.iter_lines()
+                )
+                reader = csv.DictReader(text_lines)
+                for row in reader:
+                    if not isinstance(row, dict):
+                        continue
+                    rows_scanned += 1
+                    sol = _norm_sol(row.get("Sol#") or row.get("Sol") or row.get("solicitationNumber"))
+                    if not sol or sol not in need or sol in mapped:
+                        continue
+                    hx = normalize_hex_notice_id(row.get("NoticeId") or row.get("noticeId"))
+                    if not hx:
+                        continue
+                    mapped[sol] = hx
+                    if len(mapped) >= len(need):
+                        break
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}:{exc}"[:200],
+            "mapped": mapped,
+            "matched": len(mapped),
+            "rows_scanned": rows_scanned,
+            "network": True,
+        }
+
+    # Durable tiny cache of matched pairs only (not the extract).
+    for sol, hx in mapped.items():
+        save_cached_resolve(
+            sol,
+            {
+                "at": _utc(),
+                "solnum": sol,
+                "hex_notice_id": hx,
+                "found": True,
+                "source": "public_daily_extract",
+            },
+        )
+
+    return {
+        "ok": True,
+        "mapped": mapped,
+        "matched": len(mapped),
+        "needed": len(need),
+        "rows_scanned": rows_scanned,
+        "network": True,
+        "api_credits": 0,
+        "source": "public_daily_extract",
+    }
+
+
+def run_public_extract_hex_resolve_batch(*, limit: int = 2000) -> dict[str, Any]:
+    """Stamp real hex notice IDs onto active SAM seats using the free daily extract.
+
+    Prefer this over one search credit per solicitation.
+    """
+    from m3.db import SessionLocal
+    from m3.models import Opportunity
+    from m3.provenance import ACTIVE_OPP_STATUSES
+
+    lim = max(1, min(int(limit or 2000), 5000))
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Opportunity)
+            .filter(
+                Opportunity.source_key == "sam_gov",
+                Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)),
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(lim)
+            .all()
+        )
+        need: dict[str, list[Any]] = {}
+        for opp in rows:
+            if extract_hex_from_opportunity(opp):
+                continue
+            sol = sol_style_id(opp) or str(getattr(opp, "solicitation_number", None) or "")
+            key = _norm_sol(sol)
+            if not key:
+                continue
+            need.setdefault(key, []).append(opp)
+
+        if not need:
+            return {"ok": True, "needed": 0, "matched": 0, "stamped": 0, "skipped": "none_needed"}
+
+        streamed = stream_public_daily_sol_to_hex(set(need.keys()))
+        if not streamed.get("ok"):
+            return {**streamed, "stamped": 0}
+
+        stamped = 0
+        mapped = streamed.get("mapped") if isinstance(streamed.get("mapped"), dict) else {}
+        for sol, hx in mapped.items():
+            for opp in need.get(sol) or []:
+                persist_hex_on_opportunity(opp, str(hx), source="public_daily_extract")
+                db.add(opp)
+                stamped += 1
+        if stamped:
+            db.commit()
+        return {
+            "ok": True,
+            "needed": len(need),
+            "matched": int(streamed.get("matched") or 0),
+            "stamped": stamped,
+            "rows_scanned": streamed.get("rows_scanned"),
+            "api_credits": 0,
+            "source": "public_daily_extract",
+        }
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
+    finally:
+        db.close()
