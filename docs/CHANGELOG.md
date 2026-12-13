@@ -2,6 +2,21 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Quote Ready audit crash (contact_email)
+
+- `completion_audit` / checklist sync crashed on missing `Opportunity.contact_email`, so finished research never promoted to Quote Ready. Fixed to read contact from raw/buyer fields.
+
+## 2026-12-13 — Stop early false kills on aircraft nicknames
+
+- Free-doc hard-to-source no longer archives on bare “apache” place names (e.g. Fort Apache UTVs) or lone “B-2” attachment labels in PDF body.
+- Nicknames stay on title screen; PDF body uses MDS / clear platform cues only.
+- Restored clear false-positive archives for re-screen.
+
+## 2026-12-13 — Dead-code trim after never-stop setup
+
+- Removed unused one-offs: `_tmp_scrub.py`, `_nb_fs.py`, `_ui_smoke.db`, `_p3_audit_data/`.
+- Removed unwired modules: `procurement_registry.py`, `queue_deadline_repair.py`, and the `finance_review.py` shim (tests import `underwriting` directly).
+
 ## 2026-12-12 — Commercially available in; hard-to-source parts out
 
 - Owner rule: commercially available products stay in; very specific / hard-to-source parts are out (mil-spec, aircraft-platform, source-controlled, no commercial equivalent).

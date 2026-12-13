@@ -339,14 +339,23 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             "detail": "payment_or_award_basis" if (dual.get("payment_terms") or award) else "acceptance_payment_missing",
         },
     )
+    # Opportunity has no contact_email column — pull from listing/raw/dual-pass.
+    buyer = raw.get("buyer") if isinstance(raw.get("buyer"), dict) else {}
+    contact_email = (
+        getattr(opp, "contact_email", None)
+        or raw.get("contact_email")
+        or raw.get("buyer_email")
+        or raw.get("poc_email")
+        or buyer.get("email")
+    )
     _set(
         "submission_and_co",
         {
             "status": "pass"
-            if (opp.contact_email or dual.get("contracting_officer") or dual.get("submission_instructions"))
+            if (contact_email or dual.get("contracting_officer") or dual.get("submission_instructions"))
             else "incomplete",
             "detail": "co_or_submission",
-            "evidence": [{"contact_email": opp.contact_email}],
+            "evidence": [{"contact_email": contact_email}],
         },
     )
 

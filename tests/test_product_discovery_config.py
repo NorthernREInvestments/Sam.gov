@@ -113,6 +113,9 @@ def test_hard_to_source_and_overseas_scope():
     assert hard_to_source_part_reason("Commercially Available Gasket Assortment") is None
     assert excluded_scope_reason("O-Ring Kit, Various Sizes") is None
     assert excluded_scope_reason("COTS Office Chairs") is None
+    # Place-name Apache is not the AH-64.
+    assert hard_to_source_part_reason("Fort Apache Agency - UTVs") is None
+    assert hard_to_source_part_reason("AH-64 Apache Tail Rotor")
     # Overseas / OCONUS ship-to out; domestic US stays in.
     assert overseas_shipping_reject_reason("Ship to Ramstein AB, Germany")
     assert overseas_shipping_reject_reason("Delivery OCONUS Japan")
@@ -152,4 +155,23 @@ def test_hard_to_source_from_free_docs_ignores_packaging_milstd():
             "Preserve and pack in accordance with MIL-PRF-121. Mark per MIL-STD-129.",
         )
         is None
+    )
+    # Free-doc body must not kill on place names or lone section "B-2" labels.
+    assert (
+        hard_to_source_from_free_docs(
+            "Fort Apache Agency - UTVs",
+            "Buyer: Fort Apache Agency. Deliver UTVs to the motor pool.",
+        )
+        is None
+    )
+    assert (
+        hard_to_source_from_free_docs(
+            "ARSR4 Collector Power Supply Test Station",
+            "See Attachment B-2 for wiring diagrams. No aircraft parts.",
+        )
+        is None
+    )
+    assert hard_to_source_from_free_docs(
+        "Power Supply",
+        "Replacement power module for B-2 Spirit airframe.",
     )

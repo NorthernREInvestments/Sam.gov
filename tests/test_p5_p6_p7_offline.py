@@ -14,7 +14,7 @@ from m3.research.fedsift_client import (
     merge_fedsift_ref_onto_opportunity,
     normalize_fedsift_notice,
 )
-from m3.research.finance_review import (
+from m3.research.underwriting import (
     build_finance_review_package,
     build_underwriting_summary,
     owner_finance_decision,

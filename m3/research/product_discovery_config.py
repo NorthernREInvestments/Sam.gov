@@ -180,6 +180,24 @@ _HARD_TO_SOURCE_PART_RE = _re.compile(
     r")"
 )
 # Require real MDS hyphens / names — bare A10/B1/P8 false-hit addresses & parks.
+# Title matcher may use nicknames; free-doc body uses MDS/phrases only (no bare
+# "apache"/"B-2") so place names and attachment labels do not archive commercial seats.
+_AIRCRAFT_MDS_BODY_RE = _re.compile(
+    r"(?i)("
+    r"\bC-?130\b|\bC-?17\b|\bC-5\b|\bKC-?135\b|\bKC-?46\b|"
+    r"\bF-?15\b|\bF-?16\b|\bF-?18\b|\bF/A-?18\b|\bF-?22\b|\bF-?35\b|"
+    r"\bB-1B\b|\bB-52\b|\bA-10\b|\bUH-?60\b|\bAH-?64\b|"
+    r"\bCH-?47\b|\bV-22\b|"
+    # Ambiguous short MDS in PDF body: require platform name (not "Attachment B-2"
+    # near the words "aircraft parts" elsewhere on the page).
+    r"\bB-2(?:A|B)?\s+(?:spirit|bomber)\b|\b(?:spirit|bomber)\s+B-2(?:A|B)?\b|"
+    r"\bP-8(?:A)?\s+(?:poseidon|aircraft)\b|\b(?:poseidon)\s+P-8(?:A)?\b|"
+    r"\bE-3(?:[AB])?\s+(?:sentry|awacs|aircraft)\b|\b(?:sentry|awacs)\s+E-3(?:[AB])?\b|"
+    r"\bairframe\b|(?<!no\s)(?<!not\s)\baircraft\s+parts?\b|(?<!no\s)(?<!not\s)\bhelicopter\s+parts?\b|"
+    r"\bavionics\s+(?:module|lru|box)\b|"
+    r"\bnaval\s+aircraft\b|\bmilitary\s+aircraft\b"
+    r")"
+)
 _AIRCRAFT_PLATFORM_RE = _re.compile(
     r"(?i)("
     r"\bC-?130\b|\bC-?17\b|\bC-5\b|\bKC-?135\b|\bKC-?46\b|"
@@ -189,7 +207,8 @@ _AIRCRAFT_PLATFORM_RE = _re.compile(
     r"\bairframe\b|\baircraft\s+parts?\b|\bhelicopter\s+parts?\b|"
     r"\bavionics\s+(?:module|lru|box)\b|"
     r"\bnaval\s+aircraft\b|\bmilitary\s+aircraft\b|"
-    r"\bapache\b|\bhercules\b|\bstratofortress\b|\bposeidon\b"
+    # Fort Apache (BIA) is not the AH-64 helicopter.
+    r"(?<!fort\s)\bapache\b|\bhercules\b|\bstratofortress\b|\bposeidon\b"
     r")"
 )
 # Clear overseas / OCONUS ship-to — M3 needs a US domestic delivery point.
@@ -296,13 +315,14 @@ def hard_to_source_from_free_docs(
     head = str(doc_text or "")[:16000]
     # Strip packaging/marking standards so they do not trip mil-std rejects.
     scrubbed = _PACKAGING_MILSTD_RE.sub(" ", head)
-    # Title first (high signal).
+    # Title first (high signal) — nicknames allowed here with Fort Apache guard.
     hit = hard_to_source_part_reason(title)
     if hit:
         return hit
-    air = _AIRCRAFT_PLATFORM_RE.search(scrubbed)
+    # Body: MDS / aircraft-part phrases only — no bare nicknames or lone B-2/P-8/E-3.
+    air = _AIRCRAFT_MDS_BODY_RE.search(scrubbed)
     if air:
-        return f"hard_to_source:{air.group(0).lower()}"
+        return f"hard_to_source:{air.group(0).lower()[:80]}"
     hard = _DOC_HARD_PART_RE.search(scrubbed)
     if hard:
         return f"hard_to_source:{hard.group(0).lower()}"
