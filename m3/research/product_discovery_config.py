@@ -140,6 +140,8 @@ _EXCLUDED_SCOPE_RE = _re.compile(
     r"\bfungicides?\b|\bfertilizers?\b|\bdisinfectants?\b|\bsanitizers?\b|"
     r"\bsolvents?\b|\bdegreasers?\b|\bchlorine\b|\banhydrous\s+ammonia\b|"
     r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b|"
+    r"\bsealing\s+compounds?\b|\bsealants?\b|\bpolysulfide\b|"
+    r"\baerospace\s+sealant\b|\badhesive\s+compounds?\b|"
     # Bulk oils / lubricants (chemical commodities, not equipment).
     r"\blubricants?\b|\bmotor\s+oils?\b|\bengine\s+oils?\b|"
     r"\bfluids?\s+and\s+lubricants?\b|\bhydraulic\s+fluids?\b|"

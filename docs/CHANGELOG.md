@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Quote Ready qualification ≠ research completeness
+
+- GO now runs `quote_ready_qualification` (IDIQ/estimated qty, construction vs CLIN, repair services, mandatory similar-contract experience, chemicals/sealants, WOSB vs configured set-aside, FAT/JCP HOLD).
+- Dual-pass ledger no longer auto-Verifies eligibility; first-article / DD2345 stay pending, not N/A.
+- Sticky Quote Ready stages cannot bypass the gate; failed seats demote on audit / queue load.
+- Sealants and sealing compounds are chemical-scope kills.
+
 ## 2026-12-13 — Quote Ready seats in Sam’s queue
 
 - Fixed evidence wrapping / award+set-aside evidence so `completion_audit` can GO.

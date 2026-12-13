@@ -57,6 +57,13 @@ def product_title(opp: Opportunity) -> str:
 
 
 def is_quote_ready(opp: Opportunity) -> bool:
+    try:
+        from m3.research.quote_ready_qualification import evaluate_quote_ready_qualification
+
+        if not evaluate_quote_ready_qualification(opp).get("ok"):
+            return False
+    except Exception:
+        pass
     raw = _raw(opp)
     wf = raw.get("workflow") if isinstance(raw.get("workflow"), dict) else {}
     # Include underwriting stage so Sam can keep adding competing quotes.
@@ -95,6 +102,11 @@ def is_quote_ready(opp: Opportunity) -> bool:
 
 
 def mark_quote_ready(opp: Opportunity, *, reason: str = "completion_audit") -> None:
+    from m3.research.quote_ready_qualification import evaluate_quote_ready_qualification
+
+    qual = evaluate_quote_ready_qualification(opp)
+    if not qual.get("ok"):
+        return
     raw = _raw(opp)
     raw[QUOTE_READY_KEY] = True
     raw["go_supplier_ready"] = True  # legacy alias
@@ -137,8 +149,22 @@ def list_quote_ready_contracts(db: Session, *, limit: int = 100) -> list[dict[st
     )
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    demoted = False
     for opp in rows:
         if not is_quote_ready(opp):
+            try:
+                from m3.research.quote_ready_qualification import (
+                    apply_qualification_stage,
+                    evaluate_quote_ready_qualification,
+                )
+
+                q = evaluate_quote_ready_qualification(opp)
+                if not q.get("ok"):
+                    apply_qualification_stage(opp, q)
+                    db.add(opp)
+                    demoted = True
+            except Exception:
+                pass
             continue
         oid = str(opp.id)
         if oid in seen:
@@ -163,6 +189,11 @@ def list_quote_ready_contracts(db: Session, *, limit: int = 100) -> list[dict[st
         )
         if len(out) >= limit:
             break
+    if demoted:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
     out.sort(key=lambda r: (r.get("deadline_at") or "9999", r.get("product") or ""))
     return out
 

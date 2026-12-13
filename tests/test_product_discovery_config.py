@@ -76,6 +76,8 @@ def test_excluded_scope_reason_hits_owner_exclusions():
     assert excluded_scope_reason("Diesel Fuel 2027")
     assert excluded_scope_reason("Gasoline Fuel 2027")
     assert excluded_scope_reason("Fluids and Lubricants for Automobiles")
+    assert excluded_scope_reason("Sealing Compound PR-1664D")
+    assert excluded_scope_reason("Aerospace sealant kits")
     # Fuel hardware stays in scope.
     assert excluded_scope_reason("Diesel Fuel Filter Kit") is None
     assert excluded_scope_reason("Fuel Pump Assembly") is None

@@ -754,19 +754,35 @@ def evaluate_research_completion(opp: Opportunity) -> dict[str, Any]:
         req_unresolved and req_identified and req_unresolved >= req_identified
     )
     critical = dual.get("critical_requirements") if isinstance(dual.get("critical_requirements"), dict) else {}
+    hard_req = False
+    if isinstance(critical, dict):
+        if critical.get("first_article"):
+            hard_req = True
+        for row in critical.get("registration_certification") or []:
+            if re.search(r"(?i)DD\s*2345|\bJCP\b|export\s+controlled", str(row)):
+                hard_req = True
+                break
     checks["mandatory_requirements"] = {
-        "status": "pass",
+        "status": "incomplete" if hard_req else "pass",
         "critical_requirements": critical,
         "requirements_identified": req_identified,
         "requirements_unresolved_ledger": req_unresolved,
         "clarifications": len(clarifications),
         "legacy_unresolved_equals_identified": ledger_artifact,
         "note": (
-            "Ledger unresolved==identified is a dual-pass status artifact on older "
-            "rows (requirements never marked identified_in_source). Not owner "
-            "outreach. Buying-profile blanks are handled as extraction_failures."
+            "Specialized inspection / export-controlled TDP remain incomplete — "
+            "not auto-cleared by dual-pass ledger."
+            if hard_req
+            else (
+                "Ledger unresolved==identified is a dual-pass status artifact on older "
+                "rows (requirements never marked identified_in_source). Not owner "
+                "outreach. Buying-profile blanks are handled as extraction_failures."
+            )
         ),
     }
+    if hard_req:
+        blockers.append("mandatory_specialized_or_restricted_requirement")
+        unknowns.append("specialized_inspection_or_jcp")
     if ledger_artifact:
         exhausted_incomplete.append(
             "legacy_dual_pass_requirement_ledger_unresolved_equals_identified"

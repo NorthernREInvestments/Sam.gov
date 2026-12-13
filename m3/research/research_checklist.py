@@ -363,8 +363,9 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
 
     _set("openai_every_page", checks.get("documents_read"))
 
-    # Eligibility / requirements from dual-pass / research_complete
-    elig = checks.get("set_aside_eligibility") or checks.get("mandatory_requirements") or {}
+    # Eligibility: configured programs only — never treat dual-pass ledger as pass.
+    from m3.research.research_complete import set_aside_eligibility as _set_aside_eligibility
+
     _dual_summary = dual.get("summary") if isinstance(dual.get("summary"), dict) else {}
     set_aside_val = (
         getattr(opp, "set_aside", None)
@@ -372,20 +373,14 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         or dual.get("set_aside")
         or _dual_summary.get("set_aside")
     )
-    if isinstance(elig, dict) and elig:
-        elig_ev = []
-        if isinstance(elig.get("evidence"), list):
-            elig_ev.extend([x for x in elig["evidence"] if isinstance(x, dict)])
-        if set_aside_val:
-            elig_ev.append({"set_aside": str(set_aside_val)[:120]})
-        if not elig_ev and elig.get("detail"):
-            elig_ev.append({"detail": str(elig.get("detail"))[:240], "note": "eligibility_evaluated"})
+    elig_sa = _set_aside_eligibility(set_aside_val)
+    if elig_sa.get("status") != "pass":
         _set(
             "sb_reseller_eligibility",
             {
-                **elig,
-                "evidence": elig_ev
-                or [{"detail": str(elig.get("detail") or "eligibility_evaluated")[:240]}],
+                "status": "disqualifying",
+                "detail": f"set_aside_ineligible:{elig_sa.get('required_program')}",
+                "evidence": [{"set_aside": str(set_aside_val or "")[:120], "required_program": elig_sa.get("required_program")}],
             },
         )
     elif set_aside_val:
@@ -394,11 +389,18 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             {
                 "status": "pass",
                 "detail": f"set_aside:{set_aside_val}",
-                "evidence": [{"set_aside": str(set_aside_val)[:120]}],
+                "evidence": [{"set_aside": str(set_aside_val)[:120], "required_program": elig_sa.get("required_program")}],
             },
         )
     else:
-        _set("sb_reseller_eligibility", {"status": "missing", "detail": "eligibility_not_evaluated"})
+        _set(
+            "sb_reseller_eligibility",
+            {
+                "status": "pass",
+                "detail": "no_set_aside_or_full_and_open",
+                "evidence": [{"set_aside": None, "note": "full_and_open_allowed"}],
+            },
+        )
 
     reqs = dual.get("critical_requirements") if isinstance(dual.get("critical_requirements"), dict) else {}
     ledger = dual.get("coverage_ledger") if isinstance(dual.get("coverage_ledger"), dict) else {}
@@ -419,9 +421,14 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         )
     )
     _REQ_ALIASES = {
-        "inspection_testing": ("inspection_testing", "testing_inspection", "inspection_testing_install"),
+        "inspection_testing": (
+            "inspection_testing",
+            "testing_inspection",
+            "inspection_testing_install",
+            "first_article",
+        ),
         "nonmanufacturer_rule": ("nonmanufacturer_rule", "nmr", "non_manufacturer_rule"),
-        "licensing": ("licensing", "licenses"),
+        "licensing": ("licensing", "licenses", "registration_certification"),
         "insurance_bonding": ("insurance_bonding", "bonding", "insurance"),
         "country_of_origin": ("country_of_origin", "coo", "buy_american", "taa"),
     }
@@ -443,6 +450,16 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
                     "detail": f"{name}_none_found_after_full_review",
                     "not_applicable": True,
                     "evidence": [{"empty_list": True, "full_doc_review": full_doc_review}],
+                }
+            blob_txt = " ".join(str(x) for x in blob[:12]).lower()
+            if any(
+                tok in blob_txt
+                for tok in ("first article", "dd 2345", "dd2345", "export controlled", " jcp ")
+            ):
+                return {
+                    "status": "pending_external",
+                    "detail": f"{name}_specialized_or_restricted_data",
+                    "evidence": [{"findings": blob[:8], "count": len(blob)}],
                 }
             return {
                 "status": "pass",
@@ -981,6 +998,27 @@ def completion_audit(opp: Opportunity, *, persist: bool = True) -> dict[str, Any
         go_ready = False
         break
 
+    # Qualification (IDIQ, construction, repair, chemicals, JCP/FAT, set-aside)
+    # is independent of "every cell is Verified".
+    qual = None
+    try:
+        from m3.research.quote_ready_qualification import (
+            apply_qualification_stage,
+            evaluate_quote_ready_qualification,
+        )
+
+        qual = evaluate_quote_ready_qualification(opp)
+        if not qual.get("ok"):
+            go_ready = False
+            stats["blockers"] = list(stats.get("blockers") or []) + [
+                f"qualification:{x.get('code')}"
+                for x in list(qual.get("nogo") or []) + list(qual.get("holds") or [])
+            ]
+            if persist:
+                apply_qualification_stage(opp, qual)
+    except Exception:
+        qual = None
+
     audit = {
         "at": _utc(),
         "go_ready": bool(go_ready),
@@ -989,6 +1027,11 @@ def completion_audit(opp: Opportunity, *, persist: bool = True) -> dict[str, Any
         "conflicts": conflicts,
         "unsupported_assumptions": unsupported,
         "incomplete_document_coverage": missing_docs,
+        "qualification": {
+            "ok": bool(qual.get("ok")) if isinstance(qual, dict) else None,
+            "nogo": (qual or {}).get("nogo") if isinstance(qual, dict) else [],
+            "holds": (qual or {}).get("holds") if isinstance(qual, dict) else [],
+        },
         "note": "Application-enforced audit — not an AI completeness claim.",
     }
     checklist["last_audit"] = audit
