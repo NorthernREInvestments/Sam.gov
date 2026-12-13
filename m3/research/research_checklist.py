@@ -852,6 +852,18 @@ def completion_audit(opp: Opportunity, *, persist: bool = True) -> dict[str, Any
                     "supplier",
                     "award_id",
                     "chars",
+                    "contact_email",
+                    "contracting_officer",
+                    "prior_winners",
+                    "findings",
+                    "complete_document_review",
+                    "value_class",
+                    "class",
+                    "source",
+                    "hit",
+                    "count",
+                    "award_count",
+                    "buyer_name",
                 )
             )
             for x in ev
