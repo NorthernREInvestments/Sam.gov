@@ -7,6 +7,7 @@ Concise running log of material product changes. Prefer updating this file over 
 - After complete OpenAI document review, absent licensing/NMR/insurance/COO map to Not Applicable (searched, not found) — not permanent Not Started.
 - Maps dual-pass `testing_inspection` findings; amendments “none found” after full review; supplier leads with contact/catalog count as verified ID.
 - Prior award winners excluded from supplier match lists, checklist verified-supplier ID, and Quote Ready outreach (competitive intel only).
+- Free POC extract from durable PDFs fills submission/CO when dual-pass missed it; hist/value evidence maps into checklist so finished packages can promote.
 - Owner same-day OpenAI ceiling $2.50 until 23:00 Denver (baseline $1) to finish Quote Ready push — spend counters not reset.
 
 ## 2026-12-13 — Quote Ready audit crash (contact_email)

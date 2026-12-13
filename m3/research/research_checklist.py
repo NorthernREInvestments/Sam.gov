@@ -158,7 +158,7 @@ def _map_legacy_status(legacy: str, *, detail: str = "") -> str:
         return STATUS_VERIFIED
     if s in {"not_applicable", "na", "n/a"}:
         return STATUS_NA
-    if s in {"exhausted"}:
+    if s in {"exhausted", "unavailable", "information_unavailable"}:
         return STATUS_UNAVAILABLE
     if s in {"incomplete", "in_progress", "running"}:
         return STATUS_IN_PROGRESS
@@ -171,6 +171,75 @@ def _map_legacy_status(legacy: str, *, detail: str = "") -> str:
     if detail and "disqualif" in detail.lower():
         return STATUS_DISQUALIFYING
     return STATUS_IN_PROGRESS
+
+
+def _extract_poc_from_durable_docs(opp: Opportunity) -> dict[str, Any]:
+    """Best-effort free POC pull from durable PDFs (no OpenAI)."""
+    import re
+    from pathlib import Path
+
+    out: dict[str, Any] = {}
+    try:
+        from m3.research.document_integrity import opportunity_has_durable_document_bytes
+
+        durable = opportunity_has_durable_document_bytes(opp)
+    except Exception:
+        return out
+    if not durable.get("ok"):
+        return out
+    paths = [Path(p) for p in (durable.get("sample_paths") or []) if p]
+    # Also scan package folder when sample_paths thin.
+    try:
+        raw = _raw(opp)
+        pkg = raw.get("sam_documents") if isinstance(raw.get("sam_documents"), dict) else {}
+        root = pkg.get("storage_dir") or pkg.get("package_dir")
+        if root:
+            root_p = Path(str(root))
+            if root_p.is_dir():
+                paths.extend(sorted(root_p.glob("*.pdf"))[:6])
+    except Exception:
+        pass
+    seen: set[str] = set()
+    text_bits: list[str] = []
+    for path in paths[:6]:
+        key = str(path)
+        if key in seen or not path.is_file() or path.suffix.lower() != ".pdf":
+            continue
+        seen.add(key)
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(path))
+            chunk = "\n".join((pg.extract_text() or "") for pg in reader.pages[:10])
+            if chunk.strip():
+                text_bits.append(chunk)
+        except Exception:
+            continue
+    blob = "\n".join(text_bits)
+    if not blob.strip():
+        return out
+    emails = re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", blob)
+    # Prefer .mil / .gov buying-office contacts over vendor emails.
+    ranked = sorted(
+        dict.fromkeys(emails),
+        key=lambda e: (0 if e.lower().endswith((".mil", ".gov")) else 1, e.lower()),
+    )
+    if ranked:
+        out["email"] = ranked[0][:180]
+    poc = re.search(
+        r"(?is)(?:point of contact|poc|contracting officer)\s*[:\-]\s*([A-Z][a-zA-Z.\-']+(?:\s+[A-Z][a-zA-Z.\-']+){0,4})",
+        blob,
+    )
+    if poc:
+        out["name"] = re.sub(r"\s+", " ", poc.group(1)).strip()[:120]
+        out["contracting_officer"] = out["name"]
+    phone = re.search(
+        r"(?i)(?:phone|tel|telephone)\s*[:\-]?\s*(\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4})",
+        blob,
+    )
+    if phone:
+        out["phone"] = phone.group(1)[:40]
+    return out
 
 
 def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
@@ -447,29 +516,145 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
             "evidence": [{"award_basis": award}] if award else [],
         },
     )
-    # Opportunity has no contact_email column — pull from listing/raw/dual-pass.
+    # Opportunity has no contact_email column — pull from listing/raw/dual-pass,
+    # then free-extract POC emails from durable PDFs when dual-pass finished
+    # without stamping a contracting officer (common SAM gap).
     buyer = raw.get("buyer") if isinstance(raw.get("buyer"), dict) else {}
+    listing_contacts = (
+        raw.get("listing_contacts") if isinstance(raw.get("listing_contacts"), dict) else {}
+    )
     contact_email = (
         getattr(opp, "contact_email", None)
         or raw.get("contact_email")
         or raw.get("buyer_email")
         or raw.get("poc_email")
         or buyer.get("email")
+        or listing_contacts.get("email")
     )
+    co_name = (
+        dual.get("contracting_officer")
+        or listing_contacts.get("name")
+        or listing_contacts.get("contracting_officer")
+    )
+    if not contact_email and not co_name and full_doc_review:
+        try:
+            extracted = _extract_poc_from_durable_docs(opp)
+            if extracted.get("email") or extracted.get("name"):
+                listing_contacts = {**listing_contacts, **extracted, "source": "durable_pdf_poc"}
+                raw["listing_contacts"] = listing_contacts
+                try:
+                    opp.raw_evidence = raw
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                contact_email = extracted.get("email") or contact_email
+                co_name = extracted.get("name") or co_name
+        except Exception:
+            pass
     _set(
         "submission_and_co",
         {
             "status": "pass"
-            if (contact_email or dual.get("contracting_officer") or dual.get("submission_instructions"))
+            if (contact_email or co_name or dual.get("submission_instructions"))
             else "incomplete",
             "detail": "co_or_submission",
-            "evidence": [{"contact_email": contact_email}],
+            "evidence": [
+                {
+                    "contact_email": contact_email,
+                    "contracting_officer": co_name,
+                    "buyer_name": getattr(opp, "buyer_name", None),
+                }
+            ],
         },
     )
 
-    _set("historical_award_pricing", checks.get("historical"))
-    _set("previous_winning_contractor", checks.get("competitive"))
-    _set("commercial_pricing_research", checks.get("supplier") or checks.get("value"))
+    # Historical / competitive intel (winners are intel only — never supplier contacts).
+    hist_research = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    hist_pricing = raw.get("historical_pricing") if isinstance(raw.get("historical_pricing"), dict) else {}
+    competitive = raw.get("competitive_intel") if isinstance(raw.get("competitive_intel"), dict) else {}
+    hist_awards = list(hist_research.get("awards") or hist_pricing.get("awards") or [])
+    hist_prices = int(
+        hist_research.get("usable_unit_prices")
+        or hist_pricing.get("usable_unit_prices")
+        or 0
+    )
+    if hist_prices > 0 or any(
+        isinstance(a, dict) and (a.get("unit_price") not in (None, "") or a.get("amount") not in (None, ""))
+        for a in hist_awards[:12]
+    ):
+        _set(
+            "historical_award_pricing",
+            {
+                "status": "pass",
+                "detail": "historical_awards_with_pricing",
+                "evidence": [{"usable_unit_prices": hist_prices, "award_count": len(hist_awards)}],
+            },
+        )
+    elif hist_research.get("research_outcome") or hist_research.get("at") or checks.get("historical"):
+        _set(
+            "historical_award_pricing",
+            checks.get("historical")
+            or {
+                "status": "unavailable",
+                "detail": "historical_searched_no_usable_unit_prices",
+                "evidence": [{"searched": True, "award_count": len(hist_awards)}],
+            },
+        )
+    else:
+        _set("historical_award_pricing", checks.get("historical"))
+
+    prior_winners = list(
+        competitive.get("prior_winners")
+        or hist_research.get("prior_winners")
+        or []
+    )
+    if prior_winners or competitive.get("awards") or hist_awards:
+        _set(
+            "previous_winning_contractor",
+            {
+                "status": "pass",
+                "detail": "prior_winners_identified_for_competitive_intel_only",
+                "evidence": [
+                    {
+                        "prior_winners": prior_winners[:8],
+                        "note": "never_use_as_supplier_contacts",
+                    }
+                ],
+            },
+        )
+    else:
+        _set("previous_winning_contractor", checks.get("competitive"))
+
+    value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+    commercial_hits = []
+    if isinstance(dual.get("commercial_prices"), list):
+        commercial_hits.extend([x for x in dual.get("commercial_prices") if isinstance(x, dict)])
+    cmp_ = raw.get("commercial_market_pricing") if isinstance(raw.get("commercial_market_pricing"), dict) else {}
+    if isinstance(cmp_.get("hits"), list):
+        commercial_hits.extend([x for x in cmp_.get("hits") if isinstance(x, dict)])
+    if commercial_hits:
+        _set(
+            "commercial_pricing_research",
+            {
+                "status": "pass",
+                "detail": "commercial_benchmark_hits",
+                "evidence": [{"hit": commercial_hits[0], "count": len(commercial_hits)}],
+            },
+        )
+    elif value.get("class") or checks.get("value") or checks.get("supplier"):
+        # Searched path without firm commercial unit prices — unavailable is OK when profit exists.
+        _set(
+            "commercial_pricing_research",
+            checks.get("supplier")
+            or checks.get("value")
+            or {
+                "status": "unavailable",
+                "detail": "commercial_pricing_searched_no_firm_unit_price",
+                "evidence": [{"value_class": value.get("class")}],
+            },
+        )
+    else:
+        _set("commercial_pricing_research", checks.get("supplier") or checks.get("value"))
     # Supplier identification leads (name + contact/catalog) count as verified ID;
     # firm quotes are Sam's Quote Ready step, not this gate.
     # Prior award winners are never treated as prospective supplier contacts.
@@ -513,8 +698,37 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
         )
     else:
         _set("verified_suppliers", checks.get("supplier"))
-    _set("potential_profitability", checks.get("prelim_financial") or checks.get("value"))
-    _set("prelim_financing_feasibility", checks.get("prelim_financial"))
+
+    if value.get("amount") not in (None, "") or value.get("class") in {
+        "supported_preliminary_estimate",
+        "supported_estimate",
+        "value_known",
+    }:
+        _set(
+            "potential_profitability",
+            {
+                "status": "pass",
+                "detail": "value_research_estimate",
+                "evidence": [
+                    {
+                        "amount": value.get("amount"),
+                        "class": value.get("class"),
+                        "source": value.get("source"),
+                    }
+                ],
+            },
+        )
+        _set(
+            "prelim_financing_feasibility",
+            {
+                "status": "pass",
+                "detail": "prelim_value_present_for_financing_screen",
+                "evidence": [{"amount": value.get("amount"), "class": value.get("class")}],
+            },
+        )
+    else:
+        _set("potential_profitability", checks.get("prelim_financial") or checks.get("value"))
+        _set("prelim_financing_feasibility", checks.get("prelim_financial"))
 
     # Pause / resume metadata from advanced queue + package budget
     paused = None
