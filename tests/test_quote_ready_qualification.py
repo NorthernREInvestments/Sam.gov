@@ -218,6 +218,26 @@ def test_sticky_quote_ready_cleared_by_qualification():
     assert is_quote_ready(opp) is False
 
 
+def test_sealing_cmpd_title_abbreviation_is_chemical():
+    opp = _opp(
+        title="SEALING CMPD",
+        set_aside="SMALL BUSINESS SET-ASIDE",
+        raw_evidence={"doc_capture": {"extracted_text": "NSN SEALING CMPD"}},
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert any(x["code"] == "chemical_commodity" for x in q["nogo"])
+
+
+def test_goo_gone_is_chemical():
+    opp = _opp(
+        title="GOO GONE",
+        set_aside="SMALL BUSINESS SET-ASIDE",
+        raw_evidence={"doc_capture": {"extracted_text": "GOO GONE adhesive remover"}},
+    )
+    q = evaluate_quote_ready_qualification(opp)
+    assert any(x["code"] == "chemical_commodity" for x in q["nogo"])
+
+
 def test_pr16378658_sf18_is_not_set_aside_nogo():
     """SAM/SF-18: THIS RFQ _ IS x IS NOT A SMALL BUSINESS SET-ASIDE → not Quote Ready."""
     opp = _opp(

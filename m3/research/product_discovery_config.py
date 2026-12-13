@@ -142,8 +142,9 @@ _EXCLUDED_SCOPE_RE = _re.compile(
     r"\bsodium\s+hypochlorite\b|\bcleaning\s+chemicals?\b|"
     # Owner master directive: no chemicals. Sealing compounds / aerospace
     # sealants (e.g. PR-1664) are chemical commodities, not hardware seals/gaskets.
-    r"\bsealing\s+compounds?\b|\bsealants?\b|\bpolysulfide\b|"
+    r"\bsealing\s+(?:compounds?|cmpd\.?|comp\.?)\b|\bsealants?\b|\bpolysulfide\b|"
     r"\baerospace\s+sealant\b|\badhesive\s+compounds?\b|"
+    r"\bgoo\s+gone\b|\badhesive\s+removers?\b|\bsolvent\s+cleaners?\b|"
     # Bulk oils / lubricants (chemical commodities, not equipment).
     r"\blubricants?\b|\bmotor\s+oils?\b|\bengine\s+oils?\b|"
     r"\bfluids?\s+and\s+lubricants?\b|\bhydraulic\s+fluids?\b|"

@@ -92,13 +92,16 @@ _JCP_RE = re.compile(
 # --- Chemicals beyond the word "chemical" -----------------------------------
 _CHEMICAL_PRODUCT_RE = re.compile(
     r"(?i)("
-    r"\bsealing\s+compounds?\b|"
+    r"\bsealing\s+(?:compounds?|cmpd\.?|comp\.?)\b|"
     r"\bsealants?\b|"
     r"\bpolysulfide\b|"
     r"\bPR-?1664[A-Z]?\b|"
     r"\bPR-?2414[A-Z]?\b|"
     r"\baerospace\s+sealant\b|"
-    r"\badhesive\s+compounds?\b"
+    r"\badhesive\s+compounds?\b|"
+    r"\bgoo\s+gone\b|"
+    r"\badhesive\s+removers?\b|"
+    r"\bsolvent\s+cleaners?\b"
     r")"
 )
 
