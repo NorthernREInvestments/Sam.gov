@@ -248,6 +248,72 @@ def excluded_milspec_aircraft_reason(*texts: Any) -> str | None:
     return hard_to_source_part_reason(*texts)
 
 
+# Packaging / marking MIL-STDs appear in almost every DoD PDF — not the buy.
+_PACKAGING_MILSTD_RE = _re.compile(
+    r"(?i)\bmil[\s-]?std(?:ard)?[\s-]?(?:129|130|2073|1686|461|810)[a-z]?\b"
+)
+_DOC_HARD_PART_RE = _re.compile(
+    r"(?i)("
+    r"\bmil[\s-]?spec(?:ification)?s?\b|"
+    r"\bmil[\s-]?prf[\s-]?\d+\b|"
+    r"\bmil[\s-]?dtl[\s-]?\d+\b|"
+    r"\bqpl\b|\bqualified\s+products?\s+list\b|"
+    r"\bdscc\s+drawing\b|"
+    r"\bsource[\s-]?controlled\b|"
+    r"\bno\s+commercial\s+(?:equivalent|substitute|alt(?:ernate)?)\b|"
+    r"\boe?m[\s-]?only\b|\bproprietary\s+part\b|"
+    r"\bexact\s+(?:oem|manufacturer)\s+part\s+only\b"
+    r")"
+)
+# MIL-STD / MS drawing in body only when tied to the part being bought.
+_DOC_MILSTD_NEAR_PART_RE = _re.compile(
+    r"(?i)(?:"
+    r"(?:mil[\s-]?std(?:ard)?[\s-]?\d+[a-z]?|ms\s*\d{4,5})"
+    r".{0,40}"
+    r"(?:o[\s-]?ring|packing|seal|gasket|part\s+number|nsn|p/?n\b)|"
+    r"(?:o[\s-]?ring|packing|seal|gasket|part\s+number|nsn|p/?n\b)"
+    r".{0,40}"
+    r"(?:mil[\s-]?std(?:ard)?[\s-]?\d+[a-z]?|ms\s*\d{4,5})"
+    r")"
+)
+
+
+def hard_to_source_from_free_docs(
+    title: str = "",
+    doc_text: str = "",
+    *,
+    delivery_location: str = "",
+) -> str | None:
+    """Post-PDF/portal free extract: catch hard-to-source + overseas ship-to.
+
+    Title screen may miss these; once free doc text exists we re-check. Ignores
+    common packaging MIL-STD boilerplate that appears in almost every DoD PDF.
+    """
+    title = str(title or "")
+    head = str(doc_text or "")[:16000]
+    # Strip packaging/marking standards so they do not trip mil-std rejects.
+    scrubbed = _PACKAGING_MILSTD_RE.sub(" ", head)
+    # Title first (high signal).
+    hit = hard_to_source_part_reason(title)
+    if hit:
+        return hit
+    air = _AIRCRAFT_PLATFORM_RE.search(scrubbed)
+    if air:
+        return f"hard_to_source:{air.group(0).lower()}"
+    hard = _DOC_HARD_PART_RE.search(scrubbed)
+    if hard:
+        return f"hard_to_source:{hard.group(0).lower()}"
+    near = _DOC_MILSTD_NEAR_PART_RE.search(scrubbed)
+    if near:
+        return f"hard_to_source:{near.group(0).lower()[:80]}"
+    overseas = overseas_shipping_reject_reason(
+        title, delivery_location, scrubbed[:6000]
+    )
+    if overseas:
+        return overseas
+    return None
+
+
 def overseas_shipping_reject_reason(*texts: Any) -> str | None:
     """Reject clear overseas / OCONUS-only ship-to. Domestic US PoP stays in."""
     blob = " ".join(str(t or "") for t in texts)

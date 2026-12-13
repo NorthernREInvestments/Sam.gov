@@ -115,3 +115,29 @@ def test_hard_to_source_and_overseas_scope():
     assert overseas_shipping_reject_reason("Ship to APO AE 09094")
     assert overseas_shipping_reject_reason("Deliver to Denver, CO 80202") is None
     assert excluded_scope_reason("Generators FOB Destination Fort Bragg, NC") is None
+
+
+def test_hard_to_source_from_free_docs_ignores_packaging_milstd():
+    from m3.research.product_discovery_config import hard_to_source_from_free_docs
+
+    # Common DoD packaging boilerplate must not kill a commercial buy.
+    assert (
+        hard_to_source_from_free_docs(
+            "Commercial O-Ring Assortment",
+            "Marking shall be in accordance with MIL-STD-129. Pack per MIL-STD-2073.",
+        )
+        is None
+    )
+    # Platform / mil-spec in the free PDF text still kills.
+    assert hard_to_source_from_free_docs(
+        "Packing",
+        "This solicitation is for C-130 aircraft parts kit NSN 1234.",
+    )
+    assert hard_to_source_from_free_docs(
+        "Seal",
+        "Item is source controlled. No commercial equivalent authorized.",
+    )
+    assert hard_to_source_from_free_docs(
+        "Supplies",
+        "Ship to: Ramstein AB, Germany",
+    )

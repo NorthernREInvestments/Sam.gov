@@ -6,6 +6,7 @@ Concise running log of material product changes. Prefer updating this file over 
 
 - Owner rule: commercially available products stay in; very specific / hard-to-source parts are out (mil-spec, aircraft-platform, source-controlled, no commercial equivalent).
 - Also rejects clear OCONUS/overseas-only ship-to. General O-rings / COTS commodity parts stay in.
+- Title screen may miss these; free PDF/portal extract re-checks and parks before OpenAI (ignores packaging MIL-STD boilerplate).
 - Re-screens prior retains that match these patterns so they stop burning paid work.
 
 ## 2026-12-12 — Unblock PDF burn for inventored file seats

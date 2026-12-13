@@ -1676,10 +1676,102 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
     return None
 
 
+def _park_hard_to_source_from_free_docs(
+    opp: Opportunity,
+    *,
+    doc_text: str,
+    delivery_location: str | None = None,
+) -> dict[str, Any] | None:
+    """After free PDF/portal text: stop spends on hard-to-source / overseas-only.
+
+    Title screen can miss these; free doc extract is the second gate before
+    OpenAI. Returns a step result dict when parked, else None.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from m3.research.product_discovery_config import hard_to_source_from_free_docs
+
+    if not str(doc_text or "").strip() and not str(delivery_location or "").strip():
+        return None
+    reason = hard_to_source_from_free_docs(
+        str(opp.display_title or opp.title or ""),
+        str(doc_text or ""),
+        delivery_location=str(delivery_location or ""),
+    )
+    if not reason:
+        return None
+    raw = dict(_raw(opp))
+    stamp = {
+        "at": _utc(),
+        "result": "reject",
+        "reason": reason,
+        "source": "free_doc_extract",
+        "attachments_required": False,
+    }
+    raw["title_screen"] = stamp
+    raw["disposition"] = {**(raw.get("disposition") or {}), **stamp}
+    raw["archived_reason"] = f"free_doc_scope:{reason}"[:160]
+    dc = dict(raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {})
+    dc.update(
+        {
+            "at": _utc(),
+            "status": "skipped_not_product_or_out_of_scope",
+            "scope_reject": reason,
+            "scope_reject_source": "free_doc_extract",
+            "text_chars": len(str(doc_text or "")),
+        }
+    )
+    raw["doc_capture"] = dc
+    pipe = dict(raw.get(PIPELINE_KEY) or {})
+    pipe["next_action"] = ACTION_DONE
+    pipe["outstanding"] = []
+    completed = list(pipe.get("completed") or [])
+    for tok in (ACTION_DOC_CAPTURE, ACTION_DONE):
+        if tok not in completed:
+            completed.append(tok)
+    pipe["completed"] = completed
+    raw[PIPELINE_KEY] = pipe
+    prev = opp.status
+    if str(prev or "") != "pursuing":
+        opp.status = "archived"
+        hist = list(raw.get("status_history") or [])
+        hist.append(
+            {
+                "at": _utc(),
+                "from": prev,
+                "to": "archived",
+                "reason": f"free_doc_scope:{reason}"[:160],
+            }
+        )
+        raw["status_history"] = hist[-30:]
+    opp.raw_evidence = raw
+    try:
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
+    try:
+        from m3.research.funnel_cohort import release_from_funnel
+
+        release_from_funnel(opp, reason="hard_to_source_free_docs")
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "action": ACTION_DOC_CAPTURE,
+        "skipped": True,
+        "status": "skipped_not_product_or_out_of_scope",
+        "reason": reason,
+        "parked": True,
+    }
+
+
 def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
     """Hard owner scope: chemicals, perishables, license-gated work."""
     from m3.research.opportunity_checklist_triage import perishable_food_reason
-    from m3.research.product_discovery_config import excluded_scope_reason
+    from m3.research.product_discovery_config import (
+        excluded_scope_reason,
+        hard_to_source_from_free_docs,
+    )
 
     raw = _raw(opp)
     blob = _pursuit_text_blob(opp, include_summary=True)
@@ -1687,6 +1779,17 @@ def _scope_and_license_blockers(opp: Opportunity) -> list[str]:
     scope = excluded_scope_reason(blob) or perishable_food_reason(blob)
     if scope:
         out.append(scope)
+    # Free PDF/portal extract uses a doc-aware checker (ignores packaging MIL-STDs).
+    dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    extracted = str(dc.get("extracted_text") or "")
+    if extracted:
+        doc_scope = hard_to_source_from_free_docs(
+            str(opp.display_title or opp.title or ""),
+            extracted,
+            delivery_location=str(dc.get("delivery_location") or ""),
+        )
+        if doc_scope and doc_scope not in out:
+            out.append(doc_scope)
     # Bare milk commodities that regex lists can miss in short titles.
     if re.search(r"(?i)\bmilk\b", blob) and not re.search(
         r"(?i)milk\s+(?:crate|jug|carton|dispenser|cooler)\b", blob
@@ -1905,7 +2008,15 @@ def doc_research_base_criteria(opp: Opportunity) -> dict[str, Any]:
     )
     # Title classifier overrides a stale product_supply / openai_product_fit label.
     if title_block or any(
-        str(b).startswith(("excluded_scope:", "perishable_food:", "license_"))
+        str(b).startswith(
+            (
+                "excluded_scope:",
+                "perishable_food:",
+                "license_",
+                "hard_to_source:",
+                "overseas_shipping:",
+            )
+        )
         or b == "known_disqualifying_obligation"
         for b in blockers
     ):
@@ -3215,6 +3326,19 @@ def apply_external_portal_evidence(
     except Exception:
         pass
 
+    if evidence:
+        parked = _park_hard_to_source_from_free_docs(
+            opp,
+            doc_text=str(evidence),
+            delivery_location=str(
+                (result.get("ship_to") or result.get("delivery_location") or "")
+            ),
+        )
+        if parked:
+            parked["sam_api_credits_used"] = 0
+            parked["portal"] = research
+            return parked
+
     # Rebuild hist profile + value from existing unit $ now that qty may exist.
     hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
     if int(hist.get("usable_unit_prices") or 0) > 0:
@@ -3851,6 +3975,8 @@ def apply_notice_description_evidence(opp: Opportunity) -> dict[str, Any]:
     if text and not raw.get("what_they_want"):
         raw["what_they_want"] = text[:160]
 
+    if text:
+        capture["extracted_text"] = text[:20000]
     raw["doc_capture"] = capture
     raw["notice_description"] = {
         "at": _utc(),
@@ -3861,6 +3987,14 @@ def apply_notice_description_evidence(opp: Opportunity) -> dict[str, Any]:
         "store": fetched.get("store"),
     }
     opp.raw_evidence = raw
+    if text:
+        parked = _park_hard_to_source_from_free_docs(
+            opp,
+            doc_text=text,
+            delivery_location=str(ident.get("delivery_location_extracted") or ""),
+        )
+        if parked:
+            return parked
 
     hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
     if int(hist.get("usable_unit_prices") or 0) > 0:
@@ -5316,6 +5450,8 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         "delivery_location": ident.get("delivery_location_extracted"),
         "published_estimates": estimates,
     }
+    if text:
+        capture["extracted_text"] = text[:20000]
     raw = _raw(opp)
     raw["doc_capture"] = capture
     if estimates:
@@ -5361,6 +5497,14 @@ def _step_doc_capture(db: Session, opp: Opportunity) -> dict[str, Any]:
         )
         raw["dual_pass"] = dual
     opp.raw_evidence = raw
+    # Free PDF pass: catch hard-to-source / overseas that title screen missed.
+    parked = _park_hard_to_source_from_free_docs(
+        opp,
+        doc_text=text,
+        delivery_location=str(ident.get("delivery_location_extracted") or ""),
+    )
+    if parked:
+        return parked
     _refresh_display_title(opp)
     _refresh_ui_fields_after_docs(opp)
     # Docs researched but no firm product qty:
