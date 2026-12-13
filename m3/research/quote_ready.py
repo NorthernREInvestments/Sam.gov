@@ -162,10 +162,10 @@ def build_quote_package(opp: Opportunity) -> dict[str, Any]:
     ][:40]
 
     sr = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
-    suppliers = sr.get("candidates") or sr.get("suppliers") or []
+    suppliers = sr.get("candidates") or sr.get("suppliers") or sr.get("matches") or []
     if isinstance(suppliers, dict):
-        suppliers = suppliers.get("candidates") or []
-    suppliers = [s for s in suppliers if isinstance(s, dict)][:12]
+        suppliers = suppliers.get("candidates") or suppliers.get("matches") or []
+    suppliers = [s for s in suppliers if isinstance(s, dict)][:20]
 
     # Prior award winners from comparable procurements are never outreach targets.
     winners_excluded: list[dict[str, Any]] = []
@@ -179,7 +179,10 @@ def build_quote_package(opp: Opportunity) -> dict[str, Any]:
         competitive = (
             raw.get("competitive_intel") if isinstance(raw.get("competitive_intel"), dict) else {}
         )
-        winners = collect_prior_award_winners(hist, competitive)
+        hist_pricing = (
+            raw.get("historical_pricing") if isinstance(raw.get("historical_pricing"), dict) else {}
+        )
+        winners = collect_prior_award_winners(hist, competitive, hist_pricing)
         filtered = filter_suppliers_excluding_prior_winners(suppliers, winners)
         suppliers = [s for s in filtered.get("suppliers") or [] if isinstance(s, dict)][:12]
         winners_excluded = list(filtered.get("excluded") or [])

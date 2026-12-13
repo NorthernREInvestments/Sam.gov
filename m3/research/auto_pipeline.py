@@ -4404,6 +4404,31 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
 
     matches = match_suppliers_for_opportunity(db, opp, limit=20)
     raw = _raw(opp)
+    # Prior award winners are competitive intel only — never outreach / quote targets.
+    try:
+        from m3.research.historical_comparison_policy import (
+            collect_prior_award_winners,
+            filter_suppliers_excluding_prior_winners,
+        )
+
+        hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+        competitive = (
+            raw.get("competitive_intel") if isinstance(raw.get("competitive_intel"), dict) else {}
+        )
+        winners = collect_prior_award_winners(
+            hist,
+            competitive,
+            raw.get("historical_pricing") if isinstance(raw.get("historical_pricing"), dict) else {},
+        )
+        filtered = filter_suppliers_excluding_prior_winners(matches, winners)
+        matches = [m for m in (filtered.get("suppliers") or []) if isinstance(m, dict)]
+        raw["_supplier_prior_winner_exclusions"] = {
+            "excluded": filtered.get("excluded") or [],
+            "excluded_count": int(filtered.get("excluded_count") or 0),
+            "policy": filtered.get("policy"),
+        }
+    except Exception:
+        pass
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     line_items = [ln for ln in (dual.get("line_items") or []) if isinstance(ln, dict)]
     mpn = _opportunity_mpn(opp)

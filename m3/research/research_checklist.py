@@ -472,8 +472,29 @@ def sync_checklist_from_evidence(opp: Opportunity) -> dict[str, Any]:
     _set("commercial_pricing_research", checks.get("supplier") or checks.get("value"))
     # Supplier identification leads (name + contact/catalog) count as verified ID;
     # firm quotes are Sam's Quote Ready step, not this gate.
+    # Prior award winners are never treated as prospective supplier contacts.
     supplier_research = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
     matches = supplier_research.get("matches") if isinstance(supplier_research.get("matches"), list) else []
+    try:
+        from m3.research.historical_comparison_policy import (
+            collect_prior_award_winners,
+            filter_suppliers_excluding_prior_winners,
+        )
+
+        hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+        competitive = (
+            raw.get("competitive_intel") if isinstance(raw.get("competitive_intel"), dict) else {}
+        )
+        winners = collect_prior_award_winners(
+            hist,
+            competitive,
+            raw.get("historical_pricing") if isinstance(raw.get("historical_pricing"), dict) else {},
+        )
+        matches = list(
+            filter_suppliers_excluding_prior_winners(matches, winners).get("suppliers") or []
+        )
+    except Exception:
+        pass
     usable_suppliers = [
         m
         for m in matches
