@@ -146,6 +146,29 @@ def cheap_screen_item(item: dict[str, Any], *, min_lead_days: int = 5) -> dict[s
     except Exception:
         pass
 
+    # Overseas / OCONUS-only ship-to — need a domestic US delivery point.
+    try:
+        from m3.research.product_discovery_config import overseas_shipping_reject_reason
+
+        ship_blob = " ".join(
+            str(item.get(k) or "")
+            for k in (
+                "title",
+                "description_text",
+                "body_text",
+                "geo_location",
+                "geo_state",
+                "pop_street",
+                "pop_zip",
+                "place_of_performance",
+            )
+        )
+        overseas = overseas_shipping_reject_reason(ship_blob)
+        if overseas:
+            return {**base, "result": RESULT_REJECT, "reason": overseas}
+    except Exception:
+        pass
+
     return {**base, "result": RESULT_RETAIN, "reason": "passed_cheap_screen"}
 
 
@@ -199,15 +222,21 @@ def _opp_screen_item(opp: Any) -> dict[str, Any]:
         "procurement_type": getattr(opp, "procurement_type", None),
         "set_aside": getattr(opp, "set_aside", None) or raw.get("set_aside"),
         "description_text": raw.get("description_text") or raw.get("body_text") or "",
+        "geo_state": raw.get("geo_state") or getattr(opp, "geo_state", None),
+        "geo_location": raw.get("geo_location") or raw.get("place_of_performance"),
+        "pop_street": raw.get("pop_street"),
+        "pop_zip": raw.get("pop_zip"),
     }
 
 
 def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
     """Archive clear out-of-wheelhouse titles using sheet fields only (no attachments).
 
-    Owner rule: title/notice type/deadline/set-aside are enough to reject services,
-    construction, sources-sought, fuel/chem, and short-lead seats before burning
-    doc-capture credits. Ambiguous → stamp pending, leave active.
+    Owner rule: title/notice type/deadline/set-aside/PoP are enough to reject
+    services, construction, sources-sought, fuel/chem, mil-spec/aircraft parts,
+    overseas-only ship-to, and short-lead seats before burning doc-capture
+    credits. Commercial commodity parts (e.g. general O-rings) stay in.
+    Ambiguous → stamp pending, leave active.
     """
     from sqlalchemy.orm.attributes import flag_modified
 
@@ -228,6 +257,8 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
     try:
         from sqlalchemy import text as _sql_text
 
+        # Unscreened first; also re-check retain seats that look mil-spec /
+        # aircraft / overseas so prior retains don't keep burning paid work.
         id_rows = db.execute(
             _sql_text(
                 """
@@ -235,12 +266,38 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
                 from opportunities
                 where coalesce(status, '') = any(:active)
                   and deadline_at is not null
-                  and coalesce(raw_evidence->'title_screen'->>'at', '') = ''
-                order by deadline_at asc nulls last
+                  and (
+                    coalesce(raw_evidence->'title_screen'->>'at', '') = ''
+                    or (
+                      coalesce(raw_evidence->'title_screen'->>'result', '')
+                        in ('retain', 'pending_verification', '')
+                      and (
+                        coalesce(title, '') ~* :mil_air
+                        or coalesce(title, '') ~* :overseas
+                        or coalesce(raw_evidence->>'geo_location', '') ~* :overseas
+                        or coalesce(raw_evidence->>'description_text', '') ~* :overseas
+                      )
+                    )
+                  )
+                order by
+                  case when coalesce(raw_evidence->'title_screen'->>'at', '') = ''
+                       then 0 else 1 end,
+                  deadline_at asc nulls last
                 limit :lim
                 """
             ),
-            {"active": list(_SCREEN_STATUSES), "lim": lim},
+            {
+                "active": list(_SCREEN_STATUSES),
+                "lim": lim,
+                "mil_air": (
+                    r"(C-?130|C-?17|F-?15|F-?16|F-?35|airframe|aircraft\s+parts?|"
+                    r"mil[\s-]?spec|mil[\s-]?std|QPL\b|helicopter\s+parts?)"
+                ),
+                "overseas": (
+                    r"(OCONUS|overseas|Ramstein|Kadena|Yokota|APO\s+AE|FPO\s+AP|"
+                    r"\bGermany\b|\bJapan\b|\bKorea\b|\bGuam\b|\bOkinawa\b)"
+                ),
+            },
         ).fetchall()
         ids = [r[0] for r in id_rows if r and r[0]]
         rows = (
@@ -254,7 +311,8 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
 
             item = _opp_screen_item(opp)
             title = str(item.get("title") or "")
-            hard = listing_title_hard_reject(title)
+            summary = str(item.get("description_text") or "")
+            hard = listing_title_hard_reject(title, summary)
             past = past_deadline_scrap_reason(item)
             disp = cheap_screen_item(item, min_lead_days=min_lead_days())
 

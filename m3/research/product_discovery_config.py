@@ -161,9 +161,109 @@ _FUEL_HARDWARE_RE = _re.compile(
 )
 
 
-def excluded_scope_reason(*texts: Any) -> str | None:
-    """Owner commodity scope: no chemical or bulk-fuel buys (perishables too)."""
+# Owner 2026-12-12: mil-spec / aircraft-platform parts are out. Commercial
+# commodity parts (general O-rings, COTS seals/gaskets) stay in.
+_MILSPEC_PART_RE = _re.compile(
+    r"(?i)("
+    r"\bmil[\s-]?spec(?:ification)?s?\b|"
+    r"\bmil[\s-]?std(?:ard)?[\s-]?\d+\b|"
+    r"\bmil[\s-]?prf[\s-]?\d+\b|"
+    r"\bmil[\s-]?dtl[\s-]?\d+\b|"
+    r"\bqpl\b|\bqualified\s+products?\s+list\b|"
+    r"\bdscc\s+drawing\b|\bms\s*\d{4,5}\b"
+    r")"
+)
+_AIRCRAFT_PLATFORM_RE = _re.compile(
+    r"(?i)("
+    r"\bC-?130\b|\bC-?17\b|\bC-?5\b|\bKC-?135\b|\bKC-?46\b|"
+    r"\bF-?15\b|\bF-?16\b|\bF-?18\b|\bF/A-?18\b|\bF-?22\b|\bF-?35\b|"
+    r"\bB-?1\b|\bB-?2\b|\bB-?52\b|\bA-?10\b|\bUH-?60\b|\bAH-?64\b|"
+    r"\bCH-?47\b|\bV-?22\b|\bP-?8\b|\bE-?3\b|"
+    r"\bairframe\b|\baircraft\s+parts?\b|\bhelicopter\s+parts?\b|"
+    r"\bavionics\s+(?:module|lru|box)\b|"
+    r"\bnaval\s+aircraft\b|\bmilitary\s+aircraft\b"
+    r")"
+)
+# Clear overseas / OCONUS ship-to — M3 needs a US domestic delivery point.
+# US states/territories with normal domestic freight (incl. AK/HI/PR) stay in;
+# foreign countries + classic OCONUS bases / APO-FPO are out.
+_OVERSEAS_SHIP_RE = _re.compile(
+    r"(?i)("
+    r"\boconus\b|\boutside\s+(?:the\s+)?(?:continental\s+)?(?:u\.?s\.?|united\s+states)\b|"
+    r"\boverseas\s+(?:shipment|delivery|destination|ship(?:ping)?|location)\b|"
+    r"\bship(?:ping)?\s+overseas\b|\bdeliver(?:y|ed)?\s+overseas\b|"
+    r"\b(?:ship|deliver)(?:ing|y)?\s+to\s+(?:apo|fpo|dpo)\b|"
+    r"\b(?:apo|fpo|dpo)\s*(?:ae|ap|aa)?\s*\d{5}\b|"
+    r"\bkadena\b|\bramstein\b|\byokota\b|\bmisawa\b|\bosan\b|\bkunsan\b|"
+    r"\blakenheath\b|\baviano\b|\bspangdahlem\b|"
+    r"\bgermany\b|\bjapan\b|\bsouth\s+korea\b|\brepublic\s+of\s+korea\b|"
+    r"\bitaly\b|\bunited\s+kingdom\b|\bengland\b|"
+    r"\bguam\b|\bokinawa\b|\bdjibouti\b|"
+    r"\bbahrain\b|\bqatar\b|\bkuwait\b|\biraq\b|\bafghanistan\b|"
+    r"\bphilippines\b|\bsingapore\b|\baustralia\b|\bcanada\b"
+    r")"
+)
+# Domestic US signal — when present with overseas ambiguity, prefer retain/pending.
+_DOMESTIC_SHIP_RE = _re.compile(
+    r"(?i)("
+    r"\bconus\b|\bcontinental\s+u\.?s\.?\b|"
+    r"\b(?:fob|ship(?:ping)?|deliver(?:y|ed)?)\s+(?:to\s+)?(?:u\.?s\.?a?\.?|united\s+states)\b|"
+    r"\b\d{5}(?:-\d{4})?\b|"  # ZIP
+    r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|"
+    r"MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|"
+    r"UT|VT|VA|WA|WV|WI|WY|DC)\b"
+    r")"
+)
+
+
+def excluded_milspec_aircraft_reason(*texts: Any) -> str | None:
+    """Reject mil-spec / aircraft-platform parts; keep commercial commodity parts."""
     blob = " ".join(str(t or "") for t in texts)
+    if not blob.strip():
+        return None
+    air = _AIRCRAFT_PLATFORM_RE.search(blob)
+    if air:
+        return f"milspec_aircraft:{air.group(0).lower()}"
+    mil = _MILSPEC_PART_RE.search(blob)
+    if mil:
+        # Plain commercial O-ring / COTS wording without mil callout nearby is OK;
+        # an explicit mil-spec / MS drawing still kills even for seals.
+        return f"milspec_aircraft:{mil.group(0).lower()}"
+    return None
+
+
+def overseas_shipping_reject_reason(*texts: Any) -> str | None:
+    """Reject clear overseas / OCONUS-only ship-to. Domestic US PoP stays in."""
+    blob = " ".join(str(t or "") for t in texts)
+    if not blob.strip():
+        return None
+    hit = _OVERSEAS_SHIP_RE.search(blob)
+    if not hit:
+        return None
+    matched = hit.group(0).lower()
+    # APO/FPO/DPO and named OCONUS bases are hard rejects — ZIP-looking APO
+    # codes must not count as a domestic US ship point.
+    if _re.search(r"(?i)\b(apo|fpo|dpo|oconus|kadena|ramstein|yokota|misawa|osan)\b", matched):
+        return f"overseas_shipping:{matched}"
+    # If we also see a clear CONUS/US state ship point, do not hard-kill
+    # (multi-destination buys with a domestic option).
+    if _DOMESTIC_SHIP_RE.search(blob) and not _re.search(
+        r"(?i)\boconus\s+only\b|\boverseas\s+only\b|\bno\s+conus\b",
+        blob,
+    ):
+        return None
+    return f"overseas_shipping:{matched}"
+
+
+def excluded_scope_reason(*texts: Any) -> str | None:
+    """Owner commodity scope: no chemical, bulk-fuel, mil-spec/aircraft, or overseas-only."""
+    blob = " ".join(str(t or "") for t in texts)
+    mil = excluded_milspec_aircraft_reason(blob)
+    if mil:
+        return mil
+    overseas = overseas_shipping_reject_reason(blob)
+    if overseas:
+        return overseas
     if _FUEL_HARDWARE_RE.search(blob):
         # Hardware titles may still mention "fuel" — only kill true chemicals here.
         m = _re.search(

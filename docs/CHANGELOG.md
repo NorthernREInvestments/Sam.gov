@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — No mil-spec/aircraft parts; no overseas-only ship-to
+
+- Cheap title/sheet screen rejects mil-spec and aircraft-platform parts (e.g. C-130) and clear OCONUS/overseas destinations.
+- Commercial commodity parts (general O-rings, COTS seals/gaskets) stay in when no mil/aircraft markers.
+- Re-screens prior retains that match these patterns so they stop burning paid work.
+
 ## 2026-12-12 — Unblock PDF burn for inventored file seats
 
 - Advanced-queue cap (25) was blocking hundreds of `queued_retrieval_pending` PDF downloads. Ready file seats now download without waiting for free deep-research slots.

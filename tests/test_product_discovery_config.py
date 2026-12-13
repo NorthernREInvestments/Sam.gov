@@ -87,3 +87,28 @@ def test_excluded_scope_reason_hits_owner_exclusions():
     assert excluded_scope_reason("Portable Air Conditioners") is None
     assert excluded_scope_reason("Generator, 400 Amp, DC") is None
     assert excluded_scope_reason("Circuit Breaker, 100A") is None
+
+
+def test_milspec_aircraft_and_overseas_scope():
+    from m3.research.product_discovery_config import (
+        excluded_milspec_aircraft_reason,
+        excluded_scope_reason,
+        overseas_shipping_reject_reason,
+    )
+
+    # Aircraft / mil-spec out.
+    assert excluded_milspec_aircraft_reason("C-130 Aircraft Parts Kit")
+    assert excluded_milspec_aircraft_reason("Landing Gear for C130")
+    assert excluded_milspec_aircraft_reason("MIL-SPEC Packing Seal")
+    assert excluded_milspec_aircraft_reason("O-Ring per MIL-STD-417")
+    assert excluded_scope_reason("F-16 Avionics Module LRU")
+    # Commercial commodity parts stay in.
+    assert excluded_milspec_aircraft_reason("O-Ring, Packing, Commercial") is None
+    assert excluded_milspec_aircraft_reason("Commercially Available Gasket Assortment") is None
+    assert excluded_scope_reason("O-Ring Kit, Various Sizes") is None
+    # Overseas / OCONUS ship-to out; domestic US stays in.
+    assert overseas_shipping_reject_reason("Ship to Ramstein AB, Germany")
+    assert overseas_shipping_reject_reason("Delivery OCONUS Japan")
+    assert overseas_shipping_reject_reason("Ship to APO AE 09094")
+    assert overseas_shipping_reject_reason("Deliver to Denver, CO 80202") is None
+    assert excluded_scope_reason("Generators FOB Destination Fort Bragg, NC") is None
