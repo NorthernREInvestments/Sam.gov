@@ -97,7 +97,8 @@ def listing_title_hard_reject(title: str, summary: str = "") -> str | None:
         r"(?i)\b("
         r"pest\s+control\s+services?|professional\s+services?|consulting\s+services?|"
         r"janitorial\s+services?|staffing\s+services?|maintenance\s+services?|"
-        r"repair\s+services?|cleaning\s+services?|managed\s+services?"
+        r"repair\s+services?|cleaning\s+services?|managed\s+services?|"
+        r"rental\s+services?|uniform\s+rental|laundry\s+services?"
         r")\b",
         blob,
     ) and not product_supply_signal:
@@ -105,13 +106,21 @@ def listing_title_hard_reject(title: str, summary: str = "") -> str | None:
     if re.search(
         r"(?i)\b("
         r"construction(?:\s+services?)?|site\s+grading|erosion\s+control|"
-        r"demolition|paving|renovation|roofing|design[\s-]?build|"
-        r"road\s+reconstruction|bridge\s+repair|highway\s+repair"
+        r"demolition|paving|renovation|remodel(?:ing)?|restroom|"
+        r"roofing|design[\s-]?build|"
+        r"road\s+reconstruction|bridge\s+repair|highway\s+repair|"
+        r"interior\s+renovations?"
         r")\b",
         blob,
     ) and not product_supply_signal:
         return "confirmed_construction_title"
-    if re.search(r"(?i)\b(lease\s+of|rental\s+of|equipment\s+rental|land\s+lease)\b", blob) and not product_supply_signal:
+    # Leading "Construction-" agency shells (e.g. Construction-NUWC…-Renovations)
+    if re.search(r"(?i)^construction\b", blob) and not product_supply_signal:
+        return "confirmed_construction_title"
+    if re.search(
+        r"(?i)\b(lease\s+of|rental\s+of|equipment\s+rental|land\s+lease|uniform\s+rental)\b",
+        blob,
+    ) and not product_supply_signal:
         return "lease_or_rental_title"
     if IT_MARKERS.search(blob) and not IT_HARDWARE_MARKERS.search(blob) and not product_supply_signal:
         return "software_only_title"

@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-12 — Title screen covers researching + tighter construction/rental kills
+
+- Free title screen now includes `researching` (was saved/pursuing only — Research queue skipped).
+- Hard rejects: remodel/restroom, rental services/uniform rental, leading `Construction-`.
+
 ## 2026-12-12 — Free sol#→hex via public SAM daily CSV
 
 - Resolve solicitation numbers to real NoticeId hex by streaming GSA’s free `ContractOpportunitiesFullCSV` (0 search credits). Stamp only matched pairs; do not keep the extract.

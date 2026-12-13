@@ -43,8 +43,9 @@ def title_screen_paid_sql_clause(alias: str = "") -> str:
     )
 
 _SERVICES_RE = re.compile(
-    r"(?i)\b(services?|construction|renovation|roof(?:ing)?|install(?:ation)?|"
-    r"maintenance|training|consulting|overhaul(?!\s+parts))\b"
+    r"(?i)\b(services?|construction|renovation|remodel(?:ing)?|restroom|"
+    r"roof(?:ing)?|install(?:ation)?|"
+    r"maintenance|training|consulting|rental|overhaul(?!\s+parts))\b"
 )
 _NON_ACTIONABLE = re.compile(
     r"(?i)^(sources\s+sought|presolicitation|special\s+notice|award\s+notice|justification)$"
@@ -92,7 +93,11 @@ def cheap_screen_item(item: dict[str, Any], *, min_lead_days: int = 5) -> dict[s
         }
     # Clear service/construction title — only when unambiguous
     if _SERVICES_RE.search(title) and not re.search(r"(?i)\b(parts?\s*kit|nsn|supply|equipment)\b", title):
-        if re.search(r"(?i)\b(construction|renovation|roofing|install(?:ation)?\s+of)\b", title):
+        if re.search(
+            r"(?i)\b(construction|renovation|remodel(?:ing)?|restroom|roofing|"
+            r"rental\s+services?|uniform\s+rental|install(?:ation)?\s+of)\b",
+            title,
+        ) or re.search(r"(?i)^construction\b", title):
             return {**base, "result": RESULT_REJECT, "reason": "title_services_or_construction"}
         return {**base, "result": RESULT_PENDING, "reason": "title_may_be_services_needs_review"}
 
@@ -209,9 +214,12 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
     from m3.audit import record_audit
     from m3.db import SessionLocal
     from m3.models import Opportunity
-    from m3.provenance import ACTIVE_OPP_STATUSES
     from m3.research.commercial_criteria import listing_title_hard_reject
     from m3.research.free_source_step_pipeline import min_lead_days, past_deadline_scrap_reason
+
+    # Include researching — ACTIVE_OPP_STATUSES is saved/pursuing only, which
+    # previously let researching seats skip the free title screen entirely.
+    _SCREEN_STATUSES = ("saved", "pursuing", "researching")
 
     lim = max(1, min(int(limit or 250), 800))
     db = SessionLocal()
@@ -220,7 +228,6 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
     try:
         from sqlalchemy import text as _sql_text
 
-        active = tuple(str(s) for s in ACTIVE_OPP_STATUSES)
         id_rows = db.execute(
             _sql_text(
                 """
@@ -233,7 +240,7 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
                 limit :lim
                 """
             ),
-            {"active": list(active), "lim": lim},
+            {"active": list(_SCREEN_STATUSES), "lim": lim},
         ).fetchall()
         ids = [r[0] for r in id_rows if r and r[0]]
         rows = (
