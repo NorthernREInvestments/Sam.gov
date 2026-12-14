@@ -57,6 +57,10 @@ def product_title(opp: Opportunity) -> str:
 
 
 def is_quote_ready(opp: Opportunity) -> bool:
+    raw = _raw(opp)
+    # Explicit owner force — bypass qualification/completeness demotion.
+    if raw.get("owner_forced_quote_ready") is True:
+        return True
     try:
         from m3.research.quote_ready_qualification import evaluate_quote_ready_qualification
 
@@ -101,17 +105,21 @@ def is_quote_ready(opp: Opportunity) -> bool:
     return False
 
 
-def mark_quote_ready(opp: Opportunity, *, reason: str = "completion_audit") -> None:
+def mark_quote_ready(opp: Opportunity, *, reason: str = "completion_audit", force: bool = False) -> None:
     from m3.research.quote_ready_qualification import evaluate_quote_ready_qualification
 
     qual = evaluate_quote_ready_qualification(opp)
-    if not qual.get("ok"):
+    if not force and not qual.get("ok"):
         return
     raw = _raw(opp)
     raw[QUOTE_READY_KEY] = True
     raw["go_supplier_ready"] = True  # legacy alias
     raw["quote_ready_at"] = _utc()
     raw["quote_ready_reason"] = str(reason)[:120]
+    if force:
+        raw["owner_forced_quote_ready"] = True
+        raw["owner_forced_quote_ready_at"] = _utc()
+        raw["owner_forced_quote_ready_reason"] = str(reason)[:200]
     opp.raw_evidence = raw
     try:
         flag_modified(opp, "raw_evidence")
