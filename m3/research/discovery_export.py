@@ -74,7 +74,10 @@ def export_discovery_outcomes(
                 "disposition_result": disp.get("result") or title_screen.get("result"),
                 "disposition_reason": disp.get("reason") or title_screen.get("reason"),
                 "archived_reason": raw.get("archived_reason"),
-                "source": raw.get("discovery_source") or raw.get("source") or opp.source,
+                "source": raw.get("discovery_source")
+                or raw.get("source")
+                or getattr(opp, "source", None)
+                or getattr(opp, "discovery_source", None),
             }
         )
     payload = {
