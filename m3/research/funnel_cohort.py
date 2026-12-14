@@ -63,7 +63,8 @@ def funnel_capacity() -> int:
         workers = int(doc_capture_worker_count())
     except Exception:
         workers = 24
-    return max(12, min(500, workers * 6))
+    # ≥150% of prior workers×6 width (cap raised so 90–150 workers are not clipped).
+    return max(12, min(900, int(workers * 9)))
 
 
 def is_funnel_member(opp: Opportunity) -> bool:

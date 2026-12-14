@@ -929,7 +929,8 @@ def _run_post_acquisition_auto_pipeline(
                 adb.commit()
             except Exception:
                 adb = _revive_drain_session(adb)
-            base_focus = int(focus_limit) if focus_limit is not None else 80
+            # ≥150% of prior default focus (80 → 140).
+            base_focus = int(focus_limit) if focus_limit is not None else 140
 
             # Three lanes at once: SAM files + portal links + OpenAI dual-pass.
             # Doc admit width = funnel capacity (≈144), not workers×8 churn.
@@ -1047,12 +1048,12 @@ def _run_post_acquisition_auto_pipeline(
                 if _time.monotonic() < free_stop_at - 5:
                     _watchdog_beat("parallel_free")
                     t_free_p = _time.monotonic()
-                    free_limit = max(80, int(doc_capture_worker_count()) * 4)
+                    free_limit = max(160, int(doc_capture_worker_count()) * 6)
                     try:
                         parallel_free = run_parallel_free_research_batch(
                             limit=free_limit,
                             max_workers=None,
-                            max_steps_per_opp=4,
+                            max_steps_per_opp=6,
                             stop_at_monotonic=free_stop_at,
                         )
                     except Exception as _pf_exc:  # noqa: BLE001
@@ -1080,10 +1081,10 @@ def _run_post_acquisition_auto_pipeline(
                         round_results.append(
                             run_auto_pipeline_pass(
                                 adb,
-                                limit=max(limit, 300),
-                                max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
+                                limit=max(limit, 450),
+                                max_steps_per_opp=min(10, max(5, int(max_steps_per_opp))),
                                 allow_openai=False,
-                                focus_limit=max(200, base_focus * 4),
+                                focus_limit=max(300, base_focus * 5),
                                 worth_path_only=True,
                                 stop_at_monotonic=free_stop_at,
                             )
@@ -1109,10 +1110,10 @@ def _run_post_acquisition_auto_pipeline(
                         round_results.append(
                             run_auto_pipeline_pass(
                                 adb,
-                                limit=max(limit, 250),
-                                max_steps_per_opp=min(6, max(3, int(max_steps_per_opp))),
+                                limit=max(limit, 400),
+                                max_steps_per_opp=min(8, max(4, int(max_steps_per_opp))),
                                 allow_openai=False,
-                                focus_limit=max(150, base_focus * 3),
+                                focus_limit=max(250, base_focus * 4),
                                 worth_path_only=False,
                                 stop_at_monotonic=free_stop_at,
                             )

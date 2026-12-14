@@ -192,12 +192,12 @@ def _classify_loop(stop: threading.Event) -> None:
             except Exception:
                 pdf_parked = False
             c = run_free_resource_classify_batch(
-                limit=120 if pdf_parked else 80,
-                max_workers=8 if pdf_parked else 6,
+                limit=200 if pdf_parked else 140,
+                max_workers=14 if pdf_parked else 12,
             )
             p = run_parallel_doc_capture_batch(
-                limit=80 if pdf_parked else 40,
-                max_workers=10 if pdf_parked else 6,
+                limit=140 if pdf_parked else 80,
+                max_workers=16 if pdf_parked else 12,
                 max_steps_per_opp=2,
                 lane="portal_links",
             )
@@ -297,26 +297,27 @@ def openai_process_main() -> None:
             remain = float(snap.get("today_remaining_usd") or 0)
             allowed = bool(snap.get("paid_research_enabled")) and remain >= 0.05
             # Owner rule: everything free first, then OpenAI.
+            # Throughput floor ≥150% of prior cycle (2026-12-13).
             r_free = run_auto_pipeline_pass(
                 db,
-                limit=120,
-                max_steps_per_opp=3,
+                limit=200,
+                max_steps_per_opp=5,
                 allow_openai=False,
-                focus_limit=120,
+                focus_limit=200,
                 worth_path_only=False,
-                stop_at_monotonic=time.monotonic() + 120.0,
+                stop_at_monotonic=time.monotonic() + 180.0,
             )
             advanced = int(r_free.get("advanced_steps") or 0)
             oai_adv = 0
             if allowed:
                 r_oai = run_auto_pipeline_pass(
                     db,
-                    limit=80,
-                    max_steps_per_opp=4,
+                    limit=150,
+                    max_steps_per_opp=6,
                     allow_openai=True,
-                    focus_limit=80,
-                    worth_path_only=True,
-                    stop_at_monotonic=time.monotonic() + 180.0,
+                    focus_limit=150,
+                    worth_path_only=False,
+                    stop_at_monotonic=time.monotonic() + 300.0,
                 )
                 oai_adv = int(r_oai.get("advanced_steps") or 0)
                 advanced += oai_adv
@@ -329,10 +330,10 @@ def openai_process_main() -> None:
         finally:
             db.close()
         # Paid hist/web only after free work this cycle, and only with budget.
-        if allowed and time.monotonic() - last_web >= 180:
+        if allowed and time.monotonic() - last_web >= 120:
             last_web = time.monotonic()
             try:
-                h = run_historical_validation_batch(limit=3)
+                h = run_historical_validation_batch(limit=6)
                 _log(
                     f"openai_hist_review reviewed={h.get('reviewed')} rejected={h.get('rejected')} "
                     f"qty={h.get('qty_normalized')} skip={h.get('skipped') or h.get('stopped') or h.get('error')}"
@@ -340,14 +341,14 @@ def openai_process_main() -> None:
             except Exception as exc:
                 _log(f"openai_hist_err {type(exc).__name__}:{exc}"[:240])
             try:
-                p = run_web_list_price_batch(limit=4)
+                p = run_web_list_price_batch(limit=8)
                 _log(
                     f"openai_web_price looked={p.get('looked_up')} priced={p.get('priced')} "
                     f"promoted={p.get('promoted')} skip={p.get('skipped') or p.get('stopped')}"
                 )
             except Exception as exc:
                 _log(f"openai_web_err {type(exc).__name__}:{exc}"[:240])
-        time.sleep(5 if advanced else 60)
+        time.sleep(2 if advanced else 12)
     _log("openai_proc_main exit")
 
 
