@@ -2,6 +2,11 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — Quote-worthy shipping policy
+
+- Unknown FOB/freight: unknown only — not a demotion (resolve during sourcing).
+- Clear out-of-country / OCONUS-only ship-to: hard fail via ``overseas_shipping_reject_reason``.
+
 ## 2026-12-14 — Quote-worthy gate hardened (fail closed)
 
 - Root cause: `_step_quote_worthy` promoted on requirement_class + any download + non-blank `opp.quantity`, skipping set-aside, scope, usable line items, award basis, and shipping.

@@ -188,10 +188,13 @@ def test_fail_archived_status():
     assert any("archived" in b for b in gate["blockers"])
 
 
-def test_fail_unknown_shipping():
+def test_unknown_shipping_does_not_block_quote_worthy():
     from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
 
     opp = _opp(
+        estimated_value_min=25000.0,
+        estimated_value_unknown=False,
+        buyer_name="Dept of Defense CONUS",
         raw_evidence={
             "dual_pass": _dual(
                 lines=[{"description": "Hydraulic motor", "quantity": "5", "uom": "EA"}],
@@ -199,11 +202,41 @@ def test_fail_unknown_shipping():
                 freight="unknown",
             ),
             "package_retrieval": {"ok": True, "downloaded_count": 1},
-        }
+            "value_research": {"amount": 25000.0},
+        },
+    )
+    gate = evaluate_quote_worthy_evidence(opp)
+    assert gate["ok"] is True
+    assert "shipping_terms_unknown" not in gate["blockers"]
+    assert "shipping_terms" in gate["unknowns"]
+    assert gate.get("shipping_required_for_quote_worthy") is False
+
+
+def test_fail_overseas_shipping_destination():
+    from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
+
+    dual = _dual(
+        lines=[{"description": "Gas heater", "quantity": "2", "uom": "EACH"}],
+        fob="destination",
+        freight="contractor_prices_include_delivery",
+    )
+    dual["data"]["shipping_delivery"]["destination"] = "US Embassy Ashgabat, Turkmenistan"
+    dual["data"]["shipping_delivery"]["evidence"] = "Deliver overseas to Ashgabat"
+    opp = _opp(
+        estimated_value_min=15626.34,
+        estimated_value_unknown=False,
+        buyer_name="State, Department Of.us Embassy Ashgabat",
+        title="Gas heaters for embassy",
+        display_title="2 EACH — Gas heater",
+        raw_evidence={
+            "dual_pass": dual,
+            "package_retrieval": {"ok": True, "downloaded_count": 1},
+            "value_research": {"amount": 15626.34},
+        },
     )
     gate = evaluate_quote_worthy_evidence(opp)
     assert gate["ok"] is False
-    assert "shipping_terms_unknown" in gate["blockers"]
+    assert any("overseas_shipping" in b for b in gate["blockers"])
 
 
 def test_fail_weak_quantity_string_only():
