@@ -184,15 +184,27 @@ def test_sheet_duplicates_keep_distinct_solicitations_and_amendments():
 
 
 def test_five_day_lead_window_scraps_close_deadlines(monkeypatch):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
 
     from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
 
     monkeypatch.delenv("M3_MIN_LEAD_DAYS", raising=False)
-    now = datetime.now(timezone.utc)
-    assert past_deadline_scrap_reason({"deadline_at": (now - timedelta(days=1)).isoformat()}).startswith("past_deadline")
-    assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=3)).isoformat()}).startswith("closes_within_5_days")
-    assert past_deadline_scrap_reason({"deadline_at": (now + timedelta(days=10)).isoformat()}) is None
+    denver = ZoneInfo("America/Denver")
+    now = datetime(2026, 12, 12, 23, 0, tzinfo=denver).astimezone(timezone.utc)
+    assert past_deadline_scrap_reason(
+        {"deadline_at": "2026-12-11T18:00:00-07:00"}, now=now
+    ).startswith("past_deadline")
+    assert past_deadline_scrap_reason(
+        {"deadline_at": "2026-12-15T12:00:00-07:00"}, now=now
+    ).startswith("closes_within_5_days")
+    # Owner example: discovered Dec 12, closes Dec 17 → pass (5 calendar days).
+    assert (
+        past_deadline_scrap_reason(
+            {"deadline_at": "2026-12-17T09:00:00-07:00"}, now=now
+        )
+        is None
+    )
     assert past_deadline_scrap_reason({}) is None
 
 

@@ -840,7 +840,9 @@ def _run_post_acquisition_auto_pipeline(
             phase_timings["bulk_reopen_sec"] = round(_time.monotonic() - t_bulk, 2)
             from m3.research.auto_pipeline import (
                 bulk_repair_stale_next_action_docs_first,
+                bulk_repair_stale_package_next_action,
                 bulk_reopen_false_research_completions,
+                bulk_requeue_idle_dual_value_gap,
                 doc_capture_worker_count,
                 reopen_fake_dual_pass_completions,
                 run_free_resource_classify_batch,
@@ -911,6 +913,22 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["stale_next_repaired"] = int(stale_repair.get("repaired") or 0)
             except Exception as _sr_exc:  # noqa: BLE001
                 phase_timings["stale_next_error"] = f"{type(_sr_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                pkg_repair = bulk_repair_stale_package_next_action(adb, limit=800)
+                phase_timings["stale_package_repaired"] = int(pkg_repair.get("repaired") or 0)
+                phase_timings["stale_package_pending_cleared"] = int(
+                    pkg_repair.get("pending_cleared") or 0
+                )
+            except Exception as _pr_exc:  # noqa: BLE001
+                phase_timings["stale_package_error"] = f"{type(_pr_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                idle_rq = bulk_requeue_idle_dual_value_gap(adb, limit=200)
+                phase_timings["idle_dual_value_requeued"] = int(idle_rq.get("requeued") or 0)
+                phase_timings["idle_dual_value_synced"] = int(idle_rq.get("synced") or 0)
+            except Exception as _id_exc:  # noqa: BLE001
+                phase_timings["idle_dual_value_error"] = f"{type(_id_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             try:

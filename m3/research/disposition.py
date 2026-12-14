@@ -101,8 +101,13 @@ def cheap_screen_item(item: dict[str, Any], *, min_lead_days: int = 5) -> dict[s
             return {**base, "result": RESULT_REJECT, "reason": "title_services_or_construction"}
         return {**base, "result": RESULT_PENDING, "reason": "title_may_be_services_needs_review"}
 
-    # Deadline lead
-    from datetime import datetime, timedelta
+    # Deadline lead — calendar days at discovery (not timedelta hours).
+    from datetime import datetime
+
+    from m3.research.free_source_step_pipeline import (
+        calendar_days_remaining,
+        owner_short_deadline_override,
+    )
 
     dl_raw = item.get("deadline_at")
     if dl_raw:
@@ -110,12 +115,22 @@ def cheap_screen_item(item: dict[str, Any], *, min_lead_days: int = 5) -> dict[s
             dl = datetime.fromisoformat(str(dl_raw).replace("Z", "+00:00"))
             if dl.tzinfo is None:
                 dl = dl.replace(tzinfo=timezone.utc)
-            if dl < datetime.now(timezone.utc) + timedelta(days=int(min_lead_days)):
+            now = datetime.now(timezone.utc)
+            if dl < now:
                 return {
                     **base,
                     "result": RESULT_REJECT,
-                    "reason": f"closes_within_{min_lead_days}_days",
+                    "reason": f"past_deadline:{dl.date().isoformat()}",
                 }
+            if not owner_short_deadline_override(item):
+                days = calendar_days_remaining(dl, now=now)
+                if days < int(min_lead_days):
+                    return {
+                        **base,
+                        "result": RESULT_REJECT,
+                        "reason": f"closes_within_{min_lead_days}_days",
+                        "calendar_days_remaining": days,
+                    }
         except Exception:
             return {**base, "result": RESULT_PENDING, "reason": "deadline_unparseable"}
 
@@ -312,15 +327,39 @@ def run_title_wheelhouse_screen_batch(*, limit: int = 250) -> dict[str, Any]:
             raw = dict(opp.raw_evidence) if isinstance(opp.raw_evidence, dict) else {}
 
             item = _opp_screen_item(opp)
+            # Retained seats: never reject solely for shrinking lead — urgent only.
+            item["raw_evidence"] = dict(opp.raw_evidence or {})
             title = str(item.get("title") or "")
             summary = str(item.get("description_text") or "")
             hard = listing_title_hard_reject(title, summary)
-            past = past_deadline_scrap_reason(item)
+            past = past_deadline_scrap_reason(item, enforce_min_lead=False)
             disp = cheap_screen_item(item, min_lead_days=min_lead_days())
 
             reject_reason = hard or past
-            if not reject_reason and disp.get("result") == RESULT_REJECT:
+            # Skip short-lead cheap_screen rejects on already-active rows.
+            if (
+                not reject_reason
+                and disp.get("result") == RESULT_REJECT
+                and not str(disp.get("reason") or "").startswith("closes_within_")
+            ):
                 reject_reason = str(disp.get("reason") or "cheap_screen_reject")
+            if (
+                not reject_reason
+                and str(disp.get("reason") or "").startswith("closes_within_")
+            ):
+                from m3.research.free_source_step_pipeline import (
+                    calendar_days_remaining,
+                    mark_deadline_urgent,
+                )
+                from m3.research.opportunity_ui_ready import parse_deadline_value
+
+                due = parse_deadline_value(item.get("deadline_at"))
+                if due is not None:
+                    days_left = calendar_days_remaining(due)
+                    raw = dict(opp.raw_evidence or {})
+                    opp.raw_evidence = mark_deadline_urgent(raw, due=due, days_left=days_left)
+                    flag_modified(opp, "raw_evidence")
+                    db.add(opp)
 
             stamp = {
                 "at": _utc(),

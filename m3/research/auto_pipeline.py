@@ -155,6 +155,88 @@ def _hist_sam_api_allowed() -> bool:
         return False
 
 
+def _firm_qty_from_line_items(line_items: Any) -> float | None:
+    """Single-product firm qty from dual/doc line_items (sum only when one product)."""
+    lines = [li for li in (line_items or []) if isinstance(li, dict)]
+    product_qtys: list[float] = []
+    for li in lines:
+        desc = str(li.get("description") or "")
+        if line_description_is_debris(desc):
+            continue
+        if _NON_PRODUCT_LINE_RE.search(desc) or _OPTION_LINE_RE.search(desc):
+            continue
+        q = _parse_qty(li.get("quantity") or li.get("qty"))
+        if q is not None and q > 0:
+            product_qtys.append(q)
+    if len(product_qtys) == 1:
+        return product_qtys[0]
+    if len(product_qtys) > 1:
+        # Multi-line buys keep per-line math; scalar qty is the primary line only
+        # when descriptions collapse to one product key.
+        return product_qtys[0]
+    return None
+
+
+def _sync_dual_line_items_into_capture(opp: Opportunity) -> dict[str, Any]:
+    """After dual completes: mirror line qty/MPN into capture so value/hist see them.
+
+    Failure mode: dual has firm line_items but opp.quantity / doc_capture stay
+    empty → value_unknown → idle. Cheap local sync; no API calls.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    raw = _raw(opp)
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    lines = [li for li in (dual.get("line_items") or []) if isinstance(li, dict)]
+    if not lines:
+        return {"synced": False, "reason": "no_dual_lines"}
+
+    changed = False
+    dc = dict(raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {})
+    if not (dc.get("line_items") or []):
+        dc["line_items"] = lines
+        changed = True
+
+    qty = _firm_qty_from_line_items(lines)
+    if qty is not None:
+        if _assign_firm_quantity(opp, qty):
+            changed = True
+        if _parse_qty(dc.get("quantity")) is None:
+            dc["quantity"] = qty
+            changed = True
+        if _parse_qty(dual.get("quantity")) is None:
+            dual = dict(dual)
+            dual["quantity"] = qty
+            raw["dual_pass"] = dual
+            changed = True
+        if _parse_qty(raw.get("quantity")) is None:
+            raw["quantity"] = qty
+            changed = True
+
+    # Promote first usable MPN/NSN onto opportunity-level identifiers.
+    for li in lines:
+        mpn = str(li.get("mpn") or li.get("part_number") or li.get("manufacturer_part_number") or "").strip()
+        nsn = str(li.get("nsn") or "").strip()
+        if mpn and not str(raw.get("mpn") or "").strip():
+            raw["mpn"] = mpn[:120]
+            changed = True
+        if nsn and not str(raw.get("nsn") or raw.get("NSN") or "").strip():
+            raw["nsn"] = nsn[:32]
+            changed = True
+        if mpn or nsn:
+            break
+
+    if changed:
+        raw["doc_capture"] = dc
+        raw["dual_line_sync"] = {"at": _utc(), "line_count": len(lines), "quantity": qty}
+        opp.raw_evidence = raw
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+    return {"synced": changed, "quantity": qty, "line_count": len(lines)}
+
+
 def _current_solicitation_quantity(opp: Opportunity) -> float | None:
     """Firm qty for valuation — local evidence only (no SAM fetch)."""
     from m3.research.valuation import parse_title_quantity
@@ -177,6 +259,13 @@ def _current_solicitation_quantity(opp: Opportunity) -> float | None:
         return qty
     profile = dual.get("buying_profile") if isinstance(dual.get("buying_profile"), dict) else {}
     qty = _parse_qty(profile.get("quantity"))
+    if qty is not None:
+        return qty
+    # Dual/doc line_items often hold the only firm qty after OpenAI extract.
+    qty = _firm_qty_from_line_items(dual.get("line_items"))
+    if qty is not None:
+        return qty
+    qty = _firm_qty_from_line_items(dc.get("line_items"))
     if qty is not None:
         return qty
     return parse_title_quantity(opp.display_title or raw.get("display_title"))
@@ -5878,6 +5967,19 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 "queued": True,
             }
         _bridge_package_quantity(db, opp)
+        # Keep doc_capture counters honest so lanes do not re-queue package forever.
+        cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        if isinstance(cap, dict):
+            if downloaded > 0:
+                cap["downloaded_count"] = max(int(cap.get("downloaded_count") or 0), downloaded)
+            try:
+                ident_n = int(pkg.identified_count or cap.get("identified_count") or 0)
+            except Exception:
+                ident_n = int(cap.get("identified_count") or 0)
+            if ident_n:
+                cap["identified_count"] = max(int(cap.get("identified_count") or 0), ident_n)
+            raw["doc_capture"] = cap
+            _clear_sticky_pending_if_downloaded(raw)
         opp.raw_evidence = raw
         return {
             "ok": True,
@@ -5955,6 +6057,202 @@ def bulk_reopen_empty_dual_pass_for_docs(
     if reopened:
         db.commit()
     return {"ok": True, "scanned": scanned, "reopened": reopened}
+
+
+def _clear_sticky_pending_if_downloaded(raw: dict[str, Any]) -> bool:
+    """Clear has_pending_files when downloads already cover identified files.
+
+    Sticky pending=true after a successful pull kept PDF/worth-path lanes
+    re-selecting package_retrieval forever even when package was completed.
+    """
+    cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else None
+    if not isinstance(cap, dict):
+        return False
+    try:
+        dl = int(cap.get("downloaded_count") or 0)
+        ident = int(cap.get("identified_count") or 0)
+        pending_n = int(cap.get("pending_file_count") or 0)
+    except Exception:
+        return False
+    docs = cap.get("documents") if isinstance(cap.get("documents"), list) else []
+    changed = False
+    # Downloaded covers identified, or we have a full document list on disk.
+    covered = (ident > 0 and dl >= ident) or (dl > 0 and docs and len(docs) >= max(ident, dl))
+    if covered and (cap.get("has_pending_files") or pending_n > 0):
+        cap["has_pending_files"] = False
+        # Keep pending_file_count honest: remaining owed, not "ever listed".
+        cap["pending_file_count"] = max(0, ident - dl) if ident else 0
+        cap["pending_cleared_at"] = _utc()
+        raw["doc_capture"] = cap
+        changed = True
+    return changed
+
+
+def bulk_repair_stale_package_next_action(
+    db: Session, *, limit: int = 800
+) -> dict[str, Any]:
+    """Unstick seats whose package step is done but next_action never advanced.
+
+    Owner failure mode (2026-12-13): hundreds sat on ``package_retrieval`` with
+    ``package_retrieval`` already in ``completed`` while ``decide_next_action``
+    correctly returned ``value_research``. PDF lane kept re-selecting them via
+    sticky ``has_pending_files``. Cheap DB-only pointer repair.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            Opportunity.raw_evidence.contains(
+                {"auto_pipeline": {"next_action": ACTION_PACKAGE}}
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(1, int(limit)) * 2)
+        .all()
+    )
+    repaired = 0
+    scanned = 0
+    pending_cleared = 0
+    for opp in rows:
+        if repaired >= max(1, int(limit)):
+            break
+        scanned += 1
+        state = pipeline_state(opp)
+        completed = set(state.get("completed") or [])
+        raw = _raw(opp)
+        if _clear_sticky_pending_if_downloaded(raw):
+            pending_cleared += 1
+            opp.raw_evidence = raw
+        # Package already done → must leave package pointer.
+        if ACTION_PACKAGE not in completed:
+            # Also advance researched terminals that never marked package done
+            # but already have downloads on the capture blob.
+            cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            st = str(cap.get("status") or "")
+            dl = int(cap.get("downloaded_count") or 0)
+            if st.startswith("researched") and dl > 0:
+                _mark_done(state, ACTION_DOC_CAPTURE)
+                _mark_done(state, ACTION_PACKAGE)
+            else:
+                continue
+        nxt = decide_next_action(opp)
+        if nxt == ACTION_PACKAGE:
+            # decide still wants package — leave for real retrieval work.
+            if pending_cleared:
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(opp)
+            continue
+        state["next_action"] = nxt
+        # Drop package from outstanding so worth-path stops re-focusing it.
+        state["outstanding"] = [
+            a for a in (state.get("outstanding") or []) if a != ACTION_PACKAGE
+        ]
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        repaired += 1
+    if repaired or pending_cleared:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "repaired": repaired,
+        "pending_cleared": pending_cleared,
+    }
+
+
+def bulk_requeue_idle_dual_value_gap(
+    db: Session, *, limit: int = 200
+) -> dict[str, Any]:
+    """Wake dual-complete seats that idled on value_unknown instead of pricing.
+
+    Owner failure mode: dual finishes with line items, Worth never stamps,
+    ``next_action=idle`` — lanes never re-call ``decide_next_action``, so the
+    in-decide value-gap requeue never fires. Sync qty, strip value completions,
+    point at historical_pricing.
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            Opportunity.raw_evidence.contains(
+                {"auto_pipeline": {"next_action": ACTION_DONE}}
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(1, int(limit)) * 3)
+        .all()
+    )
+    scanned = 0
+    requeued = 0
+    synced = 0
+    skipped_cap = 0
+    skipped_other = 0
+    for opp in rows:
+        if requeued >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        if raw.get("worth_reviewing_commercial"):
+            skipped_other += 1
+            continue
+        state = pipeline_state(opp)
+        completed = set(state.get("completed") or [])
+        if ACTION_DUAL_PASS not in completed:
+            skipped_other += 1
+            continue
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        if not _dual_review_complete(dual):
+            skipped_other += 1
+            continue
+        blockers = list(raw.get("worth_reviewing_blockers") or [])
+        value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+        if not _has_value_gap(blockers, raw) and str(value.get("class") or "") != "value_unknown":
+            skipped_other += 1
+            continue
+        sync = _sync_dual_line_items_into_capture(opp)
+        if sync.get("synced"):
+            synced += 1
+            _step_value_research(opp)
+        # Allow one more hist pass even if prior requeues exhausted while idle.
+        raw = _raw(opp)
+        if raw.get("value_pricing_requeue_exhausted"):
+            raw.pop("value_pricing_requeue_exhausted", None)
+            raw.pop("value_pricing_requeue_exhausted_at", None)
+            # Keep count but don't leave them permanently dead while idle.
+            if int(raw.get("value_pricing_requeue_count") or 0) >= _VALUE_PRICING_REQUEUE_MAX:
+                raw["value_pricing_requeue_count"] = max(0, _VALUE_PRICING_REQUEUE_MAX - 1)
+            opp.raw_evidence = raw
+        rq = requeue_for_verified_pricing(opp, reason="bulk_idle_dual_value_gap")
+        if not rq.get("requeued"):
+            skipped_cap += 1
+            continue
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        requeued += 1
+    if requeued or synced:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "requeued": requeued,
+        "synced": synced,
+        "skipped_cap": skipped_cap,
+        "skipped_other": skipped_other,
+    }
 
 
 def bulk_repair_stale_next_action_docs_first(
@@ -7186,11 +7484,20 @@ def stamp_doc_capture_from_inventory(
         if isinstance(l, dict) and str(l.get("url") or "").startswith("http")
     ]
     kind = "empty"
-    if inv.get("has_pending_files") or inv.get("pending_files") or inv.get("files"):
-        cap["has_pending_files"] = True
-        cap["pending_file_count"] = len(
-            inv.get("pending_files") or inv.get("files") or []
-        )
+    listed_files = inv.get("pending_files") or inv.get("files") or []
+    listed_n = len(listed_files) if isinstance(listed_files, list) else 0
+    try:
+        already_dl = int(cap.get("downloaded_count") or 0)
+    except Exception:
+        already_dl = 0
+    if inv.get("has_pending_files") or listed_files:
+        # Do not re-stick pending after a successful download of the listed set.
+        if already_dl > 0 and listed_n > 0 and already_dl >= listed_n and st.startswith("researched"):
+            cap["has_pending_files"] = False
+            cap["pending_file_count"] = 0
+        else:
+            cap["has_pending_files"] = True
+            cap["pending_file_count"] = listed_n
         cap["link_only"] = False
         cap["no_downloadable_files"] = False
         if not st:
@@ -10019,9 +10326,47 @@ def advance_one(
         if action == ACTION_DUAL_PASS and result.get("mark_complete", True):
             # Final gate: docs downloaded + OpenAI-read + historical searched
             # + commercial promise → only now may Worth Reviewing be set.
-            # Refresh value math with any doc-extracted quantity first.
+            # Sync dual line qty/MPN into capture, refresh value, then Worth.
+            _sync_dual_line_items_into_capture(opp)
             _step_value_research(opp)
-            apply_worth_reviewing_flag(opp)
+            worth_decision = apply_worth_reviewing_flag(opp)
+            # Owner failure mode: dual finishes with line items, then idles on
+            # value_unproven. Requeue hist/catalog pricing instead of DONE.
+            raw_after = _raw(opp)
+            blockers = list(
+                (worth_decision or {}).get("blockers")
+                or raw_after.get("worth_reviewing_blockers")
+                or []
+            )
+            if (
+                not raw_after.get("worth_reviewing_commercial")
+                and _has_value_gap(blockers, raw_after)
+            ):
+                rq = requeue_for_verified_pricing(
+                    opp, reason="post_dual_value_gap_auto"
+                )
+                if rq.get("requeued"):
+                    state = pipeline_state(opp)
+                    state["next_action"] = ACTION_HISTORICAL
+                    # Keep dual complete — pricing gap is downstream of docs.
+                    save_pipeline_state(opp, state)
+                    db.add(opp)
+                    _release_legacy_busy()
+                    try:
+                        from sqlalchemy.orm.attributes import flag_modified
+
+                        flag_modified(opp, "raw_evidence")
+                    except Exception:
+                        pass
+                    return {
+                        "ok": True,
+                        "opportunity_id": str(opp.id),
+                        "action": action,
+                        "advanced": True,
+                        "next_action": ACTION_HISTORICAL,
+                        "value_pricing_requeue": rq,
+                        "result": result,
+                    }
 
     save_pipeline_state(opp, state)
     state["next_action"] = decide_next_action(opp)

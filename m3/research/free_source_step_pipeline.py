@@ -19,7 +19,7 @@ import io
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -620,10 +620,72 @@ def min_lead_days() -> int:
     return int(os.getenv("M3_MIN_LEAD_DAYS") or "5")
 
 
-def past_deadline_scrap_reason(item: dict[str, Any]) -> str | None:
-    """Scrap once the close date is known and is past or inside the lead window."""
-    from datetime import datetime, timedelta, timezone
+def _scheduler_tz():
+    from zoneinfo import ZoneInfo
 
+    name = (os.getenv("SCHEDULER_TIMEZONE") or get_settings().scheduler_timezone or "America/Denver").strip()
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return ZoneInfo("America/Denver")
+
+
+def operational_today(*, now: datetime | None = None) -> date:
+    """Denver operational calendar day (not UTC date.today() on Railway)."""
+    n = now or datetime.now(timezone.utc)
+    if n.tzinfo is None:
+        n = n.replace(tzinfo=timezone.utc)
+    return n.astimezone(_scheduler_tz()).date()
+
+
+def calendar_days_remaining(due: datetime, *, now: datetime | None = None) -> int:
+    """Whole operational calendar days from today to the deadline date.
+
+    Not a 24h multiple: Dec 12 → Dec 17 is 5 days even if wall-clock is under 120h.
+    """
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    due_day = due.astimezone(_scheduler_tz()).date()
+    return (due_day - operational_today(now=now)).days
+
+
+def owner_short_deadline_override(item: dict[str, Any] | None) -> bool:
+    """Explicit owner override allows discovery / retain under the min-lead floor."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("owner_short_deadline_override") in (True, 1, "1", "true", "yes"):
+        return True
+    ev = item.get("raw_evidence") if isinstance(item.get("raw_evidence"), dict) else {}
+    if ev.get("owner_short_deadline_override") in (True, 1, "1", "true", "yes"):
+        return True
+    return False
+
+
+def mark_deadline_urgent(ev: dict[str, Any] | None, *, due: datetime, days_left: int) -> dict[str, Any]:
+    """Flag approaching deadlines without archiving / rejecting retained seats."""
+    out = dict(ev or {})
+    out["deadline_urgent"] = True
+    out["deadline_urgent_at"] = datetime.now(timezone.utc).isoformat()
+    out["deadline_urgent_days_left"] = int(days_left)
+    out["deadline_urgent_due"] = due.isoformat()
+    return out
+
+
+def past_deadline_scrap_reason(
+    item: dict[str, Any],
+    *,
+    enforce_min_lead: bool = True,
+    now: datetime | None = None,
+) -> str | None:
+    """Scrap reason for discovery / demotion.
+
+    - Always scrap when the close date is already past.
+    - At discovery (``enforce_min_lead=True``): scrap when fewer than
+      ``min_lead_days`` *calendar* days remain (not ``timedelta`` hours).
+    - Retained seats should call with ``enforce_min_lead=False`` and flag urgent
+      instead of rejecting solely for a shrinking lead window.
+    - ``owner_short_deadline_override`` skips the min-lead discovery gate.
+    """
     from m3.research.opportunity_ui_ready import parse_deadline_value
 
     due = parse_deadline_value(item.get("deadline_at"))
@@ -633,38 +695,56 @@ def past_deadline_scrap_reason(item: dict[str, Any]) -> str | None:
         due = parse_deadline_value(
             doc_final.get("close_date") or triage.get("close_date")
         )
-    now = datetime.now(timezone.utc)
-    if due is not None and due < now:
+    n = now or datetime.now(timezone.utc)
+    if n.tzinfo is None:
+        n = n.replace(tzinfo=timezone.utc)
+    if due is not None and due < n:
         return f"past_deadline:{due.date().isoformat()}"
-    if due is not None and due < now + timedelta(days=min_lead_days()):
-        return f"closes_within_{min_lead_days()}_days:{due.date().isoformat()}"
+    if (
+        enforce_min_lead
+        and due is not None
+        and not owner_short_deadline_override(item)
+    ):
+        days = calendar_days_remaining(due, now=n)
+        lead = min_lead_days()
+        if days < lead:
+            return f"closes_within_{lead}_days:{due.date().isoformat()}"
     return None
 
 
 def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
-    """Hide active rows that are past deadline or inside the minimum lead window.
+    """Hide active rows that are past deadline; flag approaching as urgent.
 
-    Owner-pursued rows (status pursuing) and Worth rows grandfathered when the
-    7-day rule started (``lead_window_grandfathered``) are only hidden once past due.
+    Owner 2026-12-13: previously discovered seats are retained as deadlines
+    approach — urgent flag, not auto-reject for entering the min-lead window.
     """
-    from datetime import datetime, timedelta, timezone
-
     from m3.audit import record_audit
     from m3.db import SessionLocal
     from m3.models import Opportunity
     from m3.provenance import ACTIVE_OPP_STATUSES
+    from sqlalchemy.orm.attributes import flag_modified
 
     now = datetime.now(timezone.utc)
-    cutoff = now + timedelta(days=min_lead_days())
+    lead = min_lead_days()
+    # Broad query: anything due before far-future; we decide past vs urgent in Python
+    # using calendar days (not a timedelta cutoff that rejects Dec12→Dec17).
+    horizon = datetime.combine(
+        operational_today(now=now), datetime.min.time(), tzinfo=_scheduler_tz()
+    )
+    # Include seats due within lead+1 calendar days so we can stamp urgent.
+    from datetime import timedelta
+
+    urgent_until = horizon + timedelta(days=lead + 1)
     db = SessionLocal()
     archived: list[dict[str, Any]] = []
+    flagged_urgent: list[dict[str, Any]] = []
     try:
         rows = (
             db.query(Opportunity)
             .filter(
                 Opportunity.status.in_(list(ACTIVE_OPP_STATUSES)),
                 Opportunity.deadline_at.isnot(None),
-                Opportunity.deadline_at < cutoff,
+                Opportunity.deadline_at < urgent_until,
             )
             .order_by(Opportunity.deadline_at.asc())
             .limit(limit)
@@ -673,48 +753,75 @@ def archive_past_deadline_actives(*, limit: int = 500) -> dict[str, Any]:
         for o in rows:
             due = o.deadline_at if o.deadline_at.tzinfo else o.deadline_at.replace(tzinfo=timezone.utc)
             past = due < now
-            grandfathered = bool((o.raw_evidence or {}).get("lead_window_grandfathered"))
-            if not past and (o.status == "pursuing" or grandfathered):
+            days_left = calendar_days_remaining(due, now=now)
+            if past:
+                prev = o.status
+                o.status = "archived"
+                ev = dict(o.raw_evidence or {})
+                hist = list(ev.get("status_history") or [])
+                hist.append(
+                    {
+                        "at": now.isoformat(),
+                        "from": prev,
+                        "to": "archived",
+                        "reason": "past_deadline_hide",
+                    }
+                )
+                ev["status_history"] = hist[-30:]
+                ev["archived_reason"] = "past_deadline_hide"
+                o.raw_evidence = ev
+                flag_modified(o, "raw_evidence")
+                db.add(o)
+                record_audit(
+                    db,
+                    action="opportunity.archive_past_deadline",
+                    entity_type="opportunity",
+                    entity_id=str(o.id),
+                    actor_label="system:past_deadline_hide",
+                    before={"status": prev, "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None},
+                    after={"status": "archived"},
+                )
+                archived.append(
+                    {
+                        "id": str(o.id),
+                        "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None,
+                        "title": (o.display_title or o.title or "")[:120],
+                    }
+                )
                 continue
-            reason = "past_deadline_hide" if past else "inside_min_lead_window"
-            prev = o.status
-            o.status = "archived"
-            ev = dict(o.raw_evidence or {})
-            hist = list(ev.get("status_history") or [])
-            hist.append(
-                {
-                    "at": now.isoformat(),
-                    "from": prev,
-                    "to": "archived",
-                    "reason": reason,
-                }
-            )
-            ev["status_history"] = hist[-30:]
-            ev["archived_reason"] = reason
-            o.raw_evidence = ev
-            db.add(o)
-            record_audit(
-                db,
-                action="opportunity.archive_past_deadline",
-                entity_type="opportunity",
-                entity_id=str(o.id),
-                actor_label="system:past_deadline_hide",
-                before={"status": prev, "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None},
-                after={"status": "archived"},
-            )
-            archived.append(
-                {
-                    "id": str(o.id),
-                    "deadline_at": o.deadline_at.isoformat() if o.deadline_at else None,
-                    "title": (o.display_title or o.title or "")[:120],
-                }
-            )
-        if archived:
+            if days_left < lead and not owner_short_deadline_override(
+                {"raw_evidence": o.raw_evidence or {}}
+            ):
+                ev = mark_deadline_urgent(dict(o.raw_evidence or {}), due=due, days_left=days_left)
+                if not (o.raw_evidence or {}).get("deadline_urgent"):
+                    o.raw_evidence = ev
+                    flag_modified(o, "raw_evidence")
+                    db.add(o)
+                    flagged_urgent.append(
+                        {
+                            "id": str(o.id),
+                            "days_left": days_left,
+                            "deadline_at": due.isoformat(),
+                            "title": (o.display_title or o.title or "")[:120],
+                        }
+                    )
+        if archived or flagged_urgent:
             db.commit()
-        return {"ok": True, "archived_count": len(archived), "archived": archived}
+        return {
+            "ok": True,
+            "archived_count": len(archived),
+            "archived": archived,
+            "urgent_count": len(flagged_urgent),
+            "urgent": flagged_urgent,
+        }
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:240], "archived_count": 0}
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}:{exc}"[:240],
+            "archived_count": 0,
+            "urgent_count": 0,
+        }
     finally:
         db.close()
 
@@ -1789,7 +1896,16 @@ def promote_kept_to_opportunities(
                     }
                 )
                 # Past close = scrap. Never promote expired packets as Active.
-                past = past_deadline_scrap_reason(enriched)
+                # Short lead: discovery-only gate; retained seats get urgent flag.
+                existed = db.query(Opportunity).filter_by(external_key=key).one_or_none()
+                retained = existed is not None and existed.status in {
+                    "saved",
+                    "pursuing",
+                    "researching",
+                }
+                past = past_deadline_scrap_reason(
+                    enriched, enforce_min_lead=not retained
+                )
                 food = perishable_food_reason(
                     it.get("title"),
                     triage.get("what_they_want"),
@@ -1800,8 +1916,7 @@ def promote_kept_to_opportunities(
                     skip_reasons.append(
                         f"{it.get('solicitation_number') or key}:{past or food}"
                     )
-                    existed = db.query(Opportunity).filter_by(external_key=key).one_or_none()
-                    if existed is not None and existed.status in {"saved", "pursuing"}:
+                    if retained and str(past or "").startswith("past_deadline"):
                         existed.status = "archived"
                         note = (existed.notes or "").strip()
                         tag = f"SCRAPPED:{past or food}"
@@ -1811,6 +1926,24 @@ def promote_kept_to_opportunities(
                         db.add(existed)
                         db.commit()
                     continue
+                if retained:
+                    short = past_deadline_scrap_reason(enriched, enforce_min_lead=True)
+                    if short and str(short).startswith("closes_within_"):
+                        from m3.research.opportunity_ui_ready import parse_deadline_value
+
+                        due = parse_deadline_value(enriched.get("deadline_at"))
+                        if due is not None:
+                            days_left = calendar_days_remaining(due)
+                            existed.raw_evidence = mark_deadline_urgent(
+                                dict(existed.raw_evidence or {}),
+                                due=due,
+                                days_left=days_left,
+                            )
+                            from sqlalchemy.orm.attributes import flag_modified
+
+                            flag_modified(existed, "raw_evidence")
+                            db.add(existed)
+                            db.commit()
                 from m3.research.documents import (
                     prefer_schedule_quantity,
                     quantity_is_unspecified,

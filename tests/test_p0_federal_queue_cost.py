@@ -17,21 +17,53 @@ def test_min_lead_days_default_is_five(monkeypatch):
 
 
 def test_five_day_lead_window_scraps_close_deadlines(monkeypatch):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
 
     from m3.research.free_source_step_pipeline import past_deadline_scrap_reason
 
     monkeypatch.delenv("M3_MIN_LEAD_DAYS", raising=False)
-    now = datetime.now(timezone.utc)
+    denver = ZoneInfo("America/Denver")
+    # Fixed clock: Dec 12 evening Denver — Dec 17 close must PASS (5 calendar days).
+    now = datetime(2026, 12, 12, 23, 0, tzinfo=denver).astimezone(timezone.utc)
     assert past_deadline_scrap_reason(
-        {"deadline_at": (now - timedelta(days=1)).isoformat()}
+        {"deadline_at": "2026-12-11T18:00:00-07:00"}, now=now
     ).startswith("past_deadline")
     assert past_deadline_scrap_reason(
-        {"deadline_at": (now + timedelta(days=3)).isoformat()}
+        {"deadline_at": "2026-12-15T12:00:00-07:00"}, now=now
     ).startswith("closes_within_5_days")
-    assert past_deadline_scrap_reason(
-        {"deadline_at": (now + timedelta(days=10)).isoformat()}
-    ) is None
+    assert (
+        past_deadline_scrap_reason(
+            {"deadline_at": "2026-12-17T09:00:00-07:00"}, now=now
+        )
+        is None
+    )
+    assert (
+        past_deadline_scrap_reason(
+            {"deadline_at": "2026-12-22T09:00:00-07:00"}, now=now
+        )
+        is None
+    )
+    # Owner override admits short-lead seats at discovery.
+    assert (
+        past_deadline_scrap_reason(
+            {
+                "deadline_at": "2026-12-15T12:00:00-07:00",
+                "owner_short_deadline_override": True,
+            },
+            now=now,
+        )
+        is None
+    )
+    # Retained path does not scrap solely for short lead.
+    assert (
+        past_deadline_scrap_reason(
+            {"deadline_at": "2026-12-15T12:00:00-07:00"},
+            now=now,
+            enforce_min_lead=False,
+        )
+        is None
+    )
 
 
 def test_free_only_source_keys_empty_when_federal_only(monkeypatch):

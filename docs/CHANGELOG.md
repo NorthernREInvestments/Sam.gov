@@ -2,6 +2,25 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Post-dual value gap → pricing (no idle)
+
+- After dual completes, sync line-item qty/MPN into capture and requeue hist/supplier when Worth fails on `value_unproven` — do not park `next_action=idle`.
+- `_current_solicitation_quantity` reads firm qty from dual/doc `line_items`.
+- Drain runs `bulk_requeue_idle_dual_value_gap` so existing idle dual seats re-enter historical pricing.
+
+## 2026-12-13 — Unstick completed package_retrieval seats
+
+- Seats with `package_retrieval` already in `completed` but `next_action` still `package_retrieval` are bulk-repaired to `decide_next_action` (usually value/hist/supplier).
+- Sticky `has_pending_files` after successful downloads is cleared so PDF/worth-path lanes stop re-selecting finished packages.
+- Drain runs `bulk_repair_stale_package_next_action` every cycle.
+
+## 2026-12-13 — Five calendar-day discovery lead (not 120h)
+
+- Discovery min-lead uses Denver calendar-day difference (`calendar_days_remaining`); Dec 12 → Dec 17 passes.
+- Retained seats approaching the floor are flagged `deadline_urgent` — not auto-archived / rejected for short lead.
+- Explicit `owner_short_deadline_override` admits shorter deadlines at discovery.
+- Past-due still archives; owner budget counters reset on request separately.
+
 ## 2026-12-13 — Set-aside checkboxes + full-page coverage evidence
 
 - `extract_set_aside_decision` uses SF-18 marks and SF-1449 AcroForm selections only — not WOSB form titles, unselected Off boxes alone, or FAR 52.219 menus.
