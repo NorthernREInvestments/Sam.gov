@@ -1,27 +1,41 @@
-"""SAM.gov daily budgets — search/API calls vs attachment credits.
+"""SAM.gov spend ledgers — keyed Opportunities API vs unkeyed attachments.
 
-Owner configures ceilings via Railway/env. No hidden hard cap of 10.
-Owner model (2026-12-03): of 1,000 total daily SAM calls, 900 go to
-attachment work (listing a notice's attachments + downloading files,
-tracked as KIND_PDF) and 100 are reserved for searches, description
-fetches, and manual/night work (KIND_SEARCH). Pools are tracked
-separately so neither can silently consume the other. Spend counters
-are never reset to evade ceilings — owner changes ceilings only.
+Evidence (2026-12-13 production audit):
+- One official GSA Opportunities API entitlement (~1,000 keyed requests/day).
+- Internal 900/100 split was our allocation of that entitlement — not two
+  quotas issued by SAM.
+- Public attachment list/download succeeded unkeyed with no recorded HTTP 429
+  even after >1,000 successful downloads. Unkeyed traffic must not be reported
+  as "SAM API exhausted."
+
+KIND_SEARCH  — keyed api.sam.gov calls (search, noticedesc).
+KIND_PDF     — unkeyed attachment download keeps (operational throttle only).
+               Listing is free/unmetered; successful file keeps are counted.
+
+Spend counters are never reset to evade ceilings — owner changes ceilings only.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
+import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 from m3.config import get_settings
 
 _LOCK = threading.RLock()
+
+# Controlled increase proposal for unkeyed attachment keeps (not keyed spend).
+# Owner sets SAM_UNKEYED_ATTACHMENT_BUDGET (preferred) or raises
+# SAM_PDF_DOWNLOAD_BUDGET. Code does not change Railway env automatically.
+PROPOSED_UNKEYED_ATTACHMENT_BUDGET = 2500
 
 
 def _tz() -> ZoneInfo:
@@ -49,7 +63,6 @@ def sam_live_authorized() -> bool:
     live_on = s.sam_live_enabled or _truthy(os.getenv("SAM_LIVE_ENABLED"))
     if not (discovery_on or live_on):
         return False
-    # Broad discovery still requires the explicit discovery flag
     if not discovery_on:
         return False
     return bool(sam_api_key())
@@ -62,12 +75,14 @@ def sam_api_key() -> str:
 
 def _int_env(*names: str, default: int = 0) -> int:
     s = get_settings()
-    # Settings fields first for known keys
     settings_map = {
         "SAM_DAILY_API_BUDGET": s.sam_daily_api_budget,
         "SAM_API_CALL_LIMIT": s.sam_api_call_limit,
         "SAM_DAILY_CALL_BUDGET": s.sam_daily_call_budget,
         "SAM_PDF_DOWNLOAD_BUDGET": s.sam_pdf_download_budget,
+        "SAM_UNKEYED_ATTACHMENT_BUDGET": int(
+            getattr(s, "sam_unkeyed_attachment_budget", 0) or 0
+        ),
     }
     for name in names:
         if name in settings_map and int(settings_map[name] or 0) > 0:
@@ -83,7 +98,7 @@ def _int_env(*names: str, default: int = 0) -> int:
 
 
 def search_daily_budget() -> int:
-    """Max live Opportunities API search/detail calls per operational day."""
+    """Max keyed Opportunities API calls (search/noticedesc) per Denver day."""
     return _int_env(
         "SAM_DAILY_API_BUDGET",
         "SAM_API_CALL_LIMIT",
@@ -92,19 +107,36 @@ def search_daily_budget() -> int:
     )
 
 
+def unkeyed_attachment_daily_budget() -> int:
+    """Operational ceiling for successful unkeyed attachment keeps.
+
+    Prefer ``SAM_UNKEYED_ATTACHMENT_BUDGET``, else legacy ``SAM_PDF_DOWNLOAD_BUDGET``.
+    This is NOT GSA keyed quota. Default capacity 2500/day (not a spend target).
+    """
+    return _int_env(
+        "SAM_UNKEYED_ATTACHMENT_BUDGET",
+        "SAM_PDF_DOWNLOAD_BUDGET",
+        default=PROPOSED_UNKEYED_ATTACHMENT_BUDGET,
+    )
+
+
 def pdf_daily_budget() -> int:
-    """Max attachment credits per operational day (owner: 900 of 1,000;
-    listing + downloads share this pool; 100 reserved for search/manual)."""
-    return _int_env("SAM_PDF_DOWNLOAD_BUDGET", default=0)
+    """Alias for unkeyed attachment operational ceiling (legacy name)."""
+    return unkeyed_attachment_daily_budget()
 
 
 def pdf_soft_cap_ignored() -> bool:
-    """Owner overnight override: ignore the internal 900 soft-cap ledger block.
+    """Owner override: ignore the configured unkeyed operational ceiling.
 
-    Spend is still recorded. Stop condition for discovery is SAM HTTP 429,
-    not our counter. Set ``SAM_PDF_IGNORE_SOFT_CAP=1`` (tonight).
+    Real stop for external throttle is HTTP 429 + backoff — not this flag.
+    When ignored, still bound by ``SAM_UNKEYED_SOFT_IGNORE_CEILING`` (default 5000)
+    as a safety valve — not the old false "shared GSA 1000" hard stop.
     """
     return _truthy(os.getenv("SAM_PDF_IGNORE_SOFT_CAP"))
+
+
+def unkeyed_soft_ignore_ceiling() -> int:
+    return _int_env("SAM_UNKEYED_SOFT_IGNORE_CEILING", default=5000) or 5000
 
 
 def federal_days_back() -> int:
@@ -130,8 +162,6 @@ def _load(kind: str) -> dict[str, Any]:
     return {"kind": kind, "days": {}}
 
 
-# Budget checks run per candidate across dozens of workers; re-parsing the
-# ledger each time serialized them. Cache today's count by file mtime/size.
 _USED_CACHE: dict[str, tuple[tuple[int, int], str, int]] = {}
 LEDGER_KEEP_DAYS = 7
 
@@ -152,27 +182,65 @@ def _cached_used(kind: str, day: str) -> int:
     return used
 
 
-def _save(kind: str, data: dict[str, Any]) -> None:
-    """Atomic ledger write — unique temp file (shared ``.tmp`` races abort spends)."""
-    import os
-    import tempfile
-
-    path = _ledger_path(kind)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f"{path.stem}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
+@contextmanager
+def _interprocess_lock(lock_path: Path) -> Iterator[None]:
+    """Exclusive lock so uvicorn + parallel_lanes child do not clobber ledgers."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, default=str)
-        Path(tmp_name).replace(path)
-    except Exception:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0)
+            if fh.read(1) == b"":
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
         try:
-            Path(tmp_name).unlink(missing_ok=True)
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         except Exception:
             pass
-        raise
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+
+def _save(kind: str, data: dict[str, Any]) -> None:
+    """Atomic ledger write under inter-process lock + unique temp file."""
+    path = _ledger_path(kind)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with _interprocess_lock(lock_path):
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f"{path.stem}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, default=str)
+            Path(tmp_name).replace(path)
+        except Exception:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
 
 
 def used_today(kind: str) -> int:
@@ -188,10 +256,10 @@ def remaining_today(kind: str, *, ceiling: int) -> int:
 def can_spend(kind: str, units: int, *, ceiling: int) -> bool:
     if units <= 0:
         return True
-    # Soft-cap ignore continues past the internal 900 ledger, but never past
-    # the hard SAM pool of 1000/day (shared with search).
+    # Unkeyed soft-cap ignore: allow past configured ceiling up to safety valve.
+    # Do NOT use the old false "shared GSA 1000" hard stop.
     if kind == KIND_PDF and pdf_soft_cap_ignored():
-        return used_today(kind) + units <= 1000
+        return used_today(kind) + units <= unkeyed_soft_ignore_ceiling()
     if ceiling <= 0:
         return False
     return used_today(kind) + units <= ceiling
@@ -207,14 +275,18 @@ def record_spend(kind: str, units: int = 1, *, meta: dict[str, Any] | None = Non
         row = days.setdefault(day, {"used": 0, "entries": []})
         row["used"] = int(row.get("used") or 0) + int(units)
         entries = row.setdefault("entries", [])
+        enriched = dict(meta or {})
+        if kind == KIND_SEARCH:
+            enriched.setdefault("traffic", "keyed")
+        elif kind == KIND_PDF:
+            enriched.setdefault("traffic", "unkeyed")
         entries.append(
             {
                 "at": datetime.now(timezone.utc).isoformat(),
                 "units": units,
-                "meta": meta or {},
+                "meta": enriched,
             }
         )
-        # Keep ledger bounded
         if len(entries) > 500:
             row["entries"] = entries[-500:]
         for old in sorted(days)[:-LEDGER_KEEP_DAYS]:
@@ -226,6 +298,7 @@ def record_spend(kind: str, units: int = 1, *, meta: dict[str, Any] | None = Non
 
 KIND_SEARCH = "sam_search"
 KIND_PDF = "sam_pdf"
+KIND_UNKEYED = KIND_PDF  # alias — successful unkeyed attachment keeps
 
 
 def search_snapshot() -> dict[str, Any]:
@@ -233,27 +306,38 @@ def search_snapshot() -> dict[str, Any]:
     used = used_today(KIND_SEARCH)
     return {
         "kind": KIND_SEARCH,
+        "traffic": "keyed",
         "day": budget_day_key(),
         "ceiling": ceiling,
         "used": used,
         "remaining": max(0, ceiling - used),
         "authorized": sam_live_authorized(),
         "has_api_key": bool(sam_api_key()),
+        "label": "keyed_opportunities_api",
     }
 
 
 def pdf_snapshot() -> dict[str, Any]:
-    ceiling = pdf_daily_budget()
+    ceiling = unkeyed_attachment_daily_budget()
     used = used_today(KIND_PDF)
     ignore = pdf_soft_cap_ignored()
     out: dict[str, Any] = {
         "kind": KIND_PDF,
+        "traffic": "unkeyed",
         "day": budget_day_key(),
         "ceiling": ceiling,
         "used": used,
-        "remaining": 999999 if ignore else max(0, ceiling - used),
+        "remaining": (
+            max(0, unkeyed_soft_ignore_ceiling() - used)
+            if ignore
+            else max(0, ceiling - used)
+        ),
         "soft_cap_ignored": ignore,
+        "soft_ignore_ceiling": unkeyed_soft_ignore_ceiling(),
+        "proposed_ceiling": PROPOSED_UNKEYED_ATTACHMENT_BUDGET,
         "authorized": sam_live_authorized(),
+        "label": "unkeyed_attachment_operational",
+        "not_gsa_keyed_quota": True,
     }
     try:
         from m3.research.sam_download_policy import metrics_snapshot
@@ -262,3 +346,15 @@ def pdf_snapshot() -> dict[str, Any]:
     except Exception as exc:
         out["metrics_error"] = f"{type(exc).__name__}:{exc}"[:120]
     return out
+
+
+def keyed_ceiling_reached() -> bool:
+    ceil = search_daily_budget()
+    return ceil > 0 and used_today(KIND_SEARCH) >= ceil
+
+
+def unkeyed_operational_cap_reached() -> bool:
+    if pdf_soft_cap_ignored():
+        return used_today(KIND_PDF) >= unkeyed_soft_ignore_ceiling()
+    ceil = unkeyed_attachment_daily_budget()
+    return ceil > 0 and used_today(KIND_PDF) >= ceil

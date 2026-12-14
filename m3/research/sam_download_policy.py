@@ -132,7 +132,7 @@ def _ensure_day() -> None:
 
 
 def _persist() -> None:
-    """Atomic write with a unique temp name.
+    """Atomic write with unique temp + inter-process lock.
 
     Concurrent workers used to share ``download_policy.tmp``; one thread's
     ``replace`` deleted the file another was about to rename → FileNotFoundError
@@ -152,21 +152,25 @@ def _persist() -> None:
     }
     path = _policy_path()
     try:
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f"{path.stem}.",
-            suffix=".tmp",
-            dir=str(path.parent),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2, default=str)
-            Path(tmp_name).replace(path)
-        except Exception:
+        from m3.research.sam_budget import _interprocess_lock
+
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        with _interprocess_lock(lock_path):
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f"{path.stem}.",
+                suffix=".tmp",
+                dir=str(path.parent),
+            )
             try:
-                Path(tmp_name).unlink(missing_ok=True)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, default=str)
+                Path(tmp_name).replace(path)
             except Exception:
-                pass
-            raise
+                try:
+                    Path(tmp_name).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
     except Exception as exc:  # noqa: BLE001
         # Never let metrics I/O kill a live SAM download/list.
         print(f"sam_download_policy persist_failed: {type(exc).__name__}:{exc}", flush=True)
@@ -319,7 +323,7 @@ def classify_http_failure(*, status_code: int, body: bytes | str | None = None) 
         }
     if code == 401:
         return {
-            "reason": "authorization",
+            "reason": "access_restricted",
             "http_class": "unauthorized",
             "counts_as_api_limit": False,
             "retryable": False,
@@ -451,9 +455,13 @@ def allow_pdf_spend(units: int = 1) -> dict[str, Any]:
             "skipped": "circuit_paused",
             "reason": _circuit.get("reason"),
         }
-    ceiling = budget.pdf_daily_budget()
+    ceiling = budget.unkeyed_attachment_daily_budget()
     if not budget.can_spend(budget.KIND_PDF, units, ceiling=ceiling):
-        return {"ok": False, "skipped": "pdf_budget"}
+        return {
+            "ok": False,
+            "skipped": "unkeyed_attachment_cap",
+            "reason": "operational_cap_not_gsa_keyed_quota",
+        }
     snap = validation_snapshot()
     live_ok = int(snap.get("live_download_success") or 0)
     used = int(snap.get("pdf_used") or 0)

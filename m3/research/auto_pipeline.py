@@ -6023,7 +6023,15 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
                 if isinstance(l, dict) and str(l.get("url") or "").startswith("http")
             ]
             sam_budget_blocked = any(
-                "pdf_budget" in str(f.get("error") or "") for f in sam_failed
+                any(
+                    tok in str(f.get("error") or "")
+                    for tok in (
+                        "pdf_budget",
+                        "unkeyed_attachment_cap",
+                        "unkeyed_attachment_operational",
+                    )
+                )
+                for f in sam_failed
             )
             uploads: list[dict[str, Any]] = []
             seen_upload_names: set[str] = set()
@@ -6147,7 +6155,7 @@ def _step_package(db: Session, opp: Opportunity) -> dict[str, Any]:
             return {
                 "ok": False,
                 "action": ACTION_PACKAGE,
-                "error": "sam_pdf_budget_exhausted_retry_next_day",
+                "error": "unkeyed_attachment_cap_retry_later",
                 "queued": True,
             }
         if downloaded <= 0 and not no_attachments and not external_portal_only:
@@ -6845,10 +6853,11 @@ def _advance_doc_opp_isolated(
                 return {
                     "ok": True,
                     "advanced": False,
-                    "skipped": "pdf_budget",
+                    "skipped": "unkeyed_attachment_cap",
                     "pdf_remaining": _remain,
                     "pdf_ceiling": _ceil,
                     "opportunity_id": opp_id,
+                    "note": "operational_cap_not_gsa_keyed_quota",
                 }
         except Exception:
             pass
@@ -11004,10 +11013,10 @@ def run_auto_pipeline_pass(
             next_a = decide_next_action(opp)
             if next_a in {ACTION_PACKAGE, ACTION_DUAL_PASS, ACTION_QUOTE_WORTHY, ACTION_SOURCING}:
                 continue
-        # Polite stall-skip: when the SAM attachment budget is spent, a
-        # contract waiting on doc_capture cannot move — don't burn pass
-        # slots re-confirming that; contracts behind it with free steps
-        # keep advancing ("API exhausted ≠ everything stops").
+        # Polite stall-skip: when the unkeyed attachment operational cap is
+        # spent, a contract waiting on doc_capture cannot move — don't burn
+        # pass slots re-confirming that; contracts behind it with free steps
+        # keep advancing (operational cap ≠ proven GSA API exhaustion).
         # Docs already on disk but qty/UI stale: reparse without SAM credits.
         # clin_kt_units_v2 re-runs once for KT/LO CLIN units missed by earlier parse.
         dc0 = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}

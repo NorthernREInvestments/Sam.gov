@@ -530,19 +530,40 @@ def _call_openai_json(
             }
 
     reservation = None
-    # Reserve near measured average (~$0.0007) with modest pad — $0.05 was
-    # starving end-of-day headroom and blocking useful segment work.
-    reserve_usd = Decimal("0.01")
+    owns_db = False
+    # Conservative reserve at max_output_tokens so OpenAI billing cannot exceed
+    # the ledger commitment if the model uses the full output budget.
+    from m3.research.budget import conservative_reserve_usd, max_output_tokens_for
+
+    max_out = max_output_tokens_for(str(objective or "dual_pass"))
+    reserve_usd = conservative_reserve_usd(
+        model=model,
+        input_chars=len(system or "") + len(user or ""),
+        system_chars=0,
+        max_output_tokens=max_out,
+        web_search_calls=0,
+        n_calls=1,
+        objective=str(objective or "dual_pass"),
+    )
     meta = {
         "objective": objective,
         "stage": str(objective or "dual_pass")[:64],
         "provider": "openai",
+        "priority": True,
         "analysis_version": ANALYSIS_VERSION,
         "content_hash": content_hash,
         "identity_key": identity_key,
         "opportunity_id": identity_key,
+        "max_output_tokens": max_out,
+        "reserve_usd": float(reserve_usd),
     }
-    if db is not None:
+    # Fail closed: never call OpenAI without ledger reservation.
+    if db is None:
+        from m3.db import SessionLocal
+
+        db = SessionLocal()
+        owns_db = True
+    try:
         try:
             reservation = reserve_budget(
                 db,
@@ -561,50 +582,50 @@ def _call_openai_json(
                 "usage": {},
                 "cost_usd": 0.0,
             }
-    client = OpenAI(api_key=s.openai_api_key, timeout=180.0, max_retries=1)
-    try:
+        client = OpenAI(api_key=s.openai_api_key, timeout=180.0, max_retries=1)
         try:
-            from m3.research.drain_watchdog import beat as _wd_beat2
+            try:
+                from m3.research.drain_watchdog import beat as _wd_beat2
 
-            _wd_beat2("openai_dual_call", str(objective or "")[:80])
-        except Exception:
-            pass
-        resp = client.responses.create(
-            model=model,
-            input=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        )
-    except Exception as exc:
-        if reservation is not None and db is not None:
-            release_reservation(db, reservation, reason=f"api_error:{type(exc).__name__}")
-        try:
-            from m3.research.openai_error_guard import record_openai_api_failure
-
-            record_openai_api_failure(
-                {
-                    "objective": str(objective or "")[:80],
-                    "error": f"{type(exc).__name__}:{exc}"[:200],
-                }
+                _wd_beat2("openai_dual_call", str(objective or "")[:80])
+            except Exception:
+                pass
+            resp = client.responses.create(
+                model=model,
+                input=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                max_output_tokens=max_out,
             )
-        except Exception:
-            pass
-        return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "usage": {}, "cost_usd": 0.0}
-    usage = _extract_usage(resp)
-    text = _output_text(resp) or ""
-    try:
-        parsed_ok, data, parse_reason = require_json_object(text)
-        if not parsed_ok or not isinstance(data, dict):
-            data = {"ok": False, "parse_error": parse_reason, "raw_excerpt": text[:2000]}
-    except Exception as exc:
-        data = {"ok": False, "parse_error": str(exc), "raw_excerpt": text[:2000]}
-    cost = estimate_response_cost(
-        model=model,
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-    )
-    if reservation is not None and db is not None:
+        except Exception as exc:
+            if reservation is not None:
+                release_reservation(db, reservation, reason=f"api_error:{type(exc).__name__}")
+            try:
+                from m3.research.openai_error_guard import record_openai_api_failure
+
+                record_openai_api_failure(
+                    {
+                        "objective": str(objective or "")[:80],
+                        "error": f"{type(exc).__name__}:{exc}"[:200],
+                    }
+                )
+            except Exception:
+                pass
+            return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "usage": {}, "cost_usd": 0.0}
+        usage = _extract_usage(resp)
+        text = _output_text(resp) or ""
+        try:
+            parsed_ok, data, parse_reason = require_json_object(text)
+            if not parsed_ok or not isinstance(data, dict):
+                data = {"ok": False, "parse_error": parse_reason, "raw_excerpt": text[:2000]}
+        except Exception as exc:
+            data = {"ok": False, "parse_error": str(exc), "raw_excerpt": text[:2000]}
+        cost = estimate_response_cost(
+            model=model,
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+        )
         commit_spend(
             db,
             reservation,
@@ -614,35 +635,40 @@ def _call_openai_json(
             response_id=getattr(resp, "id", None),
             meta=meta,
         )
-    try:
-        from m3.research.openai_error_guard import record_openai_success
+        try:
+            from m3.research.openai_error_guard import record_openai_success
 
-        record_openai_success()
-    except Exception:
-        pass
-    if (
-        use_cache
-        and cache_key
-        and db is not None
-        and isinstance(data, dict)
-        and not data.get("parse_error")
-    ):
-        _save_segment_cache(
-            db,
-            cache_key,
-            {
-                "data": data,
-                "model": model,
-                "objective": objective,
-                "analysis_version": ANALYSIS_VERSION,
-                "content_hash": content_hash,
-                "input_tokens": int(usage.get("input_tokens") or 0),
-                "output_tokens": int(usage.get("output_tokens") or 0),
-                "cost_usd": float(cost),
-                "saved_at": _utc(),
-            },
-        )
-    return {"ok": True, "data": data, "usage": usage, "cost_usd": float(cost), "model": model}
+            record_openai_success()
+        except Exception:
+            pass
+        if (
+            use_cache
+            and cache_key
+            and isinstance(data, dict)
+            and not data.get("parse_error")
+        ):
+            _save_segment_cache(
+                db,
+                cache_key,
+                {
+                    "data": data,
+                    "model": model,
+                    "objective": objective,
+                    "analysis_version": ANALYSIS_VERSION,
+                    "content_hash": content_hash,
+                    "input_tokens": int(usage.get("input_tokens") or 0),
+                    "output_tokens": int(usage.get("output_tokens") or 0),
+                    "cost_usd": float(cost),
+                    "saved_at": _utc(),
+                },
+            )
+        return {"ok": True, "data": data, "usage": usage, "cost_usd": float(cost), "model": model}
+    finally:
+        if owns_db and db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
 
 
 def run_dual_pass_on_text_pages(

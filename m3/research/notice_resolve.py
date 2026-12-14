@@ -113,12 +113,13 @@ def resolve_hex_notice_id(
     solnum: str | None = None,
     existing_hex: str | None = None,
     allow_network: bool = True,
-    days_back: int = 365,
+    days_back: int = 364,
 ) -> dict[str, Any]:
     """Resolve solicitation / sol-style notice → 32-hex noticeId.
 
     Offline-safe: when SAM is locked or allow_network=False, returns pending
-    without inventing an ID.
+    without inventing an ID. ``days_back`` defaults to 364 — SAM rejects
+    posted windows more than ~1 year apart (365 previously burned keyed calls).
     """
     hx = normalize_hex_notice_id(existing_hex)
     if hx:
@@ -195,7 +196,9 @@ def resolve_hex_notice_id(
         }
 
     today = datetime.now(timezone.utc).date()
-    posted_from = today - timedelta(days=max(30, int(days_back)))
+    # Cap at 364 so callers passing 365+ never trigger SAM date-range 400s.
+    window = min(364, max(30, int(days_back)))
+    posted_from = today - timedelta(days=window)
     try:
         res = search_opportunities(
             posted_from=posted_from,

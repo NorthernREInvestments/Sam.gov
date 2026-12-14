@@ -830,29 +830,88 @@ def build_user_prompt(nb_id: str, opp: dict[str, Any]) -> str:
 
 
 def _call_model(client: Any, model: str, system: str, user: str) -> tuple[Any, str, dict[str, int], Decimal]:
+    """Live OpenAI call — always ledger-reserved (fail closed)."""
+    from m3.db import SessionLocal
+    from m3.research.budget import (
+        BudgetDenied,
+        commit_spend,
+        conservative_reserve_usd,
+        max_output_tokens_for,
+        release_reservation,
+        reserve_budget,
+    )
+
+    max_out = max_output_tokens_for("checklist_triage")
     kwargs: dict[str, Any] = {
         "model": model,
         "input": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
+        "max_output_tokens": max_out,
     }
     # Force JSON object when the API supports it — invalid structure is still wrong.
     kwargs["text"] = {"format": {"type": "json_object"}}
+    db = SessionLocal()
+    reservation = None
     try:
-        resp = client.responses.create(**kwargs)
+        try:
+            reserve_amt = conservative_reserve_usd(
+                model=model,
+                input_chars=len(user or ""),
+                system_chars=len(system or ""),
+                max_output_tokens=max_out,
+                objective="checklist_triage",
+            )
+            reservation = reserve_budget(
+                db,
+                user_id=None,
+                objective="checklist_triage",
+                model=model,
+                estimated_usd=reserve_amt,
+                meta={
+                    "stage": "checklist_triage",
+                    "provider": "openai",
+                    "max_output_tokens": max_out,
+                },
+            )
+        except BudgetDenied as exc:
+            raise RuntimeError(f"budget_denied:{exc.reason}") from exc
+        try:
+            resp = client.responses.create(**kwargs)
+        except Exception:
+            kwargs.pop("text", None)
+            resp = client.responses.create(**kwargs)
+        text = _output_text(resp)
+        usage = _extract_usage(resp)
+        cost = estimate_response_cost(
+            model=model,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            web_search_calls=0,
+        )
+        commit_spend(
+            db,
+            reservation,
+            actual_estimated_usd=cost,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            response_id=getattr(resp, "id", None),
+            meta={"stage": "checklist_triage"},
+        )
+        return resp, text, usage, cost
     except Exception:
-        kwargs.pop("text", None)
-        resp = client.responses.create(**kwargs)
-    text = _output_text(resp)
-    usage = _extract_usage(resp)
-    cost = estimate_response_cost(
-        model=model,
-        input_tokens=usage["input_tokens"],
-        output_tokens=usage["output_tokens"],
-        web_search_calls=0,
-    )
-    return resp, text, usage, cost
+        if reservation is not None:
+            try:
+                release_reservation(db, reservation, reason="triage_call_failed")
+            except Exception:
+                pass
+        raise
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
 
 
 def triage_opportunity(

@@ -14,13 +14,48 @@
 <p class="muted">OpenAI costs shown here are <strong>application estimates</strong> for budget enforcement — not final OpenAI invoice totals. Free direct source retrieval continues when paid budget is exhausted.</p>
 
 <section class="panel" style="margin-bottom:1rem">
-  <h2 style="margin-top:0">Budgets</h2>
+  <h2 style="margin-top:0">OpenAI spending controls</h2>
   <dl class="kv">
-    <dt>Today (est.)</dt><dd>${{ '%.4f'|format(spend.today_spent_usd) }} · remaining ${{ '%.4f'|format(spend.today_remaining_usd) }}</dd>
-    <dt>This month (est.)</dt><dd>${{ '%.4f'|format(spend.month_spent_usd) }} · remaining ${{ '%.4f'|format(spend.month_remaining_usd) }}</dd>
+    <dt>Actual spent today (est.)</dt><dd>${{ '%.4f'|format(spend.today_spent_usd) }} <span class="muted">(committed + outstanding reservations)</span></dd>
+    <dt>Outstanding reservations</dt><dd>${{ '%.4f'|format(spend.outstanding_reservations_usd or 0) }}</dd>
+    <dt>Preferred daily ($1.50)</dt><dd>remaining ${{ '%.4f'|format(spend.operating_remaining_usd or 0) }}</dd>
+    <dt>Priority reserve ($0.50)</dt><dd>remaining ${{ '%.4f'|format(spend.priority_remaining_usd or 0) }}</dd>
+    <dt>Absolute daily ceiling ($2.00)</dt><dd>remaining ${{ '%.4f'|format(spend.absolute_daily_remaining_usd or spend.today_remaining_usd) }}</dd>
+    <dt>Absolute monthly ceiling ($60)</dt><dd>${{ '%.4f'|format(spend.month_spent_usd) }} spent · remaining ${{ '%.4f'|format(spend.month_remaining_usd) }}</dd>
     <dt>Paid research</dt><dd>{% if spend.paid_research_enabled %}Enabled{% else %}Disabled{% endif %}</dd>
-    <dt>Planning ceilings</dt><dd class="muted">${{ '%.2f'|format(spend.planning_openai_daily_usd or 3) }}/day · ${{ '%.0f'|format(spend.planning_openai_monthly_hard_ceiling_usd or 100) }}/mo hard — not live until you approve a raise</dd>
+    <dt>Policy ceilings</dt><dd>${{ '%.2f'|format(spend.daily_budget_usd) }}/day · ${{ '%.0f'|format(spend.monthly_budget_usd) }}/mo <span class="muted">(clamped to absolute hard caps)</span></dd>
   </dl>
+  {% if research_panel and research_panel.funnel %}
+  <h3 style="margin:1rem 0 .35rem;font-size:1rem">Research funnel</h3>
+  <dl class="kv">
+    <dt>Completed research</dt><dd>{{ research_panel.funnel.completed_research_opportunities }}</dd>
+    <dt>Partially processed</dt><dd>{{ research_panel.funnel.partially_processed_opportunities }}</dd>
+    <dt>Awaiting supplier quotes</dt><dd>{{ research_panel.funnel.awaiting_supplier_quotes }}</dd>
+    <dt>Pending evaluations</dt><dd>{{ research_panel.funnel.pending_evaluations }}</dd>
+    <dt>Completed evaluations</dt><dd>{{ research_panel.funnel.completed_evaluations }}</dd>
+    <dt>Cost / fully researched (today)</dt>
+    <dd>{% if research_panel.funnel.cost_per_fully_researched_usd is not none %}${{ '%.4f'|format(research_panel.funnel.cost_per_fully_researched_usd) }}{% else %}—{% endif %}</dd>
+    <dt>Cost / qualified (today)</dt>
+    <dd>{% if research_panel.funnel.cost_per_qualified_usd is not none %}${{ '%.4f'|format(research_panel.funnel.cost_per_qualified_usd) }}{% else %}—{% endif %}</dd>
+  </dl>
+  {% endif %}
+  {% if research_panel and research_panel.sam and research_panel.sam.keyed %}
+  <h3 style="margin:1rem 0 .35rem;font-size:1rem">SAM keyed usage (by category)</h3>
+  <dl class="kv">
+    <dt>Ceiling</dt><dd>{{ research_panel.sam.keyed.ceiling }} · ledger used {{ research_panel.sam.keyed.ledger_used }} · remaining {{ research_panel.sam.keyed.ledger_remaining }}</dd>
+    {% for name, used in research_panel.sam.keyed.used.items() %}
+    <dt>{{ name }}</dt>
+    <dd>{{ used }} / {{ research_panel.sam.keyed.quotas[name] }} <span class="muted">(remaining {{ research_panel.sam.keyed.bucket_remaining[name] }})</span></dd>
+    {% endfor %}
+  </dl>
+  {% endif %}
+  {% if research_panel and research_panel.sam and research_panel.sam.unkeyed_attachments %}
+  <h3 style="margin:1rem 0 .35rem;font-size:1rem">Unkeyed attachment downloads</h3>
+  <dl class="kv">
+    <dt>Used today</dt><dd>{{ research_panel.sam.unkeyed_attachments.used }} / {{ research_panel.sam.unkeyed_attachments.ceiling }} <span class="muted">(ceiling, not a target)</span></dd>
+    <dt>Remaining</dt><dd>{{ research_panel.sam.unkeyed_attachments.remaining }}</dd>
+  </dl>
+  {% endif %}
   {% if advanced_queue %}
   <p class="muted" style="margin:.75rem 0 .25rem">Advanced research queue (finish in-flight before admitting more): <strong>{{ advanced_queue.in_flight }}</strong> / {{ advanced_queue.limit }} · {{ advanced_queue.slots_remaining }} slots free · state/local {% if advanced_queue.state_local_discovery_enabled %}on{% else %}parked{% endif %} · NextBid {% if advanced_queue.nextbid_emergency_stop %}locked{% else %}unlocked{% endif %}</p>
   {% endif %}

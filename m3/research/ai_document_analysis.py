@@ -389,8 +389,10 @@ def analyze_solicitation_documents(
     from m3.research.budget import (
         BudgetDenied,
         commit_spend,
+        conservative_reserve_usd,
         ensure_budget_policy,
         estimate_response_cost,
+        max_output_tokens_for,
         release_reservation,
         reserve_budget,
         spending_snapshot,
@@ -410,12 +412,29 @@ def analyze_solicitation_documents(
         return {**base, "ok": False, "error": "db_required_for_live_budget"}
     snap = spending_snapshot(db)
     remaining = Decimal(str(snap.get("today_remaining_usd") or 0))
-    if remaining < Decimal("0.01"):
-        return {**base, "ok": False, "error": "daily_budget_exhausted", "budget_denied": True}
-
-    reserve_amt = Decimal("0.05")
+    chunks = list(model_input["chunks"][:8])
+    n_calls = max(1, len(chunks))
+    max_out = max_output_tokens_for("solicitation_document_understanding")
+    input_chars = sum(
+        len(model_input.get("user_prompt_head") or "") + len(str(c.get("text") or ""))
+        for c in chunks
+    )
+    reserve_amt = conservative_reserve_usd(
+        model=model,
+        input_chars=input_chars,
+        system_chars=len(DOCUMENT_ANALYSIS_SYSTEM) * n_calls,
+        max_output_tokens=max_out,
+        n_calls=n_calls,
+        objective="solicitation_document_understanding",
+    )
     if remaining < reserve_amt:
-        reserve_amt = remaining
+        return {
+            **base,
+            "ok": False,
+            "error": "daily_budget_exhausted",
+            "budget_denied": True,
+            "required_reserve_usd": float(reserve_amt),
+        }
     try:
         reservation = reserve_budget(
             db,
@@ -423,7 +442,14 @@ def analyze_solicitation_documents(
             objective="solicitation_document_understanding",
             model=model,
             estimated_usd=reserve_amt,
-            meta={"corpus_hash": model_input["corpus_hash"], "nb_id": evidence_package.get("nb_id")},
+            meta={
+                "corpus_hash": model_input["corpus_hash"],
+                "nb_id": evidence_package.get("nb_id"),
+                "max_output_tokens": max_out,
+                "n_calls": n_calls,
+                "priority": True,
+                "stage": "ai_document_analysis",
+            },
         )
     except BudgetDenied as e:
         return {**base, "ok": False, "error": e.reason, "budget_denied": True}
@@ -436,7 +462,7 @@ def analyze_solicitation_documents(
         partials: list[dict[str, Any]] = []
         total_in = 0
         total_out = 0
-        for chunk in model_input["chunks"][:8]:  # hard cap chunks per solicitation
+        for chunk in chunks:
             prompt = (
                 model_input["user_prompt_head"]
                 + f"CHUNK {chunk['chunk_id']}:\n{chunk['text']}\n\n"
@@ -448,6 +474,7 @@ def analyze_solicitation_documents(
                     {"role": "system", "content": DOCUMENT_ANALYSIS_SYSTEM},
                     {"role": "user", "content": prompt},
                 ],
+                max_output_tokens=max_out,
             )
             usage = _extract_usage(resp)
             total_in += usage["input_tokens"]

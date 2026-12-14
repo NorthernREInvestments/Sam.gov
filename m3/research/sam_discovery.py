@@ -317,7 +317,12 @@ def run_federal_sam_discovery(
             "pdf_budget": budget.pdf_snapshot(),
         }
 
-    call_cap = min(remaining, int(max_calls) if max_calls is not None else remaining)
+    from m3.research.sam_keyed_alloc import discovery_call_cap, snapshot as keyed_alloc_snapshot
+
+    # Dynamic allocation: discovery must not consume the entire 100 keyed ceiling.
+    call_cap = discovery_call_cap(
+        max_calls=min(remaining, int(max_calls)) if max_calls is not None else remaining
+    )
     page = max(1, min(int(limit_per_call), 1000))
 
     rotation_meta: dict[str, Any] = {}
@@ -331,6 +336,7 @@ def run_federal_sam_discovery(
                 "strategy": "broad_daily_windows_no_naics",
                 "total_records": list_meta.get("total_records"),
                 "calls_planned": call_cap,
+                "keyed_allocation": keyed_alloc_snapshot(),
             }
         else:
             if naics_codes is not None:

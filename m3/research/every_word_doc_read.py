@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from m3.config import get_settings
-from m3.research.budget import estimate_response_cost
+from m3.research.budget import (
+    BudgetDenied,
+    commit_spend,
+    estimate_response_cost,
+    release_reservation,
+    reserve_budget,
+)
 from m3.research.openai_client import _extract_usage, _output_text, require_json_object
 from m3.research.parallel_work import DEFAULT_OPENAI_WORKERS, map_parallel
 
@@ -254,6 +260,9 @@ def extract_file_units(path: Path) -> list[dict[str, Any]]:
 
 
 def _ask_json(client: Any, model: str, prompt: str) -> tuple[dict[str, Any], Decimal]:
+    """Chunk read — always ledger-reserved (fail closed)."""
+    from m3.db import SessionLocal
+
     last = ""
     spent = Decimal("0")
     err = "invalid_or_non_json"
@@ -262,40 +271,97 @@ def _ask_json(client: Any, model: str, prompt: str) -> tuple[dict[str, Any], Dec
             "INVALID JSON before. Return one valid JSON object only.\n"
             f"Bad:\n{last[:2000]}\n\n{prompt[:90000]}"
         )
+        db = SessionLocal()
+        reservation = None
         try:
-            resp = client.responses.create(
-                model=model,
-                input=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You read solicitation document text verbatim. "
-                            "Never invent. Never skip. Return one JSON object only."
-                        ),
+            try:
+                from m3.research.budget import conservative_reserve_usd, max_output_tokens_for
+
+                _sys = (
+                    "You read solicitation document text verbatim. "
+                    "Never invent. Never skip. Return one JSON object only."
+                )
+                max_out = max_output_tokens_for("every_word_doc_read")
+                reserve_amt = conservative_reserve_usd(
+                    model=model,
+                    input_chars=len(user or ""),
+                    system_chars=len(_sys),
+                    max_output_tokens=max_out,
+                    objective="every_word_doc_read",
+                )
+                reservation = reserve_budget(
+                    db,
+                    user_id=None,
+                    objective="every_word_doc_read",
+                    model=model,
+                    estimated_usd=reserve_amt,
+                    meta={
+                        "stage": "every_word_doc_read",
+                        "provider": "openai",
+                        "priority": True,
+                        "attempt": attempt,
+                        "max_output_tokens": max_out,
                     },
-                    {"role": "user", "content": user},
-                ],
-                text={"format": {"type": "json_object"}},
-            )
-        except Exception:
-            resp = client.responses.create(
+                )
+            except BudgetDenied as exc:
+                raise RuntimeError(f"budget_denied:{exc.reason}") from exc
+            try:
+                resp = client.responses.create(
+                    model=model,
+                    input=[
+                        {
+                            "role": "system",
+                            "content": _sys,
+                        },
+                        {"role": "user", "content": user},
+                    ],
+                    text={"format": {"type": "json_object"}},
+                    max_output_tokens=max_out,
+                )
+            except Exception:
+                resp = client.responses.create(
+                    model=model,
+                    input=[
+                        {"role": "system", "content": "Return one JSON object only."},
+                        {"role": "user", "content": user},
+                    ],
+                    max_output_tokens=max_out,
+                )
+            usage = _extract_usage(resp)
+            cost = estimate_response_cost(
                 model=model,
-                input=[
-                    {"role": "system", "content": "Return one JSON object only."},
-                    {"role": "user", "content": user},
-                ],
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                web_search_calls=0,
             )
-        usage = _extract_usage(resp)
-        spent += estimate_response_cost(
-            model=model,
-            input_tokens=usage["input_tokens"],
-            output_tokens=usage["output_tokens"],
-            web_search_calls=0,
-        )
-        last = _output_text(resp)
-        ok, parsed, err = require_json_object(last)
-        if ok and parsed is not None:
-            return parsed, spent
+            commit_spend(
+                db,
+                reservation,
+                actual_estimated_usd=cost,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                response_id=getattr(resp, "id", None),
+                meta={"stage": "every_word_doc_read", "priority": True},
+            )
+            spent += cost
+            last = _output_text(resp)
+            ok, parsed, err = require_json_object(last)
+            if ok and parsed is not None:
+                return parsed, spent
+            # Parse failed — reservation already committed for the attempt.
+            reservation = None
+        except Exception:
+            if reservation is not None:
+                try:
+                    release_reservation(db, reservation, reason="every_word_call_failed")
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                db.close()
+            except Exception:
+                pass
     raise RuntimeError(f"json_parse_failed_after_retry:{err}:{last[:300]}")
 
 

@@ -140,15 +140,27 @@ def _live_plan_tools(
             f"Session criteria: {json.dumps(session.session_criteria or {})}. "
             f"User: {message}"
         )
+        from m3.research.budget import conservative_reserve_usd, max_output_tokens_for
+
         model = policy.default_model or "gpt-4o-mini"
+        max_out = max_output_tokens_for("command_center_plan")
+        reserve_amt = conservative_reserve_usd(
+            model=model,
+            input_chars=len(prompt),
+            max_output_tokens=max_out,
+            objective="command_center_plan",
+        )
         reservation = reserve_budget(
             db,
             user_id=user.id,
             objective="command_center_plan",
             model=model,
-            estimated_usd=Decimal("0.02"),
+            estimated_usd=reserve_amt,
+            meta={"max_output_tokens": max_out, "stage": "command_center_plan"},
         )
-        resp = client.responses.create(model=model, input=prompt)
+        resp = client.responses.create(
+            model=model, input=prompt, max_output_tokens=max_out
+        )
         usage = _extract_usage(resp)
         parsed = _parse_json_blob(_output_text(resp)) or {}
         cost = estimate_response_cost(

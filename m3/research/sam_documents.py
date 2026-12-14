@@ -422,16 +422,38 @@ def list_resources(notice_id: str) -> dict[str, Any]:
                 "reason": policy.metrics_snapshot().get("circuit", {}).get("reason"),
             }
 
+        from m3.research import sam_http_telemetry as telem
+
+        if telem.backoff_remaining_seconds(telem.TRAFFIC_UNKEYED) > 0:
+            telem.wait_if_backing_off(telem.TRAFFIC_UNKEYED)
+
         url = SAM_RESOURCES_URL.format(notice_id=notice_id)
-        # Public unkeyed listing — do not burn PDF credits or require api_key.
+        # Public unkeyed listing — do not burn keyed API or unkeyed-keep credits.
         with httpx.Client(timeout=60.0) as client:
             resp = client.get(url, headers={"Accept": "application/hal+json"})
             policy.bump("list_requests", notice_id=notice_id)
             raw = resp.text
+            resp_headers = {k: v for k, v in resp.headers.items()}
             try:
                 body = resp.json()
             except Exception:
                 body = {"raw_text": raw[:4000]}
+            telem.record_http_event(
+                traffic=telem.TRAFFIC_UNKEYED,
+                endpoint=url,
+                status_code=int(resp.status_code),
+                headers=resp_headers,
+                body_prefix=raw[:240] if resp.status_code >= 400 else None,
+                meta={"op": "list_resources", "notice_id": notice_id},
+            )
+            if resp.status_code == 429:
+                telem.note_http_429(
+                    telem.TRAFFIC_UNKEYED,
+                    endpoint=url,
+                    headers=resp_headers,
+                    body_prefix=raw[:400],
+                    meta={"op": "list_resources", "notice_id": notice_id},
+                )
             path = _doc_dir(notice_id) / f"resources_{budget.budget_day_key()}.json"
             path.write_text(
                 json.dumps(
@@ -441,6 +463,9 @@ def list_resources(notice_id: str) -> dict[str, Any]:
                         "retrieved_at": datetime.now(timezone.utc).isoformat(),
                         "body": body,
                         "auth_mode": "public_unkeyed",
+                        "traffic": "unkeyed",
+                        "rate_limit_headers": telem.extract_rate_limit_headers(resp_headers)
+                        or None,
                     },
                     indent=2,
                     default=str,
@@ -457,6 +482,15 @@ def list_resources(notice_id: str) -> dict[str, Any]:
                     "resources": [],
                     "store": str(path),
                     "skipped": "systemic_auth",
+                }
+            if resp.status_code == 429:
+                return {
+                    "ok": False,
+                    "status_code": 429,
+                    "resources": [],
+                    "store": str(path),
+                    "skipped": "rate_limited",
+                    "reason": "http_429_unkeyed_list",
                 }
             if resp.status_code >= 400:
                 return {
@@ -593,11 +627,17 @@ def download_resource_file(
 
     if not budget.sam_live_authorized():
         raise SamUnauthorized("SAM.gov not authorized for document download.")
-    ceiling = budget.pdf_daily_budget()
+    from m3.research import sam_http_telemetry as telem
+
+    if telem.backoff_remaining_seconds(telem.TRAFFIC_UNKEYED) > 0:
+        telem.wait_if_backing_off(telem.TRAFFIC_UNKEYED)
+    ceiling = budget.unkeyed_attachment_daily_budget()
     if not budget.can_spend(budget.KIND_PDF, 1, ceiling=ceiling):
         raise SamBudgetExhausted(
-            f"SAM PDF/document budget exhausted for {budget.budget_day_key()} "
-            f"({budget.used_today(budget.KIND_PDF)}/{ceiling})."
+            f"unkeyed_attachment_operational_cap for {budget.budget_day_key()} "
+            f"({budget.used_today(budget.KIND_PDF)}/{ceiling}) — "
+            f"internal throttle, not GSA keyed API exhaustion "
+            f"(proposed ceiling {budget.PROPOSED_UNKEYED_ATTACHMENT_BUDGET})"
         )
 
     lock = policy.resource_lock(resource_id)
@@ -611,46 +651,113 @@ def download_resource_file(
                 "skipped": "resource_lock_timeout",
             }
 
+    # Cross-process lock (uvicorn ↔ parallel_lanes) on durable volume.
+    from m3.research.sam_budget import _interprocess_lock
+
+    cross_lock_path = (
+        get_settings().data_root()
+        / "sam_ledger"
+        / "resource_locks"
+        / f"{resource_id}.lock"
+    )
+    cross_lock_path.parent.mkdir(parents=True, exist_ok=True)
+
     try:
-        # Re-check after lock — another worker may have finished.
-        reused3 = _existing_download_for_resource(notice_id, resource_id)
-        if reused3:
-            policy.bump("download_reused", notice_id=notice_id)
-            return reused3
-        prior3 = _resource_fail_record(notice_id, resource_id)
-        if _should_skip_failed_resource(prior3):
-            policy.bump("skipped_permanent", notice_id=notice_id)
-            return {
-                "ok": False,
-                "status_code": int((prior3 or {}).get("status_code") or 0),
-                "path": None,
-                "skipped": str((prior3 or {}).get("reason") or "prior_fail"),
-            }
-
+        with _interprocess_lock(cross_lock_path):
+            return _download_resource_file_locked(
+                notice_id=notice_id,
+                resource_id=resource_id,
+                filename=filename,
+                attachment_meta=attachment_meta,
+            )
+    finally:
         try:
-            from m3.research.drain_watchdog import metered_work_allowed
-
-            if not metered_work_allowed():
-                return {
-                    "ok": False,
-                    "status_code": 0,
-                    "path": None,
-                    "skipped": "watchdog_generation_superseded",
-                }
+            lock.release()
         except Exception:
             pass
 
-        url = SAM_FILE_DOWNLOAD_URL.format(resource_id=resource_id)
-        # Public files do not need api_key; keyed calls still 401 on restricted files.
-        with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+
+def _download_resource_file_locked(
+    *,
+    notice_id: str,
+    resource_id: str,
+    filename: str | None,
+    attachment_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from m3.research import sam_http_telemetry as telem
+
+    # Re-check after locks — another worker/process may have finished.
+    reused3 = _existing_download_for_resource(notice_id, resource_id)
+    if reused3:
+        policy.bump("download_reused", notice_id=notice_id)
+        return reused3
+    prior3 = _resource_fail_record(notice_id, resource_id)
+    if _should_skip_failed_resource(prior3):
+        policy.bump("skipped_permanent", notice_id=notice_id)
+        return {
+            "ok": False,
+            "status_code": int((prior3 or {}).get("status_code") or 0),
+            "path": None,
+            "skipped": str((prior3 or {}).get("reason") or "prior_fail"),
+        }
+
+    try:
+        from m3.research.drain_watchdog import metered_work_allowed
+
+        if not metered_work_allowed():
+            return {
+                "ok": False,
+                "status_code": 0,
+                "path": None,
+                "skipped": "watchdog_generation_superseded",
+            }
+    except Exception:
+        pass
+
+    if telem.backoff_remaining_seconds(telem.TRAFFIC_UNKEYED) > 0:
+        telem.wait_if_backing_off(telem.TRAFFIC_UNKEYED)
+
+    url = SAM_FILE_DOWNLOAD_URL.format(resource_id=resource_id)
+    _ = attachment_meta  # retained for callers / future amendment comparison
+    # Public files do not need api_key; keyed calls still 401 on restricted files.
+    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
             resp = client.get(url, headers={"Accept": "*/*"})
             content = resp.content or b""
+            resp_headers = {k: v for k, v in resp.headers.items()}
+            rate_headers = telem.extract_rate_limit_headers(resp_headers)
             err_msg = policy.parse_error_message(content if resp.status_code >= 400 else b"")
             policy.bump("download_attempts", notice_id=notice_id)
+            telem.record_http_event(
+                traffic=telem.TRAFFIC_UNKEYED,
+                endpoint=url,
+                status_code=int(resp.status_code),
+                headers=resp_headers,
+                body_prefix=(err_msg or content[:120].decode("utf-8", "replace"))
+                if resp.status_code >= 400
+                else None,
+                meta={
+                    "op": "download",
+                    "notice_id": notice_id,
+                    "resource_id": resource_id,
+                    "bytes": len(content),
+                },
+            )
             if resp.status_code >= 400 or not content:
                 cls = policy.classify_http_failure(
                     status_code=int(resp.status_code or 0), body=content
                 )
+                if resp.status_code == 429:
+                    telem.note_http_429(
+                        telem.TRAFFIC_UNKEYED,
+                        endpoint=url,
+                        headers=resp_headers,
+                        body_prefix=err_msg or None,
+                        meta={
+                            "op": "download",
+                            "notice_id": notice_id,
+                            "resource_id": resource_id,
+                        },
+                    )
                 _mark_resource_failure(
                     notice_id,
                     resource_id,
@@ -670,9 +777,8 @@ def download_resource_file(
                     policy.bump("skipped_link", notice_id=notice_id)
                 elif cls.get("counts_as_api_limit"):
                     policy.bump("rate_limited", notice_id=notice_id)
-                # Daily PDF allotment is for kept files. Do not burn it on
-                # permanent non-file responses (link/400/404). Still meter
-                # hard API-limit pressure (429) so we stop before SAM locks us.
+                # Unkeyed keep meter: successful files only. Record 429 pressure
+                # for telemetry/backoff but do not treat as keyed GSA exhaustion.
                 if cls.get("counts_as_api_limit"):
                     budget.record_spend(
                         budget.KIND_PDF,
@@ -683,8 +789,10 @@ def download_resource_file(
                             "status": resp.status_code,
                             "bytes": len(content),
                             "auth_mode": "public_unkeyed",
+                            "traffic": "unkeyed",
+                            "rate_limit_headers": rate_headers or None,
                             "error_message": err_msg[:160] if err_msg else None,
-                            "meter_reason": str(cls.get("reason") or "api_limit"),
+                            "meter_reason": str(cls.get("reason") or "rate_limited"),
                         },
                     )
                 return {
@@ -696,6 +804,7 @@ def download_resource_file(
                     "counts_as_api_limit": bool(cls.get("counts_as_api_limit")),
                     "message": err_msg,
                     "correctable_auth": cls.get("correctable_auth"),
+                    "rate_limit_headers": rate_headers or None,
                     "budget_pdf": budget.pdf_snapshot(),
                 }
             # Success only — durable original before any parse/use.
@@ -708,6 +817,8 @@ def download_resource_file(
                     "status": resp.status_code,
                     "bytes": len(content),
                     "auth_mode": "public_unkeyed",
+                    "traffic": "unkeyed",
+                    "rate_limit_headers": rate_headers or None,
                 },
             )
             # Durable original before any parse/use
@@ -730,6 +841,8 @@ def download_resource_file(
                         "retrieved_at": datetime.now(timezone.utc).isoformat(),
                         "status_code": resp.status_code,
                         "auth_mode": "public_unkeyed",
+                        "traffic": "unkeyed",
+                        "rate_limit_headers": rate_headers or None,
                     },
                     indent=2,
                 ),
@@ -747,8 +860,6 @@ def download_resource_file(
                 "budget_pdf": budget.pdf_snapshot(),
                 "data": content,
             }
-    finally:
-        lock.release()
 
 
 def discover_sam_gov_documents(
@@ -1018,8 +1129,10 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
             seen_rid.add(rid)
             downloadable.append((rid, str(name) if name else None, res))
 
-    # document_urls may contain sam.gov download URLs — only use if classified file
-    # or unknown (not present in listing as a link).
+    # Prefer resourceLinks from search (document_urls) — safe public file URLs.
+    # Listing remains authoritative for access/type; when a rid is absent from
+    # listing we still queue the download, then rely on list/amendment passes
+    # for completeness verification.
     for url in urls:
         host = (urlparse(url).hostname or "").lower()
         if host and "sam.gov" not in host:
@@ -1040,8 +1153,22 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
                 (rid, unquote(urlparse(url).path.split("/")[-1]) or None, meta)
             )
         else:
-            # Not in listing — do not guess; listing is authoritative.
-            failed.append({"resource_id": rid, "error": "resource_not_in_listing", "skipped": True})
+            # Search resourceLinks without a listing row — still download; HTTP
+            # 401/400 classify access/link. Completeness verified via list cache.
+            seen_rid.add(rid)
+            downloadable.append(
+                (
+                    rid,
+                    unquote(urlparse(url).path.split("/")[-1]) or None,
+                    {
+                        "resourceId": rid,
+                        "type": "file",
+                        "accessLevel": "public",
+                        "name": unquote(urlparse(url).path.split("/")[-1]) or rid,
+                        "_from_search_resource_links": True,
+                    },
+                )
+            )
 
     # Dedupe external links
     seen_ext: set[str] = set()
@@ -1070,8 +1197,10 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
     existing_hashes = {s["sha256"] for s in saved}
 
     for rid, name, meta in downloadable:
-        if not budget.can_spend(budget.KIND_PDF, 1, ceiling=budget.pdf_daily_budget()):
-            failed.append({"resource_id": rid, "error": "pdf_budget_exhausted"})
+        if not budget.can_spend(
+            budget.KIND_PDF, 1, ceiling=budget.unkeyed_attachment_daily_budget()
+        ):
+            failed.append({"resource_id": rid, "error": "unkeyed_attachment_cap"})
             break
         if policy.circuit_paused():
             failed.append({"resource_id": rid, "error": "sam_circuit_paused"})
@@ -1084,7 +1213,7 @@ def download_docs_for_pipeline_item(item: dict[str, Any]) -> dict[str, Any]:
                 attachment_meta=meta,
             )
         except SamBudgetExhausted:
-            failed.append({"resource_id": rid, "error": "pdf_budget_exhausted"})
+            failed.append({"resource_id": rid, "error": "unkeyed_attachment_cap"})
             break
         except Exception as exc:  # noqa: BLE001
             failed.append({"resource_id": rid, "error": f"{type(exc).__name__}:{exc}"})

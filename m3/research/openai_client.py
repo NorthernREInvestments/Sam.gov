@@ -19,7 +19,6 @@ from m3.research.budget import (
     commit_spend,
     ensure_budget_policy,
     estimate_response_cost,
-    estimate_reserve_for_call,
     release_reservation,
     reserve_budget,
 )
@@ -290,17 +289,32 @@ def analyze_quantity_text(
 
     snap = spending_snapshot(db, user_id=user_id)
     remaining = Decimal(str(snap.get("today_remaining_usd") or 0))
-    # Adaptive reserve: tiny for short payloads; never exceed remaining
-    reserve_amt = Decimal("0.002") if len(prepared) < 8000 else Decimal("0.004")
+    from m3.research.budget import conservative_reserve_usd, max_output_tokens_for
+
+    max_out = max_output_tokens_for("quantity_extraction")
+    prompt = (
+        "Extract firm ordered purchase quantity evidence from this solicitation.\n"
+        "Do not invent quantities. Ignore model years, packaging sizes, dimensions, "
+        "capacities, weights, and dollar amounts that are not ordered quantities.\n"
+        f"RECORD_KEY: {record_key or ''}\n"
+        f"TITLE: {title or ''}\n\n"
+        f"SOLICITATION TEXT:\n{prepared}\n"
+    )
+    reserve_amt = conservative_reserve_usd(
+        model=model,
+        input_chars=len(prompt) + len(QUANTITY_SCHEMA),
+        system_chars=len(QUANTITY_SYSTEM),
+        max_output_tokens=max_out,
+        objective="quantity_extraction",
+    )
     if remaining < reserve_amt:
-        reserve_amt = max(Decimal("0.0005"), remaining)
-    if remaining < Decimal("0.0005"):
         return {
             "ok": False,
-            "error": "Daily research budget exhausted.",
+            "error": "Daily research budget exhausted (request cannot fit remaining budget).",
             "paid": False,
             "budget_denied": True,
             "today_remaining_usd": float(remaining),
+            "required_reserve_usd": float(reserve_amt),
         }
 
     try:
@@ -319,19 +333,12 @@ def analyze_quantity_text(
                 "content_hash": ch,
                 "record_key": record_key,
                 "section_method": sections.get("method"),
+                "max_output_tokens": max_out,
             },
         )
     except BudgetDenied as e:
         return {"ok": False, "error": e.reason, "paid": False, "budget_denied": True}
 
-    prompt = (
-        "Extract firm ordered purchase quantity evidence from this solicitation.\n"
-        "Do not invent quantities. Ignore model years, packaging sizes, dimensions, "
-        "capacities, weights, and dollar amounts that are not ordered quantities.\n"
-        f"RECORD_KEY: {record_key or ''}\n"
-        f"TITLE: {title or ''}\n\n"
-        f"SOLICITATION TEXT:\n{prepared}\n"
-    )
     settings = get_settings()
     try:
         from openai import OpenAI
@@ -348,6 +355,7 @@ def analyze_quantity_text(
                     + QUANTITY_SCHEMA,
                 },
             ],
+            max_output_tokens=max_out,
         )
         usage = _extract_usage(resp)
         cost = estimate_response_cost(
@@ -468,7 +476,18 @@ def web_research(
 
     model = policy.capable_model if use_capable_model else policy.default_model
     context_size = policy.search_context_size or "low"
-    reserve_amt = estimate_reserve_for_call(model=model, depth=int(policy.max_research_depth or 1))
+    from m3.research.budget import conservative_reserve_usd, max_output_tokens_for
+
+    max_out = max_output_tokens_for("web_search")
+    depth = max(1, min(int(policy.max_research_depth or 1), 3))
+    reserve_amt = conservative_reserve_usd(
+        model=model,
+        input_chars=len(prompt or "") + len(json_schema_hint or ""),
+        system_chars=len(SYSTEM_GUARD),
+        max_output_tokens=max_out,
+        web_search_calls=depth,
+        objective="web_search",
+    )
 
     try:
         reservation = reserve_budget(
@@ -479,7 +498,11 @@ def web_research(
             estimated_usd=reserve_amt,
             research_run_id=research_run_id,
             job_spent_usd=job_spent_usd,
-            meta={"prompt_chars": len(prompt)},
+            meta={
+                "prompt_chars": len(prompt),
+                "max_output_tokens": max_out,
+                "web_search_depth": depth,
+            },
         )
     except BudgetDenied as e:
         return {"ok": False, "error": e.reason, "paid": False, "budget_denied": True, "items": [], "citations": []}
@@ -509,6 +532,7 @@ def web_research(
                 {"role": "user", "content": user_content},
             ],
             "include": ["web_search_call.action.sources"],
+            "max_output_tokens": max_out,
         }
         if force_search:
             kwargs["tool_choice"] = {"type": "web_search"}

@@ -1014,7 +1014,9 @@ def _run_post_acquisition_auto_pipeline(
                     pdf_lane_ok = False
             except Exception:
                 pdf_lane_ok = True
-            phase_timings["sam_files_lane"] = "run" if pdf_lane_ok else "parked_pdf_budget"
+            phase_timings["sam_files_lane"] = (
+                "run" if pdf_lane_ok else "parked_unkeyed_attachment_cap"
+            )
 
             _watchdog_beat("parallel_docs")
             t_docs = _time.monotonic()
@@ -1055,10 +1057,11 @@ def _run_post_acquisition_auto_pipeline(
                     else {
                         "ok": True,
                         "lane": "sam_files",
-                        "skipped": "pdf_budget",
+                        "skipped": "unkeyed_attachment_cap",
                         "candidates": 0,
                         "advanced_steps": 0,
                         "files_downloaded": 0,
+                        "note": "operational_cap_not_gsa_keyed_quota",
                     }
                 )
                 parallel_portal = _lane_result(fut_portal, "portal_links")

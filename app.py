@@ -4097,6 +4097,14 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
         advanced_queue = None
         cost_attribution = None
 
+    research_panel = None
+    try:
+        from m3.research.admin_metrics import owner_admin_research_panel
+
+        research_panel = owner_admin_research_panel(db)
+    except Exception:
+        research_panel = None
+
     blind_csv_audit = None
     blind_csv_compare = None
     try:
@@ -4132,6 +4140,7 @@ def settings_research(request: Request, db: Session = Depends(get_db), user: Use
             sam_sheet_import=load_import_status(),
             advanced_queue=advanced_queue,
             cost_attribution=cost_attribution,
+            research_panel=research_panel,
             blind_csv_audit=blind_csv_audit,
             blind_csv_compare=blind_csv_compare,
         ),

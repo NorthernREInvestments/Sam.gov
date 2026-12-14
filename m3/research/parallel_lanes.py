@@ -82,27 +82,16 @@ def _apply_pdf_soft_cap(on: bool) -> None:
     os.environ["SAM_PDF_IGNORE_SOFT_CAP"] = "1" if on else "0"
 
 
-# SAM hard pool is 1000/day. Soft ceiling is 900; soft-ignore must never
-# exceed the hard 1000 even when SAM has not 429'd yet.
-_SAM_PDF_HARD_DAILY = 1000
-
-
 def _pdf_credits_available() -> bool:
+    """Unkeyed attachment operational credits — not GSA keyed API quota."""
     from m3.research import sam_budget as sb
+    from m3.research import sam_http_telemetry as telem
 
-    used = int(sb.used_today(sb.KIND_PDF) or 0)
-    if used >= _SAM_PDF_HARD_DAILY:
+    # Honor real unkeyed 429 backoff before claiming credits available.
+    if telem.backoff_remaining_seconds(telem.TRAFFIC_UNKEYED) > 0:
         return False
-    ceil = sb.pdf_daily_budget()
-    remain = sb.remaining_today(sb.KIND_PDF, ceiling=ceil)
-    if remain > 0:
-        return True
-    # Soft-cap ignore may continue past 900, but never past hard 1000.
-    return bool(
-        sb.pdf_soft_cap_ignored()
-        and used < _SAM_PDF_HARD_DAILY
-        and sb.can_spend(sb.KIND_PDF, 1, ceiling=ceil)
-    )
+    ceil = sb.unkeyed_attachment_daily_budget()
+    return bool(sb.can_spend(sb.KIND_PDF, 1, ceiling=ceil))
 
 
 def _until_utc() -> datetime | None:
@@ -183,12 +172,12 @@ def _classify_loop(stop: threading.Event) -> None:
                 )
             # Keep worker depth modest — 20+ concurrent sessions held open across
             # SAM HTTP starved the web pool and hung login (2026-12-08).
-            # When PDF credits are exhausted, lean harder into free portal HTML.
+            # When unkeyed attachment operational cap is hit, lean into free portal HTML.
             pdf_parked = False
             try:
                 from m3.research import sam_budget as _sb
 
-                pdf_parked = int(_sb.used_today(_sb.KIND_PDF) or 0) >= _SAM_PDF_HARD_DAILY
+                pdf_parked = bool(_sb.unkeyed_operational_cap_reached())
             except Exception:
                 pdf_parked = False
             c = run_free_resource_classify_batch(
@@ -370,14 +359,15 @@ def _funnel_loop(stop: threading.Event) -> None:
     while not stop.is_set():
         n += 1
         try:
-            # Soft-cap only between soft ceiling and hard 1000 — never starve
-            # free/OpenAI lanes by leaving soft ignore on after hard stop.
+            # Soft-ignore only while under the unkeyed safety valve — never
+            # leave ignore on after operational stop; never treat as GSA 1000.
             try:
                 from m3.research import sam_budget as _sb
 
                 _used = int(_sb.used_today(_sb.KIND_PDF) or 0)
-                _ceil = int(_sb.pdf_daily_budget() or 0)
-                _apply_pdf_soft_cap(_ceil <= _used < _SAM_PDF_HARD_DAILY)
+                _ceil = int(_sb.unkeyed_attachment_daily_budget() or 0)
+                _hard = int(_sb.unkeyed_soft_ignore_ceiling() or 0)
+                _apply_pdf_soft_cap(_ceil > 0 and _ceil <= _used < _hard)
             except Exception:
                 _apply_pdf_soft_cap(False)
             r = run_auto_pipeline_drain(force=True)
@@ -677,16 +667,22 @@ def _pdf_loop(stop: threading.Event) -> None:
         n += 1
         try:
             used = int(sb.used_today(sb.KIND_PDF) or 0)
-            if used >= _SAM_PDF_HARD_DAILY:
+            if sb.unkeyed_operational_cap_reached() and not sb.pdf_soft_cap_ignored():
                 _apply_pdf_soft_cap(False)
-                _log(f"pdf_hard_stop_1000 used={used}")
+                _log(
+                    f"unkeyed_cap_stop used={used} "
+                    f"ceil={sb.unkeyed_attachment_daily_budget()}"
+                )
                 time.sleep(60)
                 continue
-            # Soft only while under hard 1000; keep workers modest so classify/
-            # funnel/OpenAI are not starved (PDF runs beside — not over — them).
-            _apply_pdf_soft_cap(used >= int(sb.pdf_daily_budget() or 0))
-            # Tonight burn: larger batches while credits remain under soft ceiling.
-            remain = max(0, int(sb.pdf_daily_budget() or 0) - used)
+            if used >= int(sb.unkeyed_soft_ignore_ceiling() or 0):
+                _apply_pdf_soft_cap(False)
+                _log(f"unkeyed_safety_valve_stop used={used}")
+                time.sleep(60)
+                continue
+            # Soft-ignore past configured ceiling until safety valve; keep workers modest.
+            _apply_pdf_soft_cap(used >= int(sb.unkeyed_attachment_daily_budget() or 0))
+            remain = max(0, int(sb.unkeyed_attachment_daily_budget() or 0) - used)
             batch_lim = 80 if remain >= 50 else 40
             batch_workers = 10 if remain >= 50 else 6
             r = run_parallel_doc_capture_batch(

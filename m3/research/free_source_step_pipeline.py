@@ -1364,7 +1364,8 @@ def step3_body_triage(
             finally:
                 bdb.close()
         except Exception:
-            budget_paused = False
+            # Fail closed: if spend state cannot be determined, do not call OpenAI.
+            budget_paused = True
 
     queued_for_budget = 0
     if budget_paused and triage_inputs:

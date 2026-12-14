@@ -34,8 +34,11 @@ class Settings(BaseSettings):
     sam_daily_api_budget: int = 0
     sam_api_call_limit: int = 0
     sam_daily_call_budget: int = 0
-    # Document/PDF download credits (separate from search calls)
+    # Unkeyed attachment operational capacity (NOT GSA keyed quota).
+    # Prefer env SAM_UNKEYED_ATTACHMENT_BUDGET; code default when unset is 2500
+    # (max capacity, not a download target). Zero here means "use function default".
     sam_pdf_download_budget: int = 0
+    sam_unkeyed_attachment_budget: int = 0
     # Historical pricing must NOT burn SAM Opportunities API/PDF by default.
     # Owner must explicitly enable after free sources are exhausted.
     hist_sam_api_enabled: bool = False
@@ -61,22 +64,24 @@ class Settings(BaseSettings):
     # Pass2 (independent review) always uses openai_default_model unless overridden.
     openai_dual_pass_economy_model: str = ""
     openai_search_context_size: str = "low"
-    # Research budget ceilings (owner-overridable in DB policy; not spending targets)
-    # Restored operating defaults after one-time $5 acceptance-test allowance.
-    # LIVE owner ceiling until separately raised: $1/day, $0.50 per job, $30/month.
-    # Do not treat planning_* fields as live enforcement.
-    research_daily_budget_usd: float = 1.0
-    research_monthly_budget_usd: float = 30.0
+    # Research budget ceilings (owner-overridable in DB policy up to absolute hard caps).
+    # Owner 2026-12-14: preferred $1.50/day operating; absolute $2.00/day + $60/month.
+    # Hard caps are enforced in m3.research.budget — UI/policy cannot exceed them.
+    research_daily_budget_usd: float = 1.50
+    research_monthly_budget_usd: float = 60.0
     research_per_job_budget_usd: float = 0.50
-    research_per_user_daily_budget_usd: float = 1.0
-    # Planning targets only (owner-approved redesign). Not applied to live spend
-    # until the owner explicitly raises live ceilings.
-    planning_openai_daily_usd: float = 3.0
-    planning_openai_monthly_usd: float = 100.0
-    planning_openai_monthly_hard_ceiling_usd: float = 100.0
-    # Daily OpenAI window (Denver time): opens at start with this ceiling, closes 23:59.
-    # 17:00 Denver = 00:00 UTC, the start of the spend-counter day.
-    openai_window_daily_usd: float = 1.0
+    research_per_user_daily_budget_usd: float = 1.50
+    # Absolute application hard ceilings (fail-closed; never auto-increased).
+    openai_absolute_daily_usd: float = 2.0
+    openai_absolute_monthly_usd: float = 60.0
+    openai_preferred_daily_usd: float = 1.50
+    openai_priority_reserve_usd: float = 0.50
+    # Planning targets only — not live enforcement.
+    planning_openai_daily_usd: float = 1.50
+    planning_openai_monthly_usd: float = 60.0
+    planning_openai_monthly_hard_ceiling_usd: float = 60.0
+    # Daily OpenAI window (Denver time): opens at start with preferred ceiling.
+    openai_window_daily_usd: float = 1.50
     openai_window_start: str = "17:00"
     # Federal-only operating mode: park state/local discovery (code preserved).
     federal_only_mode: bool = True

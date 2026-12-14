@@ -1,6 +1,11 @@
 """Authoritative OpenAI research budget manager.
 
 Application-estimated costs are tracked for enforcement; they are not invoice totals.
+Owner 2026-12-14 hard rules:
+- Preferred daily operating allocation: $1.50
+- Absolute daily application ceiling: $2.00 (includes $0.50 priority reserve)
+- Absolute calendar-month ceiling: $60.00 (takes precedence)
+- No automatic budget increases; fail closed when spend cannot be determined.
 """
 
 from __future__ import annotations
@@ -36,6 +41,48 @@ MODEL_RATES: dict[str, tuple[Decimal, Decimal]] = {
     "gpt-6.2-astra": (Decimal("8.00"), Decimal("40.00")),
 }
 
+# Hard application ceilings — never exceeded by policy UI or temp bumps.
+ABSOLUTE_DAILY_USD = Decimal("2.00")
+ABSOLUTE_MONTHLY_USD = Decimal("60.00")
+PREFERRED_DAILY_USD = Decimal("1.50")
+PRIORITY_RESERVE_USD = Decimal("0.50")
+
+# Billing-spike mitigation: reserve at max_output_tokens cost + pad so actual
+# OpenAI billing cannot silently exceed the ledger commitment for a call.
+CHARS_PER_TOKEN_CONSERVATIVE = 3  # overestimate input tokens vs ~4 chars/token
+RESERVE_SAFETY_MULT = Decimal("1.35")
+DEFAULT_MAX_OUTPUT_TOKENS = 2048
+MAX_OUTPUT_BY_OBJECTIVE: dict[str, int] = {
+    "dual_pass": 2500,
+    "dual_pass_pass1": 2500,
+    "dual_pass_pass2": 2500,
+    "every_word_doc_read": 4096,
+    "checklist_triage": 2048,
+    "quantity_extraction": 1024,
+    "web_search": 2048,
+    "solicitation_document_understanding": 3000,
+    "command_center_plan": 1024,
+    "historical_validation": 2048,
+    "worth_gate": 2500,
+}
+
+# Stages allowed to spend into the $0.50 priority band above preferred ($1.50→$2.00).
+PRIORITY_STAGES = frozenset(
+    {
+        "dual_pass",
+        "dual_pass_pass1",
+        "dual_pass_pass2",
+        "worth_gate",
+        "qualification",
+        "quote_worthy",
+        "bid_ready",
+        "every_word_doc_read",
+        "ai_document_analysis",
+        "historical_validation",
+        "priority",
+    }
+)
+
 _lock = threading.Lock()
 
 # Owner-authorized same-day ceiling bump is dual-written: durable volume file
@@ -50,6 +97,43 @@ def _d(v: Any) -> Decimal:
         return Decimal(str(v))
     except Exception:
         return Decimal("0")
+
+
+def absolute_daily_ceiling() -> Decimal:
+    s = get_settings()
+    raw = _d(getattr(s, "openai_absolute_daily_usd", None) or ABSOLUTE_DAILY_USD)
+    return min(raw if raw > 0 else ABSOLUTE_DAILY_USD, ABSOLUTE_DAILY_USD)
+
+
+def absolute_monthly_ceiling() -> Decimal:
+    s = get_settings()
+    raw = _d(getattr(s, "openai_absolute_monthly_usd", None) or ABSOLUTE_MONTHLY_USD)
+    return min(raw if raw > 0 else ABSOLUTE_MONTHLY_USD, ABSOLUTE_MONTHLY_USD)
+
+
+def preferred_daily_allocation() -> Decimal:
+    s = get_settings()
+    raw = _d(getattr(s, "openai_preferred_daily_usd", None) or PREFERRED_DAILY_USD)
+    return min(max(Decimal("0"), raw), absolute_daily_ceiling())
+
+
+def clamp_daily_budget_usd(value: Any) -> float:
+    """Clamp any proposed daily ceiling into [0, absolute daily]."""
+    return float(min(max(_d(value), Decimal("0")), absolute_daily_ceiling()))
+
+
+def clamp_monthly_budget_usd(value: Any) -> float:
+    return float(min(max(_d(value), Decimal("0")), absolute_monthly_ceiling()))
+
+
+def _is_priority_spend(meta: dict | None, objective: str) -> bool:
+    if not meta and not objective:
+        return False
+    m = meta or {}
+    if m.get("priority") is True or str(m.get("priority") or "").lower() in {"1", "true", "yes"}:
+        return True
+    stage = str(m.get("stage") or objective or "").strip().lower()
+    return stage in PRIORITY_STAGES
 
 
 def temporary_daily_budget_path() -> Path:
@@ -147,16 +231,17 @@ def authorize_temporary_daily_budget(
     *,
     daily_usd: float = 2.0,
     until_local_hhmm: str = "17:00",
-    baseline_daily_usd: float = 1.0,
+    baseline_daily_usd: float = 1.50,
     reason: str = "owner_authorized_same_day_ceiling",
 ) -> dict[str, Any]:
     """Raise the OpenAI day ceiling until a local clock time, then auto-revert.
 
-    Does not reset spend counters. Expiry is enforced on every budget read /
-    drain cycle so unattended operation returns to baseline without a manual
-    command.
+    Hard-capped at absolute daily ($2). Does not reset spend counters.
     """
     from m3.research.schedule_policy import local_now
+
+    daily_usd = clamp_daily_budget_usd(daily_usd)
+    baseline_daily_usd = clamp_daily_budget_usd(baseline_daily_usd)
 
     now = local_now()
     try:
@@ -184,6 +269,7 @@ def authorize_temporary_daily_budget(
         "authorized_at": datetime.now(timezone.utc).isoformat(),
         "active": True,
         "reverted": False,
+        "absolute_daily_usd": float(absolute_daily_ceiling()),
     }
     path = _write_temporary_daily_budget_file(payload)
 
@@ -428,18 +514,34 @@ def ensure_budget_policy(db: Session, *, apply_temporary: bool = True) -> Resear
     if row:
         # Env kill-switch / enable can turn paid research on without wiping owner ceilings
         s = get_settings()
+        dirty = False
         if s.openai_enabled and s.paid_research_enabled and not row.paid_research_enabled:
             row.paid_research_enabled = True
+            dirty = True
+        # Clamp persisted ceilings to absolute hard caps on every read.
+        day_c = clamp_daily_budget_usd(row.daily_budget_usd)
+        month_c = clamp_monthly_budget_usd(row.monthly_budget_usd)
+        user_c = clamp_daily_budget_usd(row.per_user_daily_budget_usd)
+        if abs(float(row.daily_budget_usd or 0) - day_c) > 0.0001:
+            row.daily_budget_usd = day_c
+            dirty = True
+        if abs(float(row.monthly_budget_usd or 0) - month_c) > 0.0001:
+            row.monthly_budget_usd = month_c
+            dirty = True
+        if abs(float(row.per_user_daily_budget_usd or 0) - user_c) > 0.0001:
+            row.per_user_daily_budget_usd = user_c
+            dirty = True
+        if dirty:
             db.add(row)
             db.commit()
             db.refresh(row)
         return row
     row = ResearchBudgetPolicy(
         paid_research_enabled=d["paid_research_enabled"],
-        daily_budget_usd=d["daily_budget_usd"],
-        monthly_budget_usd=d["monthly_budget_usd"],
+        daily_budget_usd=clamp_daily_budget_usd(d["daily_budget_usd"]),
+        monthly_budget_usd=clamp_monthly_budget_usd(d["monthly_budget_usd"]),
         per_job_budget_usd=d["per_job_budget_usd"],
-        per_user_daily_budget_usd=d["per_user_daily_budget_usd"],
+        per_user_daily_budget_usd=clamp_daily_budget_usd(d["per_user_daily_budget_usd"]),
         max_research_depth=d["max_research_depth"],
         default_model=d["default_model"],
         capable_model=d["capable_model"],
@@ -481,15 +583,82 @@ def estimate_response_cost(
     return (token_cost + tool_cost).quantize(Decimal("0.0001"))
 
 
-def estimate_reserve_for_call(*, model: str, depth: int = 1) -> Decimal:
-    """Conservative pre-flight reservation before initiating a paid request."""
-    calls = max(1, min(depth, 3))
-    return estimate_response_cost(
+def max_output_tokens_for(objective: str | None = None, *, default: int | None = None) -> int:
+    """Enforceable output cap for Responses API calls (billing-spike control)."""
+    if objective:
+        key = str(objective).strip().lower()
+        if key in MAX_OUTPUT_BY_OBJECTIVE:
+            return int(MAX_OUTPUT_BY_OBJECTIVE[key])
+        for prefix, tok in MAX_OUTPUT_BY_OBJECTIVE.items():
+            if key.startswith(prefix):
+                return int(tok)
+    return int(default or DEFAULT_MAX_OUTPUT_TOKENS)
+
+
+def estimate_input_tokens_from_chars(text_chars: int, *, system_chars: int = 0) -> int:
+    """Overestimate input tokens so reserves stay ahead of actual billing."""
+    total_chars = max(0, int(text_chars or 0)) + max(0, int(system_chars or 0))
+    # +400 for message framing / tool scaffolding.
+    return max(64, (total_chars + 400) // CHARS_PER_TOKEN_CONSERVATIVE)
+
+
+def conservative_reserve_usd(
+    *,
+    model: str,
+    input_chars: int = 0,
+    system_chars: int = 0,
+    max_output_tokens: int | None = None,
+    web_search_calls: int = 0,
+    n_calls: int = 1,
+    objective: str | None = None,
+) -> Decimal:
+    """Pre-flight reserve sized to max_output_tokens + safety pad.
+
+    Requests that cannot fit this reserve in remaining budget must stay pending
+    (BudgetDenied) — never start an unmetered or under-reserved OpenAI call.
+    """
+    out_tok = int(
+        max_output_tokens
+        if max_output_tokens is not None
+        else max_output_tokens_for(objective)
+    )
+    in_tok = estimate_input_tokens_from_chars(input_chars, system_chars=system_chars)
+    calls = max(1, int(n_calls or 1))
+    search_calls = max(0, int(web_search_calls or 0))
+    sc = 0
+    if search_calls > 0:
+        sc = (
+            MINI_SEARCH_CONTENT_TOKENS * search_calls
+            if str(model).endswith("mini")
+            else 4000 * search_calls
+        )
+    per = estimate_response_cost(
         model=model,
-        input_tokens=1200,
-        output_tokens=800,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        web_search_calls=search_calls,
+        search_content_tokens=sc,
+    )
+    total = (per * Decimal(calls) * RESERVE_SAFETY_MULT).quantize(Decimal("0.0001"))
+    # Floor so tiny prompts still reserve a meaningful commitment.
+    return max(total, Decimal("0.005"))
+
+
+def estimate_reserve_for_call(*, model: str, depth: int = 1) -> Decimal:
+    """Conservative pre-flight reservation before initiating a paid request.
+
+    Assumes a moderately large prompt and full max_output_tokens so concurrent
+    workers cannot under-commit relative to possible billing.
+    """
+    calls = max(1, min(depth, 3))
+    return conservative_reserve_usd(
+        model=model,
+        input_chars=12_000,
+        system_chars=2_000,
+        max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
         web_search_calls=calls,
-        search_content_tokens=MINI_SEARCH_CONTENT_TOKENS * calls if model.endswith("mini") else 4000 * calls,
+        n_calls=1,
+        objective="web_search",
     )
 
 
@@ -673,34 +842,56 @@ def attribution_snapshot(db: Session, *, days: int = 30) -> dict[str, Any]:
 def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[str, Any]:
     policy = ensure_budget_policy(db)
     sums = _period_sums(db, user_id=user_id)
-    daily = _d(policy.daily_budget_usd)
-    monthly = _d(policy.monthly_budget_usd)
+    abs_day = absolute_daily_ceiling()
+    abs_month = absolute_monthly_ceiling()
+    preferred = preferred_daily_allocation()
+    daily = min(_d(policy.daily_budget_usd), abs_day)
+    monthly = min(_d(policy.monthly_budget_usd), abs_month)
+    reserved_outstanding = _d(sums.get("reserved") or 0)
     temp = load_temporary_daily_budget(db) or {}
     temp_active = bool(temp.get("active") and not temp.get("reverted"))
     settings = get_settings()
+    operating_remaining = max(Decimal("0"), preferred - sums["day"])
+    absolute_remaining = max(Decimal("0"), abs_day - sums["day"])
+    priority_remaining = max(Decimal("0"), absolute_remaining - operating_remaining)
     return {
         "paid_research_enabled": bool(policy.paid_research_enabled),
         "daily_budget_usd": float(daily),
         "monthly_budget_usd": float(monthly),
+        "preferred_daily_usd": float(preferred),
+        "absolute_daily_usd": float(abs_day),
+        "absolute_monthly_usd": float(abs_month),
+        "priority_reserve_usd": float(PRIORITY_RESERVE_USD),
         "per_job_budget_usd": float(policy.per_job_budget_usd),
-        "per_user_daily_budget_usd": float(policy.per_user_daily_budget_usd),
+        "per_user_daily_budget_usd": float(
+            min(_d(policy.per_user_daily_budget_usd), abs_day)
+        ),
         "max_research_depth": int(policy.max_research_depth or 2),
         "default_model": policy.default_model,
         "capable_model": policy.capable_model,
         "search_context_size": policy.search_context_size,
         "today_spent_usd": float(sums["day"]),
         "month_spent_usd": float(sums["month"]),
+        "committed_or_reserved_today_usd": float(sums["day"]),
+        "outstanding_reservations_usd": float(reserved_outstanding),
         "today_remaining_usd": float(max(Decimal("0"), daily - sums["day"])),
+        "operating_remaining_usd": float(operating_remaining),
+        "priority_remaining_usd": float(priority_remaining),
+        "absolute_daily_remaining_usd": float(absolute_remaining),
         "month_remaining_usd": float(max(Decimal("0"), monthly - sums["month"])),
         "temporary_daily_budget_active": temp_active,
         "temporary_daily_budget_until": temp.get("until_local") if temp_active else None,
-        "planning_openai_daily_usd": float(getattr(settings, "planning_openai_daily_usd", 3.0) or 3.0),
-        "planning_openai_monthly_hard_ceiling_usd": float(
-            getattr(settings, "planning_openai_monthly_hard_ceiling_usd", 100.0) or 100.0
+        "planning_openai_daily_usd": float(
+            getattr(settings, "planning_openai_daily_usd", 1.5) or 1.5
         ),
-        "planning_note": "Planning ceilings are not live until owner approves a raise.",
+        "planning_openai_monthly_hard_ceiling_usd": float(abs_month),
+        "planning_note": "Live absolute ceilings: $2/day and $60/month; preferred operating $1.50/day.",
         "cost_basis": "application_estimate_not_invoice",
-        "note": "Estimated costs enforce budgets; OpenAI invoices may differ.",
+        "note": (
+            "Estimated costs enforce budgets; OpenAI invoices may differ. "
+            "External billing can exceed internal estimates if usage tokens "
+            "exceed reserved estimates before commit — fail-closed on reserve."
+        ),
     }
 
 
@@ -769,11 +960,32 @@ def _reserve_budget_locked(
     if est <= 0:
         est = estimate_reserve_for_call(model=model)
     sums = _period_sums(db, user_id=user_id)
-    if sums["day"] + est > _d(policy.daily_budget_usd):
-        raise BudgetDenied("Daily research budget exhausted.")
-    if sums["month"] + est > _d(policy.monthly_budget_usd):
-        raise BudgetDenied("Monthly research budget exhausted.")
-    if user_id and sums["user_day"] + est > _d(policy.per_user_daily_budget_usd):
+    abs_day = absolute_daily_ceiling()
+    abs_month = absolute_monthly_ceiling()
+    preferred = preferred_daily_allocation()
+    # Policy ceilings cannot exceed absolute hard caps.
+    policy_day = min(_d(policy.daily_budget_usd), abs_day)
+    policy_month = min(_d(policy.monthly_budget_usd), abs_month)
+    policy_user = min(_d(policy.per_user_daily_budget_usd), abs_day)
+    priority = _is_priority_spend(meta, objective)
+    # Normal work stops at preferred ($1.50); priority stages may use up to absolute ($2).
+    operating_day = abs_day if priority else min(policy_day, preferred)
+    if sums["month"] + est > policy_month:
+        raise BudgetDenied(
+            f"Monthly research budget exhausted "
+            f"(absolute ceiling ${float(abs_month):.2f})."
+        )
+    if sums["day"] + est > abs_day:
+        raise BudgetDenied(
+            f"Absolute daily research budget exhausted (${float(abs_day):.2f})."
+        )
+    if sums["day"] + est > operating_day:
+        band = "priority" if priority else "preferred_operating"
+        raise BudgetDenied(
+            f"Daily research budget exhausted ({band} "
+            f"${float(operating_day):.2f}; absolute ${float(abs_day):.2f})."
+        )
+    if user_id and sums["user_day"] + est > policy_user:
         raise BudgetDenied("Per-user daily research budget exhausted.")
     if job_spent_usd + est > _d(policy.per_job_budget_usd):
         raise BudgetDenied("Per-job research budget exhausted.")
@@ -786,7 +998,13 @@ def _reserve_budget_locked(
         estimated_cost_usd=float(est),
         spend_date=date.today(),
         meta=normalize_spend_meta(
-            meta,
+            {
+                **(meta or {}),
+                "priority": priority,
+                "operating_day_ceiling_usd": float(operating_day),
+                "absolute_day_ceiling_usd": float(abs_day),
+                "absolute_month_ceiling_usd": float(abs_month),
+            },
             stage=str((meta or {}).get("stage") or objective or "")[:64],
             provider=str((meta or {}).get("provider") or "openai"),
             identity_key=str((meta or {}).get("identity_key") or "") or None,
@@ -855,8 +1073,21 @@ def update_owner_policy(
         "search_context_size",
     }
     for k, v in fields.items():
-        if k in allowed and v is not None:
-            setattr(policy, k, v)
+        if k not in allowed or v is None:
+            continue
+        if k == "daily_budget_usd":
+            v = clamp_daily_budget_usd(v)
+        elif k == "monthly_budget_usd":
+            v = clamp_monthly_budget_usd(v)
+        elif k == "per_user_daily_budget_usd":
+            v = clamp_daily_budget_usd(v)
+        setattr(policy, k, v)
+    # Always re-clamp persisted ceilings against absolute hard caps.
+    policy.daily_budget_usd = clamp_daily_budget_usd(policy.daily_budget_usd)
+    policy.monthly_budget_usd = clamp_monthly_budget_usd(policy.monthly_budget_usd)
+    policy.per_user_daily_budget_usd = clamp_daily_budget_usd(
+        policy.per_user_daily_budget_usd
+    )
     policy.updated_by = actor_id
     policy.updated_at = datetime.now(timezone.utc)
     db.add(policy)
@@ -868,7 +1099,7 @@ def update_owner_policy(
 
         sync: dict[str, Any] = {}
         if "daily_budget_usd" in fields and fields["daily_budget_usd"] is not None:
-            sync["openai_daily_budget_usd"] = float(fields["daily_budget_usd"])
+            sync["openai_daily_budget_usd"] = float(policy.daily_budget_usd)
         if "per_job_budget_usd" in fields and fields["per_job_budget_usd"] is not None:
             sync["openai_per_job_budget_usd"] = float(fields["per_job_budget_usd"])
         # paid_research_enabled gates OpenAI analysis spend — NOT paid web_search.

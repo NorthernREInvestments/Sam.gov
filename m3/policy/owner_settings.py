@@ -47,7 +47,7 @@ def default_owner_settings() -> dict[str, Any]:
         "bid_ready_pretax_profit_floor_usd": float(BID_READY_PRETAX_PROFIT_FLOOR_USD),
         "rank_prefer_value_usd": float(RANK_PREFER_VALUE_USD),
         "rank_prefer_value_high_usd": float(RANK_PREFER_VALUE_HIGH_USD),
-        "openai_daily_budget_usd": float(os.getenv("RESEARCH_DAILY_BUDGET_USD") or "1.0"),
+        "openai_daily_budget_usd": float(os.getenv("RESEARCH_DAILY_BUDGET_USD") or "1.50"),
         "openai_per_job_budget_usd": float(os.getenv("RESEARCH_PER_JOB_BUDGET_USD") or "0.50"),
         "openai_paid_web_search_authorized": False,
         # Narrow owner grant: paid web search for product list prices on

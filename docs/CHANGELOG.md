@@ -2,6 +2,32 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — Spend safeguards + controlled deploy
+
+- Billing-spike controls: conservative reserves sized to `max_output_tokens` + 1.35× pad; all live `responses.create` paths pass enforceable `max_output_tokens`; under-reserved dual_pass/$0.01 paths removed.
+- SAM keyed soft buckets 40/30/15/15 with safe flex reallocation (discovery bulk cap stays on own quota; other buckets cannot borrow discovery).
+- Admin research page: actual/committed spend, preferred + priority remaining, keyed-by-category, unkeyed attachments, funnel + cost-per metrics.
+- Batch API remains **OFF** (`OPENAI_BATCH_ENABLED` unset).
+- Deploy: Railway env `RESEARCH_DAILY_BUDGET_USD=1.50`, `RESEARCH_MONTHLY_BUDGET_USD=60`, absolute $2/$60, `SAM_UNKEYED_ATTACHMENT_BUDGET=2500`, `SAM_DAILY_API_BUDGET=100`; targeted `HIST_SAM_API_ENABLED` only after keyed accounting verified.
+
+## 2026-12-14 — Cost ceilings + SAM/OpenAI efficiency (implementation)
+
+- OpenAI absolute hard caps: **$2.00/day**, **$60/month**; preferred operating **$1.50/day** with **$0.50** priority band. Policy/UI/temp bumps clamp; reserve enforces preferred vs priority stages.
+- Closed unmetered OpenAI paths: dual_pass always reserves; checklist triage + every-word doc-read reserve/commit; free-source triage fail-closed when snapshot fails.
+- SAM keyed dynamic allocation (discovery 40% / hist 30% / amendments 15% / reserve 15%) within the **100** ceiling — discovery must not exhaust daily keyed alone.
+- Attachment: search `resourceLinks` can seed downloads; cross-process resource file locks; unkeyed default capacity **2500** (operational max, not a target).
+- Batch API helper scaffolded (`openai_batch.py`) — **OFF** until `OPENAI_BATCH_ENABLED=1` + owner review.
+
+## 2026-12-14 — Keyed vs unkeyed SAM accounting (evidence-based)
+
+- Audit: no stored HTTP 429s; unkeyed attachment downloads exceeded 1,000 without GSA 429; prior concurrency race was mistaken for rate limiting.
+- Split traffic: `KIND_SEARCH` = keyed Opportunities API; `KIND_PDF` = unkeyed attachment operational keeps only. Listing stays unmetered.
+- Telemetry: `sam_http_requests.jsonl` + rate-limit headers; 429 arms backoff (`sam_rate_limit_state.json`). Never report GSA API exhaustion without 429 evidence.
+- Search hygiene: clamp posted window to 364 days; skip reuse of prior date-range 400 caches; notice_resolve default 364.
+- Ledger/policy persist: unique temps + inter-process locks (uvicorn ↔ parallel_lanes).
+- Removed false shared “hard 1000” stop for unkeyed soft-ignore; safety valve `SAM_UNKEYED_SOFT_IGNORE_CEILING` (default 5000).
+- **Proposed controlled increase (owner env, no keyed spend change):** set `SAM_UNKEYED_ATTACHMENT_BUDGET=2500` (or raise `SAM_PDF_DOWNLOAD_BUDGET` to 2500). Keeps `SAM_DAILY_API_BUDGET=100`.
+
 ## 2026-12-13 — Commercial + open-data pricing expansion (A+B)
 
 - Commercial lane: always search DigiKey/Newark/Mouser/Grainger/Provantage when MPN/NSN exists; skip synth/invalid suppliers; feed dual `commercial_prices` + site hits into valuation/`catalog_matches`.
