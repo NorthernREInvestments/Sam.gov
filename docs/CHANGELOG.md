@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — Quote-worthy gate hardened (fail closed)
+
+- Root cause: `_step_quote_worthy` promoted on requirement_class + any download + non-blank `opp.quantity`, skipping set-aside, scope, usable line items, award basis, and shipping.
+- New `m3/research/quote_worthy_gate.py`: dual-pass usable lines with qty, award basis, FOB shipping, set-aside eligibility (HUBZone etc. blocked), construction/perishable rejects, archived/rejected demotion.
+- Pipeline step + bulk `reevaluate_all_quote_worthy` remediates false positives in production.
+
 ## 2026-12-14 — Spend safeguards + controlled deploy
 
 - Billing-spike controls: conservative reserves sized to `max_output_tokens` + 1.35× pad; all live `responses.create` paths pass enforceable `max_output_tokens`; under-reserved dual_pass/$0.01 paths removed.

@@ -10060,66 +10060,17 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
 
 
 def _step_quote_worthy(db: Session, opp: Opportunity) -> dict[str, Any]:
-    from m3.ops.readiness import evaluate_readiness, persist_readiness
-    from m3.research.documents import quantity_is_unspecified
+    """Quote-worthy only via authoritative evidence gate (fail closed)."""
+    from m3.research.quote_worthy_gate import apply_quote_worthy_gate
 
-    raw = _raw(opp)
-    value = dict(raw.get("value_research") or {})
-    dual = dict(raw.get("dual_pass") or {})
-    pkg = dict(raw.get("package_retrieval") or {})
-    firm_qty = not quantity_is_unspecified(opp.quantity)
-    open_live = bool(opp.deadline_at)
-    if opp.deadline_at is not None:
-        dl = opp.deadline_at
-        if dl.tzinfo is None:
-            dl = dl.replace(tzinfo=timezone.utc)
-        open_live = dl >= datetime.now(timezone.utc)
-    sol_complete = bool(pkg.get("ok")) and int(pkg.get("downloaded_count") or 0) > 0
-    product_ok = (opp.requirement_class or "product_supply") in {"product_supply", "product", None, ""}
-    amount = value.get("amount")
-
-    ready = evaluate_readiness(
-        product_verified=bool(product_ok),
-        solicitation_complete=sol_complete,
-        eligibility_verified=None,
-        open_live=open_live,
-        committed_award_value=opp.committed_award_value,
-        has_firm_supplier_quote=False,
-        quote_expired=False,
-        availability_confirmed=False,
-        delivery_feasible=False,
-        firm_quantities_verified=firm_qty,
-        known_disqualifying_obligation=bool(raw.get("known_disqualifying_obligation")),
-        proposed_bid_value=float(amount) if amount is not None else None,
-        landed_cost=None,
-        financing_fees=None,
-        owner_cash_required=0,
-        compliance_complete=bool(dual.get("complete")),
-        bid_docs_complete=False,
-        owner_approved_current_version=False,
-        submitted=False,
-    )
-    prior = (opp.readiness_stage or "").strip()
-    protected = {
-        "commercially_verified",
-        "financeable_candidate",
-        "bid_ready",
-        "owner_approved",
-        "submitted",
-        "awarded",
+    result = apply_quote_worthy_gate(db, opp)
+    return {
+        "ok": True,
+        "action": ACTION_QUOTE_WORTHY,
+        "stage": result.get("stage"),
+        "quote_worthy": result.get("quote_worthy"),
+        "gate_blockers": (result.get("gate") or {}).get("blockers"),
     }
-    if prior not in protected:
-        persist_readiness(db, opp, ready)
-    raw = _raw(opp)
-    raw["quote_worthy_eval"] = {
-        "stage": ready.get("stage"),
-        "quote_worthy": ready.get("quote_worthy"),
-        "blockers": ready.get("blockers"),
-        "dual_pass_complete": bool(dual.get("complete")),
-        "at": _utc(),
-    }
-    opp.raw_evidence = raw
-    return {"ok": True, "action": ACTION_QUOTE_WORTHY, "stage": ready.get("stage")}
 
 
 def _step_sourcing(db: Session, opp: Opportunity) -> dict[str, Any]:
