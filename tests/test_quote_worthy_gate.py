@@ -50,6 +50,9 @@ def test_pass_clean_product_lines():
     from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
 
     opp = _opp(
+        estimated_value_min=15626.34,
+        estimated_value_max=15626.34,
+        estimated_value_unknown=False,
         raw_evidence={
             "dual_pass": _dual(
                 lines=[
@@ -58,11 +61,29 @@ def test_pass_clean_product_lines():
                 ]
             ),
             "package_retrieval": {"ok": True, "downloaded_count": 2},
-        }
+            "value_research": {"amount": 15626.34, "method": "line_items_x_sourced_unit_prices"},
+        },
     )
     gate = evaluate_quote_worthy_evidence(opp)
     assert gate["ok"] is True
     assert gate["firm_quantities_verified"] is True
+
+
+def test_fail_unknown_value():
+    from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
+
+    opp = _opp(
+        estimated_value_unknown=True,
+        raw_evidence={
+            "dual_pass": _dual(
+                lines=[{"description": "Industrial workbench", "quantity": "8", "uom": "EA"}]
+            ),
+            "package_retrieval": {"ok": True, "downloaded_count": 2},
+        },
+    )
+    gate = evaluate_quote_worthy_evidence(opp)
+    assert gate["ok"] is False
+    assert "value_unknown_not_quote_worthy" in gate["blockers"]
 
 
 def test_fail_hubzone_set_aside(monkeypatch):

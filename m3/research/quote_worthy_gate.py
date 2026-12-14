@@ -14,10 +14,9 @@ Quote-worthy (Sam may source when value/lane also pass) requires:
 - set-aside compatible with M3 eligibility (unrestricted OK; HUBZone etc. fail)
 - no known disqualifying obligation
 - solicitation package present (downloaded docs)
+- supported award/estimate evidence at or above the $10k floor (unknown value is not enough)
 
 Firm supplier quote is NOT required.
-Value > $10k gates Sam priority (``actionable_for_sam_priority``), not the
-stage name alone — still computed via committed/estimate in readiness.
 """
 
 from __future__ import annotations
@@ -239,6 +238,40 @@ def open_live_now(opp: Opportunity) -> bool:
     return dl >= datetime.now(timezone.utc)
 
 
+def supported_value_ok(opp: Opportunity, raw: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Quote-worthy requires evidenced potential award ≥ $10k (unknown ≠ pass)."""
+    from m3.policy.qualification import meets_initial_committed_award_threshold
+
+    value = dict(raw.get("value_research") or {})
+    candidates: list[tuple[str, Any]] = [
+        ("committed_award_value", opp.committed_award_value),
+        ("estimated_value_min", opp.estimated_value_min),
+        ("value_research.amount", value.get("amount")),
+        ("estimated_value_max", opp.estimated_value_max),
+    ]
+    best = None
+    for label, raw_v in candidates:
+        if raw_v is None:
+            continue
+        try:
+            amt = float(raw_v)
+        except (TypeError, ValueError):
+            continue
+        gate = meets_initial_committed_award_threshold(amt)
+        gate = {**gate, "source": label}
+        if gate.get("ok"):
+            return True, gate
+        best = gate
+    if best is None:
+        return False, {
+            "ok": False,
+            "unknown": True,
+            "reason": "value_unknown_not_quote_worthy",
+            "threshold": 10000.0,
+        }
+    return False, best
+
+
 def evaluate_quote_worthy_evidence(opp: Opportunity) -> dict[str, Any]:
     """Fail-closed evidence assessment feeding evaluate_readiness."""
     raw = _raw(opp)
@@ -323,6 +356,14 @@ def evaluate_quote_worthy_evidence(opp: Opportunity) -> dict[str, Any]:
     if known_disq:
         blockers.append("known_disqualifying_obligation")
 
+    value_ok, value_meta = supported_value_ok(opp, raw)
+    details["value"] = value_meta
+    if not value_ok:
+        if value_meta.get("unknown"):
+            blockers.append("value_unknown_not_quote_worthy")
+        else:
+            blockers.append("value_below_10k_threshold")
+
     # Product verified only when in scope and we have usable product lines.
     product_verified = bool(
         firm_qty
@@ -349,6 +390,7 @@ def evaluate_quote_worthy_evidence(opp: Opportunity) -> dict[str, Any]:
         and firm_qty
         and award_ok
         and ship_ok
+        and value_ok
         and not known_disqualifying
         and status not in {"archived", "rejected", "not_interested"}
     )
