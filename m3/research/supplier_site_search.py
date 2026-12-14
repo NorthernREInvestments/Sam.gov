@@ -219,6 +219,7 @@ _KNOWN_PUBLIC_SEARCH = (
     ("newark.com", "https://www.newark.com/search?st="),
     ("digikey.com", "https://www.digikey.com/en/products/result?keywords="),
     ("mouser.com", "https://www.mouser.com/c/?q="),
+    ("provantage.com", "https://www.provantage.com/search.htm?q="),
     ("testequity.com", "https://www.testequity.com/search?q="),
     ("millerwelds.com", "https://www.millerwelds.com/search?q="),
     ("licor.com", "https://www.licor.com/search?q="),

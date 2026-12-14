@@ -3,7 +3,7 @@
 **Architecture:** On-demand research capability — **not** a historical award database.  
 The government keeps the awards. M3 keeps **how to find them**.
 
-Last validated: 2026-11-26 (targeted live probes).  
+Last validated: 2026-12-13 (targeted live probes + production wiring).  
 Cost: **free** portals/APIs. OpenAI only when reading evidence for an active opportunity.
 
 | Status | Meaning |
@@ -13,27 +13,31 @@ Cost: **free** portals/APIs. OpenAI only when reading evidence for an active opp
 | **Blocked** | Bot wall / obfuscation / operating lock |
 | **Not unit price** | Totals/funding/catalog — label carefully |
 
-Code: `historical_usaspending.py`, `historical_match.py`.
+Code: `historical_usaspending.py`, `historical_opendata.py`, `historical_match.py`.
 
-**Not wired (2026-12-10):** the Texas ESBD, USAC E-Rate, LaPAC bid-number, BSO and
-Missouri probes lived in `historical_sources.py`, which no production path ever
-called; it was removed in the dead-code cleanup. The methods below stay documented
-so a source can be rebuilt on demand inside the live historical pricing step.
+**Wired into live hist step (2026-12-13):** Austin PO lines, California SCPRS
+datastore queries, USAC E-Rate FRN lines — via `run_opendata_historical` (small
+keyword queries only; no bulk CSV/dataset download).
+
+**Not wired (documented for revisit):** Texas ESBD HTML awards, Louisiana LaPAC
+bid-number, Jaggaer BSO (OregonBuys / BidBuy / COMMBUYS), Missouri Awarded Search
+(Incapsula), PA awarded history. Do not ship placeholder adapters.
 
 ---
 
-## Scoreboard (2026-11-26)
+## Scoreboard (2026-12-13)
 
 | Source | Status | What works | Unit price? |
 | --- | --- | --- | --- |
-| USAspending | Verified | `POST /api/v2/search/spending_by_award/` | No — contract totals |
-| Texas ESBD awards | **Verified** | `GET /esbdawards?keyword=` → PO #, amount, vendor, date | No — PO totals |
-| USAC E-Rate FRN lines | **Verified** | SODA `hbj5-2bpj` by manufacturer/model | Funding-line costs ≠ awards |
-| Louisiana LaPAC bid # | **Verified** | `dspBid.cfm?search=bidno&term=` → public PDFs | After doc read |
-| Louisiana eCat | Partial | Form loads; ColdFusion field quirks block reliable POST | Catalog/contract |
-| OregonBuys / BidBuy / COMMBUYS | Partial | Status codes + doc types mapped; Faces ajax results not stable yet | TBD |
-| Missouri Awarded Search | Blocked | UI loads; Incapsula + obfuscated Angular API | TBD |
-| PA eMarketplace | Open IFBs only | Materials CSV + FileDownload for **active** bids | No awarded filter found |
+| USAspending | Verified | `POST /api/v2/search/spending_by_award/` | Totals; unit $ after qty recovery |
+| Austin PO lines | **Wired** | Socrata `3ebq-e9iz` `$q=` | Yes — line unit_price + qty |
+| California SCPRS | **Wired** | CKAN `datastore_search` resource `bb82edc5-…` | Yes — Unit Price (2012–2015 vintage) |
+| USAC E-Rate FRN | **Wired** | SODA `hbj5-2bpj` `$q=` | Funding eligible cost ≠ awarded PO |
+| Texas ESBD awards | Method only | `GET /esbdawards?keyword=` | PO totals — not in live hist path |
+| Louisiana LaPAC bid # | Method only | bid-number → PDFs | After doc read — not wired |
+| OregonBuys / BidBuy / COMMBUYS | Partial | Faces ajax unstable | Not wired |
+| Missouri Awarded Search | Blocked | Incapsula | Not wired |
+| PA eMarketplace | Open IFBs only | Materials CSV | No awarded filter |
 | DIBBS | Deferred | Operating lock | — |
 
 ---

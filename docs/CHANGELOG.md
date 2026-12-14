@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-13 — Commercial + open-data pricing expansion (A+B)
+
+- Commercial lane: always search DigiKey/Newark/Mouser/Grainger/Provantage when MPN/NSN exists; skip synth/invalid suppliers; feed dual `commercial_prices` + site hits into valuation/`catalog_matches`.
+- Historical: targeted Austin PO, California SCPRS datastore, and USAC E-Rate FRN queries (`historical_opendata.py`) — no bulk downloads, no SAM API.
+- Exhausted published pricing → stamp “written supplier quote required” and advance toward Quote Ready (no permanent idle).
+- Blind `discovery_export` for owner compare against withheld 50-benchmark (no seeding).
+
 ## 2026-12-13 — Post-dual value gap → pricing (no idle)
 
 - After dual completes, sync line-item qty/MPN into capture and requeue hist/supplier when Worth fails on `value_unproven` — do not park `next_action=idle`.

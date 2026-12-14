@@ -343,6 +343,10 @@ def _award_verified_unit_source(a: dict[str, Any]) -> bool:
             "scientificsales",
             "kubota",
             "store.dex.com",
+            "austin_po",
+            "austintexas.gov",
+            "california_scprs",
+            "data.ca.gov",
         )
     ):
         return True
@@ -690,6 +694,18 @@ _MANUFACTURER_PUBLIC_SEARCH: tuple[tuple[str, str, str], ...] = (
     ("testequity", "TestEquity public catalog", "https://www.testequity.com/search?q="),
 )
 
+# Always-on public distributors when an MPN/NSN exists (category-priority set).
+# Not gated on manufacturer name — that was why commercial lane returned 0.
+_DEFAULT_PUBLIC_DISTRIBUTORS: tuple[tuple[str, str], ...] = (
+    ("DigiKey public catalog", "https://www.digikey.com/en/products/result?keywords="),
+    ("Newark public catalog", "https://www.newark.com/search?st="),
+    ("Mouser public catalog", "https://www.mouser.com/c/?q="),
+    ("Grainger public catalog", "https://www.grainger.com/search?searchQuery="),
+    ("Provantage public catalog", "https://www.provantage.com/search.htm?q="),
+)
+
+_SYNTH_SUPPLIER_RE = re.compile(r"(?i)\bsynth\b|example\.invalid|http-synth|phase1\s+http")
+
 
 class _PublicSearchTarget:
     """Lightweight supplier-shaped object for manufacturer site search."""
@@ -729,6 +745,43 @@ def _manufacturer_public_search_targets(
         seen.add(host)
         out.append(_PublicSearchTarget(name, url))
     return out[:4]
+
+
+def _default_public_distributor_targets(
+    opp: Opportunity, line_items: list[dict[str, Any]] | None
+) -> list[Any]:
+    """Public catalog homes when we have a firm MPN/NSN — independent of brand match."""
+    mpns = _line_item_mpns(line_items)
+    raw = _raw(opp)
+    nsn = str(raw.get("nsn") or raw.get("NSN") or "").strip()
+    if not mpns and not nsn and not _opportunity_mpn(opp):
+        return []
+    out: list[Any] = []
+    seen: set[str] = set()
+    for name, url in _DEFAULT_PUBLIC_DISTRIBUTORS:
+        host = url.split("/")[2]
+        if host in seen:
+            continue
+        seen.add(host)
+        out.append(_PublicSearchTarget(name, url))
+    return out[:4]
+
+
+def _is_synth_or_invalid_supplier(supplier: Any) -> bool:
+    name = str(getattr(supplier, "name", None) or "")
+    url = str(getattr(supplier, "catalog_url", None) or getattr(supplier, "website", None) or "")
+    if _SYNTH_SUPPLIER_RE.search(name) or _SYNTH_SUPPLIER_RE.search(url):
+        return True
+    host = ""
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host.endswith(".invalid") or host.endswith(".example") or "localhost" in host:
+        return True
+    return False
 
 
 # Lines that are never a product purchase: freight, data deliverables, option
@@ -829,14 +882,18 @@ def _line_item_value_estimates(
     # manufacturer prices recorded in the pricing profile with sources.
     suppliers = raw.get("supplier_research") or {}
     web_prices = raw.get("web_list_prices") if isinstance(raw.get("web_list_prices"), dict) else {}
+    dual_for_prices = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     catalog_matches = [
         m
         for m in list(suppliers.get("catalog_matches") or []) + list(web_prices.get("matches") or [])
         if isinstance(m, dict) and m.get("published_price") not in (None, "")
     ]
+    # dual.commercial_prices is where the supplier step stores live public hits —
+    # must feed valuation (was only reading hist profile, so benchmarks vanished).
     commercial_prices = [
         c
-        for c in (profile.get("commercial_prices") or [])
+        for c in list(profile.get("commercial_prices") or [])
+        + list(dual_for_prices.get("commercial_prices") or [])
         if isinstance(c, dict) and (c.get("unit_price") or c.get("price"))
     ]
     margin = float(GROSS_MARGIN_MIN_BEFORE_FINANCING)
@@ -2458,6 +2515,54 @@ def requeue_for_verified_pricing(
     }
 
 
+_PUBLISHED_PRICING_QUOTE_REQUIRED = (
+    "No published pricing available — written supplier quote required."
+)
+
+
+def _may_advance_without_published_price(
+    opp: Opportunity, raw: dict[str, Any], done: set[str] | list[str]
+) -> bool:
+    """True when hist+commercial research finished with no usable published $."""
+    done_set = set(done or [])
+    if ACTION_DUAL_PASS not in done_set:
+        return False
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    cmp_ = (
+        raw.get("commercial_market_pricing")
+        if isinstance(raw.get("commercial_market_pricing"), dict)
+        else {}
+    )
+    hist_ran = ACTION_HISTORICAL in done_set or bool(hist.get("at"))
+    commercial_ran = ACTION_SUPPLIER in done_set or bool(cmp_.get("attempted"))
+    if not (hist_ran and commercial_ran):
+        return False
+    if int(raw.get("value_pricing_requeue_count") or 0) < _VALUE_PRICING_REQUEUE_MAX and not raw.get(
+        "value_pricing_requeue_exhausted"
+    ):
+        # Still have requeue budget — keep pricing, don't skip to QR yet.
+        return False
+    # Must not already have a usable published amount.
+    value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
+    if value.get("amount") not in (None, "") and str(value.get("class") or "") != "value_unknown":
+        return False
+    return True
+
+
+def _stamp_written_quote_pricing_required(opp: Opportunity) -> None:
+    raw = _raw(opp)
+    raw["published_pricing_status"] = _PUBLISHED_PRICING_QUOTE_REQUIRED
+    raw["published_pricing_status_at"] = _utc()
+    raw["written_supplier_quote_required"] = True
+    opp.raw_evidence = raw
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
+
+
 def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
     """True when doc stage finished with no local bytes OpenAI can read."""
     cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
@@ -2649,7 +2754,19 @@ def decide_next_action(opp: Opportunity) -> str:
                 )
                 if rq.get("requeued"):
                     return ACTION_HISTORICAL
-            return ACTION_DONE
+                # Owner (2026-12-13): exhausted published pricing is not a dead end.
+                # Advance to Quote Ready so Samantha can request written quotes.
+                if _may_advance_without_published_price(opp, raw, done):
+                    _stamp_written_quote_pricing_required(opp)
+                    raw = _raw(opp)
+                    if ACTION_QUOTE_WORTHY not in done:
+                        return ACTION_QUOTE_WORTHY
+            elif _may_advance_without_published_price(opp, raw, done):
+                _stamp_written_quote_pricing_required(opp)
+                if ACTION_QUOTE_WORTHY not in done:
+                    return ACTION_QUOTE_WORTHY
+            else:
+                return ACTION_DONE
     if ACTION_QUOTE_WORTHY not in done:
         return ACTION_QUOTE_WORTHY
     if ACTION_SOURCING not in done and (opp.readiness_stage or "") in {
@@ -4186,7 +4303,38 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         limit=15,
         quantity_lookups=_original_contract_quantity_lookups(opp),
     )
+    # Free open-data PO / funding lines (Austin, CA SCPRS, USAC) — no SAM API.
+    opendata_blob: dict[str, Any] = {}
+    try:
+        from m3.research.historical_opendata import run_opendata_historical
+
+        opendata_blob = run_opendata_historical(item, limit_per_source=5)
+        od_awards = [a for a in (opendata_blob.get("awards") or []) if isinstance(a, dict)]
+        if od_awards:
+            hist = dict(hist)
+            merged = list(hist.get("awards") or []) + od_awards
+            # Prefer rows that already carry unit $.
+            hist["awards"] = merged[:18]
+            hist["opendata_sources_ok"] = opendata_blob.get("sources_ok") or []
+            hist["opendata_source_results"] = opendata_blob.get("source_results") or {}
+            hist["usable_unit_prices"] = max(
+                int(hist.get("usable_unit_prices") or 0),
+                sum(
+                    1
+                    for a in od_awards
+                    if a.get("unit_price") not in (None, "", "null")
+                    and str(a.get("source") or "")
+                    in {"austin_po_lines", "california_scprs"}
+                ),
+            )
+    except Exception as _od_exc:  # noqa: BLE001
+        opendata_blob = {"ok": False, "error": f"{type(_od_exc).__name__}"[:80]}
     outcome = str(hist.get("research_outcome") or SEARCH_NO_RESULTS)
+    if (
+        outcome in {SEARCH_NO_RESULTS, PARTIAL, ""}
+        and int(hist.get("usable_unit_prices") or 0) > 0
+    ):
+        outcome = USABLE_EVIDENCE
     raw = _raw(opp)
     prior_hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
     prior_awards = [a for a in (prior_hist.get("awards") or []) if isinstance(a, dict)]
@@ -4263,11 +4411,15 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
             "cache_hits": hist.get("cache_hits"),
             "preserved_prior_awards": hist.get("preserved_prior_awards"),
             "merged_with_prior_awards": hist.get("merged_with_prior_awards"),
-            "errors": hist.get("errors") or [],
+            "opendata_sources_ok": hist.get("opendata_sources_ok") or opendata_blob.get("sources_ok"),
+            "opendata_source_results": hist.get("opendata_source_results")
+            or opendata_blob.get("source_results"),
+            "errors": list(hist.get("errors") or []) + list(opendata_blob.get("errors") or []),
             "at": _utc(),
             "source": hist.get("mode") or hist.get("source") or "usaspending",
             "note": (
                 "Chain: award → solicitation → schedule/qty → unit $. "
+                "Also Austin/CA/USAC open-data PO/funding lines (free, targeted). "
                 "quantity_gap_summary separates not-researched, alternate-doc "
                 "(archive/schedule), and exhausted free API channels."
             ),
@@ -4655,18 +4807,38 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
 
     # Activate public supplier website research on the auto production path.
     # Bound tightly so the step finishes inside the commercial watchdog leash.
-    site_suppliers = list(
-        db.query(Supplier)
-        .filter(Supplier.catalog_url.isnot(None))
-        .filter(Supplier.catalog_url != "")
-        .order_by(Supplier.updated_at.desc())
-        .limit(6)
-        .all()
-    )
-    # Also search manufacturer / specialty distributor public catalogs when
-    # dual-pass names a manufacturer (Keysight, Miller, Li-Cor, …).
+    site_suppliers = [
+        s
+        for s in (
+            db.query(Supplier)
+            .filter(Supplier.catalog_url.isnot(None))
+            .filter(Supplier.catalog_url != "")
+            .order_by(Supplier.updated_at.desc())
+            .limit(12)
+            .all()
+        )
+        if not _is_synth_or_invalid_supplier(s)
+    ][:4]
+    # Manufacturer-named homes + always-on distributors when MPN/NSN exists.
+    # Without the latter, commercial lane stays at 0 (prod had 2 catalog URLs,
+    # one robots-blocked; DigiKey/Newark never searched).
     site_suppliers.extend(_manufacturer_public_search_targets(opp, line_items)[:2])
-    site_suppliers = site_suppliers[:8]
+    site_suppliers.extend(_default_public_distributor_targets(opp, line_items)[:4])
+    deduped_sites: list[Any] = []
+    seen_hosts: set[str] = set()
+    for s in site_suppliers:
+        url = str(getattr(s, "catalog_url", None) or getattr(s, "website", None) or "")
+        try:
+            from urllib.parse import urlparse
+
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            host = url.lower()[:40]
+        if not host or host in seen_hosts:
+            continue
+        seen_hosts.add(host)
+        deduped_sites.append(s)
+    site_suppliers = deduped_sites[:8]
 
     def _catalog_lookup(part: str) -> list[Any]:
         from m3.models import CatalogProduct as CP
@@ -4719,11 +4891,40 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
 
     imported_product_count = db.query(CatalogProduct).count()
     catalog_matches = (
-        (catalog.get("matches") or [])[:15] if isinstance(catalog, dict) else []
+        list((catalog.get("matches") or [])[:15]) if isinstance(catalog, dict) else []
     )
     prices_found = int(site_result.get("prices_found") or 0)
     api_ok = sum(1 for h in api_price_hits if h.get("ok"))
     site_hits = [h for h in (site_result.get("hits") or []) if isinstance(h, dict)]
+    # Promote live public/API unit $ into catalog_matches so valuation + Worth
+    # see published_price (not only dual.commercial_prices).
+    for h in site_hits:
+        if h.get("unit_price") in (None, ""):
+            continue
+        catalog_matches.append(
+            {
+                "mpn": h.get("query") or h.get("mpn"),
+                "published_price": h.get("unit_price"),
+                "price_basis": h.get("pricing_tier") or "public_list",
+                "source": h.get("source") or "public_supplier_site",
+                "supplier": h.get("supplier"),
+                "source_url": h.get("url"),
+                "match_class": h.get("match_class"),
+            }
+        )
+    for h in api_price_hits:
+        if not (h.get("ok") and h.get("unit_price") not in (None, "")):
+            continue
+        catalog_matches.append(
+            {
+                "mpn": h.get("mpn"),
+                "published_price": h.get("unit_price"),
+                "price_basis": "api_list",
+                "source": h.get("source") or "td_synnex_api",
+                "supplier": h.get("name"),
+                "match_class": "exact_mpn",
+            }
+        )
     priced = prices_found > 0 or api_ok > 0 or any(
         isinstance(c, dict) and c.get("published_price") not in (None, "")
         for c in catalog_matches
