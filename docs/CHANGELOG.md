@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — Quote-worthy value floor $3k (ideal $10k+)
+
+- Hard quote-worthy floor lowered from $10k to **$3k** evidenced potential.
+- **$10k+ remains the ideal/preferred band** (flagged, not a hard reject).
+- Financing-lane $10k threshold unchanged.
+
 ## 2026-12-14 — Quote-worthy shipping policy
 
 - Unknown FOB/freight: unknown only — not a demotion (resolve during sourcing).

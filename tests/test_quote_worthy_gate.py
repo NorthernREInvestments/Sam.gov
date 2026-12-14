@@ -86,6 +86,45 @@ def test_fail_unknown_value():
     assert "value_unknown_not_quote_worthy" in gate["blockers"]
 
 
+def test_pass_value_between_3k_and_10k_with_ideal_flag():
+    from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
+
+    opp = _opp(
+        estimated_value_min=4500.0,
+        estimated_value_unknown=False,
+        raw_evidence={
+            "dual_pass": _dual(
+                lines=[{"description": "Industrial workbench", "quantity": "8", "uom": "EA"}]
+            ),
+            "package_retrieval": {"ok": True, "downloaded_count": 2},
+            "value_research": {"amount": 4500.0},
+        },
+    )
+    gate = evaluate_quote_worthy_evidence(opp)
+    assert gate["ok"] is True
+    assert "below_ideal_10k_preference" in gate["unknowns"]
+    assert (gate.get("details") or {}).get("value", {}).get("threshold") == 3000.0
+
+
+def test_fail_value_below_3k():
+    from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
+
+    opp = _opp(
+        estimated_value_min=1500.0,
+        estimated_value_unknown=False,
+        raw_evidence={
+            "dual_pass": _dual(
+                lines=[{"description": "Industrial workbench", "quantity": "8", "uom": "EA"}]
+            ),
+            "package_retrieval": {"ok": True, "downloaded_count": 2},
+            "value_research": {"amount": 1500.0},
+        },
+    )
+    gate = evaluate_quote_worthy_evidence(opp)
+    assert gate["ok"] is False
+    assert "value_below_3k_threshold" in gate["blockers"]
+
+
 def test_fail_hubzone_set_aside(monkeypatch):
     from m3 import config as cfg
     from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence

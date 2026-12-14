@@ -13,7 +13,9 @@ Quote-worthy (Sam may source when value/lane also pass) requires:
 - set-aside compatible with M3 eligibility (unrestricted OK; HUBZone etc. fail)
 - no known disqualifying obligation
 - solicitation package present (downloaded docs)
-- supported award/estimate evidence at or above the $10k floor (unknown value is not enough)
+- supported award/estimate evidence at or above the $3k hard floor (unknown value
+  is not enough). $10k+ is the preferred/ideal band for Sam priority ranking —
+  not a second hard reject.
 
 Unknown shipping/FOB is NOT a quote-worthy hard fail — freight terms can be
 resolved during sourcing. Clear out-of-country / OCONUS-only ship-to IS a
@@ -24,6 +26,7 @@ Firm supplier quote is NOT required.
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +35,21 @@ from sqlalchemy.orm import Session
 
 from m3.models import Opportunity
 from m3.research.documents import quantity_is_unspecified
+
+# Quote-worthy hard floor (owner 2026-12-14): $3k. Ideal preference remains $10k+.
+def _qw_min_usd() -> float:
+    try:
+        return max(0.0, float(os.getenv("M3_QUOTE_WORTHY_MIN_USD") or "3000"))
+    except Exception:
+        return 3000.0
+
+
+def _qw_ideal_usd() -> float:
+    try:
+        return max(_qw_min_usd(), float(os.getenv("M3_QUOTE_WORTHY_IDEAL_USD") or "10000"))
+    except Exception:
+        return 10000.0
+
 
 _AWARD_OK = frozenset(
     {"per_line_item", "all_or_none", "lot_or_group", "single_total_price"}
@@ -242,9 +260,12 @@ def open_live_now(opp: Opportunity) -> bool:
 
 
 def supported_value_ok(opp: Opportunity, raw: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """Quote-worthy requires evidenced potential award ≥ $10k (unknown ≠ pass)."""
-    from m3.policy.qualification import meets_initial_committed_award_threshold
+    """Quote-worthy requires evidenced potential award ≥ $3k (unknown ≠ pass).
 
+    $10k+ is ideal preference (flagged, not a hard reject).
+    """
+    floor = _qw_min_usd()
+    ideal = _qw_ideal_usd()
     value = dict(raw.get("value_research") or {})
     candidates: list[tuple[str, Any]] = [
         ("committed_award_value", getattr(opp, "committed_award_value", None)),
@@ -252,7 +273,7 @@ def supported_value_ok(opp: Opportunity, raw: dict[str, Any]) -> tuple[bool, dic
         ("value_research.amount", value.get("amount")),
         ("estimated_value_max", getattr(opp, "estimated_value_max", None)),
     ]
-    best = None
+    best: dict[str, Any] | None = None
     for label, raw_v in candidates:
         if raw_v is None:
             continue
@@ -260,9 +281,18 @@ def supported_value_ok(opp: Opportunity, raw: dict[str, Any]) -> tuple[bool, dic
             amt = float(raw_v)
         except (TypeError, ValueError):
             continue
-        gate = meets_initial_committed_award_threshold(amt)
-        gate = {**gate, "source": label}
-        if gate.get("ok"):
+        ok = amt >= floor
+        gate = {
+            "ok": ok,
+            "unknown": False,
+            "value": amt,
+            "threshold": floor,
+            "ideal_usd": ideal,
+            "meets_ideal_10k_band": amt >= ideal,
+            "source": label,
+            "reason": None if ok else "value_below_quote_worthy_floor",
+        }
+        if ok:
             return True, gate
         best = gate
     if best is None:
@@ -270,7 +300,8 @@ def supported_value_ok(opp: Opportunity, raw: dict[str, Any]) -> tuple[bool, dic
             "ok": False,
             "unknown": True,
             "reason": "value_unknown_not_quote_worthy",
-            "threshold": 10000.0,
+            "threshold": floor,
+            "ideal_usd": ideal,
         }
     return False, best
 
@@ -408,7 +439,10 @@ def evaluate_quote_worthy_evidence(opp: Opportunity) -> dict[str, Any]:
         if value_meta.get("unknown"):
             blockers.append("value_unknown_not_quote_worthy")
         else:
-            blockers.append("value_below_10k_threshold")
+            blockers.append("value_below_3k_threshold")
+    elif value_meta.get("ok") and not value_meta.get("meets_ideal_10k_band"):
+        # Ideal band is preference only — still quote-worthy.
+        unknowns.append("below_ideal_10k_preference")
 
     # Product verified only when in scope and we have usable product lines.
     product_verified = bool(
@@ -564,8 +598,18 @@ def apply_quote_worthy_gate(db: Session, opp: Opportunity) -> dict[str, Any]:
     }
 
 
-def reevaluate_all_quote_worthy(db: Session, *, limit: int = 500) -> dict[str, Any]:
-    """Demote false quote_worthy rows using the authoritative gate."""
+def reevaluate_all_quote_worthy(
+    db: Session,
+    *,
+    limit: int = 500,
+    include_product_verified_candidates: bool = False,
+) -> dict[str, Any]:
+    """Demote false quote_worthy rows using the authoritative gate.
+
+    When ``include_product_verified_candidates`` is true, also re-score open
+    product_verified rows that already have dual-pass + package evidence so a
+    lowered value floor can promote legitimate candidates.
+    """
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.readiness_stage == "quote_worthy")
@@ -573,6 +617,27 @@ def reevaluate_all_quote_worthy(db: Session, *, limit: int = 500) -> dict[str, A
         .limit(limit)
         .all()
     )
+    if include_product_verified_candidates:
+        extra = (
+            db.query(Opportunity)
+            .filter(
+                Opportunity.readiness_stage == "product_verified",
+                Opportunity.status.in_(["saved", "researching", "pursuing"]),
+            )
+            .order_by(Opportunity.deadline_at.asc().nullslast())
+            .limit(limit)
+            .all()
+        )
+        seen = {str(r.id) for r in rows}
+        for opp in extra:
+            if str(opp.id) in seen:
+                continue
+            raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+            dual = dict(raw.get("dual_pass") or {})
+            pkg = dict(raw.get("package_retrieval") or {})
+            if not (dual.get("complete") and pkg.get("ok") and int(pkg.get("downloaded_count") or 0) > 0):
+                continue
+            rows.append(opp)
     kept: list[dict[str, Any]] = []
     demoted: list[dict[str, Any]] = []
     for opp in rows:
