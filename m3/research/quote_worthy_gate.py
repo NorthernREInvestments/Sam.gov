@@ -244,10 +244,10 @@ def supported_value_ok(opp: Opportunity, raw: dict[str, Any]) -> tuple[bool, dic
 
     value = dict(raw.get("value_research") or {})
     candidates: list[tuple[str, Any]] = [
-        ("committed_award_value", opp.committed_award_value),
-        ("estimated_value_min", opp.estimated_value_min),
+        ("committed_award_value", getattr(opp, "committed_award_value", None)),
+        ("estimated_value_min", getattr(opp, "estimated_value_min", None)),
         ("value_research.amount", value.get("amount")),
-        ("estimated_value_max", opp.estimated_value_max),
+        ("estimated_value_max", getattr(opp, "estimated_value_max", None)),
     ]
     best = None
     for label, raw_v in candidates:
