@@ -368,44 +368,49 @@ def evaluate_quote_worthy_evidence(opp: Opportunity) -> dict[str, Any]:
     elif str(ship_meta.get("freight_paid_by") or "").lower() in {"", "unknown"}:
         unknowns.append("freight_payer")
 
-    # Out-of-country / OCONUS-only ship-to is a hard fail.
-    from m3.research.product_discovery_config import overseas_shipping_reject_reason
+    # Out-of-country / OCONUS ship-to is a hard fail.
+    # Check title/buyer/destination pieces separately so a US consolidator ZIP
+    # (e.g. Miami) cannot mask a foreign end destination (e.g. Bogota).
+    from m3.research.product_discovery_config import (
+        _OVERSEAS_SHIP_RE,
+        overseas_shipping_reject_reason,
+    )
 
     sd_raw = ship_meta.get("raw") if isinstance(ship_meta.get("raw"), dict) else {}
-    buyer = str(getattr(opp, "buyer_name", None) or "")
-    dest_bits = " ".join(
-        [
-            title,
-            buyer,
-            str(getattr(opp, "geo_location", None) or ""),
-            str(sd_raw.get("destination") or ""),
-            str(sd_raw.get("evidence") or ""),
-            str((dual.get("shipping_delivery") or {}).get("destination") or "")
-            if isinstance(dual.get("shipping_delivery"), dict)
-            else "",
-            str((dual.get("shipping_delivery") or {}).get("evidence") or "")
-            if isinstance(dual.get("shipping_delivery"), dict)
-            else "",
-        ]
+    dual_ship = (
+        dual.get("shipping_delivery")
+        if isinstance(dual.get("shipping_delivery"), dict)
+        else {}
     )
-    overseas = overseas_shipping_reject_reason(dest_bits)
-    # Foreign embassy / non-US post ship-to (Ashgabat, Canberra, etc.).
-    if not overseas and re.search(r"(?i)\bembassy\b", dest_bits):
-        if not re.search(
-            r"(?i)\b(washington|conus|united\s+states|u\.?s\.?a\.?\b)",
-            dest_bits,
-        ) or re.search(
-            r"(?i)embassy\s+(?:in\s+)?(?!washington)[a-z]{3,}",
-            dest_bits,
-        ):
-            # "US Embassy Ashgabat" / "Embassy Canberra" = out of country.
-            if re.search(
-                r"(?i)embassy.{0,60}\b(ashgabat|canberra|london|berlin|tokyo|seoul|"
-                r"baghdad|kuwait|doha|manama|bogot|mexico\s+city|ottawa|"
-                r"turkmen|australia|germany|japan|korea|iraq|qatar)\b",
-                dest_bits,
-            ) or re.search(r"(?i)\.us\s+embassy\s+[a-z]", dest_bits):
-                overseas = "overseas_shipping:foreign_embassy_delivery"
+    buyer = str(getattr(opp, "buyer_name", None) or "")
+    pieces = [
+        title,
+        buyer,
+        str(getattr(opp, "geo_location", None) or ""),
+        str(sd_raw.get("destination") or ""),
+        str(sd_raw.get("evidence") or ""),
+        str(dual_ship.get("destination") or ""),
+        str(dual_ship.get("evidence") or ""),
+    ]
+    overseas = None
+    for piece in pieces:
+        hit = overseas_shipping_reject_reason(piece)
+        if hit:
+            overseas = hit
+            break
+    if not overseas:
+        blob = " ".join(pieces)
+        m = _OVERSEAS_SHIP_RE.search(blob)
+        if m:
+            overseas = f"overseas_shipping:{m.group(0).lower()}"
+    if not overseas and re.search(r"(?i)\bembassy\b", " ".join(pieces)):
+        if re.search(
+            r"(?i)embassy.{0,60}\b(ashgabat|canberra|london|berlin|tokyo|seoul|"
+            r"baghdad|kuwait|doha|manama|bogot|mexico\s+city|ottawa|"
+            r"turkmen|australia|germany|japan|korea|iraq|qatar)\b",
+            " ".join(pieces),
+        ) or re.search(r"(?i)\.us\s+embassy\s+[a-z]", " ".join(pieces)):
+            overseas = "overseas_shipping:foreign_embassy_delivery"
     details["overseas_shipping"] = overseas
     if overseas:
         blockers.append(overseas)

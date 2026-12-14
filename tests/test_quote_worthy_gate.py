@@ -278,6 +278,35 @@ def test_fail_overseas_shipping_destination():
     assert any("overseas_shipping" in b for b in gate["blockers"])
 
 
+def test_fail_overseas_even_when_us_consolidator_zip_present():
+    from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
+
+    dual = _dual(
+        lines=[{"description": "Forensics camera kit", "quantity": "5", "uom": "EA"}],
+        fob="destination",
+        freight="government",
+    )
+    dual["data"]["shipping_delivery"]["destination"] = (
+        "US VENDORS: 10800 NW 21st Street, Miami, FL 33172. "
+        "LOCAL VENDORS: BODEGA INL, Bogota, Colombia."
+    )
+    opp = _opp(
+        estimated_value_min=185997.88,
+        estimated_value_unknown=False,
+        buyer_name="american Embassy Bogota - NAS",
+        title="Hardware FOR Forensics Photography Labs Bogota",
+        display_title="Hardware FOR Forensics Photography Labs Bogota",
+        raw_evidence={
+            "dual_pass": dual,
+            "package_retrieval": {"ok": True, "downloaded_count": 2},
+            "value_research": {"amount": 185997.88},
+        },
+    )
+    gate = evaluate_quote_worthy_evidence(opp)
+    assert gate["ok"] is False
+    assert any("overseas_shipping" in b for b in gate["blockers"])
+
+
 def test_fail_weak_quantity_string_only():
     """Prior bug: opp.quantity='130' with no usable dual lines still passed."""
     from m3.research.quote_worthy_gate import evaluate_quote_worthy_evidence
