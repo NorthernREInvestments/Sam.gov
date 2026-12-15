@@ -28,18 +28,21 @@
     "written_quote_flag": 28
   },
   "measurement_rules": {
-    "new_research_complete": "count opportunities whose research_status becomes research_complete with research_status_detail.at >= acceptance_test_start_at AND _dual_package_fully_covered",
-    "new_quote_worthy": "count readiness_stage transitions to quote_worthy at/after start (gate unchanged)",
+    "new_research_complete": "research_status_detail.at >= acceptance_test_start_at; exclude baseline stock (103), blocked, eliminated, retroactive backfills, and partial dual coverage. Require (1) pages_analyzed>=pages_total and documents_retrieved>=documents_total with complete_document_review + pass1/pass2 AND (2) linked committed ResearchSpendEvent response_id(s) for dual_pass objectives on that opportunity — flags alone do not count.",
+    "new_quote_worthy": "new readiness_stage=quote_worthy after start only (not baseline stock of 5); same qualification gate",
     "openai_spend_in_window": "sum ResearchSpendEvent.estimated_cost_usd where status=committed and created_at >= acceptance_test_start_at",
-    "do_not": "divide rolling 24h spend by historical research_complete stock"
+    "do_not": "count blocked; count prior stock; count retroactive stamps; count partial evaluations; divide rolling 24h spend by historical research_complete stock; raise preferred or absolute ceilings"
   },
   "targets": {
     "new_genuine_fully_researched": 50,
     "new_quote_worthy": 5,
     "idle_incomplete": 0,
     "stale_next": 0,
-    "openai_usd_max": 3.33,
-    "hard_caps_unchanged": true
+    "openai_absolute_daily_usd": 2.0,
+    "openai_absolute_monthly_usd": 60.0,
+    "openai_preferred_daily_usd_unchanged": 1.5,
+    "hard_caps_unchanged": true,
+    "development_frozen": true
   },
   "clarifications_snapshot": {
     "q2_genuine_full_package_of_function_true": "104/104 had pages_analyzed>=pages_total, documents_retrieved>=documents_total, complete_document_review, pass1+pass2 at audit; stock at baseline stamp=103",
