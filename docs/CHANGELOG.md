@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-15 — Acceptance repair-e (stop funnel hist bounce)
+
+- Root cause of sticky exhausted hist: `funnel_cohort.reopen_incomplete_member` stripped hist on idle and forced `next_action=historical_pricing` even when requeues were exhausted / research_status blocked.
+- Funnel reopen skips blocked/exhausted pricing; decide/step hist always advance exhausted seats; mark hist complete without requiring thin `at`/awards stamps.
+- Build: `20261215-accept-repair-e`.
+
 ## 2026-12-15 — Acceptance repair-d (exhausted hist advance on skip)
 
 - Free-lane focus no longer `continue`s past exhausted `historical_pricing` without retiring — that left ~1k seats sticky on hist.

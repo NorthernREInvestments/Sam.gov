@@ -2718,7 +2718,9 @@ def _continue_when_pricing_exhausted(opp: Opportunity) -> str:
     raw.pop("historical_refresh", None)
     hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
     opp.raw_evidence = raw
-    if ACTION_HISTORICAL not in done and (hist.get("at") or hist.get("awards") is not None):
+    # Always retire hist from the ladder once pricing requeues are exhausted,
+    # including no-result searches that never stamped awards/at cleanly.
+    if ACTION_HISTORICAL not in done:
         done_list = list(state.get("completed") or [])
         done_list.append(ACTION_HISTORICAL)
         state["completed"] = done_list
@@ -3095,10 +3097,9 @@ def decide_next_action(opp: Opportunity) -> str:
         else {}
     )
     if ACTION_HISTORICAL not in done:
-        # Exhausted requeues with a completed hist search must not keep next=hist.
-        if _pricing_requeue_exhausted(raw) and (
-            hist_blob.get("at") or hist_blob.get("awards") is not None
-        ):
+        # Exhausted requeues must never keep next=hist — even when hist.at/awards
+        # are thin (search_complete_no_relevant_results). Acceptance bounce 2026-12-15.
+        if _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw):
             return _continue_when_pricing_exhausted(opp)
         return ACTION_HISTORICAL
     if _historical_refresh_pending(opp):
@@ -4756,12 +4757,15 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
         if isinstance(raw0.get("historical_research"), dict)
         else {}
     )
-    # Stop burning free workers on exhausted pricing seats that already searched.
-    if _pricing_requeue_exhausted(raw0) and (
-        prior_hist0.get("at") or prior_hist0.get("awards") is not None
-    ):
+    # Stop burning free workers on exhausted pricing seats (preserve evidence).
+    if _pricing_requeue_exhausted(raw0) or _hist_barren_no_new_channel(raw0):
         raw0.pop("historical_refresh", None)
         opp.raw_evidence = raw0
+        # Advance pointer now — mark_complete alone left next_action sticky on hist.
+        nxt = _continue_when_pricing_exhausted(opp)
+        state = pipeline_state(opp)
+        state["next_action"] = nxt if nxt != ACTION_HISTORICAL else ACTION_DONE
+        save_pipeline_state(opp, state)
         return {
             "ok": True,
             "action": ACTION_HISTORICAL,
@@ -4770,6 +4774,7 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
             "usable_unit_prices": int(prior_hist0.get("usable_unit_prices") or 0),
             "mark_complete": True,
             "preserved_evidence": True,
+            "next_action": state.get("next_action"),
         }
     dual0 = raw0.get("dual_pass") if isinstance(raw0.get("dual_pass"), dict) else {}
     mfr = raw0.get("manufacturer") or raw0.get("brand")

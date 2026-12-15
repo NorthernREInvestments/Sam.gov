@@ -340,6 +340,31 @@ def test_decide_next_skips_exhausted_hist(monkeypatch):
     assert nxt in {ACTION_DUAL_PASS, ACTION_COMPETITIVE, "worth_reviewing_gate", "idle"}
 
 
+def test_decide_next_exhausted_without_hist_at(monkeypatch):
+    """Exhausted seats must leave hist even with thin/missing hist stamps."""
+    opp = _Opp(
+        {
+            "value_pricing_requeue_exhausted": True,
+            "value_pricing_requeue_count": 3,
+            "historical_research": {"usable_unit_prices": 0},
+            "auto_pipeline": {
+                "completed": ["doc_capture", "package_retrieval", "value_research"],
+                "next_action": ACTION_HISTORICAL,
+            },
+            "doc_capture": {"status": "researched_no_attachments"},
+            "package_retrieval": {"downloaded_count": 0, "no_attachments": True},
+        }
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._title_non_product_blocker", lambda o: None
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._scope_and_license_blockers", lambda o: []
+    )
+    nxt = decide_next_action(opp)
+    assert nxt != ACTION_HISTORICAL
+
+
 def test_historical_refresh_blocked_when_exhausted():
     opp = _Opp(
         {

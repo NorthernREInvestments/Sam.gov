@@ -238,6 +238,28 @@ def reopen_incomplete_member(opp: Opportunity) -> bool:
     if na not in {ACTION_DONE, ACTION_BLOCKED_HUMAN, ""}:
         return False
 
+    # Blocked / exhausted pricing seats must stay settled — reopening them onto
+    # historical_pricing created a retire→idle→reopen→hist bounce (2026-12-15).
+    rs = str(raw.get("research_status") or "")
+    if rs.startswith("blocked") or rs in {
+        "eliminated",
+        "research_complete",
+        "pricing_barren",
+        "pricing_channels_exhausted",
+    }:
+        return False
+    try:
+        from m3.research.auto_pipeline import (
+            _hist_barren_no_new_channel,
+            _pricing_requeue_exhausted,
+        )
+
+        pricing_exhausted = _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(
+            raw
+        )
+    except Exception:
+        pricing_exhausted = bool(raw.get("value_pricing_requeue_exhausted"))
+
     if not isinstance(raw.get(PIPELINE_KEY), dict):
         enqueue_auto_pipeline(opp, reason="funnel_reopen_incomplete")
         return True
@@ -246,7 +268,7 @@ def reopen_incomplete_member(opp: Opportunity) -> bool:
 
     thin_channels: list[str] = []
     hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
-    if int(hist.get("usable_unit_prices") or 0) <= 0:
+    if int(hist.get("usable_unit_prices") or 0) <= 0 and not pricing_exhausted:
         thin_channels.append(ACTION_HISTORICAL)
     comp = raw.get("competitive_intel") if isinstance(raw.get("competitive_intel"), dict) else {}
     if not (comp.get("prior_winners") or comp.get("independent_reseller_signal")):
@@ -289,8 +311,13 @@ def reopen_incomplete_member(opp: Opportunity) -> bool:
             nxt = "doc_capture"
         elif thin_channels:
             nxt = thin_channels[0]
+        elif pricing_exhausted:
+            # Do not bounce exhausted pricing back onto hist.
+            return False
         else:
             nxt = ACTION_HISTORICAL
+    if nxt == ACTION_HISTORICAL and pricing_exhausted:
+        return False
     state["next_action"] = nxt
     outstanding = [a for a in (state.get("outstanding") or []) if a != nxt]
     outstanding.insert(0, nxt)

@@ -98,6 +98,30 @@ def test_reopen_incomplete_idle_member():
     assert occupies_funnel_slot(opp) is True
 
 
+def test_reopen_skips_exhausted_blocked_pricing():
+    opp = _opp(
+        raw_evidence={
+            "funnel_member": {"active": True},
+            "research_status": "blocked_documents",
+            "value_pricing_requeue_exhausted": True,
+            "value_pricing_requeue_count": 3,
+            "auto_pipeline": {
+                "next_action": ACTION_DONE,
+                "completed": [
+                    "doc_capture",
+                    "package_retrieval",
+                    "value_research",
+                    "historical_pricing",
+                    "supplier_research",
+                ],
+            },
+            "historical_research": {"usable_unit_prices": 0, "at": "2026-12-15T00:00:00+00:00"},
+        }
+    )
+    assert reopen_incomplete_member(opp) is False
+    assert opp.raw_evidence["auto_pipeline"]["next_action"] == ACTION_DONE
+
+
 def test_cohort_full_blocks_doc_backlog_not_finish_wave():
     member = _opp(id="m1", raw_evidence={"funnel_member": {"active": True}})
     doc_outsider = _opp(
