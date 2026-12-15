@@ -155,6 +155,19 @@ def _local_tz():
         return ZoneInfo("America/Denver")
 
 
+def operational_spend_date() -> date:
+    """Denver operational calendar day for OpenAI spend ledgers.
+
+    Railway hosts use UTC ``date.today()``, which billed early-UTC commits to the
+    next Denver day and left ``today_remaining`` wrong overnight. All new
+    ``spend_date`` stamps and day totals use America/Denver.
+    """
+    try:
+        return datetime.now(_local_tz()).date()
+    except Exception:
+        return date.today()
+
+
 def _write_temporary_daily_budget_file(payload: dict[str, Any]) -> str | None:
     path = temporary_daily_budget_path()
     try:
@@ -176,7 +189,7 @@ def _persist_temporary_daily_budget_db(db: Session, payload: dict[str, Any]) -> 
     meta = dict(payload)
     if row is None:
         row = ResearchSpendEvent(
-            spend_date=date.today(),
+            spend_date=operational_spend_date(),
             objective=_TEMP_DAILY_BUDGET_OBJECTIVE,
             model="system",
             status="reserved" if payload.get("active") else "committed",
@@ -186,7 +199,7 @@ def _persist_temporary_daily_budget_db(db: Session, payload: dict[str, Any]) -> 
     else:
         row.status = "reserved" if payload.get("active") else "committed"
         row.meta = meta
-        row.spend_date = date.today()
+        row.spend_date = operational_spend_date()
     db.add(row)
 
 
@@ -344,15 +357,19 @@ def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
             "seconds_remaining": int((until_utc - now_utc).total_seconds()),
         }
 
-    baseline = float(data.get("baseline_daily_usd") or 1.0)
+    preferred = float(preferred_daily_allocation())
+    baseline_raw = float(data.get("baseline_daily_usd") or preferred)
+    baseline = preferred if baseline_raw <= 0.001 else clamp_daily_budget_usd(baseline_raw)
     policy = db.query(ResearchBudgetPolicy).order_by(ResearchBudgetPolicy.updated_at.desc()).first()
     if policy:
         policy.daily_budget_usd = baseline
         policy.per_user_daily_budget_usd = float(
             data.get("baseline_per_user_daily_usd") or baseline
         )
-        # Daily $1@5pm window uses baseline 0 — turn paid off when the window ends.
-        if baseline <= 0.001 or data.get("disable_paid_on_revert"):
+        s = get_settings()
+        if s.openai_enabled and s.paid_research_enabled:
+            policy.paid_research_enabled = True
+        elif baseline <= 0.001 and data.get("disable_paid_on_revert"):
             policy.paid_research_enabled = False
         policy.updated_at = datetime.now(timezone.utc)
         db.add(policy)
@@ -386,17 +403,39 @@ def enforce_temporary_daily_budget_window(db: Session) -> dict[str, Any]:
 def maybe_authorize_daily_openai_five_pm(
     db: Session,
     *,
-    daily_usd: float = 1.0,
+    daily_usd: float | None = None,
     window_start_hhmm: str = "17:00",
     until_local_hhmm: str = "23:59",
 ) -> dict[str, Any]:
-    """Standing cadence: at/after 17:00 Denver, enable $1 OpenAI until 23:59.
+    """Optional Denver evening reminder — standing auth is preferred $1.50/day.
 
-    Baseline reverts to $0 and paid_research_enabled=false. Free/docs work never
-    waits on this window. Safe to call every drain — no-ops before 17:00 or if
-    today's window was already used.
+    Owner 2026-12-15: preferred operating $1.50 + absolute $2.00 is always the
+    live policy when paid research is enabled. This helper no longer zeroes the
+    baseline overnight. Before 17:00 it is a documented no-op; at/after 17:00 it
+    only re-asserts preferred ceilings if somehow lowered.
     """
     from m3.research.schedule_policy import local_now
+
+    preferred = float(daily_usd if daily_usd is not None else preferred_daily_allocation())
+    # Standing auth: keep preferred ceilings live all day (not only after 17:00).
+    try:
+        policy = ensure_budget_policy(db, apply_temporary=False)
+        dirty = False
+        if float(policy.daily_budget_usd or 0) + 0.001 < preferred:
+            policy.daily_budget_usd = preferred
+            dirty = True
+        if float(policy.per_user_daily_budget_usd or 0) + 0.001 < preferred:
+            policy.per_user_daily_budget_usd = preferred
+            dirty = True
+        s = get_settings()
+        if s.openai_enabled and s.paid_research_enabled and not policy.paid_research_enabled:
+            policy.paid_research_enabled = True
+            dirty = True
+        if dirty:
+            db.add(policy)
+            db.commit()
+    except Exception:
+        pass
 
     now = local_now()
     try:
@@ -407,85 +446,36 @@ def maybe_authorize_daily_openai_five_pm(
     if now < start:
         return {
             "ok": True,
-            "action": "before_window",
+            "action": "before_window_standing_preferred_active",
             "local": now.isoformat(),
             "starts": start.isoformat(),
+            "preferred_daily_usd": preferred,
+            "note": "Standing preferred $1.50/day auth is live; 17:00 is not a spend gate.",
         }
 
     day_key = now.date().isoformat()
-    # Owner skip: first window starts the next Denver calendar day after ship
-    # (tonight free exhaust uninterrupted). Set M3_OPENAI_5PM_START_DATE=YYYY-MM-DD.
-    start_date = (os.getenv("M3_OPENAI_5PM_START_DATE") or "2026-12-08").strip()
-    if start_date and day_key < start_date:
-        return {
-            "ok": True,
-            "action": "before_start_date",
-            "window_day": day_key,
-            "starts": start_date,
-        }
-    existing = load_temporary_daily_budget(db) or {}
-    if (
-        existing.get("active")
-        and not existing.get("reverted")
-        and str(existing.get("window_day") or "") == day_key
-        and existing.get("reason") == "daily_openai_5pm_window"
-    ):
-        # Keep paid aligned while the window is live.
-        policy = ensure_budget_policy(db, apply_temporary=False)
-        if not policy.paid_research_enabled:
-            policy.paid_research_enabled = True
-            db.add(policy)
-            db.commit()
-        return {
-            "ok": True,
-            "action": "already_active",
-            "window_day": day_key,
-            "until_local": existing.get("until_local"),
-        }
-    if (
-        str(existing.get("window_day") or "") == day_key
-        and existing.get("reverted")
-        and existing.get("reason") == "daily_openai_5pm_window"
-    ):
-        return {"ok": True, "action": "already_used_today", "window_day": day_key}
-    # Do not hijack an unrelated temporary bump that is already active.
-    if existing.get("active") and not existing.get("reverted"):
-        return {
-            "ok": True,
-            "action": "other_temp_active",
-            "reason": existing.get("reason"),
-        }
-
-    try:
-        out = authorize_temporary_daily_budget(
-            db,
-            daily_usd=float(daily_usd),
-            until_local_hhmm=until_local_hhmm,
-            baseline_daily_usd=0.0,
-            reason="daily_openai_5pm_window",
-        )
-    except ValueError as exc:
-        return {"ok": False, "action": "authorize_failed", "error": str(exc)[:160]}
-
-    # Stamp window day + disable paid on revert; enable paid for the window.
-    data = load_temporary_daily_budget(db) or {}
-    data["window_day"] = day_key
-    data["disable_paid_on_revert"] = True
-    data["baseline_daily_usd"] = 0.0
-    data["baseline_per_user_daily_usd"] = 0.0
-    _write_temporary_daily_budget_file(data)
-    _persist_temporary_daily_budget_db(db, data)
-
+    # After 17:00: re-assert standing preferred only — do not create a temp
+    # window that reverts overnight to $0 / paid=false (that starved dual spend).
     policy = ensure_budget_policy(db, apply_temporary=False)
     policy.paid_research_enabled = True
-    policy.daily_budget_usd = float(daily_usd)
-    policy.per_user_daily_budget_usd = float(daily_usd)
+    policy.daily_budget_usd = preferred
+    policy.per_user_daily_budget_usd = preferred
+    if float(policy.monthly_budget_usd or 0) + 0.001 < float(absolute_monthly_ceiling()):
+        policy.monthly_budget_usd = float(absolute_monthly_ceiling())
     db.add(policy)
     db.commit()
-    out["action"] = "authorized"
-    out["window_day"] = day_key
-    out["paid_research_enabled"] = True
-    return out
+    return {
+        "ok": True,
+        "action": "standing_preferred_reasserted",
+        "window_day": day_key,
+        "preferred_daily_usd": preferred,
+        "absolute_daily_usd": float(absolute_daily_ceiling()),
+        "paid_research_enabled": True,
+        "note": (
+            "Single auth mechanism: preferred $1.50/day + $0.50 priority to "
+            "absolute $2/day; $60/month. Denver spend_date. No $0 overnight revert."
+        ),
+    }
 
 
 def default_policy_dict() -> dict[str, Any]:
@@ -516,12 +506,27 @@ def ensure_budget_policy(db: Session, *, apply_temporary: bool = True) -> Resear
         s = get_settings()
         dirty = False
         if s.openai_enabled and s.paid_research_enabled and not row.paid_research_enabled:
-            row.paid_research_enabled = True
-            dirty = True
-        # Clamp persisted ceilings to absolute hard caps on every read.
-        day_c = clamp_daily_budget_usd(row.daily_budget_usd)
-        month_c = clamp_monthly_budget_usd(row.monthly_budget_usd)
-        user_c = clamp_daily_budget_usd(row.per_user_daily_budget_usd)
+            # Standing preferred auth: do not stay disabled after a $0 5pm baseline revert.
+            temp = load_temporary_daily_budget(db) or {}
+            temp_active = bool(temp.get("active") and not temp.get("reverted"))
+            if not temp_active:
+                row.paid_research_enabled = True
+                dirty = True
+        # Owner standing ceilings: preferred $1.50/day operating, $60/month, $1.50/user.
+        # Lift stale $1.00 policy rows up to preferred (never above absolute).
+        preferred = float(preferred_daily_allocation())
+        abs_month = float(absolute_monthly_ceiling())
+        day_c = clamp_daily_budget_usd(max(float(row.daily_budget_usd or 0), preferred))
+        month_c = clamp_monthly_budget_usd(max(float(row.monthly_budget_usd or 0), abs_month))
+        user_c = clamp_daily_budget_usd(
+            max(float(row.per_user_daily_budget_usd or 0), preferred)
+        )
+        # If a same-day temp window is active, keep the authorized bump.
+        temp = load_temporary_daily_budget(db) or {}
+        if temp.get("active") and not temp.get("reverted"):
+            day_c = clamp_daily_budget_usd(row.daily_budget_usd)
+            user_c = clamp_daily_budget_usd(row.per_user_daily_budget_usd)
+            month_c = clamp_monthly_budget_usd(row.monthly_budget_usd)
         if abs(float(row.daily_budget_usd or 0) - day_c) > 0.0001:
             row.daily_budget_usd = day_c
             dirty = True
@@ -663,7 +668,7 @@ def estimate_reserve_for_call(*, model: str, depth: int = 1) -> Decimal:
 
 
 def _period_sums(db: Session, *, user_id: uuid.UUID | None = None) -> dict[str, Decimal]:
-    today = date.today()
+    today = operational_spend_date()
     month_start = today.replace(day=1)
     q = db.query(ResearchSpendEvent)
     rows = q.filter(ResearchSpendEvent.created_at >= datetime.combine(month_start, datetime.min.time()).replace(tzinfo=timezone.utc)).all()
@@ -728,7 +733,7 @@ def record_provider_call_outcome(
 ) -> ResearchSpendEvent:
     """Record duplicate / failed / skipped provider calls (cost may be zero)."""
     ev = ResearchSpendEvent(
-        spend_date=date.today(),
+        spend_date=operational_spend_date(),
         objective=str(objective or "provider_call")[:64],
         model=str(provider or "provider")[:64],
         status="committed" if call_outcome == "ok" else "released",
@@ -796,7 +801,7 @@ def attribution_snapshot(db: Session, *, days: int = 30) -> dict[str, Any]:
     """Owner-facing rollup: spend by stage/provider and top opportunities."""
     from datetime import timedelta
 
-    since = date.today() - timedelta(days=max(1, int(days)))
+    since = operational_spend_date() - timedelta(days=max(1, int(days)))
     q = (
         db.query(ResearchSpendEvent)
         .filter(ResearchSpendEvent.status == "committed")
@@ -885,8 +890,13 @@ def spending_snapshot(db: Session, *, user_id: uuid.UUID | None = None) -> dict[
             getattr(settings, "planning_openai_daily_usd", 1.5) or 1.5
         ),
         "planning_openai_monthly_hard_ceiling_usd": float(abs_month),
-        "planning_note": "Live absolute ceilings: $2/day and $60/month; preferred operating $1.50/day.",
+        "planning_note": (
+            "Standing auth: preferred $1.50/day + $0.50 priority to absolute $2/day; "
+            "$60/month. Spend day = America/Denver."
+        ),
         "cost_basis": "application_estimate_not_invoice",
+        "spend_day_tz": "America/Denver",
+        "operational_spend_date": operational_spend_date().isoformat(),
         "note": (
             "Estimated costs enforce budgets; OpenAI invoices may differ. "
             "External billing can exceed internal estimates if usage tokens "
@@ -996,7 +1006,7 @@ def _reserve_budget_locked(
         model=model,
         status="reserved",
         estimated_cost_usd=float(est),
-        spend_date=date.today(),
+        spend_date=operational_spend_date(),
         meta=normalize_spend_meta(
             {
                 **(meta or {}),
@@ -1004,6 +1014,7 @@ def _reserve_budget_locked(
                 "operating_day_ceiling_usd": float(operating_day),
                 "absolute_day_ceiling_usd": float(abs_day),
                 "absolute_month_ceiling_usd": float(abs_month),
+                "spend_day_tz": "America/Denver",
             },
             stage=str((meta or {}).get("stage") or objective or "")[:64],
             provider=str((meta or {}).get("provider") or "openai"),

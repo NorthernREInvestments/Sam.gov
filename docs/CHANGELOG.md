@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-15 — Acceptance repair (OpenAI focus + exhausted hist + budget day)
+
+- Ended failed 24h acceptance window (`2026-12-15T03:31:43Z`); freeze lifted only for these repairs.
+- OpenAI: skip parked/reused duals; defer first-pass packages >40 pages until prep persists; heartbeat during package extract; soft-cap focus so small seats can spend.
+- Hist: exhausted requeues with completed search evidence no longer re-run or sticky-refresh; `decide_next` / `_step_historical` / bulk retire route onward without wiping awards.
+- Stale `next_action`: supplier-completed seats skipped/repaired in focus; hist retire scan prioritizes `next_action=historical_pricing`.
+- Budget: Denver `operational_spend_date` for ledgers; standing preferred **$1.50**/day + **$0.50** priority → absolute **$2**/day, **$60**/month; 5pm helper no longer zeroes overnight paid.
+- Build: `20261215-accept-repair-a`.
+
 ## 2026-12-14 — A–E idle residual + genuine research_complete stamp
 
 - `bulk_repair_incorrect_idle`: unlabeled idle incompletes → eliminated (non-product) / blocked_documents (no qty/docs) / onward next_action.

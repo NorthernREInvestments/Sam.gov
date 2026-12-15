@@ -939,8 +939,9 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["idle_dual_value_error"] = f"{type(_id_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)
             try:
-                hist_retire = bulk_retire_exhausted_hist_pricing(adb, limit=400)
+                hist_retire = bulk_retire_exhausted_hist_pricing(adb, limit=800)
                 phase_timings["exhausted_hist_retired"] = int(hist_retire.get("retired") or 0)
+                phase_timings["exhausted_hist_scanned"] = int(hist_retire.get("scanned") or 0)
             except Exception as _hr_exc:  # noqa: BLE001
                 phase_timings["exhausted_hist_retire_error"] = f"{type(_hr_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)

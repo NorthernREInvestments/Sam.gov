@@ -1,0 +1,27 @@
+{
+  "acceptance_test_start_at": "2026-12-15T03:31:43.936361+00:00",
+  "acceptance_test_ended_at": "2026-12-15T17:20:00+00:00",
+  "result": "FAILED",
+  "build_at_start": "20261214-ae-idle-b",
+  "repair_build": "20261215-accept-repair-a",
+  "failure_summary": {
+    "new_genuine_openai_linked_research_complete": 0,
+    "in_window_openai_committed_calls": 0,
+    "in_window_openai_usd": 0.0,
+    "dual_queue_at_midpoint": 315,
+    "dual_needing_openai_pages0": 218,
+    "hist_exhausted_stuck": 274,
+    "root_causes": [
+      "OpenAI focus burned 120s package extract / parked duals before reserve_budget",
+      "Exhausted value-pricing requeues kept next_action=historical_pricing and free workers re-searched",
+      "Policy daily $1.00 + UTC spend_date vs Denver; 5pm window baseline $0 confusion"
+    ]
+  },
+  "targets_missed": {
+    "new_genuine_fully_researched": {"target": 50, "actual": 0},
+    "new_quote_worthy": {"target": 5, "actual": 0},
+    "note": "Two QW readiness rows were pre-window dual completes, not new research"
+  },
+  "evidence_preserved": true,
+  "development_freeze": "lifted_for_targeted_repairs_only"
+}

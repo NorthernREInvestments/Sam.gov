@@ -2393,12 +2393,58 @@ def _historical_refresh_pending(opp: Opportunity) -> bool:
     (decide_next_action's deadline guard runs first).
     """
     raw = _raw(opp)
+    # Exhausted pricing requeues must not keep forcing hist via sticky refresh.
+    if _pricing_requeue_exhausted(raw):
+        return False
     req = raw.get("historical_refresh")
     if not isinstance(req, dict) or not req.get("requested_at"):
         return False
     hist = raw.get("historical_research")
     hist_at = str(hist.get("at") or "") if isinstance(hist, dict) else ""
     return hist_at < str(req["requested_at"])
+
+
+# Soft cap for first OpenAI dual focus: larger packages prep on the free lane
+# first so small eligible seats are not starved behind 120s extract timeouts.
+OPENAI_FIRST_PASS_PAGE_SOFT_CAP = 40
+
+
+def _dual_openai_focus_eligible(raw: dict[str, Any] | None) -> bool:
+    """False when a dual seat must not occupy an OpenAI research slot.
+
+    Parks, reused completes, and reserved-retry-exhausted profiles are excluded.
+    Incomplete reviews with local docs remain eligible.
+    """
+    raw = raw or {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if not dual:
+        return True
+    retry = int(dual.get("profile_retry_count") or 0)
+    if dual.get("parked_incomplete") and dual.get("openai_reserved_retry_at") and retry >= 2:
+        return False
+    if _dual_review_complete(dual):
+        lines_ok, award_ok, ship_ok = _profile_fields_ok(dual)
+        if lines_ok and award_ok and ship_ok:
+            return False
+        if dual.get("openai_reserved_retry_at") and retry >= 2:
+            return False
+    return True
+
+
+def _persisted_prep_pages_total(raw: dict[str, Any] | None) -> int:
+    raw = raw or {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    try:
+        return int(
+            prep.get("pages_total")
+            or cov.get("pages_total")
+            or dual.get("pages_total")
+            or 0
+        )
+    except (TypeError, ValueError):
+        return 0
 
 
 _VALUE_GAP_BLOCKERS = frozenset(
@@ -3027,7 +3073,17 @@ def decide_next_action(opp: Opportunity) -> str:
 
     if ACTION_VALUE not in done:
         return ACTION_VALUE
+    hist_blob = (
+        raw.get("historical_research")
+        if isinstance(raw.get("historical_research"), dict)
+        else {}
+    )
     if ACTION_HISTORICAL not in done:
+        # Exhausted requeues with a completed hist search must not keep next=hist.
+        if _pricing_requeue_exhausted(raw) and (
+            hist_blob.get("at") or hist_blob.get("awards") is not None
+        ):
+            return _continue_when_pricing_exhausted(opp)
         return ACTION_HISTORICAL
     if _historical_refresh_pending(opp):
         return ACTION_HISTORICAL
@@ -4679,6 +4735,26 @@ def _step_historical(opp: Opportunity) -> dict[str, Any]:
     )
 
     raw0 = _raw(opp)
+    prior_hist0 = (
+        raw0.get("historical_research")
+        if isinstance(raw0.get("historical_research"), dict)
+        else {}
+    )
+    # Stop burning free workers on exhausted pricing seats that already searched.
+    if _pricing_requeue_exhausted(raw0) and (
+        prior_hist0.get("at") or prior_hist0.get("awards") is not None
+    ):
+        raw0.pop("historical_refresh", None)
+        opp.raw_evidence = raw0
+        return {
+            "ok": True,
+            "action": ACTION_HISTORICAL,
+            "skipped": "pricing_requeue_exhausted_preserve_evidence",
+            "research_outcome": prior_hist0.get("research_outcome") or SEARCH_NO_RESULTS,
+            "usable_unit_prices": int(prior_hist0.get("usable_unit_prices") or 0),
+            "mark_complete": True,
+            "preserved_evidence": True,
+        }
     dual0 = raw0.get("dual_pass") if isinstance(raw0.get("dual_pass"), dict) else {}
     mfr = raw0.get("manufacturer") or raw0.get("brand")
     line_items = [ln for ln in (dual0.get("line_items") or []) if isinstance(ln, dict)]
@@ -7124,13 +7200,33 @@ def bulk_retire_exhausted_hist_pricing(
     """Watchdog: pull exhausted/barren pricing seats off hist churn — preserve evidence."""
     from sqlalchemy.orm.attributes import flag_modified
 
+    # Prefer seats currently sitting on hist so the scan is not starved by
+    # unrelated deadline-ordered rows (acceptance 2026-12-15: 274 stuck).
     rows = (
         db.query(Opportunity)
         .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            Opportunity.raw_evidence.contains(
+                {"auto_pipeline": {"next_action": ACTION_HISTORICAL}}
+            )
+        )
         .order_by(Opportunity.deadline_at.asc().nulls_last())
         .limit(max(2000, int(limit) * 3))
         .all()
     )
+    if len(rows) < max(1, int(limit)):
+        extra = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(max(2000, int(limit) * 2))
+            .all()
+        )
+        seen = {str(o.id) for o in rows}
+        for o in extra:
+            if str(o.id) not in seen:
+                rows.append(o)
+                seen.add(str(o.id))
     scanned = 0
     retired = 0
     skipped = 0
@@ -10245,7 +10341,19 @@ def _load_package_pages(
     meta["documents_identified"] = len(docs)
     doc_rows: list[dict[str, Any]] = []
 
-    for d in docs:
+    for doc_i, d in enumerate(docs):
+        # Keep drain watchdog alive — large PDF OCR was silent past STALL_SILENCE
+        # and aborted OpenAI steps before reserve_budget (acceptance 2026-12-15).
+        if doc_i == 0 or doc_i % 2 == 0:
+            try:
+                from m3.research.drain_watchdog import beat as _wd_beat
+
+                _wd_beat(
+                    "package_prep",
+                    f"{getattr(opp, 'solicitation_number', None) or opp.id}:{doc_i}/{len(docs)}",
+                )
+            except Exception:
+                pass
         display_name = (d.original_filename or d.document_title or d.source_url or "")[:160]
         row: dict[str, Any] = {
             "document_id": str(d.id),
@@ -10650,6 +10758,43 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         # OpenAI coverage + buying profile already durable — never re-buy.
         return {"ok": True, "action": ACTION_DUAL_PASS, "complete": True, "reused": True}
 
+    # Parked incomplete after reserved retry: never re-enter package load / OpenAI.
+    retry_park = int(existing.get("profile_retry_count") or 0)
+    if (
+        existing.get("parked_incomplete")
+        and existing.get("openai_reserved_retry_at")
+        and retry_park >= 2
+    ):
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "complete": False,
+            "parked": True,
+            "park_incomplete_profile": True,
+            "skipped": "parked_incomplete_profile",
+        }
+
+    # OpenAI lane: defer large first-pass packages when prep already measured
+    # pages — free lane owns extract; small seats keep the paid focus slots.
+    cov_early = existing.get("coverage") if isinstance(existing.get("coverage"), dict) else {}
+    prior_pages = _persisted_prep_pages_total(_raw(opp))
+    mid_openai = int(cov_early.get("pages_analyzed") or 0) > 0
+    if (
+        allow_openai
+        and not review_done
+        and not mid_openai
+        and prior_pages > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
+    ):
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "queued": True,
+            "deferred_large_package": True,
+            "pages_total": prior_pages,
+            "soft_cap": OPENAI_FIRST_PASS_PAGE_SOFT_CAP,
+            "skipped": "deferred_large_package_awaiting_size_ordered_openai",
+        }
+
     pkg, pages, prep = _load_package_pages(db, opp)
     if not pkg:
         return {"ok": False, "action": ACTION_DUAL_PASS, "error": "package_missing"}
@@ -10669,6 +10814,30 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     raw_prep = _raw(opp)
     raw_prep["dual_pass"] = existing
     opp.raw_evidence = raw_prep
+
+    # After first prep measurement: OpenAI lane yields large unread packages so
+    # smaller eligible seats can spend. Free lane continues deterministic assist.
+    try:
+        measured_pages = int(prep.get("pages_total") or 0)
+    except (TypeError, ValueError):
+        measured_pages = 0
+    if (
+        allow_openai
+        and not review_done
+        and not mid_openai
+        and measured_pages > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
+        and int(cov_early.get("pages_analyzed") or 0) <= 0
+    ):
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "queued": True,
+            "deferred_large_package": True,
+            "pages_total": measured_pages,
+            "prep_persisted": True,
+            "soft_cap": OPENAI_FIRST_PASS_PAGE_SOFT_CAP,
+            "skipped": "deferred_large_package_prep_persisted",
+        }
 
     # Stale download stamps with no durable blob → truncated excerpt only.
     # Re-queue docs instead of looping dual with package_prep_truncated.
@@ -11927,6 +12096,43 @@ def run_auto_pipeline_pass(
                     continue
             else:
                 continue
+        # Do not spend OpenAI focus slots on parked / reused / exhausted duals.
+        if allow_openai and first_action == ACTION_DUAL_PASS:
+            if not _dual_openai_focus_eligible(raw):
+                continue
+            # Prefer seats already prepared under the soft page cap; leave large
+            # unread packages for free-lane prep (or later size-ordered passes).
+            dual_f = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+            cov_f = dual_f.get("coverage") if isinstance(dual_f.get("coverage"), dict) else {}
+            pages_f = _persisted_prep_pages_total(raw)
+            mid_f = int(cov_f.get("pages_analyzed") or 0) > 0
+            if (
+                pages_f > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
+                and not mid_f
+                and not _dual_review_complete(dual_f)
+                and not raw.get("finish_line_priority")
+                and not raw.get("high_value_priority")
+            ):
+                continue
+        # Free/commercial lanes: skip exhausted hist so they stop monopolizing workers.
+        if (not allow_openai) and first_action == ACTION_HISTORICAL and _pricing_requeue_exhausted(
+            raw
+        ):
+            continue
+        state_pre = pipeline_state(opp)
+        if first_action == ACTION_SUPPLIER and ACTION_SUPPLIER in set(
+            state_pre.get("completed") or []
+        ):
+            # Stale next_action=supplier while completed — repair pointer, don't spin.
+            try:
+                nxt_fix = decide_next_action(opp)
+                if nxt_fix != ACTION_SUPPLIER:
+                    state_pre["next_action"] = nxt_fix
+                    save_pipeline_state(opp, state_pre)
+                    db.add(opp)
+            except Exception:
+                pass
+            continue
         try:
             from m3.research.drain_watchdog import beat as _pass_beat
 

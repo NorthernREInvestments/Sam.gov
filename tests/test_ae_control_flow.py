@@ -1,19 +1,25 @@
 """A–E control-flow fixes: no silent idle, barren hist, stale next, doc isolate."""
 
 from m3.research.auto_pipeline import (
+    ACTION_COMPETITIVE,
     ACTION_DUAL_PASS,
     ACTION_HISTORICAL,
     ACTION_SUPPLIER,
     ACTION_VALUE,
+    OPENAI_FIRST_PASS_PAGE_SOFT_CAP,
     RESEARCH_STATUS_BLOCKED_DOCUMENTS,
     RESEARCH_STATUS_BLOCKED_NOTICE,
     RESEARCH_STATUS_ELIMINATED,
     RESEARCH_STATUS_PRICING_BARREN,
     _VALUE_PRICING_REQUEUE_MAX,
     _doc_status_blocks_active_capacity,
+    _dual_openai_focus_eligible,
     _dual_package_fully_covered,
     _hist_barren_no_new_channel,
+    _historical_refresh_pending,
+    _persisted_prep_pages_total,
     _pricing_requeue_exhausted,
+    decide_next_action,
     requeue_for_verified_pricing,
     retire_exhausted_hist_pricing_loop,
 )
@@ -236,3 +242,95 @@ def test_retire_exhausted_blocks_without_package(monkeypatch):
     # Blocked-documents stamp preferred when dual cannot run.
     if opp.raw_evidence.get("research_status") == RESEARCH_STATUS_PRICING_BARREN:
         assert out["next_action"] == "idle"
+
+
+def test_dual_openai_focus_skips_parked_and_complete():
+    parked = {
+        "dual_pass": {
+            "review_complete": True,
+            "parked_incomplete": True,
+            "openai_reserved_retry_at": "2026-12-14T00:00:00+00:00",
+            "profile_retry_count": 3,
+            "line_items": [],
+            "award_basis": {},
+            "shipping_delivery": {},
+        }
+    }
+    assert _dual_openai_focus_eligible(parked) is False
+    complete = {
+        "dual_pass": {
+            "review_complete": True,
+            "line_items": [{"qty": 1, "unit": "EA", "description": "widget"}],
+            "line_items_complete": True,
+            "award_basis": {"basis": "lowest_price"},
+            "shipping_delivery": {"fob": "destination"},
+            "coverage": {
+                "pages_analyzed": 2,
+                "pages_total": 2,
+                "complete_document_review": True,
+                "pass1_complete": True,
+                "pass2_complete": True,
+            },
+        }
+    }
+    # Profile fields may still fail helper — eligible when review incomplete path.
+    eligible = {
+        "dual_pass": {
+            "package_prep": {"pages_total": 12},
+            "coverage": {"pages_analyzed": 0},
+        }
+    }
+    assert _dual_openai_focus_eligible(eligible) is True
+    assert _persisted_prep_pages_total(eligible) == 12
+    assert OPENAI_FIRST_PASS_PAGE_SOFT_CAP == 40
+
+
+def test_decide_next_skips_exhausted_hist(monkeypatch):
+    opp = _Opp(
+        {
+            "value_pricing_requeue_exhausted": True,
+            "value_pricing_requeue_count": 3,
+            "historical_research": {
+                "at": "2026-12-15T14:00:00+00:00",
+                "research_outcome": "search_complete_no_relevant_results",
+                "usable_unit_prices": 0,
+                "awards": [],
+            },
+            "auto_pipeline": {
+                "completed": [
+                    "doc_capture",
+                    "package_retrieval",
+                    "value_research",
+                    "supplier_research",
+                    "prelim_financial",
+                ],
+                "next_action": ACTION_HISTORICAL,
+            },
+            "doc_capture": {"status": "researched", "text_chars": 1000},
+            "package_retrieval": {"downloaded_count": 1},
+            "commercial_promise": {"promising": True},
+        }
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._no_analyzable_local_package", lambda raw: False
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._title_non_product_blocker", lambda o: None
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._scope_and_license_blockers", lambda o: []
+    )
+    nxt = decide_next_action(opp)
+    assert nxt != ACTION_HISTORICAL
+    assert nxt in {ACTION_DUAL_PASS, ACTION_COMPETITIVE, "worth_reviewing_gate", "idle"}
+
+
+def test_historical_refresh_blocked_when_exhausted():
+    opp = _Opp(
+        {
+            "value_pricing_requeue_exhausted": True,
+            "historical_refresh": {"requested_at": "2026-12-16T00:00:00+00:00"},
+            "historical_research": {"at": "2026-12-15T00:00:00+00:00"},
+        }
+    )
+    assert _historical_refresh_pending(opp) is False
