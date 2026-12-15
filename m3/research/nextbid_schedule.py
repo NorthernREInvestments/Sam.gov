@@ -846,6 +846,8 @@ def _run_post_acquisition_auto_pipeline(
                 bulk_retire_exhausted_hist_pricing,
                 bulk_repair_stale_next_actions,
                 bulk_isolate_blocked_doc_capacity,
+                bulk_repair_incorrect_idle,
+                bulk_stamp_genuine_research_complete,
                 doc_capture_worker_count,
                 reopen_fake_dual_pass_completions,
                 run_free_resource_classify_batch,
@@ -953,6 +955,20 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["blocked_docs_isolated"] = int(doc_iso.get("isolated") or 0)
             except Exception as _di_exc:  # noqa: BLE001
                 phase_timings["blocked_docs_isolate_error"] = f"{type(_di_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                idle_fix = bulk_repair_incorrect_idle(adb, limit=500)
+                phase_timings["incorrect_idle_repaired"] = int(idle_fix.get("repaired") or 0)
+                phase_timings["incorrect_idle_eliminated"] = int(idle_fix.get("eliminated") or 0)
+                phase_timings["incorrect_idle_blocked"] = int(idle_fix.get("blocked") or 0)
+            except Exception as _ii_exc:  # noqa: BLE001
+                phase_timings["incorrect_idle_error"] = f"{type(_ii_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                rc_stamp = bulk_stamp_genuine_research_complete(adb, limit=200)
+                phase_timings["research_complete_stamped"] = int(rc_stamp.get("stamped") or 0)
+            except Exception as _rc_exc:  # noqa: BLE001
+                phase_timings["research_complete_stamp_error"] = f"{type(_rc_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             try:

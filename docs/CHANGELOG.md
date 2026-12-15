@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — A–E idle residual + genuine research_complete stamp
+
+- `bulk_repair_incorrect_idle`: unlabeled idle incompletes → eliminated (non-product) / blocked_documents (no qty/docs) / onward next_action.
+- `research_complete` requires documented full-package dual coverage (pages/docs + both passes); `bulk_stamp_genuine_research_complete`.
+- Acceptance baseline artifact after zero incorrect idle.
+
 ## 2026-12-14 — A–E funnel control-flow (no rebuild)
 
 - **A:** No silent idle for incomplete research; exhausted pricing continues to dual deep-eval when docs exist, else explicit `blocked_*` / `written_quote_required` status (written-quote alone ≠ research_complete).

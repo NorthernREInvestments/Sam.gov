@@ -2449,6 +2449,7 @@ _DOC_STATUSES_BLOCK_ACTIVE_CAPACITY = frozenset(
         "skipped_not_product_or_out_of_scope",
         "researched_no_attachments",
         "researched_no_extractable_text",
+        "researched_no_firm_product_qty",
     }
 )
 
@@ -2550,23 +2551,62 @@ def _doc_status_blocks_active_capacity(raw: dict[str, Any] | None) -> bool:
     return False
 
 
+def _dual_package_fully_covered(raw: dict[str, Any] | None) -> bool:
+    """True only when dual coverage documents full-package OpenAI review.
+
+    Requires pages_analyzed >= pages_total, documents_retrieved >= documents_total,
+    complete_document_review, and both passes complete. Does not invent coverage.
+    """
+    raw = raw or {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if not cov.get("complete_document_review"):
+        return False
+    if not (cov.get("pass1_complete") and cov.get("pass2_complete")):
+        return False
+    try:
+        pages_analyzed = int(cov.get("pages_analyzed") or 0)
+        pages_total = int(cov.get("pages_total") or 0)
+    except (TypeError, ValueError):
+        return False
+    if pages_total <= 0 or pages_analyzed < pages_total:
+        return False
+    try:
+        docs_retrieved = int(cov.get("documents_retrieved") or 0)
+        docs_total = int(cov.get("documents_total") or 0)
+    except (TypeError, ValueError):
+        docs_retrieved, docs_total = 0, 0
+    if docs_total > 0 and docs_retrieved < docs_total:
+        return False
+    return True
+
+
 def _dual_fully_evaluated(raw: dict[str, Any] | None) -> bool:
     """True when dual-pass completed a package evaluation (not a blank stub)."""
     raw = raw or {}
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
     if not _dual_review_complete(dual):
         return False
+    if _dual_package_fully_covered(raw):
+        return True
     cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    # In-progress / partial dual still "evaluated enough to continue ladder",
+    # but research_complete requires _dual_package_fully_covered.
     if int(cov.get("pages_analyzed") or 0) > 0:
         return True
-    # Deterministic-only complete still counts as evaluated when marked complete.
     return bool(dual.get("complete") or dual.get("at"))
 
 
 def _is_research_complete(opp: Opportunity) -> bool:
-    """Fully researched ≠ written-quote stamp alone; dual required when docs exist."""
+    """Fully researched ≠ written-quote stamp alone.
+
+    Requires hist + supplier attempted, analyzable package, and documented
+    comprehensive dual OpenAI coverage of every retrieved page/document.
+    """
     raw = _raw(opp)
     if raw.get("funnel_eliminated"):
+        return False
+    if str(raw.get("research_status") or "") == RESEARCH_STATUS_ELIMINATED:
         return False
     state = pipeline_state(opp)
     done = set(state.get("completed") or [])
@@ -2578,7 +2618,7 @@ def _is_research_complete(opp: Opportunity) -> bool:
     if _no_analyzable_local_package(raw):
         # Cannot deep-read package — blocked, not research_complete.
         return False
-    if not _dual_fully_evaluated(raw):
+    if not _dual_package_fully_covered(raw):
         return False
     worth_settled = bool(
         raw.get("worth_reviewing_commercial")
@@ -7271,6 +7311,215 @@ def bulk_isolate_blocked_doc_capacity(
         "isolated": isolated,
         "by_status": by_status,
     }
+
+
+def bulk_repair_incorrect_idle(
+    db: Session, *, limit: int = 2000
+) -> dict[str, Any]:
+    """Fix A residual: idle must not mean incomplete without an explicit status.
+
+    - skipped_not_product_or_out_of_scope → eliminated (documented rejection)
+    - researched_no_firm_product_qty / no attachments / no text → blocked_documents
+    - otherwise re-decide next_action onto a real onward step (preserve evidence)
+    """
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            Opportunity.raw_evidence.contains(
+                {"auto_pipeline": {"next_action": ACTION_DONE}}
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(3000, int(limit) * 2))
+        .all()
+    )
+    scanned = 0
+    repaired = 0
+    eliminated = 0
+    blocked = 0
+    advanced = 0
+    by_action: dict[str, int] = {}
+    for opp in rows:
+        if repaired >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        rs = str(raw.get("research_status") or "")
+        if rs in {
+            RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+            RESEARCH_STATUS_BLOCKED_NOTICE,
+            RESEARCH_STATUS_ELIMINATED,
+            RESEARCH_STATUS_COMPLETE,
+        }:
+            continue
+        if raw.get("funnel_eliminated"):
+            # Ensure stamp matches flag.
+            if rs != RESEARCH_STATUS_ELIMINATED:
+                _stamp_research_status(
+                    opp, RESEARCH_STATUS_ELIMINATED, reason="funnel_eliminated_reconcile"
+                )
+                repaired += 1
+                eliminated += 1
+                db.add(opp)
+            continue
+        if _is_research_complete(opp):
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_COMPLETE,
+                reason="idle_reconcile_genuine_full_package",
+            )
+            repaired += 1
+            by_action["research_complete"] = by_action.get("research_complete", 0) + 1
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            continue
+
+        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        st = str(dc.get("status") or "")
+        if st == "skipped_not_product_or_out_of_scope":
+            raw["funnel_eliminated"] = True
+            opp.raw_evidence = raw
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_ELIMINATED,
+                reason="skipped_not_product_or_out_of_scope",
+                extra={"doc_status": st},
+            )
+            try:
+                from m3.research.funnel_cohort import release_from_funnel
+
+                release_from_funnel(opp, reason="idle_repair_non_product")
+            except Exception:
+                pass
+            state = pipeline_state(opp)
+            state["next_action"] = ACTION_DONE
+            save_pipeline_state(opp, state)
+            repaired += 1
+            eliminated += 1
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            continue
+
+        if st in {
+            "researched_no_firm_product_qty",
+            "researched_no_attachments",
+            "researched_no_extractable_text",
+        } or (_no_analyzable_local_package(raw) and st.startswith("researched")):
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                reason=f"idle_repair_no_analyzable_or_qty:{st}"[:200],
+                extra={"doc_status": st or None},
+            )
+            state = pipeline_state(opp)
+            # Keep outstanding research blocked — not abandoned mid-ladder without label.
+            nxt = decide_next_action(opp)
+            if nxt == ACTION_DONE:
+                state["next_action"] = ACTION_DONE
+            else:
+                state["next_action"] = nxt
+                advanced += 1
+            save_pipeline_state(opp, state)
+            repaired += 1
+            blocked += 1
+            by_action[str(state.get("next_action"))] = (
+                by_action.get(str(state.get("next_action")), 0) + 1
+            )
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            db.add(opp)
+            continue
+
+        # Generic: re-decide onto onward path; never leave unlabeled incomplete idle.
+        nxt = decide_next_action(opp)
+        if nxt == ACTION_DONE:
+            if _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw):
+                nxt = _continue_when_pricing_exhausted(opp)
+            elif not _dual_package_fully_covered(raw) and not _no_analyzable_local_package(raw):
+                nxt = ACTION_DUAL_PASS
+                _stamp_research_status(
+                    opp, RESEARCH_STATUS_PENDING, reason="idle_repair_awaiting_dual"
+                )
+            else:
+                _stamp_research_status(
+                    opp,
+                    RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                    reason="idle_repair_explicit_block_incomplete",
+                )
+                nxt = ACTION_DONE
+        state = pipeline_state(opp)
+        if nxt != ACTION_DONE:
+            advanced += 1
+        state["next_action"] = nxt
+        save_pipeline_state(opp, state)
+        repaired += 1
+        by_action[str(nxt)] = by_action.get(str(nxt), 0) + 1
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+
+    if repaired:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "repaired": repaired,
+        "eliminated": eliminated,
+        "blocked": blocked,
+        "advanced": advanced,
+        "by_action": by_action,
+    }
+
+
+def bulk_stamp_genuine_research_complete(
+    db: Session, *, limit: int = 500
+) -> dict[str, Any]:
+    """Stamp research_complete only when full-package dual coverage is documented."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    stamped = 0
+    scanned = 0
+    for opp in (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .yield_per(200)
+    ):
+        if stamped >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        if str(raw.get("research_status") or "") == RESEARCH_STATUS_COMPLETE:
+            continue
+        if not _is_research_complete(opp):
+            continue
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_COMPLETE,
+            reason="genuine_full_package_openai_coverage",
+        )
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        stamped += 1
+    if stamped:
+        db.commit()
+    return {"ok": True, "scanned": scanned, "stamped": stamped}
 
 
 def doc_capture_worker_count() -> int:

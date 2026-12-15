@@ -7,9 +7,11 @@ from m3.research.auto_pipeline import (
     ACTION_VALUE,
     RESEARCH_STATUS_BLOCKED_DOCUMENTS,
     RESEARCH_STATUS_BLOCKED_NOTICE,
+    RESEARCH_STATUS_ELIMINATED,
     RESEARCH_STATUS_PRICING_BARREN,
     _VALUE_PRICING_REQUEUE_MAX,
     _doc_status_blocks_active_capacity,
+    _dual_package_fully_covered,
     _hist_barren_no_new_channel,
     _pricing_requeue_exhausted,
     requeue_for_verified_pricing,
@@ -85,9 +87,56 @@ def test_doc_hex_blocks_active_capacity():
     )
     assert (
         _doc_status_blocks_active_capacity(
+            {"doc_capture": {"status": "researched_no_firm_product_qty"}}
+        )
+        is True
+    )
+    assert (
+        _doc_status_blocks_active_capacity(
             {"doc_capture": {"status": "queued_retrieval_pending"}}
         )
         is False
+    )
+
+
+def test_dual_package_fully_covered_requires_all_pages():
+    assert (
+        _dual_package_fully_covered(
+            {
+                "dual_pass": {
+                    "complete": True,
+                    "coverage": {
+                        "pages_analyzed": 10,
+                        "pages_total": 12,
+                        "complete_document_review": True,
+                        "pass1_complete": True,
+                        "pass2_complete": True,
+                        "documents_retrieved": 2,
+                        "documents_total": 2,
+                    },
+                }
+            }
+        )
+        is False
+    )
+    assert (
+        _dual_package_fully_covered(
+            {
+                "dual_pass": {
+                    "complete": True,
+                    "coverage": {
+                        "pages_analyzed": 12,
+                        "pages_total": 12,
+                        "complete_document_review": True,
+                        "pass1_complete": True,
+                        "pass2_complete": True,
+                        "documents_retrieved": 2,
+                        "documents_total": 2,
+                    },
+                }
+            }
+        )
+        is True
     )
 
 
