@@ -5,7 +5,9 @@
     "repair_a": "47347c8",
     "repair_b": "630076a",
     "repair_c": "a29641a",
-    "repair_d": "98881da"
+    "repair_d": "4211f04",
+    "repair_e": "98881da",
+    "baseline": "07f3648"
   },
   "prior_failed_window": "2026-12-15T03:31:43.936361+00:00",
   "validation_five_opps": "docs/acceptance_archive/VALIDATION_REPAIR_B_FIVE_OPPS.json",
