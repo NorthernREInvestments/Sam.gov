@@ -257,6 +257,21 @@ def test_dual_openai_focus_skips_parked_and_complete():
         }
     }
     assert _dual_openai_focus_eligible(parked) is False
+    extract_blocked = {
+        "dual_pass": {
+            "coverage_blocker": "package_extract_incomplete",
+            "package_prep": {"truncated": True, "char_count": 0, "pages_extracted": 0},
+            "review_complete": False,
+        }
+    }
+    assert _dual_openai_focus_eligible(extract_blocked) is False
+    trunc_empty = {
+        "dual_pass": {
+            "package_prep": {"truncated": True, "char_count": 12},
+            "review_complete": False,
+        }
+    }
+    assert _dual_openai_focus_eligible(trunc_empty) is False
     complete = {
         "dual_pass": {
             "review_complete": True,

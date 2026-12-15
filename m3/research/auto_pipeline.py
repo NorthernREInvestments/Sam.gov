@@ -2422,6 +2422,17 @@ def _dual_openai_focus_eligible(raw: dict[str, Any] | None) -> bool:
     retry = int(dual.get("profile_retry_count") or 0)
     if dual.get("parked_incomplete") and dual.get("openai_reserved_retry_at") and retry >= 2:
         return False
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    try:
+        prep_chars = int(prep.get("char_count") or 0)
+    except (TypeError, ValueError):
+        prep_chars = 0
+    if (
+        dual.get("coverage_blocker") == "package_extract_incomplete"
+        or (prep.get("truncated") and prep_chars < 40)
+    ):
+        # Extract must succeed before paid dual; free lane may re-prep.
+        return False
     if _dual_review_complete(dual):
         lines_ok, award_ok, ship_ok = _profile_fields_ok(dual)
         if lines_ok and award_ok and ship_ok:
@@ -10395,15 +10406,22 @@ def _load_package_pages(
                             if isinstance(extracted.get("pages"), dict)
                             else {}
                         )
-                        doc_pages = {
-                            int(k): str(v or "")
-                            for k, v in raw_pages.items()
-                        }
+                        # Empty page slots must not enter dual — they triggered
+                        # OpenAI/reuse on 0-char packages (Railway missing OCR).
+                        if int(extracted.get("pages_extracted") or 0) > 0:
+                            doc_pages = {
+                                int(k): str(v or "")
+                                for k, v in raw_pages.items()
+                                if str(v or "").strip()
+                            }
+                        else:
+                            doc_pages = {}
+                            row["failure"] = "pdf_extract_empty"
                         row["method"] = extracted.get("method") or "pdf"
                         row["truncated_pages"] = bool(extracted.get("truncated_pages"))
                         row["pages_failed"] = len(extracted.get("pages_failed") or [])
                         row["ocr_meta"] = extracted.get("ocr_meta") or {}
-                        if row["truncated_pages"]:
+                        if row["truncated_pages"] or not doc_pages:
                             meta["truncated"] = True
                     elif kind == "xlsx":
                         text = str((extract_xlsx_text(data) or {}).get("text") or "")
@@ -10422,8 +10440,20 @@ def _load_package_pages(
                             if isinstance(extracted.get("pages"), dict)
                             else {}
                         )
-                        doc_pages = {int(k): str(v or "") for k, v in raw_pages.items()}
+                        if int(extracted.get("pages_extracted") or 0) > 0:
+                            doc_pages = {
+                                int(k): str(v or "")
+                                for k, v in raw_pages.items()
+                                if str(v or "").strip()
+                            }
+                        else:
+                            doc_pages = {}
+                            row["failure"] = "pdf_extract_empty"
                         row["method"] = extracted.get("method") or "pdf_magic"
+                        row["truncated_pages"] = bool(extracted.get("truncated_pages"))
+                        row["ocr_meta"] = extracted.get("ocr_meta") or {}
+                        if row["truncated_pages"] or not doc_pages:
+                            meta["truncated"] = True
                 else:
                     row["missing_blob"] = True
                     # Phantom "downloaded" rows (path recorded, bytes not on volume)
@@ -10969,6 +10999,34 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         # Review without extractable text / incomplete profile: reopen docs
         # instead of marking dual_pass complete and idling the row.
         return _reopen_doc_pipeline_for_empty_package(opp)
+
+    # Hard gate: truncated / empty extract must not consume OpenAI dual slots.
+    # Preserve mandatory full-document coverage — partial empty packages stay blocked.
+    try:
+        prep_chars = int(prep.get("char_count") or 0)
+    except (TypeError, ValueError):
+        prep_chars = 0
+    try:
+        prep_extracted = int(prep.get("pages_extracted") or 0)
+    except (TypeError, ValueError):
+        prep_extracted = 0
+    if prep.get("truncated") and (prep_chars < 40 or prep_extracted <= 0):
+        existing["package_prep"] = prep
+        existing["coverage_blocker"] = "package_extract_incomplete"
+        existing["review_complete"] = False
+        raw_block = _raw(opp)
+        raw_block["dual_pass"] = existing
+        opp.raw_evidence = raw_block
+        return {
+            "ok": True,
+            "action": ACTION_DUAL_PASS,
+            "complete": False,
+            "queued": True,
+            "skipped": "package_extract_incomplete",
+            "prep_truncated": True,
+            "char_count": prep_chars,
+            "pages_extracted": prep_extracted,
+        }
 
     try:
         if review_done:

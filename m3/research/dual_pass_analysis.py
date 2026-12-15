@@ -737,11 +737,18 @@ def _run_dual_pass_on_text_pages_inner(
         if isinstance(d, dict) and d.get("name") == document_name
     ]
     prior = prior_docs[0] if prior_docs else None
+    # Never reuse prior dual analysis when package prep was truncated / empty —
+    # acceptance 2026-12-15 reused empty-page ledgers and stamped pages_analyzed
+    # without pass1/pass2/CDR (paid_calls=0, segments_reused=1).
+    prep_truncated = bool((package_prep or {}).get("truncated"))
+    prep_chars = int((package_prep or {}).get("char_count") or 0)
     reuse_prior = bool(
         prior
         and package_hash
         and prior.get("content_hash") == package_hash
         and int(prior.get("pages_ai_analyzed") or 0) > 0
+        and not prep_truncated
+        and prep_chars >= 40
     )
     if reuse_prior and prior is not None:
         doc = dict(prior)

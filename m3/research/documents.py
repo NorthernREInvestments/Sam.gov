@@ -186,13 +186,47 @@ def _run_pdf_child(
 def _pdf_text_any_timed(
     data: bytes, *, max_pages: int | None = _PDF_MAX_PAGES, timeout_sec: float | None = None
 ) -> str:
-    """PDF extract in a killable child process; TimeoutError past the budget."""
+    """PDF extract in a killable child process; TimeoutError past the budget.
+
+    Small PDFs run in-process first — child spawn/fork was dominating the
+    OpenAI step budget on Railway when extract ran before reserve. Child
+    process remains the path for large blobs so a stuck parse can be killed.
+    """
     wait_s = float(timeout_sec if timeout_sec is not None else _PDF_EXTRACT_TIMEOUT_SEC)
-    return str(_run_pdf_child(data, max_pages=max_pages, per_page=False, timeout_sec=wait_s) or "")
+    # ~1.5 MB: typical solicitation PDFs; avoid multiprocess tax on the hot path.
+    if len(data) <= 1_500_000:
+        try:
+            return str(_pdf_text_any(data, max_pages=max_pages) or "")
+        except Exception:
+            pass
+    try:
+        return str(
+            _run_pdf_child(data, max_pages=max_pages, per_page=False, timeout_sec=wait_s) or ""
+        )
+    except Exception:
+        # Child died / timed out — last-chance in-process extract so OCR is not
+        # the only recovery when pdfminer/pypdf can still read the bytes.
+        return str(_pdf_text_any(data, max_pages=max_pages) or "")
 
 
 def _pdf_pages_timed(data: bytes, *, timeout_sec: float) -> list[str]:
-    return list(_run_pdf_child(data, max_pages=None, per_page=True, timeout_sec=timeout_sec) or [])
+    if len(data) <= 1_500_000:
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(data))
+            return [(page.extract_text() or "") for page in reader.pages]
+        except Exception:
+            pass
+    try:
+        return list(
+            _run_pdf_child(data, max_pages=None, per_page=True, timeout_sec=timeout_sec) or []
+        )
+    except Exception:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        return [(page.extract_text() or "") for page in reader.pages]
 
 
 def extract_pdf_pages_for_analysis(

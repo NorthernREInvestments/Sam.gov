@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-15 — Acceptance repair-b (PDF extract + empty-package dual gate)
+
+- Root cause of false dual progress: Railway lacked `pdfminer.six` / `pypdfium2` / tesseract; PDF extract returned 0 chars; segment reuse stamped pages without pass1/pass2/CDR.
+- Deps: `pdfminer.six`, `pypdfium2`; Dockerfile installs `tesseract-ocr`.
+- Extract: in-process path for small PDFs + child-failure fallback (avoid multiprocess tax before OpenAI reserve).
+- Dual: hard-skip OpenAI when prep truncated with <40 chars; never feed empty PDF page slots; never reuse prior analysis on truncated/empty prep; OpenAI focus skips extract-incomplete seats.
+- Build: `20261215-accept-repair-b`.
+
 ## 2026-12-15 — Acceptance repair (OpenAI focus + exhausted hist + budget day)
 
 - Ended failed 24h acceptance window (`2026-12-15T03:31:43Z`); freeze lifted only for these repairs.
