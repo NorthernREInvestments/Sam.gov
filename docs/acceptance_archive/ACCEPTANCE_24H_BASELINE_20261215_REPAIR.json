@@ -1,0 +1,65 @@
+{
+  "acceptance_test_start_at": "2026-12-15T20:26:42.040553+00:00",
+  "build": "20261215-accept-repair-e",
+  "deploy_commits": {
+    "repair_a": "47347c8",
+    "repair_b": "630076a",
+    "repair_c": "a29641a",
+    "repair_d": "98881da"
+  },
+  "prior_failed_window": "2026-12-15T03:31:43.936361+00:00",
+  "validation_five_opps": "docs/acceptance_archive/VALIDATION_REPAIR_B_FIVE_OPPS.json",
+  "active_total": 1920,
+  "exclusive_buckets": {
+    "blocked_documents": 1317,
+    "eliminated": 144,
+    "research_complete_genuine": 132,
+    "active_dual_pass_review": 131,
+    "blocked_notice_unresolved": 76,
+    "active_doc_capture": 53,
+    "pricing_channels_exhausted": 38,
+    "active_(none)": 10,
+    "active_worth_reviewing_gate": 9,
+    "eliminated_rejection": 4,
+    "active_value_research": 4,
+    "active_package_retrieval": 2
+  },
+  "gates_at_start": {
+    "idle_incomplete_excl_blocked": 10,
+    "genuine_research_complete_stock": 132,
+    "quote_worthy_stock": 5,
+    "hist_exhausted_still_next_hist": 0,
+    "dual_cdr_stock": 163
+  },
+  "spend_at_start": {
+    "denver_day_usd": 0.9150999999999977,
+    "denver_month_usd": 2.396999999999982
+  },
+  "budget_policy": {
+    "daily_budget_usd": 1.5,
+    "monthly_budget_usd": 60.0,
+    "per_user_daily_budget_usd": 1.5,
+    "paid_research_enabled": true
+  },
+  "measurement_rules": {
+    "new_research_complete": "research_status_detail.at >= acceptance_test_start_at; exclude baseline stock; require complete_document_review + pass1/pass2 + pages_analyzed>=pages_total + linked committed dual_pass ResearchSpendEvent response_id(s). No reused segments-only, no timestamp churn, no duplicates.",
+    "new_quote_worthy": "new readiness_stage=quote_worthy after start only; qualification gate unchanged",
+    "openai_spend_in_window": "committed ResearchSpendEvent created_at >= start; Denver operational_spend_date for daily ceiling",
+    "do_not": "inflate via reuse/stamps; reset retry counters; bypass qualification; exceed $1.50+$0.50 / $2 day / $60 month"
+  },
+  "targets": {
+    "new_genuine_fully_researched": 50,
+    "new_quote_worthy": 5,
+    "idle_incomplete": 0,
+    "stale_next": 0,
+    "exhausted_hist_reprocess_without_new_evidence": 0,
+    "duplicate_completion_counts": 0,
+    "budget_violations": 0,
+    "qualification_bypasses": 0,
+    "openai_preferred_daily_usd": 1.5,
+    "openai_priority_reserve_usd": 0.5,
+    "openai_absolute_daily_usd": 2.0,
+    "openai_absolute_monthly_usd": 60.0,
+    "development_frozen": true
+  }
+}
