@@ -1,0 +1,37 @@
+{
+  "validated_at": "2026-12-15T03:15:49.467311+00:00",
+  "build": "20261214-ae-flow-a",
+  "baseline_ref": "docs/acceptance_archive/BASELINE_20261214_AE_PREDEPLOY.json",
+  "ops": {
+    "stale_repaired": 430,
+    "docs_isolated": 123,
+    "exhausted_retired": 1254
+  },
+  "deltas_vs_baseline": {
+    "value_research": "850 -> 136",
+    "worth_reviewing_gate": "370 -> 19",
+    "historical_pricing": "44 -> 4",
+    "doc_capture": "214 -> 59",
+    "doc_hex_on_doc_next": "116 -> 6",
+    "stale_next": "749-ish -> 0",
+    "idle": "145 -> 787",
+    "supplier_research": "40 -> 676",
+    "quote_worthy": "5 -> 5 (unchanged; gates preserved)"
+  },
+  "research_status": {
+    "blocked_documents": 600,
+    "blocked_notice_unresolved": 112,
+    "pricing_channels_exhausted": 160,
+    "research_complete_stamped": 1,
+    "research_complete_function": 91,
+    "eliminated": 17
+  },
+  "inv958_conclusion": "957/959 missing verified quantity for total÷qty; not a usable-price counting defect. Qty lookup terminal: SAM owner-lock / outside window / missing solicitation id / keyed budget.",
+  "notes": [
+    "Idle increase is mostly explicit blocked_documents / blocked_notice — not silent incomplete research.",
+    "idle_incomplete excluding blocked = 147.",
+    "New QW requires dual deep-eval + gate; dual queue 170 still working under existing OpenAI ceilings.",
+    "No spend limit increases; no evidence purge; qualification gates unchanged."
+  ],
+  "openai_24h": {"calls": 1328, "estimated_usd": 1.9536}
+}
