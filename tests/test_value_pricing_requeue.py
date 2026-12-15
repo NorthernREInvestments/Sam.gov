@@ -84,20 +84,23 @@ def test_retire_exhausted_clears_hist_refresh(monkeypatch):
             "value_pricing_requeue_exhausted": True,
             "historical_refresh": {"requested_at": "2099-01-01T00:00:00+00:00"},
             "historical_research": {"at": "2026-01-01T00:00:00+00:00", "usable_unit_prices": 0, "awards": []},
-            "auto_pipeline": {"completed": [], "next_action": ACTION_HISTORICAL},
-            "dual_pass": {"complete": True},
+            "auto_pipeline": {
+                "completed": [ACTION_HISTORICAL, "supplier_research", "value_research"],
+                "next_action": ACTION_HISTORICAL,
+            },
+            "dual_pass": {"complete": True, "coverage": {"pages_analyzed": 3}},
             "commercial_market_pricing": {"attempted": True},
             "supplier_research": {"research_usable": False},
             "value_research": {"class": "value_unknown"},
+            "doc_capture": {"status": "researched", "text_chars": 100},
         }
 
     opp = _Opp()
-
-    def _fake_decide(o):
-        return "supplier_research"
-
     monkeypatch.setattr(
-        "m3.research.auto_pipeline.decide_next_action", _fake_decide
+        "m3.research.auto_pipeline._no_analyzable_local_package", lambda raw: False
+    )
+    monkeypatch.setattr(
+        "m3.research.auto_pipeline._dual_fully_evaluated", lambda raw: True
     )
     out = retire_exhausted_hist_pricing_loop(opp)
     assert out["retired"] is True

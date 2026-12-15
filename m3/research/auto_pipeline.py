@@ -2417,6 +2417,41 @@ _VALUE_GAP_HOLD_PREFIXES = (
 _VALUE_PRICING_REQUEUE_MAX = 3
 _HIST_FALSE_REOPEN_MAX = 2
 
+# Durable research orchestration status (not readiness_stage / quote-worthy).
+# written_quote_required alone is never "research_complete".
+RESEARCH_STATUS_PENDING = "pending"
+RESEARCH_STATUS_BLOCKED_DOCUMENTS = "blocked_documents"
+RESEARCH_STATUS_BLOCKED_NOTICE = "blocked_notice_unresolved"
+RESEARCH_STATUS_PRICING_BARREN = "pricing_channels_exhausted"
+RESEARCH_STATUS_WRITTEN_QUOTE = "written_quote_required"
+RESEARCH_STATUS_COMPLETE = "research_complete"
+RESEARCH_STATUS_ELIMINATED = "eliminated"
+
+_TERMINAL_QTY_LOOKUP_STATUSES = frozenset(
+    {
+        "solicitation_id_missing",
+        "solicitation_id_missing_after_detail",
+        "sam_notice_outside_api_window",
+        "sam_search_budget_blocked",
+        "sam_api_blocked_pending_owner_approval",
+        "description_no_single_qty",
+        "exhausted_public_channels",
+        "exhausted",
+        "no_quantity_in_sources",
+    }
+)
+
+_DOC_STATUSES_BLOCK_ACTIVE_CAPACITY = frozenset(
+    {
+        "classified_hex_unresolved",
+        "classified_no_sam_notice_id",
+        "classified_sheet_zero_attachments",
+        "skipped_not_product_or_out_of_scope",
+        "researched_no_attachments",
+        "researched_no_extractable_text",
+    }
+)
+
 
 def _pricing_requeue_exhausted(raw: dict[str, Any] | None) -> bool:
     """True when verified-pricing requeues have hit the owner cap."""
@@ -2427,6 +2462,215 @@ def _pricing_requeue_exhausted(raw: dict[str, Any] | None) -> bool:
         return int(raw.get("value_pricing_requeue_count") or 0) >= _VALUE_PRICING_REQUEUE_MAX
     except (TypeError, ValueError):
         return False
+
+
+def _stamp_research_status(
+    opp: Opportunity,
+    status: str,
+    *,
+    reason: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Persist orchestration status without wiping evidence or readiness."""
+    raw = _raw(opp)
+    prev = str(raw.get("research_status") or "")
+    # Never downgrade research_complete / eliminated silently.
+    if prev == RESEARCH_STATUS_COMPLETE and status not in {
+        RESEARCH_STATUS_COMPLETE,
+        RESEARCH_STATUS_ELIMINATED,
+        RESEARCH_STATUS_WRITTEN_QUOTE,
+    }:
+        return
+    if prev == RESEARCH_STATUS_ELIMINATED and status != RESEARCH_STATUS_ELIMINATED:
+        return
+    blob = {
+        "status": status,
+        "at": _utc(),
+        "reason": (reason or "")[:240] or None,
+    }
+    if extra:
+        blob.update({k: v for k, v in extra.items() if v is not None})
+    raw["research_status"] = status
+    raw["research_status_detail"] = blob
+    opp.raw_evidence = raw
+
+
+def _hist_barren_no_new_channel(raw: dict[str, Any] | None) -> bool:
+    """True when another hist pass will not unlock unit $ without a new channel.
+
+    Production (2026-12-14): ~957/959 exhausted award seats lack quantity — totals
+    exist; qty lookup is terminal (missing sol id / outside SAM window / keyed
+    budget). Re-running the same USAspending merge does not create unit prices.
+    """
+    raw = raw or {}
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    if int(hist.get("usable_unit_prices") or 0) > 0:
+        return False
+    awards = [a for a in (hist.get("awards") or []) if isinstance(a, dict)]
+    if not awards and not hist.get("at"):
+        return False
+    gap = hist.get("quantity_gap_summary") if isinstance(hist.get("quantity_gap_summary"), dict) else {}
+    try:
+        not_researched = int(gap.get("not_sufficiently_researched") or 0)
+    except (TypeError, ValueError):
+        not_researched = 0
+    if not_researched > 0:
+        return False
+    if awards:
+        terminal = 0
+        pending = 0
+        for a in awards:
+            qs = str(a.get("quantity_lookup_status") or "").strip()
+            if not qs or qs in {"not_attempted_sam_eligible", "needs_usaspending_detail"}:
+                pending += 1
+            elif qs in _TERMINAL_QTY_LOOKUP_STATUSES or qs.startswith("exhausted"):
+                terminal += 1
+            else:
+                pending += 1
+        if pending == 0 and terminal > 0:
+            return True
+        if int(gap.get("exhausted_public_channels") or 0) > 0 and not_researched == 0:
+            return True
+    # Already exhausted requeues with hist evidence and still 0 usable unit $.
+    if _pricing_requeue_exhausted(raw) and (awards or hist.get("at")):
+        return True
+    return False
+
+
+def _doc_status_blocks_active_capacity(raw: dict[str, Any] | None) -> bool:
+    """Blocked/terminal doc states must not consume active doc-lane capacity."""
+    raw = raw or {}
+    dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    st = str(dc.get("status") or "")
+    if st in _DOC_STATUSES_BLOCK_ACTIVE_CAPACITY:
+        return True
+    if st == "researched" and not dc.get("has_pending_files"):
+        # Local extract done — do not keep selecting as doc_capture work.
+        return True
+    return False
+
+
+def _dual_fully_evaluated(raw: dict[str, Any] | None) -> bool:
+    """True when dual-pass completed a package evaluation (not a blank stub)."""
+    raw = raw or {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if not _dual_review_complete(dual):
+        return False
+    cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+    if int(cov.get("pages_analyzed") or 0) > 0:
+        return True
+    # Deterministic-only complete still counts as evaluated when marked complete.
+    return bool(dual.get("complete") or dual.get("at"))
+
+
+def _is_research_complete(opp: Opportunity) -> bool:
+    """Fully researched ≠ written-quote stamp alone; dual required when docs exist."""
+    raw = _raw(opp)
+    if raw.get("funnel_eliminated"):
+        return False
+    state = pipeline_state(opp)
+    done = set(state.get("completed") or [])
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    hist_ok = ACTION_HISTORICAL in done or bool(hist.get("at"))
+    supplier_ok = ACTION_SUPPLIER in done
+    if not (hist_ok and supplier_ok):
+        return False
+    if _no_analyzable_local_package(raw):
+        # Cannot deep-read package — blocked, not research_complete.
+        return False
+    if not _dual_fully_evaluated(raw):
+        return False
+    worth_settled = bool(
+        raw.get("worth_reviewing_commercial")
+        or raw.get("written_supplier_quote_required")
+        or ACTION_WORTH_GATE in done
+    )
+    return worth_settled
+
+
+def _continue_when_pricing_exhausted(opp: Opportunity) -> str:
+    """Next action after published-pricing requeues are exhausted (no silent idle).
+
+    Preserves hist evidence. Prefers dual deep-eval when local docs exist.
+    Stamps blocked/written-quote status explicitly — never pretends complete.
+    """
+    raw = _raw(opp)
+    state = pipeline_state(opp)
+    done = set(state.get("completed") or [])
+    raw["value_pricing_requeue_exhausted"] = True
+    if "value_pricing_requeue_exhausted_at" not in raw:
+        raw["value_pricing_requeue_exhausted_at"] = _utc()
+    raw.pop("historical_refresh", None)
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    opp.raw_evidence = raw
+    if ACTION_HISTORICAL not in done and (hist.get("at") or hist.get("awards") is not None):
+        done_list = list(state.get("completed") or [])
+        done_list.append(ACTION_HISTORICAL)
+        state["completed"] = done_list
+        done = set(done_list)
+        save_pipeline_state(opp, state)
+
+    if _hist_barren_no_new_channel(raw):
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_PRICING_BARREN,
+            reason="hist_awards_without_resolvable_quantity",
+            extra={
+                "usable_unit_prices": int(hist.get("usable_unit_prices") or 0),
+                "award_count": len(hist.get("awards") or []) if isinstance(hist.get("awards"), list) else 0,
+            },
+        )
+        raw = _raw(opp)
+
+    # Depth-first after pricing exhaustion: supplier → value → dual (competitive later).
+    if ACTION_SUPPLIER not in done:
+        opp.raw_evidence = raw
+        return ACTION_SUPPLIER
+    if ACTION_VALUE not in done:
+        opp.raw_evidence = raw
+        return ACTION_VALUE
+
+    if ACTION_DUAL_PASS not in done or not _dual_fully_evaluated(raw):
+        if _no_analyzable_local_package(raw):
+            dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            st = str(dc.get("status") or "")
+            status = (
+                RESEARCH_STATUS_BLOCKED_NOTICE
+                if st in {"classified_hex_unresolved", "classified_no_sam_notice_id"}
+                else RESEARCH_STATUS_BLOCKED_DOCUMENTS
+            )
+            _stamp_research_status(
+                opp,
+                status,
+                reason="no_analyzable_package_for_openai_deep_eval",
+                extra={"doc_status": st or None},
+            )
+            # Written-quote may still be needed later — not research_complete.
+            opp.raw_evidence = _raw(opp)
+            return ACTION_DONE
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_PENDING,
+            reason="pricing_exhausted_awaiting_dual_deep_eval",
+        )
+        opp.raw_evidence = _raw(opp)
+        return ACTION_DUAL_PASS
+    if ACTION_COMPETITIVE not in done:
+        opp.raw_evidence = raw
+        return ACTION_COMPETITIVE
+
+    # Dual done, still no published unit $ → written quote stamp (flag only).
+    _stamp_written_quote_pricing_required(opp)
+    _stamp_research_status(
+        opp,
+        RESEARCH_STATUS_WRITTEN_QUOTE,
+        reason="dual_complete_no_published_unit_price",
+    )
+    if _is_research_complete(opp):
+        _stamp_research_status(opp, RESEARCH_STATUS_COMPLETE, reason="dual_and_pricing_path_settled")
+    if ACTION_QUOTE_WORTHY not in done:
+        return ACTION_QUOTE_WORTHY
+    return ACTION_DONE
 
 
 def _has_value_gap(blockers: list[Any] | None, raw: dict[str, Any] | None = None) -> bool:
@@ -2459,6 +2703,9 @@ def requeue_for_verified_pricing(
     verified unit/award/catalog price, strip value/hist/supplier/worth completions,
     clear audit value-holds, request historical refresh, and point next_action at
     historical_pricing so the drain keeps working the seat.
+
+    Does NOT re-run barren hist when quantity channels are exhausted — preserves
+    awards and routes to supplier/dual instead (fix D).
     """
     raw = _raw(opp)
     prior = int(raw.get("value_pricing_requeue_count") or 0)
@@ -2467,6 +2714,30 @@ def requeue_for_verified_pricing(
         raw["value_pricing_requeue_exhausted_at"] = _utc()
         opp.raw_evidence = raw
         return {"ok": False, "requeued": False, "reason": "requeue_cap", "count": prior}
+
+    # Stop repeating unsuccessful hist when no new qty channel exists.
+    if _hist_barren_no_new_channel(raw):
+        raw["value_pricing_requeue_exhausted"] = True
+        raw["value_pricing_requeue_exhausted_at"] = _utc()
+        raw["value_pricing_requeue_count"] = max(prior, _VALUE_PRICING_REQUEUE_MAX)
+        raw.pop("historical_refresh", None)
+        opp.raw_evidence = raw
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_PRICING_BARREN,
+            reason=f"barren_skip_requeue:{reason}"[:200],
+        )
+        nxt = _continue_when_pricing_exhausted(opp)
+        state = pipeline_state(opp)
+        state["next_action"] = nxt
+        save_pipeline_state(opp, state)
+        return {
+            "ok": False,
+            "requeued": False,
+            "reason": "barren_hist_no_new_channel",
+            "count": int(raw.get("value_pricing_requeue_count") or prior),
+            "next_action": nxt,
+        }
 
     hold_reason = str(raw.get("owner_worth_hold_reason") or "")
     if raw.get("owner_worth_hold") and any(
@@ -2500,6 +2771,7 @@ def requeue_for_verified_pricing(
         ACTION_QUOTE_WORTHY,
         ACTION_SOURCING,
     }
+    # Preserve dual — do not strip OpenAI package evaluation to chase hist again.
     state["completed"] = [c for c in (state.get("completed") or []) if c not in drop]
     outstanding = [a for a in (state.get("outstanding") or []) if a not in drop]
     for need in (ACTION_HISTORICAL, ACTION_SUPPLIER, ACTION_VALUE, ACTION_WORTH_GATE):
@@ -2579,43 +2851,27 @@ def _stamp_written_quote_pricing_required(opp: Opportunity) -> None:
 def retire_exhausted_hist_pricing_loop(opp: Opportunity) -> dict[str, Any]:
     """Stop churning hist after requeue cap — keep evidence, advance the pipeline.
 
-    Does not invent unit prices. Clears ``historical_refresh``, ensures hist is
-    marked complete when a research blob exists, stamps written-quote-required
-    when dual+supplier already ran, and points ``next_action`` at the real next
-    step (supplier / dual / quote_worthy / …) instead of another hist pass.
+    Never silent-idle incomplete research. Prefer dual deep-eval when docs exist;
+    stamp blocked/written-quote explicitly. Does not invent unit prices or wipe
+    awards.
     """
     raw = _raw(opp)
-    if not _pricing_requeue_exhausted(raw):
+    if not _pricing_requeue_exhausted(raw) and not _hist_barren_no_new_channel(raw):
         return {"ok": False, "retired": False, "reason": "not_exhausted"}
 
-    raw["value_pricing_requeue_exhausted"] = True
-    if "value_pricing_requeue_exhausted_at" not in raw:
-        raw["value_pricing_requeue_exhausted_at"] = _utc()
-    raw.pop("historical_refresh", None)
-    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
-    state = pipeline_state(opp)
-    done = list(state.get("completed") or [])
-    if ACTION_HISTORICAL not in done and (hist.get("at") or hist.get("awards") is not None):
-        done.append(ACTION_HISTORICAL)
-        state["completed"] = done
-    opp.raw_evidence = raw
-    save_pipeline_state(opp, state)
-
-    done_set = set(state.get("completed") or [])
-    if _may_advance_without_published_price(opp, _raw(opp), done_set):
-        _stamp_written_quote_pricing_required(opp)
-
-    nxt = decide_next_action(opp)
-    # Hard guard: never bounce exhausted seats back onto hist via refresh.
-    if nxt == ACTION_HISTORICAL and not _historical_refresh_pending(opp):
-        # Hist already complete; decide again after forcing hist into done.
-        state = pipeline_state(opp)
-        done = list(state.get("completed") or [])
-        if ACTION_HISTORICAL not in done:
-            done.append(ACTION_HISTORICAL)
-            state["completed"] = done
-            save_pipeline_state(opp, state)
-        nxt = decide_next_action(opp)
+    nxt = _continue_when_pricing_exhausted(opp)
+    # Guard: never bounce back onto barren hist.
+    if nxt == ACTION_HISTORICAL:
+        nxt = ACTION_SUPPLIER if ACTION_SUPPLIER not in set(
+            (pipeline_state(opp).get("completed") or [])
+        ) else ACTION_DUAL_PASS
+        if _no_analyzable_local_package(_raw(opp)) and nxt == ACTION_DUAL_PASS:
+            nxt = ACTION_DONE
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                reason="exhausted_no_package_for_dual",
+            )
     state = pipeline_state(opp)
     state["next_action"] = nxt
     state["blocked_reason"] = None
@@ -2630,6 +2886,7 @@ def retire_exhausted_hist_pricing_loop(opp: Opportunity) -> dict[str, Any]:
         "ok": True,
         "retired": True,
         "next_action": nxt,
+        "research_status": _raw(opp).get("research_status"),
         "written_quote_required": bool(_raw(opp).get("written_supplier_quote_required")),
     }
 
@@ -2744,10 +3001,6 @@ def decide_next_action(opp: Opportunity) -> str:
         base_eligible = bool(doc_elig.get("eligible"))
     else:
         base_eligible = promising
-    # Docs already ran above; this gate only blocks expensive dual-pass.
-    if not (promising or base_eligible):
-        return ACTION_DONE
-
     # Hard stop before OpenAI: service/construction titles must not burn dual
     # budget even when mis-tagged product_supply / base_eligible (funnel 2026-12-06
     # was ~80% custodial/roof/MAPS/janitorial sitting on dual_pass_review).
@@ -2768,6 +3021,9 @@ def decide_next_action(opp: Opportunity) -> str:
         dc["at"] = _utc()
         raw["doc_capture"] = dc
         opp.raw_evidence = raw
+        _stamp_research_status(
+            opp, RESEARCH_STATUS_ELIMINATED, reason=title_block or ",".join(scope_blocks)
+        )
         try:
             from m3.research.funnel_cohort import release_from_funnel
 
@@ -2776,10 +3032,60 @@ def decide_next_action(opp: Opportunity) -> str:
             pass
         return ACTION_DONE
 
+    # Fix A: never silent-idle incomplete research. Not-promising still needs dual
+    # deep-eval when a local package exists; otherwise stamp blocked (not complete).
+    if not (promising or base_eligible):
+        if _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw):
+            return _continue_when_pricing_exhausted(opp)
+        if ACTION_DUAL_PASS not in done and not _no_analyzable_local_package(raw):
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_PENDING,
+                reason="not_promising_awaiting_dual_deep_eval",
+            )
+            return ACTION_DUAL_PASS
+        if ACTION_DUAL_PASS not in done and _no_analyzable_local_package(raw):
+            dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            st = str(dc.get("status") or "")
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_BLOCKED_NOTICE
+                if st in {"classified_hex_unresolved", "classified_no_sam_notice_id"}
+                else RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                reason="not_promising_no_analyzable_package",
+                extra={"doc_status": st or None},
+            )
+            return ACTION_DONE
+        if not _dual_fully_evaluated(raw) and not _no_analyzable_local_package(raw):
+            return ACTION_DUAL_PASS
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_PENDING,
+            reason="not_promising_pipeline_settling",
+        )
+        # Dual already evaluated — allow downstream worth/QW settlement, not fake complete.
+        if ACTION_QUOTE_WORTHY not in done and (
+            raw.get("written_supplier_quote_required") or _may_advance_without_published_price(opp, raw, done)
+        ):
+            if _may_advance_without_published_price(opp, raw, done):
+                _stamp_written_quote_pricing_required(opp)
+            return ACTION_QUOTE_WORTHY
+        return ACTION_DONE
+
     if ACTION_DUAL_PASS not in done:
         # External-portal / empty listings have no local pages — never queue
         # OpenAI dual-pass (burns focus + budget on zero-byte packages).
         if _no_analyzable_local_package(raw):
+            dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            st = str(dc.get("status") or "")
+            _stamp_research_status(
+                opp,
+                RESEARCH_STATUS_BLOCKED_NOTICE
+                if st in {"classified_hex_unresolved", "classified_no_sam_notice_id"}
+                else RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                reason="no_analyzable_package_for_openai_deep_eval",
+                extra={"doc_status": st or None},
+            )
             return ACTION_DONE
         return ACTION_DUAL_PASS
     # Dual-pass ran but buying-profile extraction failed (blank line items /
@@ -2825,18 +3131,31 @@ def decide_next_action(opp: Opportunity) -> str:
                 )
                 if rq.get("requeued"):
                     return ACTION_HISTORICAL
-                # Owner (2026-12-13): exhausted published pricing is not a dead end.
-                # Advance to Quote Ready so Samantha can request written quotes.
+                if rq.get("reason") in {"barren_hist_no_new_channel", "requeue_cap"}:
+                    return str(rq.get("next_action") or _continue_when_pricing_exhausted(opp))
+                # Exhausted published pricing after dual: written-quote flag + settle.
                 if _may_advance_without_published_price(opp, raw, done):
                     _stamp_written_quote_pricing_required(opp)
+                    _stamp_research_status(
+                        opp,
+                        RESEARCH_STATUS_WRITTEN_QUOTE,
+                        reason="worth_gap_after_dual_no_published_price",
+                    )
                     raw = _raw(opp)
                     if ACTION_QUOTE_WORTHY not in done:
                         return ACTION_QUOTE_WORTHY
             elif _may_advance_without_published_price(opp, raw, done):
                 _stamp_written_quote_pricing_required(opp)
+                _stamp_research_status(
+                    opp,
+                    RESEARCH_STATUS_WRITTEN_QUOTE,
+                    reason="published_pricing_exhausted_after_dual",
+                )
                 if ACTION_QUOTE_WORTHY not in done:
                     return ACTION_QUOTE_WORTHY
             else:
+                if not _dual_fully_evaluated(raw) and not _no_analyzable_local_package(raw):
+                    return ACTION_DUAL_PASS
                 return ACTION_DONE
     if ACTION_QUOTE_WORTHY not in done:
         return ACTION_QUOTE_WORTHY
@@ -2848,6 +3167,8 @@ def decide_next_action(opp: Opportunity) -> str:
         "owner_approved",
     }:
         return ACTION_SOURCING
+    if _is_research_complete(opp):
+        _stamp_research_status(opp, RESEARCH_STATUS_COMPLETE, reason="pipeline_settled")
     return ACTION_DONE
 
 
@@ -6648,8 +6969,10 @@ def bulk_reopen_false_research_completions(
         supplier = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
 
         hist_false = ACTION_HISTORICAL in completed and int(hist.get("usable_unit_prices") or 0) <= 0
-        # Hard stop: exhausted pricing requeues must not be stripped back onto hist.
-        if hist_false and _pricing_requeue_exhausted(raw):
+        # Hard stop: exhausted / barren pricing must not be stripped back onto hist.
+        if hist_false and (
+            _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw)
+        ):
             hist_false = False
             skipped_exhausted += 1
         try:
@@ -6745,7 +7068,7 @@ def bulk_reopen_false_research_completions(
 def bulk_retire_exhausted_hist_pricing(
     db: Session, *, limit: int = 1200
 ) -> dict[str, Any]:
-    """One-shot / watchdog: pull exhausted seats off the hist churn pile."""
+    """Watchdog: pull exhausted/barren pricing seats off hist churn — preserve evidence."""
     from sqlalchemy.orm.attributes import flag_modified
 
     rows = (
@@ -6764,13 +7087,25 @@ def bulk_retire_exhausted_hist_pricing(
             break
         scanned += 1
         raw = _raw(opp)
-        if not _pricing_requeue_exhausted(raw):
+        if not (
+            _pricing_requeue_exhausted(raw)
+            or (_hist_barren_no_new_channel(raw) and str((pipeline_state(opp).get("next_action") or "")) == ACTION_HISTORICAL)
+        ):
             skipped += 1
             continue
         state = pipeline_state(opp)
         na = str(state.get("next_action") or "")
         refresh = bool(raw.get("historical_refresh"))
-        if na != ACTION_HISTORICAL and not refresh:
+        # Also catch silent-idle / stale piles that are exhausted without dual.
+        needs = (
+            na == ACTION_HISTORICAL
+            or refresh
+            or (
+                na in {ACTION_DONE, ACTION_VALUE, ACTION_WORTH_GATE}
+                and not _dual_fully_evaluated(raw)
+            )
+        )
+        if not needs:
             skipped += 1
             continue
         out = retire_exhausted_hist_pricing_loop(opp)
@@ -6793,6 +7128,148 @@ def bulk_retire_exhausted_hist_pricing(
         "retired": retired,
         "skipped": skipped,
         "next_action_counts": next_counts,
+    }
+
+
+def bulk_repair_stale_next_actions(
+    db: Session, *, limit: int = 1500
+) -> dict[str, Any]:
+    """Fix B: reconcile next_action against completed stages — no evidence wipe."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(3000, int(limit) * 3))
+        .all()
+    )
+    scanned = 0
+    repaired = 0
+    by_from_to: dict[str, int] = {}
+    for opp in rows:
+        if repaired >= max(1, int(limit)):
+            break
+        scanned += 1
+        state = pipeline_state(opp)
+        na = str(state.get("next_action") or "")
+        done = set(state.get("completed") or [])
+        raw = _raw(opp)
+        stale = False
+        if na and na in done and na not in {ACTION_DONE, ACTION_BLOCKED_HUMAN}:
+            stale = True
+        if na == ACTION_DOC_CAPTURE and _doc_status_blocks_active_capacity(raw):
+            stale = True
+        if na == ACTION_WORTH_GATE:
+            promise = raw.get("commercial_promise") if isinstance(raw.get("commercial_promise"), dict) else {}
+            if promise.get("promising") is False and ACTION_WORTH_GATE in done:
+                stale = True
+        if not stale:
+            continue
+        nxt = decide_next_action(opp)
+        if nxt == na:
+            continue
+        key = f"{na}->{nxt}"
+        by_from_to[key] = by_from_to.get(key, 0) + 1
+        state["next_action"] = nxt
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        repaired += 1
+    if repaired:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "repaired": repaired,
+        "transitions": by_from_to,
+    }
+
+
+def bulk_isolate_blocked_doc_capacity(
+    db: Session, *, limit: int = 800
+) -> dict[str, Any]:
+    """Fix C: blocked/terminal doc seats leave the active doc lane (not rejected)."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .filter(
+            or_(
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": ACTION_DOC_CAPTURE}}
+                ),
+                Opportunity.raw_evidence.contains(
+                    {"auto_pipeline": {"next_action": ACTION_PACKAGE}}
+                ),
+            )
+        )
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(2000, int(limit) * 3))
+        .all()
+    )
+    scanned = 0
+    isolated = 0
+    by_status: dict[str, int] = {}
+    for opp in rows:
+        if isolated >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        if not _doc_status_blocks_active_capacity(raw):
+            continue
+        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+        st = str(dc.get("status") or "")
+        by_status[st] = by_status.get(st, 0) + 1
+        status = (
+            RESEARCH_STATUS_BLOCKED_NOTICE
+            if st in {"classified_hex_unresolved", "classified_no_sam_notice_id"}
+            else RESEARCH_STATUS_BLOCKED_DOCUMENTS
+        )
+        _stamp_research_status(
+            opp,
+            status,
+            reason=f"doc_lane_isolated:{st}"[:200],
+            extra={"doc_status": st or None},
+        )
+        # Mark doc step complete-as-blocked so decide_next can advance free work.
+        state = pipeline_state(opp)
+        done = list(state.get("completed") or [])
+        if ACTION_DOC_CAPTURE not in done:
+            done.append(ACTION_DOC_CAPTURE)
+        if ACTION_PACKAGE not in done and st.startswith("researched"):
+            done.append(ACTION_PACKAGE)
+        state["completed"] = done
+        nxt = decide_next_action(opp)
+        if nxt in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+            # Still pointing at docs — force free commercial / dual / idle-blocked.
+            if _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw):
+                nxt = _continue_when_pricing_exhausted(opp)
+            elif ACTION_VALUE not in set(done):
+                nxt = ACTION_VALUE
+            elif ACTION_HISTORICAL not in set(done):
+                nxt = ACTION_HISTORICAL
+            else:
+                nxt = ACTION_DONE
+        state["next_action"] = nxt
+        save_pipeline_state(opp, state)
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        isolated += 1
+    if isolated:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "isolated": isolated,
+        "by_status": by_status,
     }
 
 
@@ -7388,6 +7865,8 @@ def run_parallel_doc_capture_batch(
 
         def _doc_rank(o: Opportunity) -> tuple:
             raw = _raw(o)
+            # Fix C: blocked/terminal doc statuses sort last (isolated from capacity).
+            blocked_rank = 1 if _doc_status_blocks_active_capacity(raw) else 0
             # Active funnel members first — do not churn a fresh 144 each cycle.
             try:
                 member_rank = 0 if (
@@ -7465,8 +7944,8 @@ def run_parallel_doc_capture_batch(
             # Funnel/high-value must not leapfrog nearer closes for paid SAM credits.
             # Portal lane keeps member/hist ahead of deadline (free HTML).
             if lane_key == "sam_files":
-                return (attempt_rank, dl_rank, hist_docs, high, member_rank)
-            return (member_rank, hist_docs, attempt_rank, high, dl_rank)
+                return (blocked_rank, attempt_rank, dl_rank, hist_docs, high, member_rank)
+            return (blocked_rank, member_rank, hist_docs, attempt_rank, high, dl_rank)
 
         def _take(rows: list[Opportunity], *, allow_terminal: bool, budget: int) -> list[str]:
             out: list[str] = []
@@ -7474,6 +7953,9 @@ def run_parallel_doc_capture_batch(
             for opp in sorted(rows, key=_doc_rank):
                 if len(out) >= budget:
                     break
+                # Fix C: never spend active doc capacity on blocked/terminal isolates.
+                if _doc_status_blocks_active_capacity(_raw(opp)):
+                    continue
                 req = (opp.requirement_class or "").lower()
                 if req in {"services", "service", "construction"}:
                     continue
@@ -9044,15 +9526,42 @@ def run_parallel_free_research_batch(
                 return _far
             return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
 
-        for opp in sorted(
-            rows,
-            key=lambda o: (
+        def _completion_rank(o: Opportunity) -> tuple:
+            """Fix E: completion-first, deadline-aware (nearer to decision = first)."""
+            raw = _raw(o)
+            done = set((pipeline_state(o).get("completed") or []))
+            na = str((pipeline_state(o).get("next_action") or ""))
+            # Fewer remaining free steps → higher priority (depth-first).
+            remaining = sum(
+                1
+                for a in (
+                    ACTION_VALUE,
+                    ACTION_HISTORICAL,
+                    ACTION_COMPETITIVE,
+                    ACTION_SUPPLIER,
+                    ACTION_PRELIM_FINANCIAL,
+                    ACTION_WORTH_GATE,
+                )
+                if a not in done
+            )
+            dual_ready = 0 if (
+                ACTION_DUAL_PASS not in done
+                and not _no_analyzable_local_package(raw)
+                and ACTION_DOC_CAPTURE in done
+            ) else 1
+            exhausted_boost = 0 if _pricing_requeue_exhausted(raw) else 1
+            return (
                 0 if _dl(o) <= _urgent_before else 1,
+                dual_ready,
+                remaining,
+                exhausted_boost,
                 0 if (str(o.id) in member_ids or is_funnel_member(o)) else 1,
-                0 if (_raw(o).get("worth_reviewing_commercial") or _raw(o).get("high_value_priority")) else 1,
+                0 if (raw.get("worth_reviewing_commercial") or raw.get("high_value_priority")) else 1,
                 _dl(o),
-            ),
-        ):
+                0 if na in {ACTION_SUPPLIER, ACTION_WORTH_GATE, ACTION_COMPETITIVE} else 1,
+            )
+
+        for opp in sorted(rows, key=_completion_rank):
             oid = str(opp.id)
             if oid in seen:
                 continue

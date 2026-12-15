@@ -1,0 +1,56 @@
+{
+  "captured_at": "2026-12-15T03:08:25.413649+00:00",
+  "build": "20261214-hist-retire-a",
+  "active": 1916,
+  "next_action": {
+    "value_research": 850,
+    "worth_reviewing_gate": 370,
+    "doc_capture": 214,
+    "dual_pass_review": 184,
+    "idle": 145,
+    "competitive_intel": 52,
+    "historical_pricing": 44,
+    "supplier_research": 40,
+    "(none)": 10,
+    "package_retrieval": 5,
+    "quote_worthy_eval": 2
+  },
+  "readiness": {
+    "product_verified": 1802,
+    "(none)": 80,
+    "discovered": 29,
+    "quote_worthy": 5
+  },
+  "stale_next": {
+    "value": 341,
+    "doc_researched": 40,
+    "worth_promise_stale": 368
+  },
+  "exhausted": 1478,
+  "exhausted_idle_without_dual": 8,
+  "awards_no_unit": 959,
+  "doc_hex_unresolved_on_doc_next": 116,
+  "doc_researched_on_doc_next": 40,
+  "quote_worthy": 5,
+  "worth_flag": 0,
+  "written_quote": 28,
+  "funnel_eliminated": 34,
+  "openai_24h": {
+    "calls": 1341,
+    "estimated_usd": 1.9778
+  },
+  "inv958": {
+    "primary_cause": "missing_quantity",
+    "missing_quantity": 957,
+    "has_unit_price_not_counted": 2,
+    "has_total": 958,
+    "single_product": 911,
+    "qty_lookup_top": {
+      "sam_api_blocked_pending_owner_approval": 323,
+      "sam_notice_outside_api_window": 269,
+      "solicitation_id_missing": 196,
+      "sam_search_budget_blocked": 119
+    },
+    "conclusion": "Not an extraction/counting defect for present unit prices. Totals exist; verified quantity almost never resolved (SAM keyed/window/id). Derivation total÷qty correctly refuses without qty."
+  }
+}

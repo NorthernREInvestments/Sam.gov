@@ -844,6 +844,8 @@ def _run_post_acquisition_auto_pipeline(
                 bulk_reopen_false_research_completions,
                 bulk_requeue_idle_dual_value_gap,
                 bulk_retire_exhausted_hist_pricing,
+                bulk_repair_stale_next_actions,
+                bulk_isolate_blocked_doc_capacity,
                 doc_capture_worker_count,
                 reopen_fake_dual_pass_completions,
                 run_free_resource_classify_batch,
@@ -939,6 +941,18 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["exhausted_hist_retired"] = int(hist_retire.get("retired") or 0)
             except Exception as _hr_exc:  # noqa: BLE001
                 phase_timings["exhausted_hist_retire_error"] = f"{type(_hr_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                stale_fix = bulk_repair_stale_next_actions(adb, limit=600)
+                phase_timings["stale_next_action_repaired"] = int(stale_fix.get("repaired") or 0)
+            except Exception as _sn_exc:  # noqa: BLE001
+                phase_timings["stale_next_action_error"] = f"{type(_sn_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                doc_iso = bulk_isolate_blocked_doc_capacity(adb, limit=400)
+                phase_timings["blocked_docs_isolated"] = int(doc_iso.get("isolated") or 0)
+            except Exception as _di_exc:  # noqa: BLE001
+                phase_timings["blocked_docs_isolate_error"] = f"{type(_di_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             try:

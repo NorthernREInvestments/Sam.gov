@@ -2,6 +2,15 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — A–E funnel control-flow (no rebuild)
+
+- **A:** No silent idle for incomplete research; exhausted pricing continues to dual deep-eval when docs exist, else explicit `blocked_*` / `written_quote_required` status (written-quote alone ≠ research_complete).
+- **B:** `bulk_repair_stale_next_actions` reconciles next_action vs completed (watchdog).
+- **C:** Blocked/terminal doc statuses isolated from active doc-lane capacity (`bulk_isolate_blocked_doc_capacity`).
+- **D:** Barren hist (qty channels exhausted) skips requeue; preserves awards; routes to supplier/dual. 958 investigation: missing verified quantity (not unit-price counting bug).
+- **E:** Free-research batch completion-first + deadline-aware ranking.
+- Baseline: `docs/acceptance_archive/BASELINE_20261214_AE_PREDEPLOY.json`.
+
 ## 2026-12-14 — Stop infinite historical-pricing churn
 
 - Root cause: exhausted value-pricing requeues were cleared and false-complete hist reopen kept stripping hist + forcing refresh (~1k seats).
