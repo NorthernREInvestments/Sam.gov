@@ -1,0 +1,58 @@
+{
+  "acceptance_test_start_at": "2026-12-15T03:31:43.936361+00:00",
+  "build": "20261214-ae-idle-b",
+  "active_total": 1916,
+  "exclusive_sum": 1916,
+  "exclusive_buckets": {
+    "blocked_documents": 993,
+    "eliminated_rejection": 124,
+    "active_doc_capture": 56,
+    "active_supplier_research": 384,
+    "blocked_notice": 117,
+    "research_complete_genuine": 103,
+    "active_historical_pricing": 4,
+    "active_dual_pass_review": 111,
+    "active_(none)": 10,
+    "active_worth_reviewing_gate": 7,
+    "active_value_research": 4,
+    "active_package_retrieval": 2,
+    "active_competitive_intel": 1
+  },
+  "gates_at_start": {
+    "idle_incomplete_excl_blocked": 0,
+    "stale_next_remaining": {},
+    "genuine_research_complete_stock": 103,
+    "stamped_research_complete_stock": 103,
+    "quote_worthy_stock": 5,
+    "worth_flag": 0,
+    "written_quote_flag": 28
+  },
+  "measurement_rules": {
+    "new_research_complete": "count opportunities whose research_status becomes research_complete with research_status_detail.at >= acceptance_test_start_at AND _dual_package_fully_covered",
+    "new_quote_worthy": "count readiness_stage transitions to quote_worthy at/after start (gate unchanged)",
+    "openai_spend_in_window": "sum ResearchSpendEvent.estimated_cost_usd where status=committed and created_at >= acceptance_test_start_at",
+    "do_not": "divide rolling 24h spend by historical research_complete stock"
+  },
+  "targets": {
+    "new_genuine_fully_researched": 50,
+    "new_quote_worthy": 5,
+    "idle_incomplete": 0,
+    "stale_next": 0,
+    "openai_usd_max": 3.33,
+    "hard_caps_unchanged": true
+  },
+  "clarifications_snapshot": {
+    "q2_genuine_full_package_of_function_true": "104/104 had pages_analyzed>=pages_total, documents_retrieved>=documents_total, complete_document_review, pass1+pass2 at audit; stock at baseline stamp=103",
+    "q3_why_one_stamp_before_fix": "stamp only ran on rare decide_next exits; bulk_stamp_genuine_research_complete aligned stamps to 103",
+    "q4_eliminated_unique": 124,
+    "q4_note": "funnel_eliminated and status=eliminated are the same cohort overlapping; unique either ≈124 after idle repair",
+    "q6_blocked_external_portal_html": 872,
+    "q6_blocked_hex_unresolved": 45,
+    "q6_blocked_no_firm_qty": 64,
+    "q7_supplier_n": 384,
+    "q7_supplier_already_completed_stale": 0,
+    "q7_supplier_has_identity_signal": "all (title/mpn/nsn path); most exhausted after barren hist — onward catalog attempt then dual/blocked",
+    "q8": "no unverified qty derivation; award totals retained",
+    "q9_exhausted_paths": "explicit_blocked / onward supplier|dual|value|worth / research_complete / eliminated — not unlabeled abandon"
+  }
+}

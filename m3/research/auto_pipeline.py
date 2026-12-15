@@ -2494,6 +2494,19 @@ def _stamp_research_status(
     raw["research_status"] = status
     raw["research_status_detail"] = blob
     opp.raw_evidence = raw
+    # Terminal statuses must not keep mid-pipeline next_action (idle ≠ incomplete
+    # when status is explicit blocked/eliminated/complete).
+    if status in {
+        RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+        RESEARCH_STATUS_BLOCKED_NOTICE,
+        RESEARCH_STATUS_ELIMINATED,
+        RESEARCH_STATUS_COMPLETE,
+    }:
+        state = pipeline_state(opp)
+        na = str(state.get("next_action") or "")
+        if na not in {ACTION_DONE, ACTION_QUOTE_WORTHY, ACTION_SOURCING, ""}:
+            state["next_action"] = ACTION_DONE
+            save_pipeline_state(opp, state)
 
 
 def _hist_barren_no_new_channel(raw: dict[str, Any] | None) -> bool:
