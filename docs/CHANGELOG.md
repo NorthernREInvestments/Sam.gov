@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-14 — Stop infinite historical-pricing churn
+
+- Root cause: exhausted value-pricing requeues were cleared and false-complete hist reopen kept stripping hist + forcing refresh (~1k seats).
+- Cap is hard: no more clearing `value_pricing_requeue_exhausted`; false hist reopen max 2; exhausted seats skipped.
+- `retire_exhausted_hist_pricing_loop` / `bulk_retire_exhausted_hist_pricing`: clear refresh, keep evidence, advance (written-quote path when dual+supplier already ran).
+- Watchdog runs retire each cycle (limit 400).
+
 ## 2026-12-14 — Quote-worthy value floor $3k (ideal $10k+)
 
 - Hard quote-worthy floor lowered from $10k to **$3k** evidenced potential.

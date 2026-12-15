@@ -2415,6 +2415,18 @@ _VALUE_GAP_HOLD_PREFIXES = (
     "audit_demote_unverified",
 )
 _VALUE_PRICING_REQUEUE_MAX = 3
+_HIST_FALSE_REOPEN_MAX = 2
+
+
+def _pricing_requeue_exhausted(raw: dict[str, Any] | None) -> bool:
+    """True when verified-pricing requeues have hit the owner cap."""
+    raw = raw or {}
+    if raw.get("value_pricing_requeue_exhausted"):
+        return True
+    try:
+        return int(raw.get("value_pricing_requeue_count") or 0) >= _VALUE_PRICING_REQUEUE_MAX
+    except (TypeError, ValueError):
+        return False
 
 
 def _has_value_gap(blockers: list[Any] | None, raw: dict[str, Any] | None = None) -> bool:
@@ -2537,9 +2549,7 @@ def _may_advance_without_published_price(
     commercial_ran = ACTION_SUPPLIER in done_set or bool(cmp_.get("attempted"))
     if not (hist_ran and commercial_ran):
         return False
-    if int(raw.get("value_pricing_requeue_count") or 0) < _VALUE_PRICING_REQUEUE_MAX and not raw.get(
-        "value_pricing_requeue_exhausted"
-    ):
+    if not _pricing_requeue_exhausted(raw):
         # Still have requeue budget — keep pricing, don't skip to QR yet.
         return False
     # Must not already have a usable published amount.
@@ -2554,6 +2564,9 @@ def _stamp_written_quote_pricing_required(opp: Opportunity) -> None:
     raw["published_pricing_status"] = _PUBLISHED_PRICING_QUOTE_REQUIRED
     raw["published_pricing_status_at"] = _utc()
     raw["written_supplier_quote_required"] = True
+    raw["value_pricing_requeue_exhausted"] = True
+    if "value_pricing_requeue_exhausted_at" not in raw:
+        raw["value_pricing_requeue_exhausted_at"] = _utc()
     opp.raw_evidence = raw
     try:
         from sqlalchemy.orm.attributes import flag_modified
@@ -2561,6 +2574,64 @@ def _stamp_written_quote_pricing_required(opp: Opportunity) -> None:
         flag_modified(opp, "raw_evidence")
     except Exception:
         pass
+
+
+def retire_exhausted_hist_pricing_loop(opp: Opportunity) -> dict[str, Any]:
+    """Stop churning hist after requeue cap — keep evidence, advance the pipeline.
+
+    Does not invent unit prices. Clears ``historical_refresh``, ensures hist is
+    marked complete when a research blob exists, stamps written-quote-required
+    when dual+supplier already ran, and points ``next_action`` at the real next
+    step (supplier / dual / quote_worthy / …) instead of another hist pass.
+    """
+    raw = _raw(opp)
+    if not _pricing_requeue_exhausted(raw):
+        return {"ok": False, "retired": False, "reason": "not_exhausted"}
+
+    raw["value_pricing_requeue_exhausted"] = True
+    if "value_pricing_requeue_exhausted_at" not in raw:
+        raw["value_pricing_requeue_exhausted_at"] = _utc()
+    raw.pop("historical_refresh", None)
+    hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    state = pipeline_state(opp)
+    done = list(state.get("completed") or [])
+    if ACTION_HISTORICAL not in done and (hist.get("at") or hist.get("awards") is not None):
+        done.append(ACTION_HISTORICAL)
+        state["completed"] = done
+    opp.raw_evidence = raw
+    save_pipeline_state(opp, state)
+
+    done_set = set(state.get("completed") or [])
+    if _may_advance_without_published_price(opp, _raw(opp), done_set):
+        _stamp_written_quote_pricing_required(opp)
+
+    nxt = decide_next_action(opp)
+    # Hard guard: never bounce exhausted seats back onto hist via refresh.
+    if nxt == ACTION_HISTORICAL and not _historical_refresh_pending(opp):
+        # Hist already complete; decide again after forcing hist into done.
+        state = pipeline_state(opp)
+        done = list(state.get("completed") or [])
+        if ACTION_HISTORICAL not in done:
+            done.append(ACTION_HISTORICAL)
+            state["completed"] = done
+            save_pipeline_state(opp, state)
+        nxt = decide_next_action(opp)
+    state = pipeline_state(opp)
+    state["next_action"] = nxt
+    state["blocked_reason"] = None
+    save_pipeline_state(opp, state)
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "retired": True,
+        "next_action": nxt,
+        "written_quote_required": bool(_raw(opp).get("written_supplier_quote_required")),
+    }
 
 
 def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
@@ -6404,11 +6475,12 @@ def bulk_requeue_idle_dual_value_gap(
     )
     scanned = 0
     requeued = 0
+    advanced_exhausted = 0
     synced = 0
     skipped_cap = 0
     skipped_other = 0
     for opp in rows:
-        if requeued >= max(1, int(limit)):
+        if requeued + advanced_exhausted >= max(1, int(limit)):
             break
         scanned += 1
         raw = _raw(opp)
@@ -6433,15 +6505,16 @@ def bulk_requeue_idle_dual_value_gap(
         if sync.get("synced"):
             synced += 1
             _step_value_research(opp)
-        # Allow one more hist pass even if prior requeues exhausted while idle.
         raw = _raw(opp)
-        if raw.get("value_pricing_requeue_exhausted"):
-            raw.pop("value_pricing_requeue_exhausted", None)
-            raw.pop("value_pricing_requeue_exhausted_at", None)
-            # Keep count but don't leave them permanently dead while idle.
-            if int(raw.get("value_pricing_requeue_count") or 0) >= _VALUE_PRICING_REQUEUE_MAX:
-                raw["value_pricing_requeue_count"] = max(0, _VALUE_PRICING_REQUEUE_MAX - 1)
-            opp.raw_evidence = raw
+        # Cap is hard: do not clear exhausted and re-churn hist forever.
+        if _pricing_requeue_exhausted(raw):
+            retired = retire_exhausted_hist_pricing_loop(opp)
+            if retired.get("retired"):
+                advanced_exhausted += 1
+                db.add(opp)
+            else:
+                skipped_cap += 1
+            continue
         rq = requeue_for_verified_pricing(opp, reason="bulk_idle_dual_value_gap")
         if not rq.get("requeued"):
             skipped_cap += 1
@@ -6452,12 +6525,13 @@ def bulk_requeue_idle_dual_value_gap(
             pass
         db.add(opp)
         requeued += 1
-    if requeued or synced:
+    if requeued or synced or advanced_exhausted:
         db.commit()
     return {
         "ok": True,
         "scanned": scanned,
         "requeued": requeued,
+        "advanced_exhausted": advanced_exhausted,
         "synced": synced,
         "skipped_cap": skipped_cap,
         "skipped_other": skipped_other,
@@ -6560,6 +6634,8 @@ def bulk_reopen_false_research_completions(
 
     reopened = 0
     reclassified = 0
+    skipped_exhausted = 0
+    skipped_reopen_cap = 0
     scanned = 0
     for opp in sorted(rows, key=_priority):
         if reopened >= max(1, int(limit)):
@@ -6570,9 +6646,19 @@ def bulk_reopen_false_research_completions(
         completed = list(state.get("completed") or [])
         hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
         supplier = raw.get("supplier_research") if isinstance(raw.get("supplier_research"), dict) else {}
-        value = raw.get("value_research") if isinstance(raw.get("value_research"), dict) else {}
 
         hist_false = ACTION_HISTORICAL in completed and int(hist.get("usable_unit_prices") or 0) <= 0
+        # Hard stop: exhausted pricing requeues must not be stripped back onto hist.
+        if hist_false and _pricing_requeue_exhausted(raw):
+            hist_false = False
+            skipped_exhausted += 1
+        try:
+            prior_reopens = int(raw.get("historical_false_reopen_count") or 0)
+        except (TypeError, ValueError):
+            prior_reopens = 0
+        if hist_false and prior_reopens >= _HIST_FALSE_REOPEN_MAX:
+            hist_false = False
+            skipped_reopen_cap += 1
         supplier_false = ACTION_SUPPLIER in completed and int(
             supplier.get("api_price_ok_count") or supplier.get("public_prices_obtained") or 0
         ) <= 0 and not supplier.get("research_usable")
@@ -6598,8 +6684,12 @@ def bulk_reopen_false_research_completions(
             drop.add(ACTION_HISTORICAL)
             drop.add(ACTION_COMPETITIVE)
             # Force a fresh historical pass with improved keywords / cache.
-            raw["historical_refresh"] = {"reason": "false_complete_no_usable_unit_price", "at": _utc()}
-        if supplier_false:
+            raw["historical_refresh"] = {
+                "requested_at": _utc(),
+                "reason": "false_complete_no_usable_unit_price",
+            }
+            raw["historical_false_reopen_count"] = prior_reopens + 1
+        if supplier_false and not _pricing_requeue_exhausted(raw):
             drop.add(ACTION_SUPPLIER)
             drop.add(ACTION_VALUE)
         if drop:
@@ -6647,6 +6737,62 @@ def bulk_reopen_false_research_completions(
         "scanned": scanned,
         "reopened": reopened,
         "competitive_reclassified": reclassified,
+        "skipped_exhausted": skipped_exhausted,
+        "skipped_reopen_cap": skipped_reopen_cap,
+    }
+
+
+def bulk_retire_exhausted_hist_pricing(
+    db: Session, *, limit: int = 1200
+) -> dict[str, Any]:
+    """One-shot / watchdog: pull exhausted seats off the hist churn pile."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+        .order_by(Opportunity.deadline_at.asc().nulls_last())
+        .limit(max(2000, int(limit) * 3))
+        .all()
+    )
+    scanned = 0
+    retired = 0
+    skipped = 0
+    next_counts: dict[str, int] = {}
+    for opp in rows:
+        if retired >= max(1, int(limit)):
+            break
+        scanned += 1
+        raw = _raw(opp)
+        if not _pricing_requeue_exhausted(raw):
+            skipped += 1
+            continue
+        state = pipeline_state(opp)
+        na = str(state.get("next_action") or "")
+        refresh = bool(raw.get("historical_refresh"))
+        if na != ACTION_HISTORICAL and not refresh:
+            skipped += 1
+            continue
+        out = retire_exhausted_hist_pricing_loop(opp)
+        if not out.get("retired"):
+            skipped += 1
+            continue
+        nxt = str(out.get("next_action") or "")
+        next_counts[nxt] = next_counts.get(nxt, 0) + 1
+        try:
+            flag_modified(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        retired += 1
+    if retired:
+        db.commit()
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "retired": retired,
+        "skipped": skipped,
+        "next_action_counts": next_counts,
     }
 
 

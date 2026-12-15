@@ -843,6 +843,7 @@ def _run_post_acquisition_auto_pipeline(
                 bulk_repair_stale_package_next_action,
                 bulk_reopen_false_research_completions,
                 bulk_requeue_idle_dual_value_gap,
+                bulk_retire_exhausted_hist_pricing,
                 doc_capture_worker_count,
                 reopen_fake_dual_pass_completions,
                 run_free_resource_classify_batch,
@@ -927,8 +928,17 @@ def _run_post_acquisition_auto_pipeline(
                 idle_rq = bulk_requeue_idle_dual_value_gap(adb, limit=200)
                 phase_timings["idle_dual_value_requeued"] = int(idle_rq.get("requeued") or 0)
                 phase_timings["idle_dual_value_synced"] = int(idle_rq.get("synced") or 0)
+                phase_timings["idle_dual_value_advanced_exhausted"] = int(
+                    idle_rq.get("advanced_exhausted") or 0
+                )
             except Exception as _id_exc:  # noqa: BLE001
                 phase_timings["idle_dual_value_error"] = f"{type(_id_exc).__name__}"[:60]
+                adb = _revive_drain_session(adb)
+            try:
+                hist_retire = bulk_retire_exhausted_hist_pricing(adb, limit=400)
+                phase_timings["exhausted_hist_retired"] = int(hist_retire.get("retired") or 0)
+            except Exception as _hr_exc:  # noqa: BLE001
+                phase_timings["exhausted_hist_retire_error"] = f"{type(_hr_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
             try:
@@ -936,6 +946,9 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["false_research_reopened"] = int(false_reopen.get("reopened") or 0)
                 phase_timings["competitive_reclassified"] = int(
                     false_reopen.get("competitive_reclassified") or 0
+                )
+                phase_timings["false_research_skipped_exhausted"] = int(
+                    false_reopen.get("skipped_exhausted") or 0
                 )
             except Exception as _fr_exc:  # noqa: BLE001
                 phase_timings["false_research_error"] = f"{type(_fr_exc).__name__}"[:60]
