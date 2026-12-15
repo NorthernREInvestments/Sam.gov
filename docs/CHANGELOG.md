@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-15 — Acceptance repair-c (OCR deps + full-package dual gate)
+
+- Scanned PDF OCR still failed: `pytesseract` / `pillow` missing; add both so tesseract can OCR image-only attachments.
+- Paid dual blocked when any document fails extract or package is truncated (not only 0-char packages).
+- Build: `20261215-accept-repair-c`.
+
 ## 2026-12-15 — Acceptance repair-b (PDF extract + empty-package dual gate)
 
 - Root cause of false dual progress: Railway lacked `pdfminer.six` / `pypdfium2` / tesseract; PDF extract returned 0 chars; segment reuse stamped pages without pass1/pass2/CDR.

@@ -2427,11 +2427,16 @@ def _dual_openai_focus_eligible(raw: dict[str, Any] | None) -> bool:
         prep_chars = int(prep.get("char_count") or 0)
     except (TypeError, ValueError):
         prep_chars = 0
-    if (
-        dual.get("coverage_blocker") == "package_extract_incomplete"
-        or (prep.get("truncated") and prep_chars < 40)
-    ):
+    try:
+        docs_failed = int(prep.get("documents_failed") or 0)
+    except (TypeError, ValueError):
+        docs_failed = 0
+    if dual.get("coverage_blocker") == "package_extract_incomplete":
+        return False
+    if prep.get("truncated") or docs_failed > 0:
         # Extract must succeed before paid dual; free lane may re-prep.
+        return False
+    if "char_count" in prep and prep_chars < 40:
         return False
     if _dual_review_complete(dual):
         lines_ok, award_ok, ship_ok = _profile_fields_ok(dual)
@@ -11010,7 +11015,12 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         prep_extracted = int(prep.get("pages_extracted") or 0)
     except (TypeError, ValueError):
         prep_extracted = 0
-    if prep.get("truncated") and (prep_chars < 40 or prep_extracted <= 0):
+    try:
+        docs_failed = int(prep.get("documents_failed") or 0)
+    except (TypeError, ValueError):
+        docs_failed = 0
+    # Full-package coverage is mandatory: any truncate/failed doc blocks paid dual.
+    if prep.get("truncated") or docs_failed > 0 or prep_chars < 40 or prep_extracted <= 0:
         existing["package_prep"] = prep
         existing["coverage_blocker"] = "package_extract_incomplete"
         existing["review_complete"] = False
@@ -11023,7 +11033,8 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "complete": False,
             "queued": True,
             "skipped": "package_extract_incomplete",
-            "prep_truncated": True,
+            "prep_truncated": bool(prep.get("truncated")),
+            "documents_failed": docs_failed,
             "char_count": prep_chars,
             "pages_extracted": prep_extracted,
         }
