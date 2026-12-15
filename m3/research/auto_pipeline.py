@@ -12183,10 +12183,26 @@ def run_auto_pipeline_pass(
                 and not raw.get("high_value_priority")
             ):
                 continue
-        # Free/commercial lanes: skip exhausted hist so they stop monopolizing workers.
+        # Free/commercial lanes: retire exhausted hist in-place (do not skip and
+        # leave next_action=historical_pricing forever — acceptance 2026-12-15).
         if (not allow_openai) and first_action == ACTION_HISTORICAL and _pricing_requeue_exhausted(
             raw
         ):
+            try:
+                retired = retire_exhausted_hist_pricing_loop(opp)
+                if retired.get("retired"):
+                    flag_modified = None
+                    try:
+                        from sqlalchemy.orm.attributes import flag_modified as _fm
+
+                        flag_modified = _fm
+                    except Exception:
+                        pass
+                    if flag_modified is not None:
+                        flag_modified(opp, "raw_evidence")
+                    db.add(opp)
+            except Exception:
+                pass
             continue
         state_pre = pipeline_state(opp)
         if first_action == ACTION_SUPPLIER and ACTION_SUPPLIER in set(

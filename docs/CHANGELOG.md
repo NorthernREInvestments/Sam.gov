@@ -2,6 +2,12 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-15 — Acceptance repair-d (exhausted hist advance on skip)
+
+- Free-lane focus no longer `continue`s past exhausted `historical_pricing` without retiring — that left ~1k seats sticky on hist.
+- In-place `retire_exhausted_hist_pricing_loop` on those picks; force bulk retire cleared remaining stuck seats.
+- Build: `20261215-accept-repair-d`.
+
 ## 2026-12-15 — Acceptance repair-c (OCR deps + full-package dual gate)
 
 - Scanned PDF OCR still failed: `pytesseract` / `pillow` missing; add both so tesseract can OCR image-only attachments.
