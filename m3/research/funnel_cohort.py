@@ -126,11 +126,55 @@ def is_hard_eliminated(opp: Opportunity) -> bool:
     return False
 
 
+_TERMINAL_RELEASE_RESEARCH_STATUSES = frozenset(
+    {
+        "research_complete",
+        "eliminated",
+        "blocked_documents",
+        "blocked_notice_unresolved",
+    }
+)
+_EXHAUSTED_PRICING_STATUSES = frozenset(
+    {
+        "pricing_channels_exhausted",
+        "pricing_barren",
+    }
+)
+
+
+def is_funnel_settled_or_blocked(opp: Opportunity) -> tuple[bool, str | None, bool]:
+    """Return (should_release, reason, reopen_eligible) for non-actionable seats.
+
+    Terminal/blocked/exhausted records must not occupy active funnel capacity.
+    Blocked and exhausted records retain all documents, research evidence, and
+    blocking reasons with ``reopen_eligible=True`` so controlled reopening can
+    re-admit them when new documents or pricing information arrive.
+    """
+    raw = _raw(opp)
+    rs = str(raw.get("research_status") or "").strip().lower()
+    if rs == "research_complete":
+        return True, "research_complete", False
+    if rs == "eliminated":
+        return True, "research_status:eliminated", False
+    if rs in {"blocked_documents", "blocked_notice_unresolved"}:
+        return True, f"research_status:{rs}", True
+    na = _next_action(opp)
+    if rs in _EXHAUSTED_PRICING_STATUSES and na in {ACTION_DONE, "", ACTION_BLOCKED_HUMAN}:
+        return True, f"research_status:{rs}", True
+    dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    if dc.get("portal_exhausted") or str(dc.get("status") or "") == "external_portal_fetch_failed":
+        return True, "doc_portal_exhausted", True
+    return False, None, False
+
+
 def occupies_funnel_slot(opp: Opportunity) -> bool:
-    """Slot stays occupied until Worth or hard eliminate — including incomplete idle."""
+    """Slot stays occupied only while actionable work remains — never for terminal/blocked."""
     if not is_funnel_member(opp):
         return False
     if is_funnel_finished(opp) or is_hard_eliminated(opp):
+        return False
+    settled, _, _ = is_funnel_settled_or_blocked(opp)
+    if settled:
         return False
     return True
 
@@ -171,8 +215,17 @@ def admit_to_funnel(opp: Opportunity, *, reason: str = "cohort_admit") -> bool:
     return True
 
 
-def release_from_funnel(opp: Opportunity, *, reason: str = "finished") -> bool:
-    """Clear active membership so the next backlog row can take the seat."""
+def release_from_funnel(
+    opp: Opportunity,
+    *,
+    reason: str = "finished",
+    reopen_eligible: bool | None = None,
+) -> bool:
+    """Clear active membership so the next backlog row can take the seat.
+
+    Preserves all documents, research evidence, and blocking reasons on the
+    opportunity; records ``reopen_eligible`` for controlled future re-admission.
+    """
     raw = _raw(opp)
     fm = raw.get(FUNNEL_MEMBER_KEY)
     if not isinstance(fm, dict) or not fm.get("active"):
@@ -181,6 +234,8 @@ def release_from_funnel(opp: Opportunity, *, reason: str = "finished") -> bool:
     fm["active"] = False
     fm["released_at"] = _utc()
     fm["release_reason"] = reason
+    if reopen_eligible is not None:
+        fm["reopen_eligible"] = bool(reopen_eligible)
     raw[FUNNEL_MEMBER_KEY] = fm
     opp.raw_evidence = raw
     try:
@@ -191,11 +246,11 @@ def release_from_funnel(opp: Opportunity, *, reason: str = "finished") -> bool:
 
 
 def maybe_release_if_terminal(opp: Opportunity) -> bool:
-    """Release only on Worth finish or hard eliminate — never on soft idle."""
+    """Release on Worth finish, hard eliminate, or settled/blocked non-actionable state."""
     if not is_funnel_member(opp):
         return False
     if is_funnel_finished(opp):
-        return release_from_funnel(opp, reason="worth_finished")
+        return release_from_funnel(opp, reason="worth_finished", reopen_eligible=False)
     if is_hard_eliminated(opp):
         raw = _raw(opp)
         if raw.get("parked"):
@@ -204,7 +259,14 @@ def maybe_release_if_terminal(opp: Opportunity) -> bool:
             why = f"status:{(opp.status or 'none')}"
         else:
             why = "hard_eliminated"
-        return release_from_funnel(opp, reason=why)
+        return release_from_funnel(opp, reason=why, reopen_eligible=False)
+    settled, why, reopen_eligible = is_funnel_settled_or_blocked(opp)
+    if settled:
+        return release_from_funnel(
+            opp,
+            reason=why or "settled_or_blocked",
+            reopen_eligible=reopen_eligible,
+        )
     return False
 
 
@@ -496,20 +558,63 @@ def _collect_catchup_candidates(db: Session, *, capacity: int, exclude_ids: set[
         if len(furthest) >= capacity * 2:
             break
 
+    # Include virgin active opportunities whose auto_pipeline has not yet been
+    # initialized (raw_evidence IS NULL or missing auto_pipeline key) so they
+    # are not permanently invisible to cohort admission.
+    if len(out) < capacity * 2:
+        from sqlalchemy import or_
+
+        uninit_rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(list(_ACTIVE_STATUSES)))
+            .filter(
+                or_(
+                    Opportunity.raw_evidence.is_(None),
+                    ~Opportunity.raw_evidence.has_key(PIPELINE_KEY),
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last())
+            .limit(per_stage)
+            .all()
+        )
+        for o in uninit_rows:
+            oid = str(o.id)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            out.append(o)
+
     return out
 
 
+_FUNNEL_ADVISORY_LOCK_KEY = 930501
+
+
+def _acquire_funnel_lock(db: Session) -> None:
+    """Serialize concurrent funnel cohort mutations across workers/processes."""
+    try:
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            from sqlalchemy import text
+
+            db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _FUNNEL_ADVISORY_LOCK_KEY})
+    except Exception:
+        pass
+
+
 def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool = True) -> dict[str, Any]:
-    """Release Worth/kills; reopen incomplete idle; fill free seats furthest-along first."""
+    """Release Worth/kills/blocked/settled; reopen incomplete idle; fill free seats furthest-along first."""
     cap = int(capacity) if capacity is not None else funnel_capacity()
+    _acquire_funnel_lock(db)
     released = 0
     admitted = 0
     reopened = 0
 
+    # Scan ALL active funnel members (no cap*3 truncation) so overcapacity
+    # backlogs (e.g. 1,500+ stale seats) release completely in a single pass.
     stamped = (
         db.query(Opportunity)
         .filter(Opportunity.raw_evidence.contains({FUNNEL_MEMBER_KEY: {"active": True}}))
-        .limit(max(cap * 3, 500))
         .all()
     )
     active_ids: list[str] = []
@@ -536,6 +641,9 @@ def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool
             if is_funnel_member(opp):
                 continue
             if is_funnel_finished(opp) or is_hard_eliminated(opp):
+                continue
+            settled, _, _ = is_funnel_settled_or_blocked(opp)
+            if settled:
                 continue
             raw = _raw(opp)
             if raw.get("parked"):

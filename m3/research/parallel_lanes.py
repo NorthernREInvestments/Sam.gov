@@ -706,11 +706,15 @@ def _pdf_loop(stop: threading.Event) -> None:
             if used2 > last_used or files:
                 last_rise = time.monotonic()
             elif time.monotonic() - last_rise > 1800:
-                _log(
-                    f"PDF_STALL no_credit_use_30m used={used2} cand={r.get('candidates')} "
-                    f"skips={r.get('skips')} — resetting DB pool"
-                )
-                _reset_db_pool()
+                if int(r.get("candidates") or 0) > 0:
+                    _log(
+                        f"PDF_STALL no_credit_use_30m used={used2} cand={r.get('candidates')} "
+                        f"skips={r.get('skips')}"
+                    )
+                else:
+                    _log(
+                        f"PDF_IDLE no_candidates_30m used={used2} skips={r.get('skips')}"
+                    )
                 last_rise = time.monotonic()
             last_used = used2
             if stagnant >= 8:

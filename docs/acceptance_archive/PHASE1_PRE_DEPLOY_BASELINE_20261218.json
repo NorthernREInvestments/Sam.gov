@@ -1,0 +1,234 @@
+{
+  "captured_at_utc": "2026-12-18T01:28:01.030702+00:00",
+  "pre_deploy_build": "20261215-accept-repair-e",
+  "pre_deploy_commit": "98881da",
+  "target_build": "20261217-phase1-flow",
+  "backup_location": "/data/backups/phase1_pre_deploy_20261218.json.gz",
+  "inventory": {
+    "total_non_archived": 1941,
+    "funnel_active_total": 1508,
+    "dual_pass_blobs": 1627,
+    "dual_cdr_true": 235,
+    "hist_blobs": 1760,
+    "supplier_blobs": 1767,
+    "value_blobs": 1813,
+    "doc_capture_blobs": 1940,
+    "hist_exhausted_stock": 1602,
+    "next_hist_now": 0
+  },
+  "package_documents": {
+    "total_package_documents": 2328,
+    "downloaded_package_documents": 2302
+  },
+  "research_status_distribution": {
+    "blocked_documents": 1324,
+    "research_complete": 199,
+    "eliminated": 155,
+    "(none)": 111,
+    "blocked_notice_unresolved": 76,
+    "pending": 50,
+    "pricing_channels_exhausted": 26
+  },
+  "funnel_active_distribution": {
+    "blocked_documents": 1192,
+    "research_complete": 190,
+    "(none)": 57,
+    "pending": 43,
+    "pricing_channels_exhausted": 25,
+    "blocked_notice_unresolved": 1
+  },
+  "stale_next_action_in_completed": [],
+  "stale_next_action_terminal_rs": [
+    {
+      "rs": "research_complete",
+      "na": "dual_pass_review",
+      "n": 119
+    },
+    {
+      "rs": "research_complete",
+      "na": "supplier_research",
+      "n": 10
+    },
+    {
+      "rs": "eliminated",
+      "na": "supplier_research",
+      "n": 9
+    },
+    {
+      "rs": "blocked_documents",
+      "na": "dual_pass_review",
+      "n": 6
+    },
+    {
+      "rs": "blocked_documents",
+      "na": "supplier_research",
+      "n": 2
+    },
+    {
+      "rs": "blocked_notice_unresolved",
+      "na": "supplier_research",
+      "n": 1
+    }
+  ],
+  "idle10_baseline": [
+    {
+      "id": "3139735e-f860-4dbc-9d2b-a5032326b880",
+      "solicitation_number": "N0010427QAA14",
+      "title": "PIN",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "259b4193-706b-4971-ac00-5fa23231440e",
+      "solicitation_number": "N0010427QNA68",
+      "title": "CAP",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "e7b1b7ac-b1a7-44ab-aec7-6a1572425055",
+      "solicitation_number": "W911SA27QA012",
+      "title": "Custodial Services for IA058 (MS: 30, 47)",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "20b78193-5b64-486f-87a7-881d551d7efb",
+      "solicitation_number": "W911SA27QA053",
+      "title": "Custodial Services for MO015",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "10401c96-096d-49ad-b2eb-4ee86f1825ac",
+      "solicitation_number": "W912L727QA001",
+      "title": "Medical Surveillance and Laboratory Support Service",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "e55b6616-7a1a-4e48-8b8e-e5c373367104",
+      "solicitation_number": "N0025327R3001",
+      "title": "Keyport Infrastructure Security Support Services Solicitation",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "03ed06d4-406a-4f4d-a5ab-63f95fe15746",
+      "solicitation_number": "FA910127RB001",
+      "title": "Facility Support Services (FSS) III - Request for Proposal (RFP) Amend 1",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "1194909c-6d75-4159-9311-958dc90e9c2c",
+      "solicitation_number": "N4008027R1001",
+      "title": "NAVAL RESEARCH LABORATORY (NRL) FACILITY SUPPORT SERVICES (FSS)",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "60bdc065-8652-4ff6-aa26-b83c98460a21",
+      "solicitation_number": "W912BV27RA002",
+      "title": "Fort Gibson Powerhouse Roof Replacement _ Pre-bid Site Visit",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    },
+    {
+      "id": "bab93058-003a-43b7-bb9d-d0ecad25075e",
+      "solicitation_number": "N6339427R0006",
+      "title": "REQUEST FOR PROPOSAL (RFP) FOR SELF DEFENSE TEST SHIP (SDTS) ENGINEERING AND TECHNICAL SUPPORT SERVICES",
+      "status": "researching",
+      "rs": "",
+      "na": "",
+      "fm_active": "false"
+    }
+  ],
+  "openai_spend": {
+    "today_usd": 0.0039,
+    "today_date": "2026-12-17",
+    "month_usd": 2.991899999999979,
+    "total_committed_events": 2156,
+    "last_spend_at": "2026-12-17 18:11:24.879020+00:00"
+  },
+  "sam_ledger_snapshot_2026_12_17": {
+    "search_used": 48,
+    "search_ceiling": 100,
+    "pdf_used": 4,
+    "pdf_ceiling": 2500
+  },
+  "quote_worthy_inventory": [
+    {
+      "id": "8e0ec1c5-ce77-477d-8697-39c582269882",
+      "solicitation_number": "PR520630",
+      "status": "saved",
+      "readiness_stage": "quote_worthy",
+      "estimated_value_min": 7063.64,
+      "readiness_updated_at": "2026-12-15 23:43:43.097961+00:00",
+      "rs": "research_complete"
+    },
+    {
+      "id": "ec6d3816-5212-4087-b55d-6fc568604685",
+      "solicitation_number": "N0010427QX075",
+      "status": "saved",
+      "readiness_stage": "quote_worthy",
+      "estimated_value_min": 3686.0,
+      "readiness_updated_at": "2026-12-14 13:48:42.258469+00:00",
+      "rs": "research_complete"
+    },
+    {
+      "id": "2b3368a7-cea4-467a-9a1b-4d3cd9d337bf",
+      "solicitation_number": "1305M327Q0062",
+      "status": "saved",
+      "readiness_stage": "quote_worthy",
+      "estimated_value_min": 23976.21,
+      "readiness_updated_at": "2026-12-14 13:48:42.257366+00:00",
+      "rs": "research_complete"
+    },
+    {
+      "id": "14c912c1-e324-40c5-9088-bd62aa62d42c",
+      "solicitation_number": "W912CH-26-Q-A072",
+      "status": "saved",
+      "readiness_stage": "quote_worthy",
+      "estimated_value_min": 151798.67,
+      "readiness_updated_at": "2026-12-14 13:48:42.256772+00:00",
+      "rs": "eliminated"
+    },
+    {
+      "id": "e6a200dd-0e73-4e81-b1b5-b155c6a17528",
+      "solicitation_number": "36C24527Q0052",
+      "status": "saved",
+      "readiness_stage": "quote_worthy",
+      "estimated_value_min": 719970452.58,
+      "readiness_updated_at": "2026-12-14 13:48:42.256108+00:00",
+      "rs": "research_complete"
+    },
+    {
+      "id": "c5a88eed-687b-4d04-9706-c2e2c590fe1f",
+      "solicitation_number": "SPRDL127RA014",
+      "status": "saved",
+      "readiness_stage": "quote_worthy",
+      "estimated_value_min": 102780.74,
+      "readiness_updated_at": "2026-12-14 13:48:42.255323+00:00",
+      "rs": "eliminated"
+    }
+  ]
+}

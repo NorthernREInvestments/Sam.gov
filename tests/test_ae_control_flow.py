@@ -374,3 +374,140 @@ def test_historical_refresh_blocked_when_exhausted():
         }
     )
     assert _historical_refresh_pending(opp) is False
+
+
+def test_phase1_stamp_research_status_preserves_original_timestamp_and_syncs_state():
+    from m3.research.auto_pipeline import (
+        ACTION_DONE,
+        RESEARCH_STATUS_COMPLETE,
+        _stamp_research_status,
+    )
+
+    orig_at = "2026-12-15T22:10:00+00:00"
+    opp = _Opp(
+        {
+            "research_status": RESEARCH_STATUS_COMPLETE,
+            "research_status_detail": {
+                "status": RESEARCH_STATUS_COMPLETE,
+                "at": orig_at,
+                "reason": "genuine_full_package_openai_coverage",
+            },
+            "funnel_member": {"active": True},
+            "dual_pass": {
+                "complete": True,
+                "coverage": {
+                    "complete_document_review": True,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "pages_analyzed": 12,
+                    "pages_total": 12,
+                    "documents_retrieved": 2,
+                    "documents_total": 2,
+                },
+            },
+            "auto_pipeline": {
+                "next_action": ACTION_DUAL_PASS,
+                "completed": [
+                    "doc_capture",
+                    "package_retrieval",
+                    "value_research",
+                    "historical_pricing",
+                    "supplier_research",
+                    "worth_reviewing_gate",
+                ],
+            },
+        }
+    )
+    _stamp_research_status(
+        opp, RESEARCH_STATUS_COMPLETE, reason="dual_and_pricing_path_settled"
+    )
+    detail = opp.raw_evidence["research_status_detail"]
+    # Original completion timestamp and reason must NOT be overwritten.
+    assert detail["at"] == orig_at
+    assert detail["reason"] == "genuine_full_package_openai_coverage"
+    assert detail["last_reconciled_reason"] == "dual_and_pricing_path_settled"
+    assert detail["last_reconciled_at"] is not None
+    assert detail["reconcile_count"] == 1
+    # Evidence-backed completion sync + terminal next_action & funnel release.
+    assert ACTION_DUAL_PASS in opp.raw_evidence["auto_pipeline"]["completed"]
+    assert opp.raw_evidence["auto_pipeline"]["next_action"] == ACTION_DONE
+    assert opp.raw_evidence["funnel_member"]["active"] is False
+    # Idempotent second reconciliation increments reconcile_count without altering orig_at.
+    _stamp_research_status(
+        opp, RESEARCH_STATUS_COMPLETE, reason="dual_and_pricing_path_settled"
+    )
+    assert opp.raw_evidence["research_status_detail"]["at"] == orig_at
+    assert opp.raw_evidence["research_status_detail"]["reconcile_count"] == 2
+
+
+def test_phase1_decide_next_action_blocks_duplicate_paid_dual_and_terminal_reentry():
+    from m3.research.auto_pipeline import (
+        ACTION_DONE,
+        RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+        RESEARCH_STATUS_COMPLETE,
+    )
+
+    blocked = _Opp(
+        {
+            "research_status": RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+            "auto_pipeline": {"next_action": ACTION_DUAL_PASS, "completed": ["doc_capture"]},
+        }
+    )
+    assert decide_next_action(blocked) == ACTION_DONE
+
+    # Full-package dual coverage already proven -> never re-queue dual_pass_review.
+    covered = _Opp(
+        {
+            "research_status": RESEARCH_STATUS_COMPLETE,
+            "dual_pass": {
+                "complete": True,
+                "coverage": {
+                    "complete_document_review": True,
+                    "pass1_complete": True,
+                    "pass2_complete": True,
+                    "pages_analyzed": 8,
+                    "pages_total": 8,
+                    "documents_retrieved": 1,
+                    "documents_total": 1,
+                },
+            },
+            "auto_pipeline": {
+                "next_action": ACTION_DUAL_PASS,
+                "completed": [
+                    "doc_capture",
+                    "package_retrieval",
+                    "value_research",
+                    "historical_pricing",
+                    "competitive_intel",
+                    "supplier_research",
+                    "prelim_financial",
+                    "worth_reviewing_gate",
+                ],
+            },
+        }
+    )
+    assert decide_next_action(covered) == ACTION_DONE
+
+
+def test_phase1_stamp_does_not_fabricate_dual_completed_without_full_coverage():
+    from m3.research.auto_pipeline import RESEARCH_STATUS_COMPLETE, _stamp_research_status
+
+    opp = _Opp(
+        {
+            "dual_pass": {
+                "complete": False,
+                "coverage": {
+                    "complete_document_review": False,
+                    "pages_analyzed": 2,
+                    "pages_total": 10,
+                },
+            },
+            "auto_pipeline": {
+                "next_action": ACTION_DUAL_PASS,
+                "completed": ["doc_capture"],
+            },
+        }
+    )
+    _stamp_research_status(opp, RESEARCH_STATUS_COMPLETE, reason="test_no_fabricate")
+    assert ACTION_DUAL_PASS not in opp.raw_evidence["auto_pipeline"]["completed"]
+

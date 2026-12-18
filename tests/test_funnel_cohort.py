@@ -171,3 +171,61 @@ def test_furthest_along_admits_before_doc_backlog():
     assert progress_depth(dual) < progress_depth(value) < progress_depth(docs)
     ordered = sorted([docs, value, dual], key=_seed_priority)
     assert [o.id for o in ordered] == ["d1", "v1", "c1"]
+
+
+def test_phase1_blocked_and_complete_release_seats_preserving_evidence():
+    # Blocked documents release seat with reopen_eligible=True and keep all evidence.
+    blocked = _opp(
+        id="b1",
+        raw_evidence={
+            "funnel_member": {"active": True, "admitted_at": "2026-12-12T00:00:00+00:00"},
+            "research_status": "blocked_documents",
+            "research_status_detail": {
+                "status": "blocked_documents",
+                "at": "2026-12-14T10:00:00+00:00",
+                "reason": "researched_no_attachments",
+            },
+            "doc_capture": {"status": "researched_no_attachments", "documents": [{"id": "d1"}]},
+            "auto_pipeline": {"next_action": ACTION_DONE, "completed": ["doc_capture"]},
+        },
+    )
+    assert occupies_funnel_slot(blocked) is False
+    assert maybe_release_if_terminal(blocked) is True
+    assert is_funnel_member(blocked) is False
+    assert blocked.raw_evidence["funnel_member"]["reopen_eligible"] is True
+    assert blocked.raw_evidence["funnel_member"]["release_reason"] == "research_status:blocked_documents"
+    # Documents, research_status, and blocking reason are preserved untouched.
+    assert blocked.raw_evidence["doc_capture"]["documents"] == [{"id": "d1"}]
+    assert blocked.raw_evidence["research_status_detail"]["reason"] == "researched_no_attachments"
+    # Idempotent second call.
+    assert maybe_release_if_terminal(blocked) is False
+    # Controlled re-admission still works when new info arrives.
+    assert admit_to_funnel(blocked, reason="new_attachment_reopen") is True
+    assert is_funnel_member(blocked) is True
+
+    # research_complete without worth_reviewing_commercial also releases seat.
+    rc = _opp(
+        id="rc1",
+        raw_evidence={
+            "funnel_member": {"active": True},
+            "research_status": "research_complete",
+            "auto_pipeline": {"next_action": ACTION_DONE, "completed": ["dual_pass_review"]},
+        },
+    )
+    assert occupies_funnel_slot(rc) is False
+    assert maybe_release_if_terminal(rc) is True
+    assert rc.raw_evidence["funnel_member"]["reopen_eligible"] is False
+
+    # pricing_channels_exhausted when idle releases seat with reopen_eligible=True.
+    ex = _opp(
+        id="ex1",
+        raw_evidence={
+            "funnel_member": {"active": True},
+            "research_status": "pricing_channels_exhausted",
+            "auto_pipeline": {"next_action": ACTION_DONE, "completed": ["historical_pricing"]},
+        },
+    )
+    assert occupies_funnel_slot(ex) is False
+    assert maybe_release_if_terminal(ex) is True
+    assert ex.raw_evidence["funnel_member"]["reopen_eligible"] is True
+

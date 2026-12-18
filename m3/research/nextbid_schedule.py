@@ -856,8 +856,9 @@ def _run_post_acquisition_auto_pipeline(
                 scrub_boolean_quantities,
                 scrub_funnel_non_product_duals,
             )
-            # Single-cohort gravity: release idle/parked members, admit into free
-            # slots only — do not open a fresh 144 while the active set is full.
+            # Single-cohort gravity: release terminal/blocked/parked members, admit
+            # into free slots only — beat watchdog before each maintenance sweep.
+            _watchdog_beat("funnel_cohort")
             try:
                 from m3.research.funnel_cohort import sync_funnel_cohort
 
@@ -912,6 +913,7 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["openai_budget_resume_error"] = f"{type(_or_exc).__name__}"[:60]
 
             # Keep reopen/repair short so the download + commercial windows are not eaten.
+            _watchdog_beat("stale_next_repair")
             t_repair = _time.monotonic()
             try:
                 stale_repair = bulk_repair_stale_next_action_docs_first(adb, limit=500)
@@ -972,6 +974,7 @@ def _run_post_acquisition_auto_pipeline(
                 phase_timings["research_complete_stamp_error"] = f"{type(_rc_exc).__name__}"[:60]
                 adb = _revive_drain_session(adb)
             phase_timings["stale_next_repair_sec"] = round(_time.monotonic() - t_repair, 2)
+            _watchdog_beat("false_reopen")
             try:
                 false_reopen = bulk_reopen_false_research_completions(adb, limit=300)
                 phase_timings["false_research_reopened"] = int(false_reopen.get("reopened") or 0)
@@ -1005,7 +1008,7 @@ def _run_post_acquisition_auto_pipeline(
                 doc_limit = max(120, doc_workers_n * 6)
             portal_limit = max(40, min(doc_limit, doc_workers_n * 4))
             doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
-            portal_workers = max(16, min(48, doc_workers_n // 2 or 16))
+            portal_workers = max(8, min(16, doc_workers_n // 2 or 8))
             try:
                 from m3.research.sam_download_policy import (
                     validation_blocks_unrestricted_queue,
