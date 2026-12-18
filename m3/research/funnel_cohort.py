@@ -275,10 +275,33 @@ def reopen_incomplete_member(opp: Opportunity) -> bool:
 
     Only fires when next_action is idle/blocked/empty. Mid-ladder rows are left
     alone so we do not thrash completions every drain cycle.
+
+    Released ``blocked_*`` records with ``reopen_eligible=True`` may also reopen
+    cleanly when genuine new evidence arrived after the blocked stamp.
     """
-    if not is_funnel_member(opp):
-        return False
     if is_funnel_finished(opp) or is_hard_eliminated(opp):
+        return False
+
+    raw = _raw(opp)
+    rs = str(raw.get("research_status") or "").strip().lower()
+    if rs.startswith("blocked"):
+        fm_now = raw.get(FUNNEL_MEMBER_KEY) if isinstance(raw.get(FUNNEL_MEMBER_KEY), dict) else {}
+        if fm_now.get("reopen_eligible", True):
+            try:
+                from m3.research.auto_pipeline import (
+                    _has_new_evidence_since_status,
+                    reopen_for_new_evidence,
+                )
+
+                has_new, new_why = _has_new_evidence_since_status(raw)
+                if has_new:
+                    res = reopen_for_new_evidence(opp, reason=new_why or "new_evidence")
+                    return bool(res.get("reopened"))
+            except Exception:
+                pass
+        return False
+
+    if not is_funnel_member(opp):
         return False
 
     from m3.research.auto_pipeline import (
@@ -294,16 +317,14 @@ def reopen_incomplete_member(opp: Opportunity) -> bool:
         save_pipeline_state,
     )
 
-    raw = _raw(opp)
     state = pipeline_state(opp)
     na = str(state.get("next_action") or "")
     if na not in {ACTION_DONE, ACTION_BLOCKED_HUMAN, ""}:
         return False
 
-    # Blocked / exhausted pricing seats must stay settled — reopening them onto
+    # Exhausted / terminal seats must stay settled — reopening them onto
     # historical_pricing created a retire→idle→reopen→hist bounce (2026-12-15).
-    rs = str(raw.get("research_status") or "")
-    if rs.startswith("blocked") or rs in {
+    if rs in {
         "eliminated",
         "research_complete",
         "pricing_barren",

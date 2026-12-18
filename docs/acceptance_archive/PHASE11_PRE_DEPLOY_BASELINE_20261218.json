@@ -1,0 +1,325 @@
+{
+ "captured_at_utc": "2026-12-18T03:14:47.814635+00:00",
+ "backup": {
+  "path": "/data/backups/phase1.1_pre_deploy_20261218.json.gz",
+  "rows": 1941,
+  "expected_rows": 1941,
+  "bytes": 35818475,
+  "sha256": "07bdbdfc70380d516013d5ece2ddfd55eba9c109b8fef611af1370d4e57c9dfe",
+  "verified": true
+ },
+ "baseline": {
+  "non_archived_rows": 1941,
+  "funnel_active": 148,
+  "research_status_dist": {
+   "blocked_documents": 1326,
+   "research_complete": 200,
+   "eliminated": 161,
+   "(none)": 102,
+   "pending": 51,
+   "blocked_notice_unresolved": 76,
+   "pricing_channels_exhausted": 25
+  },
+  "stale_terminal_active_na": [],
+  "five_recurring_records": [
+   {
+    "id": "14c912c1-e324-40c5-9088-bd62aa62d42c",
+    "ek": "sam:bfa6f5811551426f96a2d01809888e5d",
+    "sol": "W912CH-26-Q-A072",
+    "rs": "eliminated",
+    "na": "idle",
+    "readiness": "quote_worthy",
+    "rs_at": "2026-12-15T03:30:32.533990+00:00",
+    "ap_updated": "2026-12-18T03:10:31.529278+00:00"
+   },
+   {
+    "id": "5c4c6a69-f713-4a30-8d25-2abdc6a1fcd6",
+    "ek": "sam:W912CH-27-B-A030",
+    "sol": "W912CH-27-B-A030",
+    "rs": "eliminated",
+    "na": "idle",
+    "readiness": "product_verified",
+    "rs_at": "2026-12-15T03:30:32.533488+00:00",
+    "ap_updated": "2026-12-18T03:10:31.625582+00:00"
+   },
+   {
+    "id": "9b5ea593-bf5d-4fd8-8c10-05c2d5e56a81",
+    "ek": "sam:a34307ca2e404d5296ff9607f4c475ca",
+    "sol": "HTC71127RE125",
+    "rs": "eliminated",
+    "na": "idle",
+    "readiness": "product_verified",
+    "rs_at": "2026-12-15T03:30:32.535362+00:00",
+    "ap_updated": "2026-12-18T03:10:31.526732+00:00"
+   },
+   {
+    "id": "9d3b7525-1f7e-42f8-8e4b-1e29414cde74",
+    "ek": "sam:FA462027QA206",
+    "sol": "FA462027QA206",
+    "rs": "eliminated",
+    "na": "idle",
+    "readiness": "product_verified",
+    "rs_at": "2026-12-15T03:30:32.533676+00:00",
+    "ap_updated": "2026-12-18T03:10:31.528782+00:00"
+   },
+   {
+    "id": "c5a88eed-687b-4d04-9706-c2e2c590fe1f",
+    "ek": "sam:SPRDL127RA014",
+    "sol": "SPRDL127RA014",
+    "rs": "eliminated",
+    "na": "idle",
+    "readiness": "quote_worthy",
+    "rs_at": "2026-12-15T03:30:32.533769+00:00",
+    "ap_updated": "2026-12-18T03:10:31.529714+00:00"
+   }
+  ],
+  "quote_worthy_count": 7,
+  "idle_incomplete_no_status": 0,
+  "audited_267_count": 267,
+  "package_documents": {
+   "downloaded": 2302,
+   "failed": 26
+  },
+  "openai_day_usd": 0.0119,
+  "openai_day_events": 12,
+  "openai_month_usd": 3.0148999999999804,
+  "duplicate_resp_since_p1": 0
+ },
+ "recovery_dry_run": {
+  "bounced_now": 32,
+  "matched": 32,
+  "applicable": 32,
+  "not_applicable": [],
+  "newer_evidence_flags_count": 32,
+  "newer_evidence_flags": [
+   {
+    "id": "0700bfc0-16e4-408c-8601-98530b830019",
+    "sol": "W912CH-27-Q-A027",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:39.200843+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:32:50.687521+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T03:54:14.101771+00:00->2026-12-18T01:32:54.498915+00:00",
+     "value_research:2026-12-15T03:54:44.005467+00:00->2026-12-18T01:32:57.851079+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "1153df7a-7b62-463b-a064-7ad1290cb7be",
+    "sol": "15B41827Q00000011",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T20:19:44.797865+00:00",
+    "orig_reason": "dual_and_pricing_path_settled",
+    "cur_at": "2026-12-18T01:33:54.116832+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T20:15:35.560669+00:00->2026-12-18T01:33:58.316831+00:00",
+     "value_research:2026-12-15T20:15:58.592217+00:00->2026-12-18T01:34:02.589481+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "1f770645-760e-482f-b0f4-5a16db9b83c1",
+    "sol": "15B41527Q00000003 ",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:40.558223+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:35:13.346871+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T02:28:17.093641+00:00->2026-12-18T01:35:16.731012+00:00",
+     "value_research:2026-12-14T14:10:32.875664+00:00->2026-12-18T01:35:20.094047+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "20e29775-ef1e-496f-953a-1921be68c69e",
+    "sol": "1240LQ27R0001",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:37.351694+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T03:07:35.711537+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T04:02:34.738175+00:00->2026-12-18T01:41:38.491276+00:00",
+     "value_research:2026-12-15T04:02:36.559630+00:00->2026-12-18T01:41:40.418179+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "22c86a2c-2ea7-475c-876e-3c19cc0f8745",
+    "sol": "70ZU0327Q60726Y00",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:36.478988+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T03:07:35.626225+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T02:18:12.593909+00:00->2026-12-18T01:41:31.632316+00:00",
+     "value_research:2026-12-15T02:18:14.330784+00:00->2026-12-18T01:41:34.073031+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "2b3368a7-cea4-467a-9a1b-4d3cd9d337bf",
+    "sol": "1305M327Q0062",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:37.738318+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:41:18.664449+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T15:55:07.970915+00:00->2026-12-18T01:41:24.710075+00:00",
+     "value_research:2026-12-15T15:55:11.072139+00:00->2026-12-18T01:41:28.662237+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "2d0a1fa4-b8a2-4bb1-8ba0-d9c89e9b3475",
+    "sol": "6913G627Q300007",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T18:22:54.712785+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T03:07:35.701458+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T18:42:42.453909+00:00->2026-12-18T01:41:34.863873+00:00",
+     "value_research:2026-12-15T18:42:44.769556+00:00->2026-12-18T03:07:35.701410+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "2dd9ce8e-6d07-48d2-ab31-19be084bae81",
+    "sol": "70Z08526Q40200B00",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:40.558089+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:34:59.309931+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T02:18:05.473838+00:00->2026-12-18T01:35:02.679827+00:00",
+     "value_research:2026-12-15T02:17:40.152689+00:00->2026-12-18T01:35:07.000823+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "2f1adf34-5125-49b5-a677-7604bab673a5",
+    "sol": "FA820627QB002",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:40.280851+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:34:52.710955+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T02:28:14.876849+00:00->2026-12-18T01:34:54.542853+00:00",
+     "value_research:2026-12-14T13:56:09.372798+00:00->2026-12-18T01:34:58.501190+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "5dbbdbaf-038a-4809-b3f3-b1c9f39f777a",
+    "sol": "SPMYM327Q2001",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:36.479124+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T03:07:35.626873+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T17:22:26.472294+00:00->2026-12-18T01:40:51.001564+00:00",
+     "value_research:2026-12-15T17:22:29.989628+00:00->2026-12-18T03:07:35.626813+00:00"
+    ],
+    "applicable": true
+   }
+  ],
+  "sample_rows": [
+   {
+    "id": "0700bfc0-16e4-408c-8601-98530b830019",
+    "sol": "W912CH-27-Q-A027",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:39.200843+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:32:50.687521+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T03:54:14.101771+00:00->2026-12-18T01:32:54.498915+00:00",
+     "value_research:2026-12-15T03:54:44.005467+00:00->2026-12-18T01:32:57.851079+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "1153df7a-7b62-463b-a064-7ad1290cb7be",
+    "sol": "15B41827Q00000011",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T20:19:44.797865+00:00",
+    "orig_reason": "dual_and_pricing_path_settled",
+    "cur_at": "2026-12-18T01:33:54.116832+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T20:15:35.560669+00:00->2026-12-18T01:33:58.316831+00:00",
+     "value_research:2026-12-15T20:15:58.592217+00:00->2026-12-18T01:34:02.589481+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "1f770645-760e-482f-b0f4-5a16db9b83c1",
+    "sol": "15B41527Q00000003 ",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:40.558223+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T01:35:13.346871+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T02:28:17.093641+00:00->2026-12-18T01:35:16.731012+00:00",
+     "value_research:2026-12-14T14:10:32.875664+00:00->2026-12-18T01:35:20.094047+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "20e29775-ef1e-496f-953a-1921be68c69e",
+    "sol": "1240LQ27R0001",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:37.351694+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T03:07:35.711537+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T04:02:34.738175+00:00->2026-12-18T01:41:38.491276+00:00",
+     "value_research:2026-12-15T04:02:36.559630+00:00->2026-12-18T01:41:40.418179+00:00"
+    ],
+    "applicable": true
+   },
+   {
+    "id": "22c86a2c-2ea7-475c-876e-3c19cc0f8745",
+    "sol": "70ZU0327Q60726Y00",
+    "backup_rs": "research_complete",
+    "orig_at": "2026-12-15T03:30:36.478988+00:00",
+    "orig_reason": "genuine_full_package_openai_coverage",
+    "cur_at": "2026-12-18T03:07:35.626225+00:00",
+    "cur_prev": "written_quote_required",
+    "cur_reason": "dual_and_pricing_path_settled",
+    "newer_stage_stamps": [
+     "supplier_research:2026-12-15T02:18:12.593909+00:00->2026-12-18T01:41:31.632316+00:00",
+     "value_research:2026-12-15T02:18:14.330784+00:00->2026-12-18T01:41:34.073031+00:00"
+    ],
+    "applicable": true
+   }
+  ]
+ }
+}
+

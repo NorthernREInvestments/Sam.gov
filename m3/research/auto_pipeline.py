@@ -2527,12 +2527,203 @@ def _pricing_requeue_exhausted(raw: dict[str, Any] | None) -> bool:
         return False
 
 
+_TERMINAL_RESEARCH_STATUSES = frozenset(
+    {
+        RESEARCH_STATUS_COMPLETE,
+        RESEARCH_STATUS_ELIMINATED,
+        RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+        RESEARCH_STATUS_BLOCKED_NOTICE,
+    }
+)
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    try:
+        dt_val = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt_val if dt_val.tzinfo is not None else dt_val.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_terminal_research_status(raw: dict[str, Any] | None) -> bool:
+    raw = raw or {}
+    if raw.get("funnel_eliminated"):
+        return True
+    rs = str(raw.get("research_status") or "").strip().lower()
+    return rs in _TERMINAL_RESEARCH_STATUSES
+
+
+def _has_new_evidence_since_status(
+    raw: dict[str, Any] | None,
+    *,
+    db: Session | None = None,
+    opp: Opportunity | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(True, reason)`` only when new evidence arrived after the terminal stamp.
+
+    Routine reconciliation sweeps must never reopen terminal records without
+    new information. Eliminated records are never auto-reopened for pricing.
+    """
+    raw = raw or {}
+    rs = str(raw.get("research_status") or "").strip().lower()
+    if rs == RESEARCH_STATUS_ELIMINATED or raw.get("funnel_eliminated"):
+        return False, None
+    if rs not in _TERMINAL_RESEARCH_STATUSES:
+        return False, None
+
+    det = (
+        raw.get("research_status_detail")
+        if isinstance(raw.get("research_status_detail"), dict)
+        else {}
+    )
+    status_at = _parse_iso_utc(det.get("transitioned_at") or det.get("at"))
+
+    def _is_newer(ts_val: Any) -> bool:
+        ts = _parse_iso_utc(ts_val)
+        if ts is None:
+            return False
+        if status_at is None:
+            return True
+        return ts > status_at
+
+    # Material listing/document change detected after settlement/blocking.
+    watch = (
+        raw.get("listing_change_watch")
+        if isinstance(raw.get("listing_change_watch"), dict)
+        else {}
+    )
+    if watch.get("change_detected") and _is_newer(watch.get("last_change_at")):
+        return True, "listing_change_new_evidence"
+
+    # Explicit new pricing evidence timestamp recorded after settlement/blocking.
+    if _is_newer(raw.get("new_pricing_evidence_at")):
+        return True, "new_pricing_evidence_available"
+
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+
+    if rs in {RESEARCH_STATUS_BLOCKED_DOCUMENTS, RESEARCH_STATUS_BLOCKED_NOTICE}:
+        has_bytes = _has_available_local_package_bytes(raw, db=db, opp=opp)
+        if has_bytes and (_is_newer(pr.get("at")) or _is_newer(cap.get("at")) or _is_newer(prep.get("prepared_at"))):
+            return True, "new_local_documents_available"
+        if str(cap.get("status") or "") == "researched" and _is_newer(cap.get("at")):
+            return True, "new_doc_capture_researched"
+
+    if rs == RESEARCH_STATUS_COMPLETE:
+        if (
+            dual.get("coverage_invalidated_reason") == "package_content_hash_changed"
+            and (_is_newer(pr.get("at")) or _is_newer(prep.get("prepared_at")))
+        ):
+            return True, "package_content_hash_changed"
+
+    return False, None
+
+
+def reopen_for_new_evidence(
+    opp: Opportunity,
+    *,
+    reason: str,
+    target_action: str | None = None,
+    reset_pricing_requeue: bool = False,
+) -> dict[str, Any]:
+    """Controlled evidence-based reopening for blocked or settled records.
+
+    Preserves all prior documents, awards, dual-pass artifacts, and status
+    audit history while allowing genuine new evidence to re-enter the pipeline.
+    """
+    raw = _raw(opp)
+    prev_rs = str(raw.get("research_status") or "").strip().lower()
+    if prev_rs == RESEARCH_STATUS_ELIMINATED or raw.get("funnel_eliminated"):
+        return {
+            "ok": False,
+            "reopened": False,
+            "reason": "terminal_eliminated_requires_explicit_scope_override",
+        }
+    det = (
+        dict(raw.get("research_status_detail") or {})
+        if isinstance(raw.get("research_status_detail"), dict)
+        else {}
+    )
+    history = list(raw.get("reopen_history") or [])
+    now_iso = _utc()
+    history.append(
+        {
+            "at": now_iso,
+            "from_status": prev_rs or None,
+            "from_status_at": det.get("at"),
+            "reason": str(reason or "new_evidence")[:200],
+            "target_action": target_action,
+        }
+    )
+    raw["reopen_history"] = history[-20:]
+    if reset_pricing_requeue:
+        raw["value_pricing_requeue_exhausted"] = False
+        raw["value_pricing_requeue_count"] = 0
+        raw["historical_refresh"] = {"requested_at": now_iso, "reason": str(reason)[:200]}
+    opp.raw_evidence = raw
+
+    _stamp_research_status(
+        opp,
+        RESEARCH_STATUS_PENDING,
+        reason=f"reopen_new_evidence:{reason}"[:200],
+        allow_evidence_reopen=True,
+    )
+
+    state = pipeline_state(opp)
+    drop: set[str] = {ACTION_WORTH_GATE, ACTION_QUOTE_WORTHY, ACTION_SOURCING}
+    if target_action in {ACTION_DOC_CAPTURE, ACTION_PACKAGE}:
+        drop |= {ACTION_DOC_CAPTURE, ACTION_PACKAGE, ACTION_DUAL_PASS}
+    elif target_action == ACTION_DUAL_PASS:
+        drop.add(ACTION_DUAL_PASS)
+    elif target_action == ACTION_HISTORICAL:
+        drop |= {ACTION_HISTORICAL, ACTION_SUPPLIER, ACTION_VALUE, ACTION_PRELIM_FINANCIAL}
+    elif prev_rs in {RESEARCH_STATUS_BLOCKED_DOCUMENTS, RESEARCH_STATUS_BLOCKED_NOTICE}:
+        if _has_available_local_package_bytes(_raw(opp)):
+            drop.add(ACTION_DUAL_PASS)
+        else:
+            drop |= {ACTION_DOC_CAPTURE, ACTION_PACKAGE}
+
+    state["completed"] = [c for c in (state.get("completed") or []) if c not in drop]
+    state["blocked_reason"] = None
+    save_pipeline_state(opp, state)
+
+    nxt = target_action or decide_next_action(opp)
+    if nxt in {ACTION_DONE, ACTION_BLOCKED_HUMAN, ""}:
+        nxt = ACTION_DUAL_PASS if _has_available_local_package_bytes(_raw(opp)) else ACTION_DOC_CAPTURE
+    state = pipeline_state(opp)
+    state["next_action"] = nxt
+    outstanding = [a for a in (state.get("outstanding") or []) if a != nxt]
+    outstanding.insert(0, nxt)
+    state["outstanding"] = outstanding
+    save_pipeline_state(opp, state)
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        flag_modified(opp, "raw_evidence")
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "reopened": True,
+        "from_status": prev_rs or None,
+        "next_action": nxt,
+        "reason": str(reason or "new_evidence")[:200],
+    }
+
+
 def _stamp_research_status(
     opp: Opportunity,
     status: str,
     *,
     reason: str | None = None,
     extra: dict[str, Any] | None = None,
+    allow_evidence_reopen: bool = False,
 ) -> None:
     """Persist orchestration status without wiping evidence, readiness, or original timestamps.
 
@@ -2544,11 +2735,15 @@ def _stamp_research_status(
     raw = _raw(opp)
     prev = str(raw.get("research_status") or "")
     # Never downgrade research_complete / eliminated silently.
-    if prev == RESEARCH_STATUS_COMPLETE and status not in {
-        RESEARCH_STATUS_COMPLETE,
-        RESEARCH_STATUS_ELIMINATED,
-        RESEARCH_STATUS_WRITTEN_QUOTE,
-    }:
+    if (
+        not allow_evidence_reopen
+        and prev == RESEARCH_STATUS_COMPLETE
+        and status not in {
+            RESEARCH_STATUS_COMPLETE,
+            RESEARCH_STATUS_ELIMINATED,
+            RESEARCH_STATUS_WRITTEN_QUOTE,
+        }
+    ):
         return
     if prev == RESEARCH_STATUS_ELIMINATED and status != RESEARCH_STATUS_ELIMINATED:
         return
@@ -2688,10 +2883,28 @@ def _dual_package_fully_covered(raw: dict[str, Any] | None) -> bool:
     """True only when dual coverage documents full-package OpenAI review.
 
     Requires pages_analyzed >= pages_total, documents_retrieved >= documents_total,
-    complete_document_review, and both passes complete. Does not invent coverage.
+    complete_document_review, both passes complete, and no prep truncation or
+    document failures. Existence of local bytes alone never proves coverage.
     """
     raw = raw or {}
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    if dual.get("coverage_blocker"):
+        return False
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    if prep:
+        if prep.get("truncated"):
+            return False
+        try:
+            if int(prep.get("documents_failed") or 0) > 0:
+                return False
+            if int(prep.get("docs_omitted") or 0) > 0:
+                return False
+            docs_id = int(prep.get("documents_identified") or 0)
+            docs_dl = int(prep.get("documents_downloaded") or 0)
+            if docs_id > 0 and docs_dl < docs_id:
+                return False
+        except (TypeError, ValueError):
+            return False
     cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
     if not cov.get("complete_document_review"):
         return False
@@ -2797,6 +3010,18 @@ def _continue_when_pricing_exhausted(opp: Opportunity) -> str:
         )
         raw = _raw(opp)
 
+    dc_pre = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    if raw.get("funnel_eliminated") or str(dc_pre.get("status") or "") == "skipped_not_product_or_out_of_scope":
+        raw["funnel_eliminated"] = True
+        opp.raw_evidence = raw
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_ELIMINATED,
+            reason="skipped_not_product_or_out_of_scope",
+            extra={"doc_status": str(dc_pre.get("status") or "") or None},
+        )
+        return ACTION_DONE
+
     # Depth-first after pricing exhaustion: supplier → value → dual (competitive later).
     if ACTION_SUPPLIER not in done:
         opp.raw_evidence = raw
@@ -2834,15 +3059,22 @@ def _continue_when_pricing_exhausted(opp: Opportunity) -> str:
         opp.raw_evidence = raw
         return ACTION_COMPETITIVE
 
-    # Dual done, still no published unit $ → written quote stamp (flag only).
+    # Dual done, still no published unit $ → written quote flag (always preserved).
+    # Evaluate actual completion condition BEFORE stamping an intermediate status
+    # so genuinely complete records never bounce research_complete → written_quote → research_complete.
     _stamp_written_quote_pricing_required(opp)
-    _stamp_research_status(
-        opp,
-        RESEARCH_STATUS_WRITTEN_QUOTE,
-        reason="dual_complete_no_published_unit_price",
-    )
     if _is_research_complete(opp):
-        _stamp_research_status(opp, RESEARCH_STATUS_COMPLETE, reason="dual_and_pricing_path_settled")
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_COMPLETE,
+            reason="dual_and_pricing_path_settled",
+        )
+    else:
+        _stamp_research_status(
+            opp,
+            RESEARCH_STATUS_WRITTEN_QUOTE,
+            reason="dual_complete_no_published_unit_price",
+        )
     if ACTION_QUOTE_WORTHY not in done:
         return ACTION_QUOTE_WORTHY
     return ACTION_DONE
@@ -2870,7 +3102,10 @@ def _has_value_gap(blockers: list[Any] | None, raw: dict[str, Any] | None = None
 
 
 def requeue_for_verified_pricing(
-    opp: Opportunity, *, reason: str = "value_gap_need_verified_unit_price"
+    opp: Opportunity,
+    *,
+    reason: str = "value_gap_need_verified_unit_price",
+    allow_evidence_reopen: bool = False,
 ) -> dict[str, Any]:
     """Send dual-complete / value-gap seats back to hist + supplier for real $.
 
@@ -2881,8 +3116,38 @@ def requeue_for_verified_pricing(
 
     Does NOT re-run barren hist when quantity channels are exhausted — preserves
     awards and routes to supplier/dual instead (fix D).
+
+    Terminal-status records (eliminated, research_complete, blocked_*) are not
+    requeued unless genuine new evidence arrived after settlement/blocking.
     """
     raw = _raw(opp)
+    rs = str(raw.get("research_status") or "").strip().lower()
+    if rs == RESEARCH_STATUS_ELIMINATED or raw.get("funnel_eliminated"):
+        return {
+            "ok": False,
+            "requeued": False,
+            "reason": "terminal_eliminated",
+            "research_status": rs or RESEARCH_STATUS_ELIMINATED,
+        }
+    if rs in _TERMINAL_RESEARCH_STATUSES:
+        has_new, new_why = _has_new_evidence_since_status(raw)
+        if not (has_new or allow_evidence_reopen):
+            return {
+                "ok": False,
+                "requeued": False,
+                "reason": f"terminal_status:{rs}",
+                "research_status": rs,
+            }
+        # Controlled evidence-based reopening: record audit trail and move out
+        # of terminal status without wiping existing evidence.
+        reopen_for_new_evidence(
+            opp,
+            reason=new_why or reason,
+            target_action=ACTION_HISTORICAL,
+            reset_pricing_requeue=False,
+        )
+        raw = _raw(opp)
+
     prior = int(raw.get("value_pricing_requeue_count") or 0)
     if prior >= _VALUE_PRICING_REQUEUE_MAX:
         raw["value_pricing_requeue_exhausted"] = True
@@ -3023,9 +3288,20 @@ def retire_exhausted_hist_pricing_loop(opp: Opportunity) -> dict[str, Any]:
 
     Never silent-idle incomplete research. Prefer dual deep-eval when docs exist;
     stamp blocked/written-quote explicitly. Does not invent unit prices or wipe
-    awards.
+    awards. Never re-enters terminal-status records unless new evidence arrived.
     """
     raw = _raw(opp)
+    rs = str(raw.get("research_status") or "").strip().lower()
+    if _is_terminal_research_status(raw):
+        has_new, _ = _has_new_evidence_since_status(raw)
+        if not has_new:
+            return {
+                "ok": False,
+                "retired": False,
+                "reason": f"terminal_status:{rs or RESEARCH_STATUS_ELIMINATED}",
+                "next_action": pipeline_state(opp).get("next_action"),
+                "research_status": rs or None,
+            }
     if not _pricing_requeue_exhausted(raw) and not _hist_barren_no_new_channel(raw):
         return {"ok": False, "retired": False, "reason": "not_exhausted"}
 
@@ -3061,11 +3337,90 @@ def retire_exhausted_hist_pricing_loop(opp: Opportunity) -> dict[str, Any]:
     }
 
 
-def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
-    """True when doc stage finished with no local bytes OpenAI can read."""
+def _has_available_local_package_bytes(
+    raw: dict[str, Any] | None,
+    *,
+    db: Session | None = None,
+    opp: Opportunity | None = None,
+) -> bool:
+    """True when local downloaded package bytes are evidenced.
+
+    Existence of local bytes does NOT prove complete document coverage — full
+    coverage and extraction completeness are enforced separately by
+    ``_dual_package_fully_covered`` and ``_step_dual_pass``.
+    """
+    raw = raw or {}
+    if db is not None and opp is not None:
+        try:
+            from pathlib import Path
+            from m3.models import PackageDocument, SolicitationPackage
+
+            pkg = (
+                db.query(SolicitationPackage)
+                .filter(SolicitationPackage.opportunity_id == opp.id)
+                .order_by(SolicitationPackage.updated_at.desc())
+                .first()
+            )
+            if pkg is not None:
+                docs = (
+                    db.query(PackageDocument)
+                    .filter(PackageDocument.package_id == pkg.id)
+                    .all()
+                )
+                for d in docs:
+                    sp = _normalize_storage_path(d.storage_path)
+                    if sp:
+                        p = Path(sp)
+                        if p.is_file() and p.stat().st_size > 0:
+                            return True
+                return False
+        except Exception:
+            pass
+
+    dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+    doc_rows = prep.get("document_rows") if isinstance(prep.get("document_rows"), list) else None
+    if doc_rows:
+        return any(
+            isinstance(r, dict)
+            and not r.get("missing_blob")
+            and (
+                str(r.get("download_status") or "") == "downloaded"
+                or bool(r.get("content_hash"))
+                or int(r.get("char_count") or 0) > 0
+            )
+            for r in doc_rows
+        )
+
+    pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+    cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    if int(pr.get("downloaded_count") or 0) > 0:
+        return True
+    if int(cap.get("downloaded_count") or 0) > 0:
+        return True
+    if int(prep.get("documents_downloaded") or 0) > 0:
+        return True
+    return False
+
+
+def _no_analyzable_local_package(
+    raw: dict[str, Any],
+    *,
+    db: Session | None = None,
+    opp: Opportunity | None = None,
+) -> bool:
+    """True when no local document bytes are available for deep package analysis.
+
+    Evaluates available local document bytes BEFORE relying on potentially
+    stale ``doc_capture.status`` flags. Returning ``False`` only indicates
+    local bytes exist — it never implies complete document coverage.
+    """
     cap = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
     pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
     status = str(cap.get("status") or "")
+    # Evaluate available local document bytes first before trusting stale flags.
+    if _has_available_local_package_bytes(raw, db=db, opp=opp):
+        return False
     if status in {
         "researched_external_portal",
         "researched_no_attachments",
@@ -3074,8 +3429,6 @@ def _no_analyzable_local_package(raw: dict[str, Any]) -> bool:
         "skipped_not_product_or_out_of_scope",
     }:
         return True
-    if int(pr.get("downloaded_count") or 0) > 0:
-        return False
     if pr.get("external_portal_required") or pr.get("external_portal_only") or pr.get("no_attachments"):
         return True
     return False
@@ -3200,7 +3553,13 @@ def decide_next_action(opp: Opportunity) -> str:
     # was ~80% custodial/roof/MAPS/janitorial sitting on dual_pass_review).
     title_block = _title_non_product_blocker(opp)
     scope_blocks = _scope_and_license_blockers(opp)
-    if title_block or scope_blocks:
+    dc_scope = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+    if (
+        title_block
+        or scope_blocks
+        or raw.get("funnel_eliminated")
+        or str(dc_scope.get("status") or "") == "skipped_not_product_or_out_of_scope"
+    ):
         raw["funnel_eliminated"] = True
         raw["worth_reviewing_commercial"] = False
         raw["worth_reviewing_blockers"] = list(
@@ -3216,7 +3575,9 @@ def decide_next_action(opp: Opportunity) -> str:
         raw["doc_capture"] = dc
         opp.raw_evidence = raw
         _stamp_research_status(
-            opp, RESEARCH_STATUS_ELIMINATED, reason=title_block or ",".join(scope_blocks)
+            opp,
+            RESEARCH_STATUS_ELIMINATED,
+            reason=title_block or ",".join(scope_blocks) or "skipped_not_product_or_out_of_scope",
         )
         try:
             from m3.research.funnel_cohort import release_from_funnel
@@ -3330,21 +3691,35 @@ def decide_next_action(opp: Opportunity) -> str:
                 # Exhausted published pricing after dual: written-quote flag + settle.
                 if _may_advance_without_published_price(opp, raw, done):
                     _stamp_written_quote_pricing_required(opp)
-                    _stamp_research_status(
-                        opp,
-                        RESEARCH_STATUS_WRITTEN_QUOTE,
-                        reason="worth_gap_after_dual_no_published_price",
-                    )
+                    if _is_research_complete(opp):
+                        _stamp_research_status(
+                            opp,
+                            RESEARCH_STATUS_COMPLETE,
+                            reason="worth_gap_after_dual_settled",
+                        )
+                    else:
+                        _stamp_research_status(
+                            opp,
+                            RESEARCH_STATUS_WRITTEN_QUOTE,
+                            reason="worth_gap_after_dual_no_published_price",
+                        )
                     raw = _raw(opp)
                     if ACTION_QUOTE_WORTHY not in done:
                         return ACTION_QUOTE_WORTHY
             elif _may_advance_without_published_price(opp, raw, done):
                 _stamp_written_quote_pricing_required(opp)
-                _stamp_research_status(
-                    opp,
-                    RESEARCH_STATUS_WRITTEN_QUOTE,
-                    reason="published_pricing_exhausted_after_dual",
-                )
+                if _is_research_complete(opp):
+                    _stamp_research_status(
+                        opp,
+                        RESEARCH_STATUS_COMPLETE,
+                        reason="published_pricing_exhausted_after_dual_settled",
+                    )
+                else:
+                    _stamp_research_status(
+                        opp,
+                        RESEARCH_STATUS_WRITTEN_QUOTE,
+                        reason="published_pricing_exhausted_after_dual",
+                    )
                 if ACTION_QUOTE_WORTHY not in done:
                     return ACTION_QUOTE_WORTHY
             else:
@@ -7017,12 +7392,18 @@ def bulk_requeue_idle_dual_value_gap(
     advanced_exhausted = 0
     synced = 0
     skipped_cap = 0
+    skipped_terminal = 0
     skipped_other = 0
     for opp in rows:
         if requeued + advanced_exhausted >= max(1, int(limit)):
             break
         scanned += 1
         raw = _raw(opp)
+        if _is_terminal_research_status(raw):
+            has_new, _ = _has_new_evidence_since_status(raw, db=db, opp=opp)
+            if not has_new:
+                skipped_terminal += 1
+                continue
         if raw.get("worth_reviewing_commercial"):
             skipped_other += 1
             continue
@@ -7073,6 +7454,7 @@ def bulk_requeue_idle_dual_value_gap(
         "advanced_exhausted": advanced_exhausted,
         "synced": synced,
         "skipped_cap": skipped_cap,
+        "skipped_terminal": skipped_terminal,
         "skipped_other": skipped_other,
     }
 
@@ -7325,14 +7707,19 @@ def bulk_retire_exhausted_hist_pricing(
             break
         scanned += 1
         raw = _raw(opp)
+        state = pipeline_state(opp)
+        na = str(state.get("next_action") or "")
+        if _is_terminal_research_status(raw) and na != ACTION_HISTORICAL:
+            has_new, _ = _has_new_evidence_since_status(raw, db=db, opp=opp)
+            if not has_new:
+                skipped += 1
+                continue
         if not (
             _pricing_requeue_exhausted(raw)
-            or (_hist_barren_no_new_channel(raw) and str((pipeline_state(opp).get("next_action") or "")) == ACTION_HISTORICAL)
+            or (_hist_barren_no_new_channel(raw) and na == ACTION_HISTORICAL)
         ):
             skipped += 1
             continue
-        state = pipeline_state(opp)
-        na = str(state.get("next_action") or "")
         refresh = bool(raw.get("historical_refresh"))
         # Also catch silent-idle / stale piles that are exhausted without dual.
         needs = (
@@ -7815,6 +8202,153 @@ def bulk_stamp_genuine_research_complete(
     return {"ok": True, "scanned": scanned, "stamped": stamped}
 
 
+def recover_bounced_research_complete_timestamps(
+    db: Session,
+    *,
+    backup_path: str,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Recover original ``research_complete`` timestamps overwritten by the written_quote bounce.
+
+    Reads a gzipped NDJSON backup (e.g. ``phase1_pre_deploy_20261218.json.gz``),
+    matches rows currently showing ``research_status == 'research_complete'`` with
+    ``research_status_detail.previous_status == 'written_quote_required'``, and
+    restores the original earlier ``at`` / ``transitioned_at`` / ``reason`` while
+    preserving all current documents, evidence, readiness, and audit trail.
+    """
+    import gzip
+    import json
+    from pathlib import Path
+    from sqlalchemy.orm.attributes import flag_modified
+
+    bp = Path(backup_path)
+    if not bp.is_file():
+        return {"ok": False, "error": f"backup_not_found:{backup_path}"}
+
+    rows = (
+        db.query(Opportunity)
+        .filter(Opportunity.raw_evidence.contains({"research_status": RESEARCH_STATUS_COMPLETE}))
+        .all()
+    )
+    bounced: dict[str, Opportunity] = {}
+    for opp in rows:
+        raw = _raw(opp)
+        det = (
+            raw.get("research_status_detail")
+            if isinstance(raw.get("research_status_detail"), dict)
+            else {}
+        )
+        if str(det.get("previous_status") or "") == RESEARCH_STATUS_WRITTEN_QUOTE:
+            bounced[str(opp.id)] = opp
+
+    matched = 0
+    recovered = 0
+    skipped = 0
+    samples: list[dict[str, Any]] = []
+    now_iso = _utc()
+
+    if bounced:
+        with gzip.open(bp, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                rid = str(rec.get("id") or "")
+                if rid not in bounced:
+                    continue
+                matched += 1
+                opp = bounced[rid]
+                b_raw = rec.get("raw_evidence") or {}
+                if isinstance(b_raw, str):
+                    try:
+                        b_raw = json.loads(b_raw)
+                    except Exception:
+                        b_raw = {}
+                b_rs = str(b_raw.get("research_status") or "")
+                b_det = (
+                    b_raw.get("research_status_detail")
+                    if isinstance(b_raw.get("research_status_detail"), dict)
+                    else {}
+                )
+                orig_at = b_det.get("at")
+                orig_dt = _parse_iso_utc(orig_at)
+                cur_raw = _raw(opp)
+                cur_det = (
+                    dict(cur_raw.get("research_status_detail") or {})
+                    if isinstance(cur_raw.get("research_status_detail"), dict)
+                    else {}
+                )
+                cur_dt = _parse_iso_utc(cur_det.get("at"))
+                if b_rs != RESEARCH_STATUS_COMPLETE or orig_dt is None or (cur_dt is not None and orig_dt >= cur_dt):
+                    skipped += 1
+                    continue
+                prior_bounced_at = cur_det.get("at")
+                if not dry_run:
+                    cur_det["at"] = orig_at
+                    cur_det["transitioned_at"] = b_det.get("transitioned_at") or orig_at
+                    if b_det.get("reason"):
+                        cur_det["reason"] = b_det.get("reason")
+                    cur_det["previous_status"] = b_det.get("previous_status")
+                    cur_det["last_reconciled_at"] = cur_det.get("last_reconciled_at") or prior_bounced_at
+                    cur_det["timestamp_recovered_at"] = now_iso
+                    cur_det["timestamp_recovered_from"] = bp.name
+                    cur_det["bounced_at_before_recovery"] = prior_bounced_at
+                    cur_raw["research_status_detail"] = cur_det
+                    opp.raw_evidence = cur_raw
+                    try:
+                        flag_modified(opp, "raw_evidence")
+                    except Exception:
+                        pass
+                    db.add(opp)
+                recovered += 1
+                if len(samples) < 10:
+                    samples.append(
+                        {
+                            "id": rid,
+                            "sol": opp.solicitation_number or opp.external_key,
+                            "orig_at": orig_at,
+                            "bounced_at": prior_bounced_at,
+                            "orig_reason": b_det.get("reason"),
+                        }
+                    )
+        if not dry_run and recovered:
+            db.commit()
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "bounced_candidates": len(bounced),
+        "matched_in_backup": matched,
+        "recovered": recovered,
+        "skipped": skipped,
+        "samples": samples,
+    }
+
+
+SAM_FILES_DEFAULT_MAX_WORKERS = 12
+SAM_FILES_HARD_MAX_WORKERS = 16
+
+
+def sam_files_worker_count(requested: int | None = None) -> int:
+    """Safe explicit concurrency cap for the ``sam_files`` document lane.
+
+    Prevents ``M3_DOC_CAPTURE_WORKERS=96`` from spilling 96 concurrent sessions
+    into ``sam_files``. Configurable via ``M3_SAM_FILES_MAX_WORKERS`` up to
+    ``SAM_FILES_HARD_MAX_WORKERS`` (16), defaulting to 12.
+    """
+    env_raw = (os.getenv("M3_SAM_FILES_MAX_WORKERS") or "").strip()
+    cap = SAM_FILES_DEFAULT_MAX_WORKERS
+    if env_raw:
+        try:
+            cap = max(1, min(SAM_FILES_HARD_MAX_WORKERS, int(float(env_raw))))
+        except ValueError:
+            cap = SAM_FILES_DEFAULT_MAX_WORKERS
+    if requested is None:
+        return max(1, min(cap, doc_capture_worker_count()))
+    return max(1, min(SAM_FILES_HARD_MAX_WORKERS, int(requested)))
+
+
 def doc_capture_worker_count() -> int:
     """Concurrent document workers — owner-scaled via ``M3_DOC_CAPTURE_WORKERS``.
 
@@ -8267,14 +8801,17 @@ def run_parallel_doc_capture_batch(
     lane_key = str(lane or "sam_files").strip().lower()
     if lane_key not in {"sam_files", "portal_links", "all"}:
         lane_key = "sam_files"
-    workers = (
-        doc_capture_worker_count()
-        if max_workers is None
-        else max(1, min(256, int(max_workers)))
-    )
-    # Portal lane is free HTTP — keep a solid parallel pool even if PDF workers are huge.
-    if lane_key == "portal_links" and max_workers is None:
-        workers = max(16, min(96, workers))
+    if lane_key == "sam_files":
+        workers = sam_files_worker_count(max_workers)
+    else:
+        workers = (
+            doc_capture_worker_count()
+            if max_workers is None
+            else max(1, min(256, int(max_workers)))
+        )
+        # Portal lane is free HTTP — keep a solid parallel pool even if PDF workers are huge.
+        if lane_key == "portal_links" and max_workers is None:
+            workers = max(16, min(96, workers))
     db = SessionLocal()
     pending_rows: list[Opportunity] = []
     fallback_rows: list[Opportunity] = []
@@ -11187,8 +11724,24 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         docs_failed = int(prep.get("documents_failed") or 0)
     except (TypeError, ValueError):
         docs_failed = 0
-    # Full-package coverage is mandatory: any truncate/failed doc blocks paid dual.
-    if prep.get("truncated") or docs_failed > 0 or prep_chars < 40 or prep_extracted <= 0:
+    try:
+        docs_omitted = int(prep.get("docs_omitted") or 0)
+    except (TypeError, ValueError):
+        docs_omitted = 0
+    try:
+        docs_identified = int(prep.get("documents_identified") or 0)
+        docs_downloaded = int(prep.get("documents_downloaded") or 0)
+    except (TypeError, ValueError):
+        docs_identified, docs_downloaded = 0, 0
+    # Full-package coverage is mandatory: any truncate/failed/missing doc blocks paid dual.
+    if (
+        prep.get("truncated")
+        or docs_failed > 0
+        or docs_omitted > 0
+        or (docs_identified > 0 and docs_downloaded < docs_identified)
+        or prep_chars < 40
+        or prep_extracted <= 0
+    ):
         existing["package_prep"] = prep
         existing["coverage_blocker"] = "package_extract_incomplete"
         existing["review_complete"] = False
@@ -11203,6 +11756,9 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "skipped": "package_extract_incomplete",
             "prep_truncated": bool(prep.get("truncated")),
             "documents_failed": docs_failed,
+            "docs_omitted": docs_omitted,
+            "documents_identified": docs_identified,
+            "documents_downloaded": docs_downloaded,
             "char_count": prep_chars,
             "pages_extracted": prep_extracted,
         }

@@ -853,6 +853,7 @@ def _run_post_acquisition_auto_pipeline(
                 run_free_resource_classify_batch,
                 run_parallel_doc_capture_batch,
                 run_parallel_free_research_batch,
+                sam_files_worker_count,
                 scrub_boolean_quantities,
                 scrub_funnel_non_product_duals,
             )
@@ -1007,7 +1008,7 @@ def _run_post_acquisition_auto_pipeline(
             except Exception:
                 doc_limit = max(120, doc_workers_n * 6)
             portal_limit = max(40, min(doc_limit, doc_workers_n * 4))
-            doc_workers = None  # env M3_DOC_CAPTURE_WORKERS
+            doc_workers = sam_files_worker_count()
             portal_workers = max(8, min(16, doc_workers_n // 2 or 8))
             try:
                 from m3.research.sam_download_policy import (
