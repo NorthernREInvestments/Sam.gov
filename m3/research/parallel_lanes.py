@@ -268,6 +268,7 @@ def openai_process_main() -> None:
     from m3.research.auto_pipeline import (
         run_auto_pipeline_pass,
         run_historical_validation_batch,
+        run_package_extraction_batch,
         run_web_list_price_batch,
     )
     from m3.research.budget import spending_snapshot
@@ -280,23 +281,32 @@ def openai_process_main() -> None:
         n += 1
         advanced = 0
         allowed = False
+        # Separated document extraction stage (own timeout, persistent content-hash
+        # cache) — warms extracted pages BEFORE paid OpenAI analysis and avoids
+        # overlapping free-lane sweeps against the main funnel process.
+        ext_adv = 0
+        try:
+            r_ext = run_package_extraction_batch(
+                limit=8,
+                max_workers=3,
+                stop_at_monotonic=time.monotonic() + 90.0,
+            )
+            ext_adv = int(r_ext.get("extracted") or 0)
+            if ext_adv or int(r_ext.get("candidates") or 0) > 0:
+                _log(
+                    f"doc_extract#{n} cand={r_ext.get('candidates')} "
+                    f"extracted={ext_adv} clean={r_ext.get('clean')} "
+                    f"skipped={r_ext.get('skipped')} err={r_ext.get('errors')} "
+                    f"sec={r_ext.get('elapsed_sec')}"
+                )
+        except Exception as ext_exc:
+            _log(f"doc_extract_err {type(ext_exc).__name__}:{ext_exc}"[:240])
+
         db = SessionLocal()
         try:
             snap = spending_snapshot(db)
             remain = float(snap.get("today_remaining_usd") or 0)
             allowed = bool(snap.get("paid_research_enabled")) and remain >= 0.05
-            # Owner rule: everything free first, then OpenAI.
-            # Throughput floor ≥150% of prior cycle (2026-12-13).
-            r_free = run_auto_pipeline_pass(
-                db,
-                limit=200,
-                max_steps_per_opp=5,
-                allow_openai=False,
-                focus_limit=200,
-                worth_path_only=False,
-                stop_at_monotonic=time.monotonic() + 180.0,
-            )
-            advanced = int(r_free.get("advanced_steps") or 0)
             oai_adv = 0
             if allowed:
                 r_oai = run_auto_pipeline_pass(
@@ -310,8 +320,9 @@ def openai_process_main() -> None:
                 )
                 oai_adv = int(r_oai.get("advanced_steps") or 0)
                 advanced += oai_adv
+            advanced += ext_adv
             _log(
-                f"openai#{n} allowed={allowed} free_adv={r_free.get('advanced_steps')} "
+                f"openai#{n} allowed={allowed} ext_adv={ext_adv} "
                 f"oai_adv={oai_adv} remain_usd={remain}"
             )
         except Exception as exc:

@@ -623,9 +623,19 @@ def _acquire_funnel_lock(db: Session) -> None:
         pass
 
 
+def _cohort_beat(detail: str) -> None:
+    try:
+        from m3.research.drain_watchdog import beat as _wd_beat
+
+        _wd_beat("funnel_cohort", detail[:120])
+    except Exception:
+        pass
+
+
 def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool = True) -> dict[str, Any]:
     """Release Worth/kills/blocked/settled; reopen incomplete idle; fill free seats furthest-along first."""
     cap = int(capacity) if capacity is not None else funnel_capacity()
+    _cohort_beat("lock_acquire")
     _acquire_funnel_lock(db)
     released = 0
     admitted = 0
@@ -638,8 +648,11 @@ def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool
         .filter(Opportunity.raw_evidence.contains({FUNNEL_MEMBER_KEY: {"active": True}}))
         .all()
     )
+    _cohort_beat(f"scan_stamped total={len(stamped)}")
     active_ids: list[str] = []
-    for opp in stamped:
+    for idx_s, opp in enumerate(stamped):
+        if idx_s > 0 and idx_s % 50 == 0:
+            _cohort_beat(f"scan_stamped {idx_s}/{len(stamped)}")
         if maybe_release_if_terminal(opp):
             released += 1
             db.add(opp)
@@ -652,11 +665,15 @@ def sync_funnel_cohort(db: Session, *, capacity: int | None = None, commit: bool
 
     free = max(0, cap - len(active_ids))
     if free > 0:
+        _cohort_beat(f"collect_candidates free={free}")
         candidates = _collect_catchup_candidates(
             db, capacity=cap, exclude_ids=set(active_ids)
         )
+        _cohort_beat(f"filter_candidates total={len(candidates)}")
         pool: list[Opportunity] = []
-        for opp in candidates:
+        for idx_c, opp in enumerate(candidates):
+            if idx_c > 0 and idx_c % 50 == 0:
+                _cohort_beat(f"filter_candidates {idx_c}/{len(candidates)}")
             if str(opp.id) in active_ids:
                 continue
             if is_funnel_member(opp):

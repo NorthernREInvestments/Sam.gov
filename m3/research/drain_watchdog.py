@@ -31,6 +31,8 @@ STEP_TIMEOUT_FREE_SEC = 20.0
 STEP_TIMEOUT_COMMERCIAL_SEC = 60.0
 STEP_TIMEOUT_DOC_SEC = 75.0
 STEP_TIMEOUT_OPENAI_SEC = 120.0
+# Dedicated extraction timeout — separate from free-lane (20s) and OpenAI (120s).
+STEP_TIMEOUT_EXTRACT_SEC = 180.0
 # How often the background poller looks for heartbeat silence.
 WATCHDOG_POLL_SEC = 3.0
 

@@ -1,0 +1,24 @@
+{
+  "phase": "Phase 1.1",
+  "build_id": "20261217-phase1.1-flow",
+  "commit_sha": "d3a0d8d",
+  "railway_deployment_id": "20c85c6e-e104-4661-9547-a1d0937df457",
+  "pre_deploy_baseline_ref": "docs/acceptance_archive/PHASE11_PRE_DEPLOY_BASELINE_20261218.json",
+  "validation_window_utc": {
+    "start": "2026-12-18T03:16:37+00:00",
+    "end": "2026-12-18T03:46:49+00:00",
+    "checkpoints": ["T+5", "T+15", "T+30"],
+    "funnel_cohort_cycles_completed": 4
+  },
+  "result": "PASSED (12/12)",
+  "owner_status": "accepted",
+  "safeguards_verified": [
+    "terminal_requeue_guards",
+    "evidence_reopen_safeguard",
+    "local_bytes_existence_check",
+    "next_action_bounce_fix",
+    "sam_files_daily_cap_100",
+    "openai_spending_limits_1.50_pref_2.00_abs_60_monthly"
+  ],
+  "archived_at_utc": "2026-12-18T04:36:00+00:00"
+}

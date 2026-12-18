@@ -1,0 +1,83 @@
+{
+  "captured_at_utc": "2026-12-18T04:38:27.134626+00:00",
+  "previous_deployment": {
+    "build_id": "20261217-phase1.1-flow",
+    "commit_sha": "d3a0d8d",
+    "railway_deployment_id": "20c85c6e-e104-4661-9547-a1d0937df457"
+  },
+  "pass2_mode_env": "conditional(default)",
+  "deadline_cutoff_discrepancy_note": "Phase 2 fair scheduler excludes opportunities with <24 hours before close (MIN_HOURS_BEFORE_CLOSE_DEFAULT=24.0) to protect active triage throughput; this differs from the owner's 4-calendar-day minimum business rule for new pursuits. Broader deadline qualification changes are explicitly deferred to Phase 3 per owner authorization.",
+  "backup": {
+    "dir": "/data/backups/phase2_pre_deploy_20261218",
+    "opportunities_and_evidence": {
+      "path": "/data/backups/phase2_pre_deploy_20261218/opportunities_and_evidence.json.gz",
+      "rows": 2895,
+      "bytes": 37815323,
+      "sha256": "f8e32e8823df684e235f8e2d96343bb7bb7c0c1ff673c9f0dcbb3e9c08022065",
+      "verified": true
+    },
+    "spending_and_policy": {
+      "path": "/data/backups/phase2_pre_deploy_20261218/spending_and_policy.json.gz",
+      "spend_events": 2167,
+      "policies": 1,
+      "sam_ledger_files": [
+        "download_policy.json",
+        "keyed_allocation.json",
+        "sam_pdf_daily.json",
+        "sam_search_daily.json"
+      ],
+      "bytes": 185714,
+      "sha256": "70e67917f0a5050f1fa0d45381cb938f096b6201a379118f1ba91e5e9f48be5f",
+      "verified": true
+    },
+    "segment_ledgers": {
+      "path": "/data/backups/phase2_pre_deploy_20261218/segment_ledgers.tar.gz",
+      "members": 1012,
+      "bytes": 7450284,
+      "sha256": "d1e0318167a156dd8e16ef97615a6d76f4c8b8a74118cd06297ea657c2b74d02",
+      "verified": true
+    }
+  },
+  "spending_snapshot": {
+    "paid_research_enabled": true,
+    "preferred_daily_usd": 1.5,
+    "absolute_daily_usd": 2.0,
+    "absolute_monthly_usd": 60.0,
+    "today_spent_usd": 0.0119,
+    "month_spent_usd": 3.0149,
+    "today_remaining_usd": 1.4881,
+    "absolute_daily_remaining_usd": 1.9881,
+    "month_remaining_usd": 56.9851,
+    "operational_spend_date": "2026-12-17",
+    "spend_day_tz": "America/Denver"
+  },
+  "t0_baseline": {
+    "total_opps": 2895,
+    "non_archived": 1941,
+    "next_action_dual_pass": 119,
+    "dual_review_complete": 236,
+    "genuine_full_dual_pass": 236,
+    "selective_pass2_waived": 0,
+    "partial_in_progress": 3,
+    "research_complete": 9,
+    "worth_reviewing_commercial": 1,
+    "size_buckets_pending_dual": {
+      "<=40": 13,
+      "41-100": 64,
+      "101-500": 35,
+      "501-1000": 1,
+      ">1000": 1,
+      "unmeasured": 5
+    },
+    "truncated_pending_dual": 23,
+    "research_status_dist": {
+      "blocked_documents": 1319,
+      "(none)": 102,
+      "blocked_notice_unresolved": 76,
+      "eliminated": 161,
+      "pending": 57,
+      "research_complete": 201,
+      "pricing_channels_exhausted": 25
+    }
+  }
+}

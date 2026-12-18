@@ -1282,23 +1282,55 @@ def enrich_item_from_text(item: dict[str, Any], text: str, *, source: str = "doc
 OCR_PAGE_TIMEOUT_SEC = 45
 
 
-def ocr_pdf_bytes(data: bytes, *, max_pages: int = 5) -> dict[str, Any]:
-    """OCR fallback for scanned PDFs. Optional deps; never fabricates text."""
+def ocr_pdf_bytes(
+    data: bytes,
+    *,
+    max_pages: int | None = 5,
+    max_chars: int | None = 20000,
+    page_numbers: list[int] | None = None,
+    preserve_pages: bool = False,
+) -> dict[str, Any]:
+    """OCR fallback for scanned PDFs. Optional deps; never fabricates text.
+
+    When ``preserve_pages=True`` (full analysis extraction), per-page text is
+    returned in 1-indexed ``pages`` and joined by ``\\f`` without collapsing
+    page breaks or silently truncating at 20,000 characters.
+    """
     try:
         import pypdfium2 as pdfium
     except ImportError:
-        return {"ok": False, "reason": "pypdfium2_not_installed", "text": ""}
+        return {"ok": False, "reason": "pypdfium2_not_installed", "text": "", "pages": {}}
     try:
         import pytesseract
         from PIL import Image
     except ImportError:
-        return {"ok": False, "reason": "pytesseract_or_pillow_not_installed", "text": ""}
+        return {"ok": False, "reason": "pytesseract_or_pillow_not_installed", "text": "", "pages": {}}
 
     try:
         pdf = pdfium.PdfDocument(data)
+        total_pdf_pages = len(pdf)
+        if page_numbers is not None:
+            target_indices = [
+                int(p) - 1
+                for p in sorted(set(page_numbers))
+                if 1 <= int(p) <= total_pdf_pages
+            ]
+            if max_pages is not None:
+                target_indices = target_indices[: max(1, int(max_pages))]
+        else:
+            cap = total_pdf_pages if max_pages is None else min(total_pdf_pages, max(1, int(max_pages)))
+            target_indices = list(range(cap))
+
         parts: list[str] = []
-        n = min(len(pdf), max_pages)
-        for i in range(n):
+        pages_out: dict[int, str] = {}
+        pages_failed: list[int] = []
+        for pos, i in enumerate(target_indices):
+            try:
+                from m3.research.drain_watchdog import beat as _wd_beat
+
+                _wd_beat("pdf_ocr", f"page {pos + 1}/{len(target_indices)}")
+            except Exception:
+                pass
             page = pdf[i]
             # 150 dpi — bounded cost
             bitmap = page.render(scale=150 / 72)
@@ -1308,20 +1340,50 @@ def ocr_pdf_bytes(data: bytes, *, max_pages: int = 5) -> dict[str, Any]:
             try:
                 txt = pytesseract.image_to_string(pil, timeout=OCR_PAGE_TIMEOUT_SEC) or ""
             except RuntimeError:  # pytesseract's timeout kills tesseract and raises
+                pages_out[i + 1] = ""
+                pages_failed.append(i + 1)
                 continue
-            if txt.strip():
-                parts.append(f"[page {i+1}]\n{txt.strip()}")
-        text = "\n\n".join(parts)
-        text = re.sub(r"\s+", " ", text).strip()[:20000]
+            cleaned_page = re.sub(r"[ \t]+", " ", txt).strip()
+            pages_out[i + 1] = cleaned_page
+            if cleaned_page:
+                if preserve_pages:
+                    parts.append(cleaned_page)
+                else:
+                    parts.append(f"[page {i+1}]\n{cleaned_page}")
+            else:
+                pages_failed.append(i + 1)
+
+        if preserve_pages:
+            # Preserve exact 1..N page boundaries via form-feed; never silently clip.
+            ordered_pages = [pages_out.get(p, "") for p in sorted(pages_out)]
+            text = "\f".join(ordered_pages)
+            if max_chars is not None and max_chars > 0:
+                text = text[:max_chars]
+        else:
+            text = "\n\n".join(parts)
+            text = re.sub(r"\s+", " ", text).strip()
+            if max_chars is not None and max_chars > 0:
+                text = text[:max_chars]
+
+        truncated = (
+            page_numbers is None and len(target_indices) < total_pdf_pages
+        ) or (
+            page_numbers is not None and max_pages is not None and len(target_indices) < len(set(page_numbers))
+        )
+        nonempty_chars = sum(len(v) for v in pages_out.values())
         return {
-            "ok": len(text) >= 40,
+            "ok": nonempty_chars >= 40 or len(text) >= 40,
             "text": text,
-            "reason": None if len(text) >= 40 else "ocr_insufficient_text",
-            "pages_ocrd": n,
+            "pages": pages_out,
+            "page_count": total_pdf_pages,
+            "reason": None if (nonempty_chars >= 40 or len(text) >= 40) else "ocr_insufficient_text",
+            "pages_ocrd": len(target_indices),
+            "pages_failed": sorted(set(pages_failed)),
+            "truncated": bool(truncated),
             "method": "pypdfium2+tesseract",
         }
     except Exception as exc:
-        return {"ok": False, "reason": f"ocr_error:{type(exc).__name__}", "text": ""}
+        return {"ok": False, "reason": f"ocr_error:{type(exc).__name__}", "text": "", "pages": {}}
 
 
 _SCHEDULE_UOM = (

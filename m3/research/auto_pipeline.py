@@ -2332,6 +2332,27 @@ def apply_worth_reviewing_flag(opp: Opportunity) -> dict[str, Any]:
             decision = dict(decision)
             decision["worth_reviewing"] = False
             decision["blockers"] = list(decision.get("blockers") or []) + ["historical_review_pending"]
+    # Unresolved high-severity material conflicts across segments/amendments
+    # MUST remain visible and prevent premature commercial qualification.
+    dual_cf = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    unresolved_conflicts = [
+        d
+        for d in (dual_cf.get("discrepancies") or [])
+        if isinstance(d, dict)
+        and str(d.get("severity") or "").lower() == "high"
+        and not d.get("resolved")
+    ]
+    if unresolved_conflicts:
+        raw["unresolved_material_conflicts"] = unresolved_conflicts
+        if decision.get("worth_reviewing"):
+            decision = dict(decision)
+            decision["worth_reviewing"] = False
+            blockers = list(decision.get("blockers") or [])
+            if "unresolved_material_document_conflicts" not in blockers:
+                blockers.append("unresolved_material_document_conflicts")
+            decision["blockers"] = blockers
+    else:
+        raw.pop("unresolved_material_conflicts", None)
     raw["worth_reviewing_commercial"] = bool(decision["worth_reviewing"])
     raw["worth_reviewing_reasons"] = decision.get("reasons") or []
     raw["worth_reviewing_blockers"] = decision.get("blockers") or []
@@ -2404,16 +2425,118 @@ def _historical_refresh_pending(opp: Opportunity) -> bool:
     return hist_at < str(req["requested_at"])
 
 
-# Soft cap for first OpenAI dual focus: larger packages prep on the free lane
-# first so small eligible seats are not starved behind 120s extract timeouts.
+# Small-vs-large tier boundary for fair OpenAI scheduling:
+# - <=40 pages ("small" tier): runs to completion in a single bounded step.
+# - >40 pages ("medium"/"large" tiers): runs via controlled resumable segment
+#   batches (`OPENAI_LARGE_PACKAGE_SEGMENTS_PER_RUN`) — NEVER indefinitely deferred.
 OPENAI_FIRST_PASS_PAGE_SOFT_CAP = 40
+OPENAI_MEDIUM_PACKAGE_PAGE_CAP = 150
+OPENAI_LARGE_PACKAGE_SEGMENTS_PER_RUN = int(
+    os.getenv("M3_OPENAI_SEGMENTS_PER_RUN") or "6"
+)
+OPENAI_STEP_WALL_BUDGET_SEC = float(
+    os.getenv("M3_OPENAI_STEP_WALL_SEC") or "80.0"
+)
+MIN_HOURS_BEFORE_CLOSE_DEFAULT = float(
+    os.getenv("M3_MIN_HOURS_BEFORE_CLOSE") or "24.0"
+)
+
+
+def _is_actionable_unexpired(
+    opp: Opportunity,
+    *,
+    now: datetime | None = None,
+    min_hours_remaining: float | None = None,
+) -> bool:
+    """True when the opportunity is unexpired with sufficient lead time to bid."""
+    dl = getattr(opp, "deadline_at", None)
+    if dl is None:
+        return True
+    if dl.tzinfo is None:
+        dl = dl.replace(tzinfo=timezone.utc)
+    ref = now or datetime.now(timezone.utc)
+    min_h = (
+        MIN_HOURS_BEFORE_CLOSE_DEFAULT
+        if min_hours_remaining is None
+        else float(min_hours_remaining)
+    )
+    remaining_sec = (dl - ref).total_seconds()
+    return remaining_sec >= max(0.0, min_h) * 3600.0
+
+
+def _package_size_tier(raw: dict[str, Any] | None) -> str:
+    """Classify package into 'small' (<=40p), 'medium' (41-150p), or 'large' (>150p)."""
+    pages = _persisted_prep_pages_total(raw)
+    if pages <= 0 or pages <= OPENAI_FIRST_PASS_PAGE_SOFT_CAP:
+        return "small"
+    if pages <= OPENAI_MEDIUM_PACKAGE_PAGE_CAP:
+        return "medium"
+    return "large"
+
+
+def select_fair_openai_dual_queue(
+    rows: list[Opportunity],
+    *,
+    priority_fn: Any,
+    now: datetime | None = None,
+    min_hours_remaining: float | None = None,
+) -> list[Opportunity]:
+    """Order OpenAI candidates with fair progression across package sizes.
+
+    - Excludes expired or closing-imminently opportunities (<min_hours_remaining).
+    - Prioritizes in-progress resumable packages and actionable deadlines within
+      each size tier.
+    - Interleaves tiers at 3 small : 1 medium : 1 large per round so large
+      packages advance steadily without starving smaller eligible packages or
+      being indefinitely deferred.
+    """
+    ref = now or datetime.now(timezone.utc)
+    tiers: dict[str, list[Opportunity]] = {"small": [], "medium": [], "large": []}
+    for opp in rows:
+        if not _is_actionable_unexpired(opp, now=ref, min_hours_remaining=min_hours_remaining):
+            continue
+        raw = _raw(opp)
+        tiers[_package_size_tier(raw)].append(opp)
+
+    def _tier_key(o: Opportunity) -> tuple:
+        raw = _raw(o)
+        dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+        cov = dual.get("coverage") if isinstance(dual.get("coverage"), dict) else {}
+        in_prog = 0 if (
+            dual.get("in_progress")
+            or (int(cov.get("pages_analyzed") or 0) > 0 and not _dual_review_complete(dual))
+        ) else 1
+        return (in_prog, priority_fn(o))
+
+    for name in ("small", "medium", "large"):
+        tiers[name].sort(key=_tier_key)
+
+    # Fair interleave pattern: 3 small, 1 medium, 1 large (drains unused slots cleanly).
+    pattern = ("small", "small", "small", "medium", "large")
+    ordered: list[Opportunity] = []
+    idx = {"small": 0, "medium": 0, "large": 0}
+    total = sum(len(v) for v in tiers.values())
+    while len(ordered) < total:
+        progressed = False
+        for tier_name in pattern:
+            pos = idx[tier_name]
+            bucket = tiers[tier_name]
+            if pos < len(bucket):
+                ordered.append(bucket[pos])
+                idx[tier_name] = pos + 1
+                progressed = True
+        if not progressed:
+            break
+    return ordered
 
 
 def _dual_openai_focus_eligible(raw: dict[str, Any] | None) -> bool:
     """False when a dual seat must not occupy an OpenAI research slot.
 
     Parks, reused completes, and reserved-retry-exhausted profiles are excluded.
-    Incomplete reviews with local docs remain eligible.
+    Incomplete reviews with local docs remain eligible. Packages with genuinely
+    truncated/failed extraction at the current extraction version wait for
+    extraction repair instead of burning paid slots.
     """
     raw = raw or {}
     dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
@@ -2433,8 +2556,12 @@ def _dual_openai_focus_eligible(raw: dict[str, Any] | None) -> bool:
         docs_failed = 0
     if dual.get("coverage_blocker") == "package_extract_incomplete":
         return False
+    if dual.get("ambiguous_api_quarantine"):
+        # Ambiguous timeout / repeated segment API failure: hold off automated
+        # paid retries to prevent uncontrolled duplicate OpenAI spending.
+        return False
     if prep.get("truncated") or docs_failed > 0:
-        # Extract must succeed before paid dual; free lane may re-prep.
+        # Extract must succeed before paid dual; extraction worker re-preps.
         return False
     if "char_count" in prep and prep_chars < 40:
         return False
@@ -8396,17 +8523,166 @@ def _doc_api_semaphore() -> threading.Semaphore:
         return _DOC_API_SEMAPHORE
 
 
-def _claim_doc_opp(opp_id: str) -> bool:
-    with _DOC_OPP_INFLIGHT_LOCK:
-        if opp_id in _DOC_OPP_INFLIGHT:
-            return False
-        _DOC_OPP_INFLIGHT.add(opp_id)
+def _work_claim_dir() -> Path:
+    from m3.config import get_settings
+
+    d = get_settings().data_root() / "work_claims"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _work_claim_path(opp_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(opp_id or "unknown"))[:96]
+    return _work_claim_dir() / f"{safe}.lock"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
         return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def claim_opportunity_work(
+    opp_id: str, *, lane: str = "pipeline", ttl_sec: float = 300.0
+) -> bool:
+    """Acquire an exclusive in-process + cross-process lease on ``opp_id``.
+
+    Prevents overlapping work on the same opportunity across both threads and
+    separate OS processes (e.g. main uvicorn funnel lane vs ``openai_proc``).
+    Stale leases whose TTL expired or whose owning PID exited are reclaimed safely.
+    """
+    key = str(opp_id or "").strip()
+    if not key:
+        return False
+    import json as _json
+
+    with _DOC_OPP_INFLIGHT_LOCK:
+        if key in _DOC_OPP_INFLIGHT:
+            return False
+        lock_path = _work_claim_path(key)
+        now = _time_mod.time()
+        payload = _json.dumps(
+            {
+                "opp_id": key,
+                "pid": os.getpid(),
+                "lane": str(lane or "pipeline")[:48],
+                "claimed_at": _utc(),
+                "expires_epoch": now + max(15.0, float(ttl_sec)),
+            }
+        )
+        for _attempt in range(2):
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, payload.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                _DOC_OPP_INFLIGHT.add(key)
+                return True
+            except FileExistsError:
+                # Check whether the existing lease is stale or owned by a dead PID.
+                stale = False
+                try:
+                    raw_txt = lock_path.read_text(encoding="utf-8")
+                    meta = _json.loads(raw_txt) if raw_txt.strip() else {}
+                    exp = float(meta.get("expires_epoch") or 0)
+                    owner_pid = int(meta.get("pid") or 0)
+                    st_mtime = lock_path.stat().st_mtime
+                    if exp > 0 and now >= exp:
+                        stale = True
+                    elif owner_pid > 0 and owner_pid != os.getpid() and not _pid_is_alive(owner_pid):
+                        # Owning worker process terminated/crashed — reclaim immediately.
+                        stale = True
+                    elif (owner_pid <= 0 or owner_pid == os.getpid()) and (
+                        now - st_mtime >= max(5.0, float(ttl_sec))
+                    ):
+                        stale = True
+                except Exception:
+                    try:
+                        st = lock_path.stat()
+                        if now - st.st_mtime >= max(5.0, float(ttl_sec)):
+                            stale = True
+                    except OSError:
+                        stale = True
+                if stale:
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        return False
+                    continue
+                return False
+            except OSError:
+                # Fallback to in-process lock if filesystem is temporarily read-only.
+                _DOC_OPP_INFLIGHT.add(key)
+                return True
+        return False
+
+
+def renew_opportunity_work(
+    opp_id: str, *, lane: str = "pipeline", ttl_sec: float = 300.0
+) -> bool:
+    """Extend an active cross-process lease during long extraction or OpenAI analysis."""
+    key = str(opp_id or "").strip()
+    if not key:
+        return False
+    import json as _json
+
+    with _DOC_OPP_INFLIGHT_LOCK:
+        lock_path = _work_claim_path(key)
+        now = _time_mod.time()
+        try:
+            payload = _json.dumps(
+                {
+                    "opp_id": key,
+                    "pid": os.getpid(),
+                    "lane": str(lane or "pipeline")[:48],
+                    "renewed_at": _utc(),
+                    "expires_epoch": now + max(15.0, float(ttl_sec)),
+                }
+            )
+            tmp_path = lock_path.with_suffix(".renew")
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, lock_path)
+            _DOC_OPP_INFLIGHT.add(key)
+            return True
+        except OSError:
+            return False
+
+
+def release_opportunity_work(opp_id: str) -> None:
+    """Release both the in-process and cross-process lease on ``opp_id``."""
+    key = str(opp_id or "").strip()
+    if not key:
+        return
+    with _DOC_OPP_INFLIGHT_LOCK:
+        _DOC_OPP_INFLIGHT.discard(key)
+        try:
+            lock_path = _work_claim_path(key)
+            if lock_path.exists():
+                try:
+                    meta = json.loads(lock_path.read_text(encoding="utf-8") or "{}")
+                    if int(meta.get("pid") or 0) in (0, os.getpid()):
+                        lock_path.unlink(missing_ok=True)
+                except Exception:
+                    lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _claim_doc_opp(opp_id: str) -> bool:
+    return claim_opportunity_work(opp_id, lane="doc_or_pipeline")
 
 
 def _release_doc_opp(opp_id: str) -> None:
-    with _DOC_OPP_INFLIGHT_LOCK:
-        _DOC_OPP_INFLIGHT.discard(opp_id)
+    release_opportunity_work(opp_id)
 
 
 def _advance_doc_opp_isolated(
@@ -11007,22 +11283,30 @@ def _package_blob_kind(filename: str | None, data: bytes) -> str:
 
 
 def _load_package_pages(
-    db: Session, opp: Opportunity
+    db: Session,
+    opp: Opportunity,
+    *,
+    extract_if_missing: bool = True,
+    allow_ocr: bool = True,
+    force_refresh: bool = False,
 ) -> tuple[Any, dict[int, str], dict[str, Any]]:
     """Load every local package document for dual-pass / deterministic assist.
 
     Returns ``(package, pages, prep_meta)``. Pages are 1-indexed across the
-    whole package. Silent truncation is forbidden: any omission is recorded in
-    ``prep_meta`` so coverage gates can block research-complete / Worth.
+    whole package and backed by the persistent content-hash + version cache in
+    ``m3.research.documents.extract_document_pages_cached``.
+    When ``extract_if_missing=False``, uncached blobs are NOT parsed inline so
+    the 20s free lane never times out running raw PDF/OCR extraction.
+    Silent truncation is forbidden: any omission is recorded in ``prep_meta``.
     """
     import hashlib
     from pathlib import Path
 
     from m3.models import PackageDocument, SolicitationPackage
     from m3.research.documents import (
-        extract_docx_text,
-        extract_pdf_pages_for_analysis,
-        extract_xlsx_text,
+        EXTRACTION_VERSION,
+        extract_document_pages_cached,
+        load_extracted_document_cache,
     )
 
     empty_meta: dict[str, Any] = {
@@ -11038,6 +11322,10 @@ def _load_package_pages(
         "truncated": False,
         "document_rows": [],
         "package_content_hash": None,
+        "extraction_version": EXTRACTION_VERSION,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "needs_extraction": False,
         "prepared_at": _utc(),
     }
     pkg = (
@@ -11063,8 +11351,7 @@ def _load_package_pages(
     doc_rows: list[dict[str, Any]] = []
 
     for doc_i, d in enumerate(docs):
-        # Keep drain watchdog alive — large PDF OCR was silent past STALL_SILENCE
-        # and aborted OpenAI steps before reserve_budget (acceptance 2026-12-15).
+        # Keep drain watchdog alive during extraction / cache load.
         if doc_i == 0 or doc_i % 2 == 0:
             try:
                 from m3.research.drain_watchdog import beat as _wd_beat
@@ -11082,12 +11369,19 @@ def _load_package_pages(
             "download_status": d.download_status,
             "content_hash": d.content_hash,
             "is_amendment": bool(d.is_amendment),
+            "version_label": d.version_label,
             "pages_total": 0,
             "pages_extracted": 0,
             "pages_failed": 0,
             "char_count": 0,
             "method": None,
+            "extraction_version": EXTRACTION_VERSION,
+            "extraction_quality": None,
+            "cache_hit": False,
             "truncated_pages": False,
+            "package_page_start": None,
+            "package_page_end": None,
+            "doc_page_numbers": [],
         }
         if str(d.download_status or "") == "downloaded" or d.storage_path:
             meta["documents_downloaded"] += 1
@@ -11098,72 +11392,91 @@ def _load_package_pages(
             try:
                 p = Path(storage)
                 if p.is_file():
-                    # Heal Windows-style paths persisted into prod from a local agent.
                     if d.storage_path != storage:
                         d.storage_path = storage
                     data = p.read_bytes()
-                    row["content_hash"] = row["content_hash"] or hashlib.sha256(data).hexdigest()
-                    # Prefer original filename + magic bytes — storage paths are
-                    # often extensionless content hashes on the durable volume.
+                    actual_hash = hashlib.sha256(data).hexdigest()
+                    if d.content_hash != actual_hash:
+                        d.content_hash = actual_hash
+                    row["content_hash"] = actual_hash
                     kind = _package_blob_kind(display_name, data)
                     if kind == "unknown":
                         kind = _package_blob_kind(p.name, data)
                     row["blob_kind"] = kind
-                    if kind == "pdf":
-                        extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
-                        raw_pages = (
-                            extracted.get("pages")
-                            if isinstance(extracted.get("pages"), dict)
-                            else {}
+
+                    cached = (
+                        None
+                        if force_refresh
+                        else load_extracted_document_cache(
+                            actual_hash, version=EXTRACTION_VERSION
                         )
-                        # Empty page slots must not enter dual — they triggered
-                        # OpenAI/reuse on 0-char packages (Railway missing OCR).
-                        if int(extracted.get("pages_extracted") or 0) > 0:
-                            doc_pages = {
-                                int(k): str(v or "")
-                                for k, v in raw_pages.items()
-                                if str(v or "").strip()
-                            }
-                        else:
-                            doc_pages = {}
-                            row["failure"] = "pdf_extract_empty"
-                        row["method"] = extracted.get("method") or "pdf"
-                        row["truncated_pages"] = bool(extracted.get("truncated_pages"))
-                        row["pages_failed"] = len(extracted.get("pages_failed") or [])
-                        row["ocr_meta"] = extracted.get("ocr_meta") or {}
-                        if row["truncated_pages"] or not doc_pages:
-                            meta["truncated"] = True
-                    elif kind == "xlsx":
-                        text = str((extract_xlsx_text(data) or {}).get("text") or "")
-                        if text.strip():
-                            doc_pages = {1: text}
-                            row["method"] = "xlsx"
-                    elif kind == "docx":
-                        text = str((extract_docx_text(data) or {}).get("text") or "")
-                        if text.strip():
-                            doc_pages = {1: text}
-                            row["method"] = "docx"
-                    elif data[:4] == b"%PDF":
-                        extracted = extract_pdf_pages_for_analysis(data, allow_ocr=True)
-                        raw_pages = (
-                            extracted.get("pages")
-                            if isinstance(extracted.get("pages"), dict)
-                            else {}
+                    )
+                    if cached is not None:
+                        extracted = cached
+                        meta["cache_hits"] += 1
+                    elif not extract_if_missing:
+                        # Free-lane fast path: never run uncached raw extraction
+                        # under the 20s free timeout; yield to extraction worker.
+                        meta["cache_misses"] += 1
+                        meta["needs_extraction"] = True
+                        row["needs_extraction"] = True
+                        doc_rows.append(row)
+                        continue
+                    else:
+                        meta["cache_misses"] += 1
+                        extracted = extract_document_pages_cached(
+                            data,
+                            filename=display_name or p.name,
+                            blob_kind=kind,
+                            allow_ocr=allow_ocr,
+                            force_refresh=force_refresh,
                         )
-                        if int(extracted.get("pages_extracted") or 0) > 0:
-                            doc_pages = {
-                                int(k): str(v or "")
-                                for k, v in raw_pages.items()
-                                if str(v or "").strip()
-                            }
-                        else:
-                            doc_pages = {}
-                            row["failure"] = "pdf_extract_empty"
-                        row["method"] = extracted.get("method") or "pdf_magic"
-                        row["truncated_pages"] = bool(extracted.get("truncated_pages"))
-                        row["ocr_meta"] = extracted.get("ocr_meta") or {}
-                        if row["truncated_pages"] or not doc_pages:
-                            meta["truncated"] = True
+
+                    raw_pages = (
+                        extracted.get("pages")
+                        if isinstance(extracted.get("pages"), dict)
+                        else {}
+                    )
+                    row["cache_hit"] = bool(extracted.get("cache_hit"))
+                    row["method"] = extracted.get("method") or kind
+                    row["extraction_quality"] = extracted.get("extraction_quality")
+                    row["truncated_pages"] = bool(extracted.get("truncated_pages"))
+                    row["pages_failed"] = len(extracted.get("pages_failed") or [])
+                    row["ocr_meta"] = extracted.get("ocr_meta") or {}
+
+                    if int(extracted.get("pages_extracted") or 0) > 0:
+                        doc_pages = {
+                            int(k): str(v or "")
+                            for k, v in raw_pages.items()
+                            if str(v or "").strip()
+                        }
+                    else:
+                        doc_pages = {}
+                        row["failure"] = str(extracted.get("reason") or f"{kind}_extract_empty")
+
+                    if row["truncated_pages"] or not doc_pages:
+                        meta["truncated"] = True
+
+                    # Preserve document-level extraction evidence on PackageDocument.meta.
+                    try:
+                        d_meta = dict(d.meta or {}) if isinstance(d.meta, dict) else {}
+                        d_meta["extracted_cache"] = {
+                            "content_hash": actual_hash,
+                            "extraction_version": EXTRACTION_VERSION,
+                            "page_count": int(extracted.get("page_count") or len(doc_pages)),
+                            "pages_extracted": int(extracted.get("pages_extracted") or len(doc_pages)),
+                            "pages_failed": len(extracted.get("pages_failed") or []),
+                            "char_count": int(extracted.get("char_count") or 0),
+                            "method": row["method"],
+                            "extraction_quality": row["extraction_quality"],
+                            "truncated_pages": row["truncated_pages"],
+                            "extracted_at": extracted.get("extracted_at") or _utc(),
+                        }
+                        d.meta = d_meta
+                        if doc_pages and not row["truncated_pages"]:
+                            d.extraction_status = "extracted"
+                    except Exception:
+                        pass
                 else:
                     row["missing_blob"] = True
                     # Phantom "downloaded" rows (path recorded, bytes not on volume)
@@ -11183,7 +11496,7 @@ def _load_package_pages(
 
         if not doc_pages:
             meta["documents_failed"] += 1
-            row["failure"] = d.failure_reason or "no_extractable_text"
+            row["failure"] = row.get("failure") or d.failure_reason or "no_extractable_text"
             doc_rows.append(row)
             continue
 
@@ -11192,9 +11505,13 @@ def _load_package_pages(
         row["pages_extracted"] = sum(1 for v in doc_pages.values() if str(v).strip())
         row["char_count"] = sum(len(v) for v in doc_pages.values())
         hash_parts.append(str(row.get("content_hash") or row["name"]))
-        for _local_i in sorted(doc_pages):
+        sorted_local = sorted(doc_pages)
+        row["package_page_start"] = idx
+        row["doc_page_numbers"] = sorted_local
+        for _local_i in sorted_local:
             pages[idx] = doc_pages[_local_i]
             idx += 1
+        row["package_page_end"] = idx - 1
         doc_rows.append(row)
 
     meta["document_rows"] = doc_rows
@@ -11207,6 +11524,266 @@ def _load_package_pages(
             "|".join(hash_parts).encode("utf-8")
         ).hexdigest()
     return pkg, pages, meta
+
+
+def _package_needs_extraction(db: Session, opp: Opportunity) -> bool:
+    """Fast read-only check whether any downloaded local document lacks current extraction cache."""
+    if db is None:
+        return False
+    try:
+        from m3.models import PackageDocument, SolicitationPackage
+        from m3.research.documents import EXTRACTION_VERSION, load_extracted_document_cache
+        from pathlib import Path
+
+        pkg = (
+            db.query(SolicitationPackage)
+            .filter(SolicitationPackage.opportunity_id == opp.id)
+            .order_by(SolicitationPackage.updated_at.desc())
+            .first()
+        )
+        if not pkg:
+            return False
+        docs = (
+            db.query(PackageDocument)
+            .filter(PackageDocument.package_id == pkg.id)
+            .all()
+        )
+        if not docs:
+            return False
+        for d in docs:
+            storage = _normalize_storage_path(d.storage_path)
+            if not storage:
+                continue
+            p = Path(storage)
+            if not p.is_file():
+                continue
+            h = str(d.content_hash or "").strip()
+            if not h:
+                return True
+            if load_extracted_document_cache(h, version=EXTRACTION_VERSION) is None:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def extract_package_documents(
+    db: Session,
+    opp: Opportunity,
+    *,
+    allow_ocr: bool = True,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Dedicated document extraction stage separated from free-lane and OpenAI steps.
+
+    - Acquires an exclusive cross-process lease so concurrent workers do not overlap.
+    - Populates persistent content-hash + version cache for every local document.
+    - Persists refreshed ``package_prep`` on ``raw_evidence["dual_pass"]`` and clears
+      stale pre-Phase-2 ``package_extract_incomplete`` / ``package_prep_truncated``
+      blockers ONLY when complete, untruncated extraction succeeds.
+    """
+    opp_key = str(getattr(opp, "id", "") or "")
+    if opp_key and not claim_opportunity_work(opp_key, lane="doc_extract", ttl_sec=240.0):
+        return {"ok": True, "skipped": "opp_inflight", "extracted": False}
+    try:
+        pkg, pages, prep = _load_package_pages(
+            db,
+            opp,
+            extract_if_missing=True,
+            allow_ocr=allow_ocr,
+            force_refresh=force_refresh,
+        )
+        if not pkg:
+            return {"ok": False, "error": "package_missing", "extracted": False}
+        raw = _raw(opp)
+        dual = dict(raw.get("dual_pass") or {}) if isinstance(raw.get("dual_pass"), dict) else {}
+        prior_hash = str(dual.get("package_content_hash") or "")
+        new_hash = str(prep.get("package_content_hash") or "")
+        dual["package_prep"] = prep
+        if new_hash and prior_hash and new_hash != prior_hash:
+            dual["review_complete"] = False
+            dual["coverage_invalidated_reason"] = "package_content_hash_changed"
+        if new_hash:
+            dual["package_content_hash"] = new_hash
+
+        docs_id = int(prep.get("documents_identified") or 0)
+        docs_dl = int(prep.get("documents_downloaded") or 0)
+        docs_fail = int(prep.get("documents_failed") or 0)
+        docs_omit = int(prep.get("docs_omitted") or 0)
+        clean_extract = bool(
+            not prep.get("truncated")
+            and docs_fail == 0
+            and docs_omit == 0
+            and (docs_id <= 0 or docs_dl >= docs_id)
+            and int(prep.get("char_count") or 0) >= 40
+            and int(prep.get("pages_extracted") or 0) > 0
+        )
+        if clean_extract:
+            if dual.get("coverage_blocker") in {"package_extract_incomplete", "package_prep_truncated"}:
+                dual.pop("coverage_blocker", None)
+        elif prep.get("truncated") or docs_fail > 0 or docs_omit > 0:
+            dual["coverage_blocker"] = "package_extract_incomplete"
+        raw["dual_pass"] = dual
+        opp.raw_evidence = raw
+        try:
+            from sqlalchemy.orm.attributes import flag_modified as _fm
+
+            _fm(opp, "raw_evidence")
+        except Exception:
+            pass
+        db.add(opp)
+        return {
+            "ok": True,
+            "extracted": True,
+            "clean": clean_extract,
+            "pages_total": int(prep.get("pages_total") or 0),
+            "pages_extracted": int(prep.get("pages_extracted") or 0),
+            "char_count": int(prep.get("char_count") or 0),
+            "cache_hits": int(prep.get("cache_hits") or 0),
+            "cache_misses": int(prep.get("cache_misses") or 0),
+            "truncated": bool(prep.get("truncated")),
+            "documents_failed": docs_fail,
+            "extraction_version": prep.get("extraction_version"),
+        }
+    finally:
+        if opp_key:
+            release_opportunity_work(opp_key)
+
+
+def run_package_extraction_batch(
+    *,
+    limit: int = 8,
+    max_workers: int = 3,
+    stop_at_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Run separated document extraction for pending dual-pass packages with stale/missing cache.
+
+    Runs under ``STEP_TIMEOUT_EXTRACT_SEC`` (180s) — never under the 20s free-lane
+    timeout and never competing with OpenAI request timeouts.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from m3.db import SessionLocal
+    from m3.research.documents import EXTRACTION_VERSION
+    from m3.research.drain_watchdog import STEP_TIMEOUT_EXTRACT_SEC, run_with_timeout
+
+    t0 = _time_mod.monotonic()
+    db = SessionLocal()
+    candidates: list[str] = []
+    try:
+        rows = (
+            db.query(Opportunity)
+            .filter(Opportunity.status.in_(["saved", "pursuing", "researching"]))
+            .filter(
+                or_(
+                    Opportunity.raw_evidence.contains(
+                        {PIPELINE_KEY: {"next_action": ACTION_DUAL_PASS}}
+                    ),
+                    Opportunity.raw_evidence.contains(
+                        {PIPELINE_KEY: {"next_action": ACTION_WORTH_GATE}}
+                    ),
+                )
+            )
+            .order_by(Opportunity.deadline_at.asc().nulls_last(), Opportunity.updated_at.desc())
+            .limit(400)
+            .all()
+        )
+        now = datetime.now(timezone.utc)
+        eligible: list[tuple[int, float, str]] = []
+        for opp in rows:
+            if not _is_actionable_unexpired(opp, now=now):
+                continue
+            raw = _raw(opp)
+            pr = raw.get("package_retrieval") if isinstance(raw.get("package_retrieval"), dict) else {}
+            if int(pr.get("downloaded_count") or 0) <= 0:
+                continue
+            dual = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+            if _dual_review_complete(dual):
+                continue
+            prep = dual.get("package_prep") if isinstance(dual.get("package_prep"), dict) else {}
+            stale_ver = str(prep.get("extraction_version") or "") != EXTRACTION_VERSION
+            needs = stale_ver or (not prep) or _package_needs_extraction(db, opp)
+            if not needs:
+                continue
+            pages_hint = _persisted_prep_pages_total(raw)
+            # Prioritize unmeasured / small packages first so quick wins land fast,
+            # while still advancing larger packages steadily.
+            size_rank = 0 if pages_hint <= OPENAI_FIRST_PASS_PAGE_SOFT_CAP else (1 if pages_hint <= OPENAI_MEDIUM_PACKAGE_PAGE_CAP else 2)
+            dl = getattr(opp, "deadline_at", None)
+            if dl is not None:
+                if dl.tzinfo is None:
+                    dl = dl.replace(tzinfo=timezone.utc)
+                dl_rank = (dl - now).total_seconds()
+            else:
+                dl_rank = 1e12
+            eligible.append((size_rank, dl_rank, str(opp.id)))
+        eligible.sort(key=lambda x: (x[0], x[1]))
+        candidates = [oid for _, _, oid in eligible[: max(1, int(limit))]]
+    finally:
+        db.close()
+
+    if not candidates:
+        return {"ok": True, "candidates": 0, "extracted": 0, "clean": 0, "skipped": 0, "errors": 0}
+
+    def _one(oid: str) -> dict[str, Any]:
+        if stop_at_monotonic is not None and _time_mod.monotonic() >= float(stop_at_monotonic):
+            return {"ok": True, "skipped": "wall_stop"}
+
+        def _work() -> dict[str, Any]:
+            sdb = SessionLocal()
+            try:
+                try:
+                    uid = UUID(oid)
+                except Exception:
+                    uid = oid  # type: ignore[assignment]
+                o2 = sdb.get(Opportunity, uid)
+                if o2 is None:
+                    return {"ok": False, "error": "missing_opp"}
+                out = extract_package_documents(sdb, o2, allow_ocr=True, force_refresh=False)
+                sdb.commit()
+                return out
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    sdb.rollback()
+                except Exception:
+                    pass
+                return {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:180]}
+            finally:
+                sdb.close()
+
+        ok_step, res = run_with_timeout(
+            _work,
+            timeout_sec=STEP_TIMEOUT_EXTRACT_SEC,
+            label=f"doc_extract:{oid[:12]}",
+        )
+        return res if isinstance(res, dict) else {"ok": ok_step}
+
+    extracted = 0
+    clean = 0
+    skipped = 0
+    errors = 0
+    workers = max(1, min(int(max_workers or 3), len(candidates), 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_one, oid) for oid in candidates]
+        for fut in as_completed(futs):
+            res = fut.result() or {}
+            if res.get("extracted"):
+                extracted += 1
+                if res.get("clean"):
+                    clean += 1
+            elif res.get("skipped"):
+                skipped += 1
+            elif not res.get("ok"):
+                errors += 1
+
+    return {
+        "ok": True,
+        "candidates": len(candidates),
+        "extracted": extracted,
+        "clean": clean,
+        "skipped": skipped,
+        "errors": errors,
+        "elapsed_sec": round(_time_mod.monotonic() - t0, 2),
+    }
 
 
 def _profile_fields_ok(dual: dict[str, Any]) -> tuple[bool, bool, bool]:
@@ -11514,25 +12091,16 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "skipped": "parked_incomplete_profile",
         }
 
-    # OpenAI lane: defer large first-pass packages when prep already measured
-    # pages — free lane owns extract; small seats keep the paid focus slots.
-    cov_early = existing.get("coverage") if isinstance(existing.get("coverage"), dict) else {}
-    prior_pages = _persisted_prep_pages_total(_raw(opp))
-    mid_openai = int(cov_early.get("pages_analyzed") or 0) > 0
-    if (
-        allow_openai
-        and not review_done
-        and not mid_openai
-        and prior_pages > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
-    ):
+    # Free lane must NEVER run raw uncached PDF/OCR extraction under the 20s
+    # STEP_TIMEOUT_FREE_SEC budget. When local docs are not yet in the
+    # persistent content-hashed extraction cache, yield cleanly to the
+    # dedicated extraction worker (STEP_TIMEOUT_EXTRACT_SEC).
+    if not allow_openai and db is not None and _package_needs_extraction(db, opp):
         return {
             "ok": True,
             "action": ACTION_DUAL_PASS,
             "queued": True,
-            "deferred_large_package": True,
-            "pages_total": prior_pages,
-            "soft_cap": OPENAI_FIRST_PASS_PAGE_SOFT_CAP,
-            "skipped": "deferred_large_package_awaiting_size_ordered_openai",
+            "skipped": "awaiting_document_extraction",
         }
 
     pkg, pages, prep = _load_package_pages(db, opp)
@@ -11555,29 +12123,10 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
     raw_prep["dual_pass"] = existing
     opp.raw_evidence = raw_prep
 
-    # After first prep measurement: OpenAI lane yields large unread packages so
-    # smaller eligible seats can spend. Free lane continues deterministic assist.
     try:
         measured_pages = int(prep.get("pages_total") or 0)
     except (TypeError, ValueError):
         measured_pages = 0
-    if (
-        allow_openai
-        and not review_done
-        and not mid_openai
-        and measured_pages > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
-        and int(cov_early.get("pages_analyzed") or 0) <= 0
-    ):
-        return {
-            "ok": True,
-            "action": ACTION_DUAL_PASS,
-            "queued": True,
-            "deferred_large_package": True,
-            "pages_total": measured_pages,
-            "prep_persisted": True,
-            "soft_cap": OPENAI_FIRST_PASS_PAGE_SOFT_CAP,
-            "skipped": "deferred_large_package_prep_persisted",
-        }
 
     # Stale download stamps with no durable blob → truncated excerpt only.
     # Re-queue docs instead of looping dual with package_prep_truncated.
@@ -11817,6 +12366,13 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
                 "profile_extracted": True,
                 "paused": prof.get("paused"),
             }
+        # Controlled resumable segmented analysis for packages >40 pages:
+        # process bounded segment batches per turn so large packages (40–1000+
+        # pages) advance cleanly across step/budget boundaries without starving
+        # smaller packages or ever declaring completion prematurely.
+        is_large_pkg = measured_pages > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
+        batch_cap = OPENAI_LARGE_PACKAGE_SEGMENTS_PER_RUN if is_large_pkg else None
+        opp_lease_id = str(getattr(opp, "id", "") or "")
         result = run_dual_pass_on_text_pages(
             identity_key=str(opp.external_key or opp.id),
             solicitation_number=opp.solicitation_number,
@@ -11825,18 +12381,55 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             db=db,
             user_id=None,
             max_segments=None,
+            max_segments_per_run=batch_cap,
+            max_wall_sec=OPENAI_STEP_WALL_BUDGET_SEC,
             package_prep=prep,
+            lease_renew_cb=(
+                (lambda: renew_opportunity_work(opp_lease_id, lane="openai_dual", ttl_sec=300.0))
+                if opp_lease_id
+                else None
+            ),
         )
         raw = _raw(opp)
         coverage = result.get("coverage") if isinstance(result.get("coverage"), dict) else {}
         prior = dict(raw.get("dual_pass") or {})
+        in_progress = bool(result.get("in_progress"))
+        reconciliation_ok = (
+            bool(result["reconciliation_complete"])
+            if "reconciliation_complete" in result
+            else (bool(coverage.get("complete_document_review")) and not in_progress)
+        )
         dual_record = {
             "ok": bool(result.get("ok", True)),
-            # Bid-readiness completeness (all requirements verified) stays strict.
+            # Bid-readiness completeness (all segments + reconciliation + requirements verified).
             "complete": bool(coverage.get("complete_document_review")),
+            "in_progress": in_progress,
+            "segments_processed": result.get("segments_processed"),
+            "segments_total": result.get("segments_total"),
+            "segments_remaining": result.get("segments_remaining"),
+            "reconciliation_complete": reconciliation_ok,
+            "pass2_mode": result.get("pass2_mode"),
+            "pass2_segments_run": result.get("pass2_segments_run"),
+            "pass2_segments_waived": result.get("pass2_segments_waived"),
+            "genuine_full_dual_pass": bool(result.get("genuine_full_dual_pass")),
+            "ambiguous_api_quarantine": bool(result.get("ambiguous_api_quarantine")),
+            "cost_estimate": result.get("cost_estimate"),
+            "discrepancies": result.get("discrepancies") or [],
+            "product_identifiers": result.get("product_identifiers") or prior.get("product_identifiers") or [],
+            "quantities": result.get("quantities") or prior.get("quantities") or [],
             "summary": {
                 k: result.get(k)
-                for k in ("coverage", "findings_count", "budget", "paused", "complete")
+                for k in (
+                    "coverage",
+                    "findings_count",
+                    "budget",
+                    "paused",
+                    "complete",
+                    "in_progress",
+                    "segments_processed",
+                    "segments_total",
+                    "segments_remaining",
+                )
                 if k in result
             },
             "coverage": coverage,
@@ -11852,7 +12445,12 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "critical_requirements": result.get("critical_requirements") or prior.get("critical_requirements") or {},
             "deterministic_buying_profile": result.get("deterministic_buying_profile"),
             "document_understanding_method": "openai_dual_pass",
-            "actual_cost_usd": float(result.get("actual_cost_usd") or 0),
+            "actual_cost_usd": round(
+                float(prior.get("actual_cost_usd") or 0) + float(result.get("actual_cost_usd") or 0),
+                6,
+            )
+            if in_progress or prior.get("in_progress")
+            else float(result.get("actual_cost_usd") or 0),
             # Reused segments bill 0 this run; keep the tokens of the read that paid.
             "input_tokens": result.get("input_tokens") or prior.get("input_tokens"),
             "output_tokens": result.get("output_tokens") or prior.get("output_tokens"),
@@ -11864,7 +12462,7 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "analyzed_at": _utc(),
             "at": _utc(),
         }
-        if not result.get("paused"):
+        if not result.get("paused") and not in_progress:
             dual_record["line_item_profile_attempted_at"] = _utc()
         # Normalize award/shipping so research-complete does not false-fail on
         # LPTA aliases / FOB-destination-without-freight. Never keep
@@ -11906,9 +12504,19 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
         ]
         if not usable_lines:
             dual_record["line_items_complete"] = False
-        # Owner prerequisite: documents pushed through OpenAI (both passes, all pages).
-        dual_record["review_complete"] = _dual_review_complete(dual_record)
-        if result.get("paused") or result.get("budget_exhausted") or prep.get("truncated"):
+        # Owner prerequisite: ALL segments analyzed AND reconciled (never partial).
+        dual_record["review_complete"] = (
+            False
+            if (in_progress or not dual_record.get("reconciliation_complete"))
+            else _dual_review_complete(dual_record)
+        )
+        if (
+            in_progress
+            or result.get("paused")
+            or result.get("budget_exhausted")
+            or prep.get("truncated")
+            or result.get("error")
+        ):
             dual_record["complete"] = False
             dual_record["review_complete"] = False
             dual_record["queued_for_budget"] = bool(
@@ -11926,10 +12534,15 @@ def _step_dual_pass(db: Session, opp: Opportunity, *, allow_openai: bool) -> dic
             "action": ACTION_DUAL_PASS,
             "result_ok": result.get("ok"),
             "paused": result.get("paused"),
+            "in_progress": in_progress,
+            "queued": bool(in_progress or result.get("paused")),
             "complete": bool(dual_record["review_complete"]),
             "actual_cost_usd": dual_record.get("actual_cost_usd"),
             "pages_total": (coverage or {}).get("pages_total"),
             "pages_analyzed": (coverage or {}).get("pages_analyzed"),
+            "segments_processed": result.get("segments_processed"),
+            "segments_total": result.get("segments_total"),
+            "segments_remaining": result.get("segments_remaining"),
         }
     except Exception as exc:  # noqa: BLE001
         raw = _raw(opp)
@@ -12074,7 +12687,13 @@ def advance_one(
             "skipped": "awaiting_title_wheelhouse_screen",
         }
 
-    if get_settings().four_phase_research_enabled:
+    # Free worth_reviewing_gate steps must NOT enter four-phase document
+    # extraction under STEP_TIMEOUT_FREE_SEC (20s) — that caused recurring
+    # 20s timeouts on packages like 15BBNF27R0000001.
+    _pre_ladder = decide_next_action(opp)
+    if get_settings().four_phase_research_enabled and not (
+        not allow_openai and _pre_ladder == ACTION_WORTH_GATE
+    ):
         from m3.research.case_flow import advance_four_phase
 
         four = advance_four_phase(db, opp, allow_openai=allow_openai)
@@ -12801,12 +13420,25 @@ def run_auto_pipeline_pass(
             -(o.updated_at.timestamp() if o.updated_at else 0),
         )
 
-    rows = sorted(rows, key=_priority)
+    if allow_openai:
+        rows = select_fair_openai_dual_queue(rows, priority_fn=_priority)
+    else:
+        rows = sorted(rows, key=_priority)
     advanced = 0
     details: list[dict[str, Any]] = []
     focused = 0
     timed_out = False
-    for opp in rows:
+    for scan_i, opp in enumerate(rows):
+        if scan_i > 0 and scan_i % 50 == 0:
+            try:
+                from m3.research.drain_watchdog import beat as _scan_beat
+
+                _scan_beat(
+                    "pipeline_scan",
+                    f"scanned={scan_i}/{len(rows)} focused={focused} oai={allow_openai}",
+                )
+            except Exception:
+                pass
         if stop_at_monotonic is not None and _time.monotonic() >= float(stop_at_monotonic):
             timed_out = True
             break
@@ -12889,23 +13521,11 @@ def run_auto_pipeline_pass(
                     continue
             else:
                 continue
-        # Do not spend OpenAI focus slots on parked / reused / exhausted duals.
+        # Do not spend OpenAI focus slots on parked / reused / incomplete-extract duals.
+        # Large packages (>40p) are NO LONGER indefinitely deferred — they advance
+        # via controlled resumable segment batches interleaved fairly with small packages.
         if allow_openai and first_action == ACTION_DUAL_PASS:
             if not _dual_openai_focus_eligible(raw):
-                continue
-            # Prefer seats already prepared under the soft page cap; leave large
-            # unread packages for free-lane prep (or later size-ordered passes).
-            dual_f = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
-            cov_f = dual_f.get("coverage") if isinstance(dual_f.get("coverage"), dict) else {}
-            pages_f = _persisted_prep_pages_total(raw)
-            mid_f = int(cov_f.get("pages_analyzed") or 0) > 0
-            if (
-                pages_f > OPENAI_FIRST_PASS_PAGE_SOFT_CAP
-                and not mid_f
-                and not _dual_review_complete(dual_f)
-                and not raw.get("finish_line_priority")
-                and not raw.get("high_value_priority")
-            ):
                 continue
         # Free/commercial lanes: retire exhausted hist in-place (do not skip and
         # leave next_action=historical_pricing forever — acceptance 2026-12-15).

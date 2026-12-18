@@ -2,15 +2,141 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
+import json
 import os
 import re
+import tempfile
 import threading
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from m3.research.http_util import fetch_text
+
+# Bump whenever extraction logic (OCR page preservation, docx/xlsx limits,
+# form-field handling) changes so cached extracted text automatically refreshes.
+EXTRACTION_VERSION = "doc_extract_v2_20261218"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def extraction_cache_dir() -> Path:
+    from m3.config import get_settings
+
+    root = get_settings().data_root() / "extracted_doc_cache"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def extraction_cache_path(
+    content_hash: str, *, version: str | None = None
+) -> Path:
+    ver = str(version or EXTRACTION_VERSION)
+    h = re.sub(r"[^a-fA-F0-9]", "", str(content_hash or "")).lower()
+    if len(h) < 8:
+        h = hashlib.sha256(str(content_hash or "").encode("utf-8")).hexdigest()
+    ver_safe = re.sub(r"[^A-Za-z0-9._-]", "_", ver)
+    sub = extraction_cache_dir() / h[:2] / h[2:4]
+    sub.mkdir(parents=True, exist_ok=True)
+    return sub / f"{h}_{ver_safe}.json.gz"
+
+
+def load_extracted_document_cache(
+    content_hash: str, *, version: str | None = None
+) -> dict[str, Any] | None:
+    """Load persisted extracted pages if hash + extraction_version match."""
+    if not content_hash:
+        return None
+    ver = str(version or EXTRACTION_VERSION)
+    path = extraction_cache_path(content_hash, version=ver)
+    if not path.is_file():
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("content_hash") or "") != str(content_hash):
+            return None
+        if str(data.get("extraction_version") or "") != ver:
+            return None
+        raw_pages = data.get("pages")
+        if not isinstance(raw_pages, dict):
+            return None
+        pages: dict[int, str] = {}
+        for k, v in raw_pages.items():
+            try:
+                pages[int(k)] = str(v or "")
+            except (TypeError, ValueError):
+                continue
+        out = dict(data)
+        out["pages"] = pages
+        out["cache_hit"] = True
+        return out
+    except Exception:
+        return None
+
+
+def _is_transient_extraction_failure(result: dict[str, Any]) -> bool:
+    method = str(result.get("method") or "").lower()
+    if method.startswith("extract_error:") or method.startswith("load_error:"):
+        return True
+    ocr_meta = result.get("ocr_meta") if isinstance(result.get("ocr_meta"), dict) else {}
+    reason = str(ocr_meta.get("reason") or result.get("reason") or "").lower()
+    if reason in {
+        "pypdfium2_not_installed",
+        "pytesseract_or_pillow_not_installed",
+    } or reason.startswith("ocr_error:"):
+        return True
+    if ocr_meta.get("error"):
+        return True
+    return False
+
+
+def save_extracted_document_cache(
+    content_hash: str,
+    payload: dict[str, Any],
+    *,
+    version: str | None = None,
+) -> Path | None:
+    """Atomically persist extracted pages keyed by content_hash + version."""
+    if not content_hash or not isinstance(payload, dict):
+        return None
+    if _is_transient_extraction_failure(payload):
+        return None
+    ver = str(version or EXTRACTION_VERSION)
+    path = extraction_cache_path(content_hash, version=ver)
+    pages_raw = payload.get("pages") if isinstance(payload.get("pages"), dict) else {}
+    serializable = {
+        **payload,
+        "content_hash": str(content_hash),
+        "extraction_version": ver,
+        "pages": {str(int(k)): str(v or "") for k, v in sorted(pages_raw.items(), key=lambda kv: int(kv[0]))},
+        "cached_at": _utc_now_iso(),
+    }
+    serializable.pop("cache_hit", None)
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".ext_", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        os.close(fd)
+        with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as fh:
+            json.dump(serializable, fh, ensure_ascii=False)
+        os.replace(tmp_path, path)
+        return path
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return None
 
 
 def _clean(text: str, limit: int = 12000) -> str:
@@ -233,13 +359,15 @@ def extract_pdf_pages_for_analysis(
     data: bytes,
     *,
     allow_ocr: bool = True,
-    ocr_max_pages: int = 40,
+    ocr_max_pages: int | None = None,
     timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
     """Split a PDF into 1-indexed page texts for OpenAI dual-pass.
 
     Does not apply a silent character ceiling. Page/OCR limits are reported in
     ``meta`` so incomplete extraction remains a blocker, never a silent pass.
+    Preserves exact 1-indexed page numbering across both text-extracted and
+    OCR-extracted (including hybrid) PDFs.
     """
     content_hash = hashlib.sha256(data).hexdigest()
     pages: dict[int, str] = {}
@@ -248,6 +376,7 @@ def extract_pdf_pages_for_analysis(
     ocr_meta: dict[str, Any] = {}
     pdf_page_count: int | None = None
     truncated_pages = False
+    pages_ocr_count = 0
 
     try:
         from pypdf import PdfReader
@@ -265,8 +394,11 @@ def extract_pdf_pages_for_analysis(
         text = ""
         method = f"extract_error:{type(exc).__name__}"
 
-    # Prefer form-feed page breaks; else keep a single blob as page 1.
+    # Prefer form-feed page breaks; drop trailing empty artifact produced by
+    # pdfminer's trailing '\f' when pdf_page_count matches len(parts) - 1.
     parts = [p for p in (text or "").split("\f")]
+    if pdf_page_count and len(parts) == pdf_page_count + 1 and not parts[-1].strip():
+        parts = parts[:-1]
     if len(parts) == 1 and pdf_page_count and pdf_page_count > 1:
         # No form feeds — fall back to per-page extract when available.
         try:
@@ -291,39 +423,108 @@ def extract_pdf_pages_for_analysis(
         try:
             from m3.research.extract_fields import ocr_pdf_bytes
 
-            ocr = ocr_pdf_bytes(data, max_pages=max(1, int(ocr_max_pages)))
-            ocr_meta = {k: ocr.get(k) for k in ("pages_ocrd", "method", "reason") if k in (ocr or {})}
-            if ocr.get("ok") and ocr.get("text"):
-                ocr_parts = [p for p in str(ocr["text"]).split("\f") if p is not None]
-                if not ocr_parts:
-                    ocr_parts = [str(ocr["text"])]
-                pages = {i: _clean(p, limit=0) for i, p in enumerate(ocr_parts, start=1)}
+            ocr = ocr_pdf_bytes(
+                data,
+                max_pages=ocr_max_pages,
+                max_chars=None,
+                preserve_pages=True,
+            )
+            ocr_meta = {
+                k: ocr.get(k)
+                for k in ("pages_ocrd", "method", "reason", "truncated", "page_count")
+                if k in (ocr or {})
+            }
+            if pdf_page_count is None and int(ocr.get("page_count") or 0) > 0:
+                pdf_page_count = int(ocr.get("page_count") or 0)
+            ocr_pages = ocr.get("pages") if isinstance(ocr.get("pages"), dict) else {}
+            if ocr.get("ok") and (ocr_pages or ocr.get("text")):
+                if ocr_pages:
+                    pages = {int(k): _clean(str(v or ""), limit=0) for k, v in sorted(ocr_pages.items(), key=lambda kv: int(kv[0]))}
+                else:
+                    ocr_parts = [p for p in str(ocr["text"]).split("\f") if p is not None]
+                    if not ocr_parts:
+                        ocr_parts = [str(ocr["text"])]
+                    pages = {i: _clean(p, limit=0) for i, p in enumerate(ocr_parts, start=1)}
+                if form_blob and 1 in pages and "PDF_FORM_FIELDS" not in pages[1]:
+                    pages[1] = _clean(f"{pages[1]}\n{form_blob}", limit=0)
                 method = "ocr_fallback"
+                pages_ocr_count = int(ocr.get("pages_ocrd") or len(pages))
                 failed_pages = [i for i, v in pages.items() if not str(v).strip()]
-                if pdf_page_count and int(ocr.get("pages_ocrd") or 0) < pdf_page_count:
+                if ocr.get("truncated") or (pdf_page_count and pages_ocr_count < pdf_page_count):
                     truncated_pages = True
-                    for pno in range(int(ocr.get("pages_ocrd") or 0) + 1, pdf_page_count + 1):
+                    for pno in range(1, (pdf_page_count or pages_ocr_count) + 1):
                         if pno not in pages:
                             pages[pno] = ""
-                            failed_pages.append(pno)
+                            if pno not in failed_pages:
+                                failed_pages.append(pno)
         except Exception as ocr_exc:
             ocr_meta = {"error": type(ocr_exc).__name__}
+    elif (not thin) and allow_ocr and failed_pages:
+        # Hybrid PDF: some pages had embedded text and some were scanned images.
+        # OCR only the blank pages while preserving exact 1-indexed page numbers.
+        try:
+            from m3.research.extract_fields import ocr_pdf_bytes
+
+            ocr = ocr_pdf_bytes(
+                data,
+                max_pages=ocr_max_pages,
+                max_chars=None,
+                page_numbers=list(failed_pages),
+                preserve_pages=True,
+            )
+            ocr_pages = ocr.get("pages") if isinstance(ocr.get("pages"), dict) else {}
+            if ocr_pages:
+                ocr_meta = {
+                    k: ocr.get(k)
+                    for k in ("pages_ocrd", "method", "reason", "truncated")
+                    if k in (ocr or {})
+                }
+                recovered = 0
+                for pno, txt in ocr_pages.items():
+                    cleaned_p = _clean(str(txt or ""), limit=0)
+                    if cleaned_p:
+                        pages[int(pno)] = cleaned_p
+                        recovered += 1
+                pages_ocr_count = int(ocr.get("pages_ocrd") or 0)
+                if recovered > 0:
+                    method = f"{method}+ocr_hybrid"
+                failed_pages = [i for i, v in sorted(pages.items()) if not str(v).strip()]
+                if ocr.get("truncated"):
+                    truncated_pages = True
+        except Exception:
+            pass
 
     if pdf_page_count and len(pages) < pdf_page_count:
         truncated_pages = True
-        for pno in range(len(pages) + 1, pdf_page_count + 1):
+        for pno in range(1, pdf_page_count + 1):
             pages.setdefault(pno, "")
-            if pno not in failed_pages:
+            if not str(pages[pno]).strip() and pno not in failed_pages:
                 failed_pages.append(pno)
 
+    pages_extracted = sum(1 for v in pages.values() if str(v).strip())
+    page_count = pdf_page_count or len(pages)
+    if pages_extracted <= 0:
+        quality = "failed" if str(method).startswith("extract_error:") else "empty"
+    elif truncated_pages:
+        quality = "partial"
+    elif "hybrid" in str(method):
+        quality = "hybrid_ocr_complete"
+    elif str(method) == "ocr_fallback":
+        quality = "ocr_complete"
+    else:
+        quality = "complete"
+
     return {
-        "ok": bool(any(str(v).strip() for v in pages.values())),
+        "ok": bool(pages_extracted > 0),
         "pages": pages,
-        "page_count": pdf_page_count or len(pages),
-        "pages_extracted": sum(1 for v in pages.values() if str(v).strip()),
+        "page_count": page_count,
+        "pages_extracted": pages_extracted,
         "pages_failed": sorted(set(failed_pages)),
+        "pages_ocr_count": pages_ocr_count,
         "method": method,
         "content_hash": content_hash,
+        "extraction_version": EXTRACTION_VERSION,
+        "extraction_quality": quality,
         "truncated_pages": truncated_pages,
         "ocr_meta": ocr_meta,
         "char_count": sum(len(v) for v in pages.values()),
@@ -383,7 +584,12 @@ def extract_pdf_text(
         return {"ok": False, "reason": f"pdf_extract_error:{type(exc).__name__}", "text": "", "format": "pdf"}
 
 
-def extract_docx_text(data: bytes) -> dict[str, Any]:
+def extract_docx_text(data: bytes, *, max_chars: int | None = 12000) -> dict[str, Any]:
+    """Extract DOCX paragraphs and tables.
+
+    Pass ``max_chars=None`` (or ``0``) for full-document dual-pass analysis so
+    no solicitation requirement is silently truncated.
+    """
     try:
         import docx  # python-docx
 
@@ -392,7 +598,8 @@ def extract_docx_text(data: bytes) -> dict[str, Any]:
         for table in doc.tables:
             for row in table.rows:
                 parts.append(" | ".join(c.text for c in row.cells))
-        text = _clean("\n".join(parts))
+        limit = 0 if max_chars is None else int(max_chars)
+        text = _clean("\n".join(parts), limit=limit)
         return {"ok": bool(text), "text": text, "format": "docx", "reason": None if text else "empty_docx"}
     except Exception as exc:
         return {"ok": False, "reason": f"docx_extract_error:{type(exc).__name__}", "text": "", "format": "docx"}
@@ -457,7 +664,13 @@ def _schedule_row(
     return row
 
 
-def extract_xls_text(data: bytes) -> dict[str, Any]:
+def extract_xls_text(
+    data: bytes,
+    *,
+    max_chars: int | None = 40000,
+    max_rows_per_sheet: int | None = 400,
+    max_sheets: int | None = 8,
+) -> dict[str, Any]:
     """Extract legacy .xls cell text via xlrd. Never utf-8-decode OLE bytes."""
     try:
         import xlrd
@@ -471,12 +684,16 @@ def extract_xls_text(data: bytes) -> dict[str, Any]:
     try:
         book = xlrd.open_workbook(file_contents=data)
         parts: list[str] = []
+        sheet_pages: dict[int, str] = {}
         qty_lines: list[str] = []
         schedule_rows: list[dict[str, Any]] = []
-        for sheet in book.sheets()[:8]:
+        sheets = book.sheets() if max_sheets is None else book.sheets()[:max_sheets]
+        for s_idx, sheet in enumerate(sheets, start=1):
+            sheet_parts: list[str] = [f"[worksheet:{sheet.name}]"]
             parts.append(f"[worksheet:{sheet.name}]")
             header_idx: dict[str, int] = {}
-            for r in range(min(int(sheet.nrows), 400)):
+            nrows = int(sheet.nrows) if max_rows_per_sheet is None else min(int(sheet.nrows), int(max_rows_per_sheet))
+            for r in range(nrows):
                 cells: list[Any] = []
                 for c in range(int(sheet.ncols)):
                     val = sheet.cell_value(r, c)
@@ -501,7 +718,9 @@ def extract_xls_text(data: bytes) -> dict[str, Any]:
                         )
                     ):
                         header_idx = mapped
-                parts.append(" | ".join(nonempty))
+                row_line = " | ".join(nonempty)
+                parts.append(row_line)
+                sheet_parts.append(row_line)
                 if "quantity" in header_idx:
                     qcell = cells[header_idx["quantity"]] if header_idx["quantity"] < len(cells) else None
                     if qcell is not None and re.search(r"^\s*[\d,]+(?:\.\d+)?\s*$", str(qcell)):
@@ -532,6 +751,10 @@ def extract_xls_text(data: bytes) -> dict[str, Any]:
                                     bag_weight=bag_w,
                                 )
                             )
+            sheet_text = "\n".join(sheet_parts).replace("\x00", "")
+            sheet_text = "".join(ch for ch in sheet_text if ch in "\n\t" or ord(ch) >= 32).strip()
+            if sheet_text:
+                sheet_pages[s_idx] = sheet_text
         schedule_summary = summarize_schedule_quantities(schedule_rows)
         if qty_lines:
             seen: set[str] = set()
@@ -549,11 +772,12 @@ def extract_xls_text(data: bytes) -> dict[str, Any]:
         raw = "\n".join(parts)
         text = (raw or "").replace("\x00", "")
         text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
-        if len(text) > 40000:
-            text = text[:40000]
+        if max_chars is not None and max_chars > 0 and len(text) > max_chars:
+            text = text[:max_chars]
         return {
             "ok": bool(text),
             "text": text,
+            "pages": sheet_pages or ({1: text} if text else {}),
             "format": "xls",
             "reason": None if text else "empty_xls",
             "quantity_lines": qty_lines[:80] if qty_lines else [],
@@ -569,27 +793,43 @@ def extract_xls_text(data: bytes) -> dict[str, Any]:
         }
 
 
-def extract_xlsx_text(data: bytes) -> dict[str, Any]:
+def extract_xlsx_text(
+    data: bytes,
+    *,
+    max_chars: int | None = 40000,
+    max_rows_per_sheet: int | None = 400,
+    max_sheets: int | None = 8,
+) -> dict[str, Any]:
     """Extract spreadsheet text preserving sheet/row structure for quantity schedules.
 
     Also emits affirmative Quantity: N lines when a Quantity / Estimated Usage
     column (with optional UoM) is present in pricing / bid-response sheets.
+    Pass ``max_chars=None, max_rows_per_sheet=None, max_sheets=None`` for
+    untruncated full-document dual-pass analysis.
     """
     # Legacy BIFF .xls must not go through openpyxl / utf-8 decode.
     if data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return extract_xls_text(data)
+        return extract_xls_text(
+            data,
+            max_chars=max_chars,
+            max_rows_per_sheet=max_rows_per_sheet,
+            max_sheets=max_sheets,
+        )
     try:
         import openpyxl
 
         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         parts: list[str] = []
+        sheet_pages: dict[int, str] = {}
         qty_lines: list[str] = []
         schedule_rows: list[dict[str, Any]] = []
-        for ws in wb.worksheets[:8]:
+        sheets = wb.worksheets if max_sheets is None else wb.worksheets[:max_sheets]
+        for s_idx, ws in enumerate(sheets, start=1):
+            sheet_parts: list[str] = [f"[worksheet:{ws.title}]"]
             parts.append(f"[worksheet:{ws.title}]")
             header_idx: dict[str, int] = {}
             for i, row in enumerate(ws.iter_rows(values_only=True)):
-                if i > 400:
+                if max_rows_per_sheet is not None and i > int(max_rows_per_sheet):
                     break
                 cells = list(row)
                 nonempty = [str(c) for c in cells if c is not None and str(c).strip()]
@@ -612,6 +852,7 @@ def extract_xlsx_text(data: bytes) -> dict[str, Any]:
                         header_idx = mapped
                 line = " | ".join(nonempty)
                 parts.append(line)
+                sheet_parts.append(line)
                 # Explicit Quantity / Estimated Usage column
                 if "quantity" in header_idx:
                     qcell = cells[header_idx["quantity"]] if header_idx["quantity"] < len(cells) else None
@@ -662,6 +903,10 @@ def extract_xlsx_text(data: bytes) -> dict[str, Any]:
                                 sheet=ws.title,
                             )
                         )
+            sheet_text = "\n".join(sheet_parts).replace("\x00", "")
+            sheet_text = "".join(ch for ch in sheet_text if ch in "\n\t" or ord(ch) >= 32).strip()
+            if sheet_text:
+                sheet_pages[s_idx] = sheet_text
         schedule_summary = summarize_schedule_quantities(schedule_rows)
         if qty_lines:
             # Deduplicate while preserving order
@@ -682,11 +927,12 @@ def extract_xlsx_text(data: bytes) -> dict[str, Any]:
         raw = "\n".join(parts)
         text = (raw or "").replace("\x00", "")
         text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
-        if len(text) > 40000:
-            text = text[:40000]
+        if max_chars is not None and max_chars > 0 and len(text) > max_chars:
+            text = text[:max_chars]
         return {
             "ok": bool(text),
             "text": text,
+            "pages": sheet_pages or ({1: text} if text else {}),
             "format": "xlsx",
             "reason": None if text else "empty_xlsx",
             "quantity_lines": qty_lines[:80] if qty_lines else [],
@@ -695,6 +941,172 @@ def extract_xlsx_text(data: bytes) -> dict[str, Any]:
         }
     except Exception as exc:
         return {"ok": False, "reason": f"xlsx_extract_error:{type(exc).__name__}", "text": "", "format": "xlsx"}
+
+
+def _detect_blob_kind_for_cache(filename: str, data: bytes) -> str:
+    low = (filename or "").lower()
+    if data[:4] == b"%PDF" or low.endswith(".pdf"):
+        return "pdf"
+    if data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        if low.endswith(".xls"):
+            return "xls"
+        return "ole_binary"
+    if data[:2] == b"PK":
+        if low.endswith(".xlsx") or b"xl/workbook.xml" in data[:8192]:
+            return "xlsx"
+        if low.endswith(".docx") or b"word/document.xml" in data[:8192]:
+            return "docx"
+        if low.endswith(".zip"):
+            return "zip"
+    if low.endswith(".xlsx"):
+        return "xlsx"
+    if low.endswith(".xls"):
+        return "xls"
+    if low.endswith(".docx"):
+        return "docx"
+    if low.endswith((".txt", ".csv", ".tsv")):
+        return "text"
+    if low.endswith((".html", ".htm")):
+        return "html"
+    return "unknown"
+
+
+def extract_document_pages_cached(
+    data: bytes,
+    *,
+    filename: str = "",
+    blob_kind: str | None = None,
+    allow_ocr: bool = True,
+    ocr_max_pages: int | None = None,
+    timeout_sec: float = 90.0,
+    force_refresh: bool = False,
+    version: str | None = None,
+) -> dict[str, Any]:
+    """Extract full 1-indexed pages with persistent content-hash + version cache.
+
+    - Keyed by SHA-256 of actual document bytes and ``version`` so any change to
+      document content or extraction logic automatically invalidates stale cache.
+    - Preserves original bytes untouched, exact 1-indexed page numbers, OCR
+      metadata, and extraction quality.
+    - Applies NO silent character ceiling on PDF/DOCX/XLSX/XLS text.
+    """
+    ver = str(version or EXTRACTION_VERSION)
+    content_hash = hashlib.sha256(data).hexdigest()
+    if not force_refresh:
+        cached = load_extracted_document_cache(content_hash, version=ver)
+        if cached is not None:
+            return cached
+
+    kind = (blob_kind or "").strip().lower()
+    if not kind or kind == "unknown":
+        kind = _detect_blob_kind_for_cache(filename, data)
+
+    result: dict[str, Any]
+    if kind == "pdf" or data[:4] == b"%PDF":
+        result = extract_pdf_pages_for_analysis(
+            data,
+            allow_ocr=allow_ocr,
+            ocr_max_pages=ocr_max_pages,
+            timeout_sec=timeout_sec,
+        )
+        result["blob_kind"] = "pdf"
+    elif kind in {"xlsx", "xls"}:
+        res = extract_xlsx_text(
+            data,
+            max_chars=None,
+            max_rows_per_sheet=None,
+            max_sheets=None,
+        )
+        pages_dict = res.get("pages") if isinstance(res.get("pages"), dict) else {}
+        if not pages_dict and str(res.get("text") or "").strip():
+            pages_dict = {1: str(res.get("text") or "")}
+        pages = {int(k): str(v or "") for k, v in sorted(pages_dict.items(), key=lambda kv: int(kv[0]))}
+        pages_ext = sum(1 for v in pages.values() if str(v).strip())
+        result = {
+            "ok": bool(res.get("ok") and pages_ext > 0),
+            "pages": pages,
+            "page_count": len(pages),
+            "pages_extracted": pages_ext,
+            "pages_failed": [k for k, v in pages.items() if not str(v).strip()],
+            "pages_ocr_count": 0,
+            "method": str(res.get("format") or kind),
+            "content_hash": content_hash,
+            "extraction_version": version,
+            "extraction_quality": "complete" if pages_ext > 0 else "empty",
+            "truncated_pages": False,
+            "ocr_meta": {},
+            "char_count": sum(len(v) for v in pages.values()),
+            "blob_kind": str(res.get("format") or kind),
+            "reason": res.get("reason"),
+        }
+    elif kind == "docx":
+        res = extract_docx_text(data, max_chars=None)
+        txt = str(res.get("text") or "").strip()
+        pages = {1: txt} if txt else {}
+        result = {
+            "ok": bool(res.get("ok") and txt),
+            "pages": pages,
+            "page_count": 1 if txt else 0,
+            "pages_extracted": 1 if txt else 0,
+            "pages_failed": [] if txt else [1],
+            "pages_ocr_count": 0,
+            "method": "docx",
+            "content_hash": content_hash,
+            "extraction_version": version,
+            "extraction_quality": "complete" if txt else "empty",
+            "truncated_pages": False,
+            "ocr_meta": {},
+            "char_count": len(txt),
+            "blob_kind": "docx",
+            "reason": res.get("reason"),
+        }
+    elif kind in {"text", "html"}:
+        decoded = data.decode("utf-8", errors="replace")
+        txt = extract_html_text(decoded) if kind == "html" else _clean(decoded, limit=0)
+        pages = {1: txt} if txt else {}
+        result = {
+            "ok": bool(txt),
+            "pages": pages,
+            "page_count": 1 if txt else 0,
+            "pages_extracted": 1 if txt else 0,
+            "pages_failed": [] if txt else [1],
+            "pages_ocr_count": 0,
+            "method": kind,
+            "content_hash": content_hash,
+            "extraction_version": version,
+            "extraction_quality": "complete" if txt else "empty",
+            "truncated_pages": False,
+            "ocr_meta": {},
+            "char_count": len(txt),
+            "blob_kind": kind,
+            "reason": None if txt else f"empty_{kind}",
+        }
+    else:
+        result = {
+            "ok": False,
+            "pages": {},
+            "page_count": 0,
+            "pages_extracted": 0,
+            "pages_failed": [],
+            "pages_ocr_count": 0,
+            "method": f"unsupported:{kind}",
+            "content_hash": content_hash,
+            "extraction_version": version,
+            "extraction_quality": "failed",
+            "truncated_pages": False,
+            "ocr_meta": {},
+            "char_count": 0,
+            "blob_kind": kind,
+            "reason": f"unsupported_format:{kind}",
+        }
+
+    result["content_hash"] = content_hash
+    result["extraction_version"] = ver
+    result["cache_hit"] = False
+    result["extracted_at"] = _utc_now_iso()
+    if result.get("ok") and not _is_transient_extraction_failure(result):
+        save_extracted_document_cache(content_hash, result, version=ver)
+    return result
 
 
 _UOM_WORDS = {
