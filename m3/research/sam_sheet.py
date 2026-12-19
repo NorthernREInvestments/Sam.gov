@@ -1147,6 +1147,21 @@ def run_batch_sheet_import_file(
             _last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
         except Exception:
             pass
+        # Automatically wake the canonical in-app Batch Orchestrator so Stages 2 -> 3 -> 4
+        # (attachment resumption -> prelim AI -> dual-pass comprehensive -> pricing/suppliers -> draft RFQs)
+        # run automatically with ZERO manual endpoint invocation required!
+        try:
+            from m3.research.batch_comprehensive import (
+                batch_orchestrator_enabled,
+                start_batch_orchestrator_loop,
+                wake_batch_orchestrator,
+            )
+
+            if batch_orchestrator_enabled():
+                start_batch_orchestrator_loop()
+                wake_batch_orchestrator(batch_id)
+        except Exception:
+            pass
         return summary
     finally:
         db.close()

@@ -74,6 +74,26 @@ def _watchdog_tick(
     check_drain: bool = True,
     check_lanes: bool = True,
 ) -> None:
+    # Option B isolation: when canonical Batch Pipeline Orchestrator is active,
+    # supervise ONLY the Batch Orchestrator (never revive legacy drain or parallel lanes!).
+    try:
+        from m3.research.batch_comprehensive import (
+            batch_orchestrator_enabled,
+            start_batch_orchestrator_loop,
+        )
+
+        if batch_orchestrator_enabled():
+            start_batch_orchestrator_loop()
+            with _WATCHDOG_LOCK:
+                _WATCHDOG_STATE["last_batch_orch_check_at"] = _utc()
+                _WATCHDOG_STATE["batch_orch_checks"] = int(_WATCHDOG_STATE.get("batch_orch_checks") or 0) + 1
+            return
+    except Exception as exc:  # noqa: BLE001
+        with _WATCHDOG_LOCK:
+            _WATCHDOG_STATE["last_error"] = f"batch_orch:{type(exc).__name__}:{exc}"[:200]
+        print(f"runtime_watchdog batch_orch_err={type(exc).__name__}:{exc}"[:180], flush=True)
+        return
+
     if check_drain:
         try:
             from m3.research.drain_watchdog import check_and_recover
@@ -149,9 +169,12 @@ def start_active_schedulers() -> dict[str, Any]:
     from m3.research.sam_sheet import start_sheet_import_worker
 
     settings = get_settings()
+    batch_orch_on = bool(getattr(settings, "batch_orchestrator_enabled", False))
     summary: dict[str, Any] = {
         "booted_at": _utc(),
         "nextbid_started": False,
+        "batch_orchestrator_started": False,
+        "legacy_research_isolated": batch_orch_on,
         "free_source_scheduler_started": False,
         "sam_scheduler_started": False,
         "parallel_lanes_started": False,
@@ -161,8 +184,8 @@ def start_active_schedulers() -> dict[str, Any]:
         "sheet_import_worker_started": False,
     }
 
-    # 1. NextBid killswitch enforcement — zero threads when locked or disabled.
-    if settings.nextbid_emergency_stop or not settings.nextbid_enabled:
+    # 1. NextBid killswitch enforcement — zero threads when locked, disabled, or Option B cutover active.
+    if batch_orch_on or settings.nextbid_emergency_stop or not settings.nextbid_enabled:
         engage_emergency_stop(reason="startup_emergency_stop_or_disabled")
         pause_scheduler(reason="startup_emergency_stop_or_disabled")
     elif emergency_stop_status().get("metered_calls_allowed"):
@@ -170,38 +193,44 @@ def start_active_schedulers() -> dict[str, Any]:
     else:
         pause_scheduler(reason="killswitch_engaged")
 
-    # 2. Start unified watchdog BEFORE lanes/schedulers so inner helpers see it active
+    # 2. Start unified watchdog BEFORE lanes/orchestrator so inner helpers see it active
     # and do not spawn redundant legacy watchdog threads.
     try:
         summary["unified_watchdog_started"] = bool(start_unified_watchdog())
     except Exception as exc:  # noqa: BLE001
         print(f"startup unified_watchdog failed: {type(exc).__name__}:{exc}", flush=True)
 
-    # 3. Active slot & audit schedulers (respecting schedule_policy enabled flags).
-    summary["free_source_scheduler_started"] = bool(start_free_source_daily_scheduler())
-    summary["sam_scheduler_started"] = bool(start_sam_daily_scheduler())
-    summary["quality_audit_started"] = bool(start_production_quality_audit_scheduler())
-
-    # 4. Supervised parallel lanes OR standalone auto-pipeline-drain (never both!).
-    lanes_on = False
-    try:
-        lanes_on = bool(parallel_lanes_enabled())
-        if lanes_on:
-            summary["parallel_lanes_started"] = bool(start_parallel_lanes())
-    except Exception as exc:  # noqa: BLE001
-        print(f"startup parallel_lanes failed: {type(exc).__name__}:{exc}", flush=True)
-
-    if not lanes_on:
-        summary["standalone_auto_pipeline_started"] = bool(start_auto_pipeline_scheduler())
-    else:
-        # Clear any orphan auto_pipeline run-lock left by a prior crash/deploy so
-        # parallel_lanes._funnel_loop starts draining cleanly immediately.
+    # 3. Option B Canonical Batch Pipeline Orchestrator (ISOLATES legacy research!)
+    if batch_orch_on:
         try:
-            from m3.research.scheduler_locks import release_run_lock
+            from m3.research.batch_comprehensive import start_batch_orchestrator_loop
 
-            release_run_lock("auto_pipeline")
-        except Exception:
-            pass
+            summary["batch_orchestrator_started"] = bool(start_batch_orchestrator_loop())
+        except Exception as exc:  # noqa: BLE001
+            print(f"startup batch_orchestrator failed: {type(exc).__name__}:{exc}", flush=True)
+    else:
+        # Legacy Wave S1 mode (only when batch_orchestrator_enabled=False):
+        summary["free_source_scheduler_started"] = bool(start_free_source_daily_scheduler())
+        summary["sam_scheduler_started"] = bool(start_sam_daily_scheduler())
+        summary["quality_audit_started"] = bool(start_production_quality_audit_scheduler())
+
+        lanes_on = False
+        try:
+            lanes_on = bool(parallel_lanes_enabled())
+            if lanes_on:
+                summary["parallel_lanes_started"] = bool(start_parallel_lanes())
+        except Exception as exc:  # noqa: BLE001
+            print(f"startup parallel_lanes failed: {type(exc).__name__}:{exc}", flush=True)
+
+        if not lanes_on:
+            summary["standalone_auto_pipeline_started"] = bool(start_auto_pipeline_scheduler())
+        else:
+            try:
+                from m3.research.scheduler_locks import release_run_lock
+
+                release_run_lock("auto_pipeline")
+            except Exception:
+                pass
 
     # 5. Sheet import worker — finishes queued uploads even if browser closes.
     try:
@@ -211,6 +240,8 @@ def start_active_schedulers() -> dict[str, Any]:
 
     print(
         "startup active_schedulers "
+        f"batch_orch={summary['batch_orchestrator_started']} "
+        f"legacy_isolated={summary['legacy_research_isolated']} "
         f"lanes={summary['parallel_lanes_started']} "
         f"standalone_drain={summary['standalone_auto_pipeline_started']} "
         f"sam={summary['sam_scheduler_started']} "

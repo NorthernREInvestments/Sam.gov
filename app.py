@@ -494,9 +494,25 @@ def healthz_detail():
         stage_age = ((parallel_lanes_status().get("status_file") or {}).get("stage_age")) or {}
     except Exception as exc:  # noqa: BLE001
         stage_age = {"error": f"{type(exc).__name__}:{exc}"[:120]}
+    batch_orchestrator: dict = {}
+    try:
+        from m3.research.batch_comprehensive import batch_orchestrator_status
+
+        batch_orchestrator = batch_orchestrator_status()
+    except Exception as exc:  # noqa: BLE001
+        batch_orchestrator = {"error": f"{type(exc).__name__}:{exc}"[:120]}
+    scheduler_summary: dict = {}
+    try:
+        from m3.research.scheduler import scheduler_runtime_summary
+
+        scheduler_summary = scheduler_runtime_summary()
+    except Exception as exc:  # noqa: BLE001
+        scheduler_summary = {"error": f"{type(exc).__name__}:{exc}"[:120]}
     return {
         "ok": True,
         "build": BUILD_ID,
+        "batch_orchestrator": batch_orchestrator,
+        "scheduler": scheduler_summary,
         "auto_pipeline": auto_pipeline,
         "quality_audit": quality_audit,
         "sam_pdf": sam_pdf,

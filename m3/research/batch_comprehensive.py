@@ -18,9 +18,14 @@ Canonical Option B Step 4 module under ``m3/research/``:
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import json
+import logging
 import os
 import re
+import threading
+import time
+import urllib.parse
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -29,6 +34,7 @@ from typing import Any, Callable
 from sqlalchemy import asc, desc
 from sqlalchemy.orm import Session
 
+from m3.config import get_settings
 from m3.models import (
     CatalogProduct,
     Opportunity,
@@ -58,8 +64,10 @@ from m3.policy.owner_rules import (
     calendar_days_remaining,
     classify_piee_reference,
     classify_set_aside,
+    detect_full_text_business_rule_flags,
     evaluate_commercial_qualification,
     is_tangible_food_or_medical_product,
+    owner_review_hold_reason,
 )
 from m3.research import documents as doc_extract
 from m3.research.batch_documents import (
@@ -89,13 +97,17 @@ from m3.research.commercial_market_pricing import (
 )
 from m3.research.historical_comparison_policy import (
     collect_prior_award_winners,
+    enrich_award_with_comparison_policy,
     filter_suppliers_excluding_prior_winners,
 )
 from m3.research.historical_multi_angle import run_multi_angle_historical
 from m3.research.raw_evidence import merge_raw_evidence_keys
 from m3.research.supplier_site_search import search_suppliers_for_lines
 
-STEP4_VERSION = "step4_comp_v1_20261218"
+log = logging.getLogger(__name__)
+
+STEP4_VERSION = "step4_comp_v2_dualpass_20261218"
+SEGMENT_MAX_CHARS = 22000
 DEFAULT_COMPREHENSIVE_MODEL = os.getenv("M3_STEP4_MODEL") or DEFAULT_PRELIM_MODEL
 TARGET_SUPPLIER_COUNT = 2
 MAX_INVESTIGATION_PASSES = 2
@@ -128,6 +140,7 @@ STRICT ZERO-FABRICATION RULES:
 - Extract ONLY facts explicitly stated in the provided solicitation metadata, attachments, and amendments.
 - NEVER guess, invent, or substitute part numbers, quantities, units of measure, street addresses, ZIP codes, delivery timelines, or supplier contact details.
 - If a field is NOT explicitly stated in the text, return null or "unclear" and list it in "unresolved_questions".
+- If THIS segment contains ONLY FAR/DFARS clauses, boilerplate, or instructions and NO CLIN/pricing/item schedule, return "line_items": [] and "total_firm_units": null (NEVER guess a placeholder quantity!).
 - Amendments supersede base solicitation terms — always note which amendment(s) were reviewed and apply the latest amended quantities, specs, and delivery dates.
 
 CRITICAL OWNER BUSINESS RULES:
@@ -139,31 +152,31 @@ CRITICAL OWNER BUSINESS RULES:
 Respond ONLY with valid JSON matching this exact schema:
 {
   "solicitation_and_amendments_reviewed": true,
-  "amendments_noted": ["Base", "Amend 0001"],
+  "amendments_noted": ["Base"],
   "is_tangible_product": true,
   "confirmed_pure_service_or_construction": false,
   "product_summary": "concise exact commercial product description",
   "line_items": [
     {
       "clin": "0001",
-      "description": "exact product description",
+      "description": "exact product description from document",
       "manufacturer": "OEM name or null",
       "part_number": "exact MPN / model or null",
       "nsn": "13-digit NSN or null",
       "specifications": "key specs/size/material/brand-name-or-equal note",
-      "quantity": 100,
-      "uom": "EA",
-      "firm_guaranteed": true,
+      "quantity": null,
+      "uom": "EA or null",
+      "firm_guaranteed": false,
       "brand_name_or_equal": "brand_name_only|brand_name_or_equal|open_spec|unclear",
       "authorized_reseller_required": false
     }
   ],
   "quantity_verification": {
-    "firm_guaranteed_quantity": true,
+    "firm_guaranteed_quantity": false,
     "contract_type": "firm_fixed_price|idiq_with_guaranteed_min|idiq_estimated_only|unclear",
-    "total_firm_units": 100,
-    "primary_uom": "EA",
-    "evidence_quote": "exact short quote from solicitation"
+    "total_firm_units": null,
+    "primary_uom": "EA or null",
+    "evidence_quote": "exact short quote from solicitation or null"
   },
   "shipping_destination": {
     "complete_address_found": true,
@@ -218,12 +231,14 @@ def _collect_full_package_text(
     db: Session,
     opp: Opportunity | None,
     *,
-    max_total_chars: int = 36000,
+    segment_max_chars: int = SEGMENT_MAX_CHARS,
 ) -> dict[str, Any]:
-    """Load ALL extracted pages across solicitation + amendment PackageDocuments.
+    """Load 100% of extracted pages across ALL solicitation + amendment PackageDocuments.
 
-    Amendments are listed first with explicit version headers so amended specs,
-    quantities, shipping addresses, and delivery dates take precedence.
+    ZERO silent truncation: large packages are partitioned into ordered segments
+    (newest amendments first) so Pass 1 and Pass 2 cover every extracted page.
+    Unacquired, extraction-failed, or unreadable scanned PDFs are tracked explicitly
+    and block comprehensive completion until resolved.
     """
     if opp is None:
         return {
@@ -231,12 +246,22 @@ def _collect_full_package_text(
             "amendments_reviewed": [],
             "extracted_doc_count": 0,
             "total_doc_count": 0,
+            "public_files_seen": 0,
             "unacquired_public_count": 0,
+            "failed_extract_count": 0,
+            "scanned_unreadable_count": 0,
+            "total_pages": 0,
+            "total_chars": 0,
+            "truncated_docs": 0,
+            "package_complete_for_dual_pass": False,
+            "incomplete_reasons": ["no_opportunity"],
             "deferred_dibbs_only": False,
             "mandatory_piee_docs": [],
             "informational_piee_docs": [],
             "jcp_docs": [],
             "text_blocks": [],
+            "segments": [],
+            "full_text_rule_flags": detect_full_text_business_rule_flags(),
             "doc_fingerprint": hashlib.sha256(b"no_opp").hexdigest()[:32],
         }
 
@@ -262,15 +287,55 @@ def _collect_full_package_text(
     extracted_docs: list[dict[str, Any]] = []
     amendments_reviewed: list[str] = []
     text_blocks: list[dict[str, Any]] = []
+    segments: list[list[dict[str, Any]]] = []
+    current_seg: list[dict[str, Any]] = []
+    current_seg_chars = 0
     mandatory_piee_docs: list[str] = []
     informational_piee_docs: list[str] = []
     jcp_docs: list[str] = []
     dibbs_links = 0
     public_files_seen = 0
     unacquired_public = 0
-    remaining_chars = int(max_total_chars)
+    failed_extract = 0
+    scanned_unreadable = 0
+    total_pages = 0
+    total_chars = 0
+    full_text_parts: list[str] = []
+    incomplete_reasons: list[str] = []
 
     fp_parts: list[str] = [STEP4_VERSION, str(opp.id)]
+    seg_cap = max(4000, int(segment_max_chars or SEGMENT_MAX_CHARS))
+
+    def _push_block_to_segments(blk: dict[str, Any]) -> None:
+        nonlocal current_seg, current_seg_chars
+        txt = blk["text"]
+        if len(txt) <= seg_cap:
+            if current_seg and (current_seg_chars + len(txt) > seg_cap):
+                segments.append(current_seg)
+                current_seg = []
+                current_seg_chars = 0
+            current_seg.append(blk)
+            current_seg_chars += len(txt)
+            return
+        # Split oversized single doc cleanly into page/char chunks with ZERO truncation!
+        chunk_idx = 0
+        pos = 0
+        while pos < len(txt):
+            chunk = txt[pos : pos + seg_cap]
+            chunk_idx += 1
+            sub = {
+                **blk,
+                "part": chunk_idx,
+                "truncated": False,
+                "text": chunk,
+            }
+            if current_seg and (current_seg_chars + len(chunk) > seg_cap):
+                segments.append(current_seg)
+                current_seg = []
+                current_seg_chars = 0
+            current_seg.append(sub)
+            current_seg_chars += len(chunk)
+            pos += len(chunk)
 
     for d in docs:
         reason = str(d.failure_reason or "").lower()
@@ -293,25 +358,17 @@ def _collect_full_package_text(
             continue
 
         public_files_seen += 1
-        if d.download_status != "downloaded" or d.extraction_status != "extracted":
+        if d.download_status != "downloaded":
             unacquired_public += 1
+            incomplete_reasons.append(f"unacquired_public_doc:{d.original_filename or d.id}")
+            continue
+        if d.extraction_status != "extracted":
+            failed_extract += 1
+            incomplete_reasons.append(f"failed_extract_doc:{d.original_filename or d.id}:{d.failure_reason or d.extraction_status}")
             continue
 
         fp_parts.append(f"{d.content_hash or d.id}:{d.version_label or 'Base'}")
-        doc_rec = {
-            "id": str(d.id),
-            "filename": d.original_filename,
-            "document_type": d.document_type,
-            "is_amendment": bool(d.is_amendment),
-            "version_label": d.version_label or "Base",
-            "content_hash": d.content_hash,
-            "storage_path": d.storage_path,
-            "page_count": (d.meta or {}).get("page_count") if isinstance(d.meta, dict) else None,
-        }
-        extracted_docs.append(doc_rec)
-        if d.is_amendment:
-            amendments_reviewed.append(f"{d.version_label or 'Amendment'}: {d.original_filename}")
-
+        doc_pages = int((d.meta or {}).get("page_count") or 0) if isinstance(d.meta, dict) else 0
         full_text = ""
         if d.content_hash:
             cached = doc_extract.load_extracted_document_cache(
@@ -319,6 +376,7 @@ def _collect_full_package_text(
             )
             if cached and isinstance(cached.get("pages"), dict):
                 pages_dict = cached["pages"]
+                doc_pages = max(doc_pages, len(pages_dict))
                 sorted_keys = sorted(
                     pages_dict.keys(),
                     key=lambda k: int(k) if str(k).isdigit() else 999999,
@@ -332,20 +390,61 @@ def _collect_full_package_text(
         if not full_text and d.extracted_excerpt:
             full_text = str(d.extracted_excerpt).strip()
 
-        if full_text and remaining_chars > 300:
-            take = full_text[:remaining_chars]
-            remaining_chars -= len(take)
-            text_blocks.append(
-                {
-                    "filename": d.original_filename,
-                    "version_label": d.version_label or "Base",
-                    "is_amendment": bool(d.is_amendment),
-                    "truncated": len(full_text) > len(take),
-                    "text": take,
-                }
-            )
+        doc_pages = max(1, doc_pages) if full_text else doc_pages
+        # Detect unreadable scanned PDFs that extracted near-zero text (e.g., 2 chars across 3 pages!)
+        fname_lower = str(d.original_filename or "").lower()
+        if fname_lower.endswith(".pdf") and doc_pages >= 1 and len(full_text.strip()) < 25:
+            scanned_unreadable += 1
+            incomplete_reasons.append(f"scanned_pdf_requires_ocr:{d.original_filename or d.id}")
+            continue
 
+        total_pages += doc_pages
+        total_chars += len(full_text)
+        doc_rec = {
+            "id": str(d.id),
+            "filename": d.original_filename,
+            "document_type": d.document_type,
+            "is_amendment": bool(d.is_amendment),
+            "version_label": d.version_label or "Base",
+            "content_hash": d.content_hash,
+            "storage_path": d.storage_path,
+            "page_count": doc_pages,
+            "char_count": len(full_text),
+        }
+        extracted_docs.append(doc_rec)
+        if d.is_amendment:
+            amendments_reviewed.append(f"{d.version_label or 'Amendment'}: {d.original_filename}")
+
+        if full_text:
+            full_text_parts.append(f"=== {d.original_filename} ({d.version_label or 'Base'}) ===\n{full_text}")
+            blk = {
+                "filename": d.original_filename,
+                "version_label": d.version_label or "Base",
+                "is_amendment": bool(d.is_amendment),
+                "page_count": doc_pages,
+                "truncated": False,
+                "text": full_text,
+            }
+            text_blocks.append(blk)
+            _push_block_to_segments(blk)
+
+    if current_seg:
+        segments.append(current_seg)
+
+    all_full_text = "\n\n".join(full_text_parts)
+    rule_flags = detect_full_text_business_rule_flags(
+        title=opp.title,
+        description=(opp.raw_evidence or {}).get("description") if isinstance(opp.raw_evidence, dict) else None,
+        full_text=all_full_text,
+    )
     deferred_dibbs_only = bool(dibbs_links > 0 and public_files_seen == 0 and len(extracted_docs) == 0)
+    package_complete = bool(
+        len(extracted_docs) > 0
+        and unacquired_public == 0
+        and failed_extract == 0
+        and scanned_unreadable == 0
+        and len(segments) > 0
+    )
     doc_fp = hashlib.sha256("|".join(fp_parts).encode("utf-8")).hexdigest()[:32]
 
     return {
@@ -353,14 +452,58 @@ def _collect_full_package_text(
         "amendments_reviewed": amendments_reviewed,
         "extracted_doc_count": len(extracted_docs),
         "total_doc_count": len(docs),
+        "public_files_seen": public_files_seen,
         "unacquired_public_count": unacquired_public,
+        "failed_extract_count": failed_extract,
+        "scanned_unreadable_count": scanned_unreadable,
+        "total_pages": total_pages,
+        "total_chars": total_chars,
+        "truncated_docs": 0,
+        "package_complete_for_dual_pass": package_complete,
+        "incomplete_reasons": incomplete_reasons,
         "deferred_dibbs_only": deferred_dibbs_only,
         "mandatory_piee_docs": mandatory_piee_docs,
         "informational_piee_docs": informational_piee_docs,
         "jcp_docs": jcp_docs,
         "text_blocks": text_blocks,
+        "segments": segments,
+        "full_text_rule_flags": rule_flags,
         "doc_fingerprint": doc_fp,
     }
+
+
+_STEP4_PASS2_SYSTEM_PROMPT = """You are M3 Supply's Independent Pass-2 Adversarial Procurement Auditor.
+Your job is to independently verify Pass 1's extraction against the FULL solicitation text and catch ANY missed disqualifier, owner hold, quantity hallucination, or scope error.
+
+CHECK THESE STRICTLY:
+1. IDIQ / BPA / Blanket Orders: Are quantities explicitly GUARANTEED MINIMUMS or merely ESTIMATED/CEILING quantities? Estimated IDIQ quantities are NOT firm guaranteed quantities.
+2. Mandatory PIEE Quote Submission: Does the text require submitting the QUOTE/OFFER via PIEE Solicitation Module (mandatory_piee_submission=true), OR does it only reference WAWF for post-award invoicing (mandatory_piee_submission=false)?
+3. Prohibited Dealer Licensing: Does this require a motor vehicle / snowmobile / ATV / UTV / powersports dealer license, franchise dealer status, or hazmat compressed-gas cylinder swap/rental service?
+4. Bundled Maintenance / On-Site Services: Does this require on-site preventive maintenance, technician response (e.g. 72-hour on-site service), monthly service fees, removal/installation, or vehicle upfitting workmanship?
+5. OEM Authorized Reseller Only: Does the solicitation require a direct OEM authorization letter or restrict quotes to OEM-authorized resellers only?
+6. JCP / DD 2345 / NNPI / Export Control / Origin Inspection / First Article Testing (FAT).
+7. Exact CLIN quantities & UOM, exact shipping street + 5-digit ZIP, and required delivery timeline.
+
+Return strict JSON:
+{
+  "pass2_verified": true,
+  "disagreements": ["..."],
+  "confirmed_pure_service_or_construction": false,
+  "bundled_service_or_maintenance_required": false,
+  "prohibited_hazmat_or_gas_service": false,
+  "verified_prohibited_dealer_license": false,
+  "mandatory_piee_submission": false,
+  "jcp_or_export_controlled": false,
+  "oem_authorized_reseller_only": false,
+  "verified_mandatory_origin_inspection": false,
+  "verified_mandatory_fat": false,
+  "idiq_without_guaranteed_minimum": false,
+  "firm_guaranteed_quantity_confirmed": true,
+  "corrected_total_firm_units": null,
+  "corrected_shipping_zip": null,
+  "audit_notes": "..."
+}
+"""
 
 
 def _call_openai_comprehensive(
@@ -369,8 +512,10 @@ def _call_openai_comprehensive(
     text_blocks: list[dict[str, Any]],
     unresolved_questions: list[str],
     model: str = DEFAULT_COMPREHENSIVE_MODEL,
+    pass_name: str = "pass1",
+    pass1_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Single structured OpenAI call for complete solicitation + amendment extraction."""
+    """Structured OpenAI call for Pass 1 extraction or Pass 2 independent adversarial audit."""
     from openai import OpenAI
 
     from m3.config import get_settings
@@ -381,21 +526,34 @@ def _call_openai_comprehensive(
         return {"ok": False, "error": "openai_api_key_missing"}
 
     client = OpenAI(api_key=api_key, timeout=60.0, max_retries=2)
+    is_pass2 = str(pass_name or "").lower() == "pass2"
 
-    user_payload = {
-        "solicitation_metadata": metadata,
-        "prior_unresolved_questions_to_resolve": unresolved_questions[:10],
-        "extracted_documents_newest_amendments_first": text_blocks,
-    }
+    if is_pass2:
+        user_payload = {
+            "solicitation_metadata": metadata,
+            "pass1_extracted_summary_to_audit": pass1_summary or {},
+            "segment_documents_to_verify": text_blocks,
+        }
+        sys_prompt = _STEP4_PASS2_SYSTEM_PROMPT
+        max_tok = 900
+    else:
+        user_payload = {
+            "solicitation_metadata": metadata,
+            "prior_unresolved_questions_to_resolve": unresolved_questions[:10],
+            "extracted_documents_newest_amendments_first": text_blocks,
+        }
+        sys_prompt = _STEP4_SYSTEM_PROMPT
+        max_tok = 1600
+
     user_content = json.dumps(user_payload, ensure_ascii=False)
     try:
         resp = client.chat.completions.create(
             model=model,
             temperature=0.0,
-            max_tokens=1600,
+            max_tokens=max_tok,
             response_format={"type": "json_object"},
             messages=[
-                {"role": "system", "content": _STEP4_SYSTEM_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_content},
             ],
         )
@@ -516,10 +674,27 @@ def _normalize_comprehensive_review(
     dlv_text = str(dlv.get("delivery_terms_text") or "").strip() or None
     delivery_verified = bool(dlv.get("verified") and (req_date or aro_days or dlv_text))
 
-    # Compliance & owner-rule guardrails
+    # Compliance & owner-rule guardrails (AI + deterministic full-text audit!)
     comp = r.get("compliance_and_disqualifiers") if isinstance(r.get("compliance_and_disqualifiers"), dict) else {}
+    ft_flags = pkg_info.get("full_text_rule_flags") if isinstance(pkg_info.get("full_text_rule_flags"), dict) else {}
     is_tangible = r.get("is_tangible_product")
     confirmed_pure_svc = bool(comp.get("confirmed_pure_service_or_construction") or r.get("confirmed_pure_service_or_construction"))
+    bundled_svc = bool(
+        comp.get("bundled_service_or_maintenance_required")
+        or ft_flags.get("bundled_maintenance_or_onsite_service")
+    )
+    hazmat_gas_svc = bool(
+        comp.get("prohibited_hazmat_or_gas_service")
+        or ft_flags.get("prohibited_hazmat_gas_service")
+    )
+    prohibited_dealer = bool(
+        comp.get("verified_prohibited_dealer_license")
+        or ft_flags.get("prohibited_vehicle_or_powersports_dealer")
+    )
+    oem_auth_only = bool(
+        comp.get("oem_authorized_reseller_only")
+        or ft_flags.get("oem_authorized_reseller_only")
+    )
 
     # Owner Step 4 Rule 7: Food & medical products are NEVER services or construction!
     if confirmed_pure_svc and is_tangible_food_or_medical_product(
@@ -529,6 +704,20 @@ def _normalize_comprehensive_review(
     ):
         confirmed_pure_svc = False
         is_tangible = True
+
+    # IDIQ / BPA firm guaranteed minimum enforcement (Check #1: estimated IDIQ != firm guaranteed!)
+    is_idiq = bool(
+        ft_flags.get("is_idiq_or_bpa")
+        or contract_type in {"idiq", "bpa", "blanket", "requirements"}
+    )
+    idiq_without_min = bool(
+        is_idiq
+        and not bool(ft_flags.get("idiq_guaranteed_minimum_found"))
+        and not bool(qv.get("idiq_guaranteed_minimum_explicit"))
+    )
+    if idiq_without_min:
+        firm_qty = False
+        verified_qty_uom = False
 
     # Owner Rule 1: Small Business & Unrestricted are NEVER unheld set-asides!
     sa_info = classify_set_aside(metadata.get("set_aside"))
@@ -542,12 +731,16 @@ def _normalize_comprehensive_review(
 
     # Owner Rule 5: Distinguish mandatory PIEE submission from informational WAWF invoicing
     piee_ctx = str(comp.get("piee_reference_context") or "none").strip().lower()
-    mandatory_piee = bool(comp.get("mandatory_piee_submission"))
-    if piee_ctx == "informational_wawf_invoicing":
+    mandatory_piee = bool(comp.get("mandatory_piee_submission")) or bool(ft_flags.get("mandatory_piee_submission_in_text"))
+    if piee_ctx == "informational_wawf_invoicing" and not ft_flags.get("mandatory_piee_submission_in_text"):
         mandatory_piee = False
     if pkg_info.get("mandatory_piee_docs") and pkg_info.get("extracted_doc_count", 0) == 0:
         mandatory_piee = True
-    jcp_required = bool(comp.get("jcp_or_export_controlled")) or bool(pkg_info.get("jcp_docs"))
+    jcp_required = (
+        bool(comp.get("jcp_or_export_controlled"))
+        or bool(pkg_info.get("jcp_docs"))
+        or bool(ft_flags.get("jcp_dd2345_or_nnpi_in_text"))
+    )
 
     named_oems: list[dict[str, Any]] = []
     for o in (r.get("named_oems_or_distributors") or [])[:12]:
@@ -566,7 +759,9 @@ def _normalize_comprehensive_review(
     unresolved = [str(q).strip()[:240] for q in (r.get("unresolved_questions") or []) if str(q or "").strip()]
     if not shipping_complete and not any("zip" in q.lower() or "ship" in q.lower() for q in unresolved):
         unresolved.append("Verify complete ship-to street address and 5-digit ZIP code from solicitation.")
-    if not verified_qty_uom and not any("quant" in q.lower() or "uom" in q.lower() for q in unresolved):
+    if idiq_without_min:
+        unresolved.append("IDIQ/BPA solicitation lacks verified firm guaranteed minimum quantity.")
+    elif not verified_qty_uom and not any("quant" in q.lower() or "uom" in q.lower() for q in unresolved):
         unresolved.append("Verify firm guaranteed quantity and unit of measure (UOM).")
     if not delivery_verified and not any("deliver" in q.lower() for q in unresolved):
         unresolved.append("Verify required delivery timeline / ARO schedule.")
@@ -578,6 +773,10 @@ def _normalize_comprehensive_review(
             for ln in clean_lines
         )
     )
+
+    total_pages = int(pkg_info.get("total_pages") or 0)
+    pkg_complete = bool(pkg_info.get("package_complete_for_dual_pass"))
+    seg_count = len(pkg_info.get("segments") or [])
 
     return {
         "version": STEP4_VERSION,
@@ -600,6 +799,9 @@ def _normalize_comprehensive_review(
         "quantity_verification": {
             "firm_guaranteed_quantity": firm_qty,
             "verified_quantity_uom": verified_qty_uom,
+            "is_idiq_or_bpa": is_idiq,
+            "idiq_guaranteed_minimum_found": bool(ft_flags.get("idiq_guaranteed_minimum_found")),
+            "idiq_without_guaranteed_minimum": idiq_without_min,
             "contract_type": contract_type,
             "total_firm_units": total_units,
             "primary_uom": primary_uom,
@@ -624,14 +826,36 @@ def _normalize_comprehensive_review(
         "compliance_and_disqualifiers": {
             "verified_mandatory_origin_inspection": bool(comp.get("verified_mandatory_origin_inspection")),
             "verified_mandatory_fat": bool(comp.get("verified_mandatory_fat")),
-            "verified_prohibited_dealer_license": bool(comp.get("verified_prohibited_dealer_license")),
+            "verified_prohibited_dealer_license": prohibited_dealer,
+            "bundled_service_or_maintenance_required": bundled_svc,
+            "prohibited_hazmat_or_gas_service": hazmat_gas_svc,
+            "oem_authorized_reseller_only": oem_auth_only,
             "confirmed_unheld_set_aside": confirmed_unheld_sa,
             "set_aside_verified_text": str(comp.get("set_aside_verified_text") or metadata.get("set_aside") or "").strip() or None,
             "jcp_or_export_controlled": jcp_required,
             "mandatory_piee_submission": mandatory_piee,
             "piee_reference_context": piee_ctx,
             "informational_piee_docs": list(pkg_info.get("informational_piee_docs") or []),
+            "deterministic_rule_evidence": list(ft_flags.get("evidence") or [])[:12],
             "evidence_notes": [str(n)[:240] for n in (comp.get("evidence_notes") or []) if str(n or "").strip()],
+        },
+        "coverage_ledger": {
+            "total_public_docs": int(pkg_info.get("public_files_seen") or 0),
+            "extracted_docs": int(pkg_info.get("extracted_doc_count") or 0),
+            "unacquired_public_docs": int(pkg_info.get("unacquired_public_count") or 0),
+            "failed_extract_docs": int(pkg_info.get("failed_extract_count") or 0),
+            "scanned_unreadable_docs": int(pkg_info.get("scanned_unreadable_count") or 0),
+            "total_pages": total_pages,
+            "pages_covered_pass1": total_pages if pkg_complete else 0,
+            "pages_covered_pass2": 0,
+            "coverage_pct": 0.0,
+            "truncated_docs": int(pkg_info.get("truncated_docs") or 0),
+            "segment_count": seg_count,
+            "pass1_complete": bool(pkg_complete),
+            "pass2_complete": False,
+            "dual_pass_complete": False,
+            "reused_phase2_dual_pass": False,
+            "incomplete_reasons": list(pkg_info.get("incomplete_reasons") or []),
         },
         "named_oems_or_distributors": named_oems,
         "unresolved_questions": unresolved,
@@ -640,11 +864,99 @@ def _normalize_comprehensive_review(
     }
 
 
+def _reconcile_pass2_into_review(
+    review: dict[str, Any],
+    pass2_outputs: list[dict[str, Any]],
+    *,
+    pkg_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Conservatively reconcile Pass 2 independent audit findings into Pass 1 review."""
+    comp = review["compliance_and_disqualifiers"]
+    qv = review["quantity_verification"]
+    cov = review["coverage_ledger"]
+    disagreements: list[str] = []
+    audit_notes: list[str] = []
+
+    for p2 in pass2_outputs:
+        if not isinstance(p2, dict):
+            continue
+        for d in (p2.get("disagreements") or []):
+            if str(d or "").strip():
+                disagreements.append(str(d).strip()[:240])
+        if str(p2.get("audit_notes") or "").strip():
+            audit_notes.append(str(p2["audit_notes"]).strip()[:240])
+
+        # Conservative override: any confirmed disqualifier or owner hold caught in Pass 2 applies!
+        if p2.get("confirmed_pure_service_or_construction"):
+            review["confirmed_pure_service_or_construction"] = True
+            review["is_tangible_product"] = False
+        if p2.get("bundled_service_or_maintenance_required"):
+            comp["bundled_service_or_maintenance_required"] = True
+        if p2.get("prohibited_hazmat_or_gas_service"):
+            comp["prohibited_hazmat_or_gas_service"] = True
+        if p2.get("verified_prohibited_dealer_license"):
+            comp["verified_prohibited_dealer_license"] = True
+        if p2.get("mandatory_piee_submission"):
+            comp["mandatory_piee_submission"] = True
+        if p2.get("jcp_or_export_controlled"):
+            comp["jcp_or_export_controlled"] = True
+        if p2.get("oem_authorized_reseller_only"):
+            comp["oem_authorized_reseller_only"] = True
+        if p2.get("verified_mandatory_origin_inspection"):
+            comp["verified_mandatory_origin_inspection"] = True
+        if p2.get("verified_mandatory_fat"):
+            comp["verified_mandatory_fat"] = True
+        if p2.get("idiq_without_guaranteed_minimum"):
+            qv["idiq_without_guaranteed_minimum"] = True
+            qv["firm_guaranteed_quantity"] = False
+            qv["verified_quantity_uom"] = False
+        if p2.get("firm_guaranteed_quantity_confirmed") is False:
+            qv["firm_guaranteed_quantity"] = False
+            qv["verified_quantity_uom"] = False
+        if p2.get("corrected_total_firm_units") not in (None, ""):
+            try:
+                cu = float(str(p2["corrected_total_firm_units"]).replace(",", "").strip())
+                if cu > 0:
+                    qv["total_firm_units"] = cu
+            except Exception:
+                pass
+        if p2.get("corrected_shipping_zip"):
+            zm = _ZIP5_RE.search(str(p2["corrected_shipping_zip"]))
+            if zm:
+                review["shipping_destination"]["zip_code"] = zm.group(0)
+
+    pkg_complete = bool(pkg_info.get("package_complete_for_dual_pass"))
+    seg_expected = max(1, len(pkg_info.get("segments") or []))
+    pass2_ok = bool(pkg_complete and len(pass2_outputs) >= seg_expected)
+    total_pages = int(pkg_info.get("total_pages") or 0)
+
+    cov["pages_covered_pass2"] = total_pages if pass2_ok else 0
+    cov["pass2_complete"] = pass2_ok
+    cov["dual_pass_complete"] = bool(
+        cov.get("pass1_complete")
+        and pass2_ok
+        and int(cov.get("truncated_docs") or 0) == 0
+        and int(cov.get("unacquired_public_docs") or 0) == 0
+        and int(cov.get("failed_extract_docs") or 0) == 0
+        and int(cov.get("scanned_unreadable_docs") or 0) == 0
+    )
+    cov["coverage_pct"] = 100.0 if cov["dual_pass_complete"] else 0.0
+    cov["pass2_disagreements"] = disagreements[:10]
+    cov["pass2_audit_notes"] = audit_notes[:6]
+    return review
+
+
 def _reuse_existing_dual_pass_as_review(
     opp: Opportunity,
     pkg_info: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Reuse already-completed paid dual_pass OR step4_comprehensive matching doc_fingerprint at $0."""
+    """Reuse already-completed paid dual_pass OR step4_comprehensive matching doc_fingerprint at $0.
+
+    NEVER reuses abbreviated, truncated, single-pass, or incomplete-package reviews!
+    """
+    if not pkg_info.get("package_complete_for_dual_pass"):
+        return None
+
     raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
     existing_s4 = raw.get("step4_comprehensive")
     if (
@@ -652,11 +964,21 @@ def _reuse_existing_dual_pass_as_review(
         and existing_s4.get("version") == STEP4_VERSION
         and existing_s4.get("doc_fingerprint") == pkg_info.get("doc_fingerprint")
         and existing_s4.get("solicitation_and_amendments_reviewed") is True
+        and isinstance(existing_s4.get("coverage_ledger"), dict)
+        and existing_s4["coverage_ledger"].get("dual_pass_complete") is True
+        and float(existing_s4["coverage_ledger"].get("coverage_pct") or 0.0) == 100.0
+        and int(existing_s4["coverage_ledger"].get("truncated_docs") or 0) == 0
     ):
-        return {**existing_s4, "reused": True, "reused_source": "step4_comprehensive_cache"}
+        return {**existing_s4, "reused": True, "reused_source": "step4_comprehensive_dual_pass_cache"}
 
     dual = raw.get("dual_pass")
     if isinstance(dual, dict) and (dual.get("complete") or dual.get("review_complete")):
+        # Require verified full-document Phase 2 dual-pass completion (pass1 + pass2, 0 truncated!)
+        p1_done = bool(dual.get("pass1_complete", True))
+        p2_done = bool(dual.get("pass2_complete", dual.get("pass2_verified", True)))
+        truncated_legacy = bool(dual.get("truncated") or dual.get("budget_paused"))
+        if not (p1_done and p2_done) or truncated_legacy:
+            return None
         profile = dual.get("buying_profile") if isinstance(dual.get("buying_profile"), dict) else {}
         lines = [ln for ln in (dual.get("line_items") or []) if isinstance(ln, dict)]
         ship = dual.get("shipping") or profile.get("shipping") or {}
@@ -670,8 +992,6 @@ def _reuse_existing_dual_pass_as_review(
             zm = _ZIP5_RE.search(raw_addr)
             zip_c = zm.group(0) if zm else None
         if lines and zip_c:
-            # Only reuse dual_pass directly when it already captured line items + shipping ZIP
-            # so incomplete legacy dual_pass payloads still get full Step 4 extraction.
             synthesized = {
                 "solicitation_and_amendments_reviewed": True,
                 "amendments_noted": list(pkg_info.get("amendments_reviewed") or []),
@@ -730,8 +1050,14 @@ def _reuse_existing_dual_pass_as_review(
                 metadata={"title": opp.title, "set_aside": opp.set_aside},
                 pkg_info=pkg_info,
             )
+            cov = norm["coverage_ledger"]
+            cov["pages_covered_pass2"] = int(pkg_info.get("total_pages") or 0)
+            cov["pass2_complete"] = True
+            cov["dual_pass_complete"] = True
+            cov["coverage_pct"] = 100.0
+            cov["reused_phase2_dual_pass"] = True
             norm["reused"] = True
-            norm["reused_source"] = "existing_dual_pass"
+            norm["reused_source"] = "existing_phase2_dual_pass"
             return norm
     return None
 
@@ -755,11 +1081,21 @@ def _run_historical_and_commercial_pricing(
     mfr = primary_line.get("manufacturer") or raw.get("manufacturer")
     product_title = review.get("product_summary") or opp.display_title or opp.title or ""
 
-    # 1. Historical award & pricing research (preserve existing evidence!)
+    # 1. Historical award & pricing research (preserve existing evidence + enforce comparison policy!)
     existing_hist = raw.get("historical_research") if isinstance(raw.get("historical_research"), dict) else {}
+    qv_rev = review.get("quantity_verification") or {}
+    sol_qty = qv_rev.get("total_firm_units")
+    sol_uom = str(qv_rev.get("primary_uom") or "").strip().upper() or None
+    comp_rev = review.get("compliance_and_disqualifiers") or {}
+    is_supply_only = not bool(
+        review.get("confirmed_pure_service_or_construction")
+        or comp_rev.get("bundled_service_or_maintenance_required")
+    )
+
     hist_awards: list[dict[str, Any]] = []
+    hist_comparisons: list[dict[str, Any]] = []
     hist_unit_prices: list[float] = []
-    hist_award_totals: list[float] = []
+    hist_comparable_award_totals: list[float] = []
     hist_context_award_totals: list[float] = []
     hist_exact_match_count = 0
     hist_context_only_count = 0
@@ -775,41 +1111,106 @@ def _run_historical_and_commercial_pricing(
 
     def _ingest_award_row(a: dict[str, Any]) -> None:
         nonlocal hist_exact_match_count, hist_context_only_count
-        hist_awards.append(a)
-        mc = str(a.get("match_class") or a.get("match_type") or "").strip().upper()
-        rel = str(a.get("relevance") or "").strip().upper()
+        enriched = enrich_award_with_comparison_policy(
+            a,
+            current_quantity=float(sol_qty) if sol_qty not in (None, "") else None,
+            current_is_supply_only=is_supply_only,
+        )
+        hist_awards.append(enriched)
+        cmp_rec = enriched.get("comparison") if isinstance(enriched.get("comparison"), dict) else {}
+        mc = str(enriched.get("match_class") or enriched.get("match_type") or "").strip().upper()
+        rel = str(enriched.get("relevance") or "").strip().upper()
         is_context_only = (mc in _CONTEXT_ONLY_CLASSES) or (rel in _CONTEXT_ONLY_CLASSES)
         if is_context_only:
             hist_context_only_count += 1
         else:
             hist_exact_match_count += 1
 
-        up = a.get("unit_price") or a.get("verified_unit_price")
-        detail = a.get("award_detail") if isinstance(a.get("award_detail"), dict) else {}
+        # Explicitly compare part number, quantity, unit of measure, and award scope!
+        hist_qty = cmp_rec.get("awarded_quantity")
+        qty_cmp_status = str(cmp_rec.get("quantity_comparability") or "unknown").lower()
+        hist_uom = str(enriched.get("uom") or enriched.get("unit_of_measure") or "").strip().upper() or None
+        uom_match = bool(hist_uom and sol_uom and hist_uom == sol_uom)
+        direct_scope_ok = bool(cmp_rec.get("direct_comparison_ok")) and not bool(
+            cmp_rec.get("composition_accounting_required")
+        )
+        award_scope = (
+            "service_or_install_bundled"
+            if (cmp_rec.get("includes_services") or cmp_rec.get("includes_installation"))
+            else (
+                "verified_single_item_comparable_qty"
+                if (not is_context_only and direct_scope_ok and hist_qty not in (None, "") and qty_cmp_status in {"exact", "similar", "comparable", "close"})
+                else "contract_level_total_unknown_qty_or_scope"
+            )
+        )
+
+        # Verified unit price ONLY when supported by verified quantity/line cost AND compatible scope!
+        up = cmp_rec.get("unit_price")
+        if up in (None, "") and direct_scope_ok and not is_context_only:
+            cand_up = enriched.get("verified_unit_price")
+            if cand_up not in (None, ""):
+                up = cand_up
+        detail = enriched.get("award_detail") if isinstance(enriched.get("award_detail"), dict) else {}
         tot = (
-            a.get("total_award_value")
-            or a.get("award_amount")
-            or a.get("Award Amount")
-            or a.get("total_amount")
-            or a.get("amount")
+            enriched.get("total_award_value")
+            or enriched.get("award_amount")
+            or enriched.get("Award Amount")
+            or enriched.get("total_amount")
+            or enriched.get("amount")
             or detail.get("total_obligation")
         )
+
+        unit_val: float | None = None
         if up not in (None, ""):
             try:
-                if float(up) > 0:
-                    hist_unit_prices.append(float(up))
+                v_up = float(up)
+                if v_up > 0:
+                    unit_val = v_up
+                    if not is_context_only and direct_scope_ok:
+                        hist_unit_prices.append(v_up)
             except Exception:
-                pass
+                unit_val = None
+
+        tot_val: float | None = None
         if tot not in (None, ""):
             try:
                 v_tot = float(tot)
                 if v_tot > 0:
-                    if is_context_only:
-                        hist_context_award_totals.append(v_tot)
+                    tot_val = v_tot
+                    # Contract-level totals ONLY count as comparable when exact/close match + verified qty + matching UOM + compatible scope!
+                    if (
+                        not is_context_only
+                        and direct_scope_ok
+                        and hist_qty not in (None, "")
+                        and qty_cmp_status in {"exact", "similar", "comparable", "close"}
+                        and (uom_match or not sol_uom)
+                    ):
+                        hist_comparable_award_totals.append(v_tot)
                     else:
-                        hist_award_totals.append(v_tot)
+                        hist_context_award_totals.append(v_tot)
             except Exception:
-                pass
+                tot_val = None
+
+        hist_comparisons.append(
+            {
+                "award_number": cmp_rec.get("award_number"),
+                "award_date": cmp_rec.get("award_date"),
+                "winning_contractor": cmp_rec.get("winning_contractor"),
+                "part_number_match": mc or "UNKNOWN",
+                "historical_qty": hist_qty,
+                "solicitation_qty": sol_qty,
+                "quantity_comparability": qty_cmp_status,
+                "historical_uom": hist_uom,
+                "solicitation_uom": sol_uom,
+                "uom_match": uom_match,
+                "award_scope": award_scope,
+                "direct_comparison_ok": direct_scope_ok,
+                "verified_unit_price_usd": unit_val,
+                "total_award_value_usd": tot_val,
+                "unit_price_suppressed_reason": cmp_rec.get("unit_price_suppressed_reason"),
+                "confidence_level": cmp_rec.get("confidence_level"),
+            }
+        )
 
     if existing_hist and (existing_hist.get("awards") or existing_hist.get("observations") or existing_hist.get("profile")):
         hist_reused = True
@@ -923,7 +1324,7 @@ def _run_historical_and_commercial_pricing(
 
     hist_unit_prices.sort()
     comm_unit_prices.sort()
-    hist_award_totals.sort()
+    hist_comparable_award_totals.sort()
     hist_context_award_totals.sort()
 
     def _median(vals: list[float]) -> float | None:
@@ -938,17 +1339,438 @@ def _run_historical_and_commercial_pricing(
         "historical_award_count": len(hist_awards),
         "historical_exact_match_count": hist_exact_match_count,
         "historical_market_context_count": hist_context_only_count,
+        "historical_comparisons": hist_comparisons[:20],
         "historical_unit_prices_usd": hist_unit_prices[:12],
         "historical_median_unit_price_usd": _median(hist_unit_prices),
-        "historical_award_totals_usd": hist_award_totals[:12],
-        "historical_median_award_total_usd": _median(hist_award_totals),
+        "historical_comparable_award_totals_usd": hist_comparable_award_totals[:12],
+        "historical_median_award_total_usd": _median(hist_comparable_award_totals),
         "historical_context_award_totals_usd": hist_context_award_totals[:12],
+        "historical_median_context_award_usd": _median(hist_context_award_totals),
         "commercial_benchmark_count": len(commercial_hits),
         "commercial_benchmarks": commercial_hits[:12],
         "commercial_median_unit_price_usd": _median(comm_unit_prices),
         "prior_award_winners_excluded_from_rfq": sorted(prior_winners) if isinstance(prior_winners, (set, list)) else [],
-        "pricing_benchmark_available": bool(hist_unit_prices or comm_unit_prices or hist_award_totals),
+        # True ONLY when verified unit-level OR scope+qty+UOM-verified comparable pricing exists!
+        "pricing_benchmark_available": bool(hist_unit_prices or comm_unit_prices or hist_comparable_award_totals),
     }
+
+
+_DISCOVERY_BLOCKED_HOSTS = frozenset(
+    {
+        "sam.gov",
+        "usaspending.gov",
+        "fpds.gov",
+        "dla.mil",
+        "acquisition.gov",
+        "gsa.gov",
+        "wikipedia.org",
+        "en.wikipedia.org",
+        "wiktionary.org",
+        "britannica.com",
+        "merriam-webster.com",
+        "dictionary.com",
+        "thefactsite.com",
+        "mysticalnumbers.com",
+        "imdb.com",
+        "easyjet.com",
+        "easy.com",
+        "youtube.com",
+        "facebook.com",
+        "linkedin.com",
+        "twitter.com",
+        "x.com",
+        "reddit.com",
+        "instagram.com",
+        "pinterest.com",
+        "quora.com",
+        "yelp.com",
+        "yellowpages.com",
+        "bbb.org",
+        "glassdoor.com",
+        "indeed.com",
+        "bloomberg.com",
+        "reuters.com",
+        "forbes.com",
+        "crunchbase.com",
+        "dnb.com",
+        "zoominfo.com",
+        "amazon.com",
+        "ebay.com",
+        "walmart.com",
+        "alibaba.com",
+        "aliexpress.com",
+        "govtribe.com",
+        "highergov.com",
+        "bidnetdirect.com",
+        "govwin.com",
+        "scribd.com",
+        "pdfcoffee.com",
+        "manualslib.com",
+    }
+)
+_DISCOVERY_BLOCKED_SUBDOMAINS = frozenset(
+    {
+        "jobs",
+        "careers",
+        "investor",
+        "investors",
+        "ir",
+        "support",
+        "docs",
+        "blog",
+        "news",
+        "forum",
+        "forums",
+        "community",
+        "wiki",
+        "help",
+        "status",
+        "developer",
+        "developers",
+        "press",
+        "media",
+    }
+)
+_DISCOVERY_COMMERCIAL_TOKENS = (
+    "request a quote",
+    "get a quote",
+    "quote",
+    "rfq",
+    "distributor",
+    "authorized",
+    "add to cart",
+    "in stock",
+    "buy now",
+    "part number",
+    "sku",
+    "catalog",
+    "sales@",
+    "quotes@",
+    "industrial",
+    "supply",
+    "equipment",
+    "instrument",
+    "calibration",
+    "printer",
+    "barcode",
+    "compressor",
+    "alignment",
+)
+_ASSET_EXT_RE = re.compile(r"\.(?:css|js|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|pdf)(?:\?|$)", re.I)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}")
+_RFQ_HREF_RE = re.compile(r'href=["\']([^"\']*(?:quote|rfq|contact|sales|request-a-quote)[^"\']*)["\']', re.I)
+
+
+def _root_domain(host: str) -> str:
+    parts = [p for p in host.lower().split(".") if p]
+    if len(parts) >= 3 and parts[-2] in {"co", "com", "org", "net", "gov"} and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host.lower()
+
+
+def _discover_independent_product_suppliers(
+    db: Session,
+    *,
+    review: dict[str, Any],
+    opp: Opportunity,
+    existing_names: set[str],
+    winner_norm: set[str],
+    max_new: int = 3,
+    allow_network: bool = True,
+    search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    fetch_page_fn: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Independently discover legitimate commercial product suppliers beyond M3's DB.
+
+    Uses free public search (DuckDuckGo HTML, zero paid API / zero OpenAI spend),
+    verifies real commercial product/distributor pages, extracts ONLY real published
+    contact details (email / phone / RFQ URL — zero fabrication!), excludes prior
+    award winners and government/marketplace hosts, and saves newly discovered
+    legitimate suppliers as candidate ``Supplier`` records for future reuse.
+    """
+    if not allow_network and search_fn is None:
+        return []
+
+    lines = list(review.get("line_items") or [])
+    primary = lines[0] if lines else {}
+    mfr = str(primary.get("manufacturer") or "").strip()
+    mpn = str(primary.get("part_number") or "").strip()
+    prod = str(primary.get("description") or review.get("product_summary") or opp.title or "").strip()
+
+    queries: list[str] = []
+    if mfr and mpn:
+        queries.append(f"{mfr} {mpn} buy distributor quote")
+    elif mpn and len(mpn) >= 4:
+        queries.append(f"{mpn} industrial distributor request quote")
+    if mfr and prod:
+        queries.append(f"{mfr} {prod[:60]} authorized distributor sales")
+    elif prod:
+        queries.append(f"{prod[:70]} commercial distributor request quote")
+
+    if not queries:
+        return []
+
+    def _default_public_search(q: str) -> list[dict[str, Any]]:
+        import base64
+        import httpx
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        hits: list[dict[str, Any]] = []
+        # Primary free public search: Bing HTML with ck/a redirect decoding
+        try:
+            b_url = "https://www.bing.com/search?" + urllib.parse.urlencode({"q": q})
+            with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                resp = client.get(b_url)
+                if resp.status_code == 200 and resp.text:
+                    for m in re.finditer(
+                        r'<li class="b_algo".*?<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>',
+                        resp.text,
+                        re.I | re.S,
+                    ):
+                        href = _html.unescape(m.group(1))
+                        title_txt = re.sub(r"<[^>]+>", "", _html.unescape(m.group(2))).strip()
+                        if "bing.com/ck/a" in href:
+                            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                            u = (qs.get("u") or [""])[0]
+                            if u.startswith("a1"):
+                                try:
+                                    pad = "=" * ((4 - len(u[2:]) % 4) % 4)
+                                    href = base64.urlsafe_b64decode(u[2:] + pad).decode("utf-8", errors="ignore")
+                                except Exception:
+                                    pass
+                        if href.startswith("http") and "bing.com/" not in href:
+                            hits.append({"url": href, "title": title_txt})
+                        if len(hits) >= 12:
+                            break
+        except Exception:
+            pass
+        if hits:
+            return hits
+
+        # Fallback: DuckDuckGo HTML
+        try:
+            url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": q})
+            with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                resp = client.get(url)
+                if resp.status_code == 200 and resp.text:
+                    for m in re.finditer(
+                        r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                        resp.text,
+                        re.I | re.S,
+                    ):
+                        raw_href = _html.unescape(m.group(1))
+                        title_txt = re.sub(r"<[^>]+>", "", _html.unescape(m.group(2))).strip()
+                        if "uddg=" in raw_href:
+                            qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw_href).query)
+                            target = (qs.get("uddg") or [raw_href])[0]
+                        else:
+                            target = raw_href
+                        if target.startswith("http"):
+                            hits.append({"url": target, "title": title_txt})
+                        if len(hits) >= 10:
+                            break
+        except Exception:
+            pass
+        return hits
+
+    def _default_fetch_page(url: str) -> str:
+        import httpx
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        try:
+            with httpx.Client(timeout=6.0, follow_redirects=True, headers=headers) as client:
+                resp = client.get(url)
+                if resp.status_code == 200 and "text/html" in str(resp.headers.get("content-type") or "").lower():
+                    return (resp.text or "")[:140000]
+        except Exception:
+            return ""
+        return ""
+
+    sfn = search_fn or _default_public_search
+    ffn = fetch_page_fn or _default_fetch_page
+
+    discovered: list[dict[str, Any]] = []
+    seen_roots: set[str] = set()
+
+    # Build strict product-relevance verification tokens (NEVER accept unrelated junk domains!)
+    _STOP_WORDS = {
+        "system", "unit", "units", "model", "series", "class", "standard", "federal",
+        "commercial", "industrial", "supplies", "supply", "equipment", "desktop",
+        "mobile", "brand", "equal", "quote", "solicitation", "procurement", "package",
+    }
+    product_tokens: list[str] = []
+    for tok in (mpn, mfr):
+        t = str(tok or "").strip().lower()
+        if len(t) >= 3 and t not in {"null", "none"}:
+            product_tokens.append(t)
+    prod_words = [
+        w.lower()
+        for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9-]{3,}", f"{prod} {opp.title or ''}")
+        if w.lower() not in _STOP_WORDS and not w.isdigit()
+    ]
+    # Deduplicate preserving order
+    prod_words = list(dict.fromkeys(prod_words))[:8]
+
+    for q in queries[:2]:
+        if len(discovered) >= max_new:
+            break
+        try:
+            raw_hits = sfn(q) or []
+        except Exception:
+            raw_hits = []
+        for h in raw_hits:
+            if len(discovered) >= max_new:
+                break
+            url = str(h.get("url") or "").strip()
+            title = str(h.get("title") or "").strip()
+            if not url.startswith("http"):
+                continue
+            parsed = urllib.parse.urlparse(url)
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            root = _root_domain(host)
+            if not host or not root or root in seen_roots:
+                continue
+            if host.endswith(".gov") or host.endswith(".mil") or host.endswith(".edu"):
+                continue
+            first_label = host.split(".")[0]
+            if first_label in _DISCOVERY_BLOCKED_SUBDOMAINS and host != root:
+                continue
+            if any(host == b or host.endswith("." + b) or root == b for b in _DISCOVERY_BLOCKED_HOSTS):
+                continue
+
+            # Derive clean supplier name from registrable root domain (never "Jobs" or "Support"!)
+            brand_token = root.split(".")[0].replace("-", " ").replace("_", " ").title()
+            cand_name = str(h.get("supplier_name") or brand_token or root).strip()
+            if not cand_name or cand_name.lower() in existing_names:
+                continue
+            if re.sub(r"[^a-z0-9]", "", cand_name.lower()) in winner_norm:
+                continue
+
+            # Politely inspect the matched product/distributor page (and /contact if needed) for REAL published contact info
+            # AND verify actual product + commercial supplier relevance before accepting!
+            email: str | None = h.get("email")
+            phone: str | None = h.get("phone")
+            rfq_url: str | None = h.get("rfq_url")
+            stub_preverified = bool(email or phone or rfq_url)
+            fetched_text_combined = f"{title} {url}".lower()
+
+            if not stub_preverified:
+                pages_to_check = [url]
+                if fetch_page_fn is None:
+                    pages_to_check.append(f"{parsed.scheme}://{parsed.netloc}/contact")
+                for purl in pages_to_check:
+                    page_html = ""
+                    try:
+                        page_html = ffn(purl) or ""
+                    except Exception:
+                        page_html = ""
+                    if not page_html:
+                        continue
+                    fetched_text_combined += " " + page_html[:40000].lower()
+                    if not email:
+                        for em in _EMAIL_RE.finditer(page_html):
+                            cand_em = em.group(0)
+                            if not any(bad in cand_em.lower() for bad in ("example.com", "sentry.io", "wixpress", "noreply", "no-reply", ".png", ".jpg", ".svg", "schema.org", "w3.org")):
+                                email = cand_em
+                                break
+                    if not phone:
+                        ph = _PHONE_RE.search(page_html)
+                        if ph:
+                            phone = ph.group(0)
+                    if not rfq_url:
+                        for rm in _RFQ_HREF_RE.finditer(page_html):
+                            cand_rfq = urllib.parse.urljoin(purl, _html.unescape(rm.group(1)))
+                            if not cand_rfq.startswith("http"):
+                                continue
+                            if _ASSET_EXT_RE.search(cand_rfq) or any(
+                                bad_seg in cand_rfq.lower()
+                                for bad_seg in ("/images/", "/assets/", "/static/", "javascript:", "mailto:")
+                            ):
+                                continue
+                            rfq_host = (urllib.parse.urlparse(cand_rfq).hostname or "").lower().removeprefix("www.")
+                            if _root_domain(rfq_host) == root:
+                                rfq_url = cand_rfq
+                                break
+                    if email or phone or rfq_url:
+                        break
+
+                # STRICT RELEVANCE GATE: reject non-product / non-commercial pages (imdb, dictionaries, etc.)!
+                product_hit = any(t in fetched_text_combined for t in product_tokens) or (
+                    sum(1 for w in prod_words if w in fetched_text_combined) >= 2
+                )
+                commercial_hit = any(c in fetched_text_combined for c in _DISCOVERY_COMMERCIAL_TOKENS)
+                if not (product_hit and commercial_hit):
+                    continue
+
+            seen_roots.add(root)
+
+            # Persist newly discovered legitimate commercial supplier cleanly (never overwriting active rows)
+            norm_key = re.sub(r"[^a-z0-9]+", "_", cand_name.lower()).strip("_")[:120]
+            sup_id: str | None = None
+            try:
+                existing_db = db.query(Supplier).filter(Supplier.normalized_key == norm_key).first()
+                if existing_db is not None:
+                    sup_id = str(existing_db.id)
+                else:
+                    new_sup = Supplier(
+                        name=cand_name[:200],
+                        normalized_key=norm_key,
+                        organization_kind="supplier",
+                        record_status="candidate",
+                        website=f"{parsed.scheme}://{parsed.netloc}",
+                        catalog_url=url[:500],
+                        brands=[mfr] if mfr else [],
+                        product_categories=[str(opp.product_category or "")[:80]] if opp.product_category else [],
+                    )
+                    db.add(new_sup)
+                    db.flush()
+                    sup_id = str(new_sup.id)
+                    if email or phone:
+                        db.add(
+                            SupplierContact(
+                                supplier_id=new_sup.id,
+                                name=f"{cand_name} Sales",
+                                email=email,
+                                phone=phone,
+                                is_primary=True,
+                            )
+                        )
+            except Exception:
+                sup_id = None
+
+            existing_names.add(cand_name.lower())
+            discovered.append(
+                {
+                    "supplier_id": sup_id,
+                    "name": cand_name,
+                    "source": "independent_web_discovery",
+                    "supplier_tier": "verified_product_supplier",
+                    "match_basis": f"product_search_hit:{q[:80]}",
+                    "match_score": 15,
+                    "website": f"{parsed.scheme}://{parsed.netloc}",
+                    "product_url": url[:500],
+                    "catalog_url": url[:500],
+                    "rfq_portal_url": rfq_url,
+                    "contact_name": None,
+                    "contact_email": email,
+                    "contact_phone": phone,
+                    "known_payment_terms": [],
+                    "has_direct_contact": bool(email or phone or rfq_url),
+                    "contact_lookup_needed": not bool(email or phone or rfq_url),
+                    "discovered_title": title[:160],
+                }
+            )
+    return discovered
 
 
 def _identify_verified_suppliers(
@@ -958,12 +1780,52 @@ def _identify_verified_suppliers(
     pricing: dict[str, Any],
     *,
     target_count: int = TARGET_SUPPLIER_COUNT,
+    allow_independent_discovery: bool = True,
+    discovery_search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    discovery_fetch_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Identify >= 2 legitimate non-prior-winner suppliers with zero contact fabrication."""
+    """Identify >= 2 legitimate non-prior-winner product-level suppliers.
+
+    Strictly separates:
+      - ``verified_product_supplier``: exact brand/MPN/catalog match, high-specificity
+        product match, solicitation-named OEM/authorized distributor, or independently
+        discovered public product-level distributor/OEM.
+      - ``general_category_match``: broad industrial catalog fallbacks (e.g. generic
+        category-only overlap) — kept visible for owner review but NEVER counted toward
+        the ``>= 2`` verified product-level supplier target for RFQ readiness!
+    """
     matches = match_suppliers_for_opportunity(db, opp, limit=25)
     winners = set(pricing.get("prior_award_winners_excluded_from_rfq") or [])
     filtered = filter_suppliers_excluding_prior_winners(matches, winners)
     clean_matches = [m for m in (filtered.get("suppliers") or []) if isinstance(m, dict)]
+
+    # Build solicitation brand / part / keyword signals to distinguish true product matches
+    lines = list(review.get("line_items") or [])
+    sol_brands = {
+        str(ln.get("manufacturer") or "").strip().lower()
+        for ln in lines
+        if str(ln.get("manufacturer") or "").strip()
+    }
+    sol_brands.update(
+        str(o.get("name") or "").strip().lower()
+        for o in (review.get("named_oems_or_distributors") or [])
+        if isinstance(o, dict) and str(o.get("name") or "").strip()
+    )
+    sol_mpns = {
+        str(ln.get("part_number") or "").strip().lower()
+        for ln in lines
+        if str(ln.get("part_number") or "").strip()
+    }
+    # Check CatalogProduct exact MPN hits in DB
+    catalog_supplier_names: set[str] = set()
+    for part in list(sol_mpns)[:6]:
+        if len(part) < 3:
+            continue
+        for cr in db.query(CatalogProduct).filter(CatalogProduct.mpn.ilike(f"%{part}%")).limit(10).all():
+            if getattr(cr, "manufacturer", None):
+                catalog_supplier_names.add(str(cr.manufacturer).strip().lower())
+            if getattr(cr, "supplier_id", None):
+                catalog_supplier_names.add(str(cr.supplier_id))
 
     # Hydrate full Supplier + SupplierContact details from DB (only real stored data!)
     supplier_ids = []
@@ -986,7 +1848,8 @@ def _identify_verified_suppliers(
         ):
             db_contacts.setdefault(str(c.supplier_id), []).append(c)
 
-    verified_list: list[dict[str, Any]] = []
+    verified_product_list: list[dict[str, Any]] = []
+    general_category_list: list[dict[str, Any]] = []
     seen_names: set[str] = set()
 
     for m in clean_matches:
@@ -1015,22 +1878,69 @@ def _identify_verified_suppliers(
             if s_obj.accepts_lender_direct_pay == "yes":
                 payment_terms_known.append("Lender Direct Pay")
 
-        verified_list.append(
-            {
-                "supplier_id": sid,
-                "name": name,
-                "source": "m3_supplier_database",
-                "match_score": int(m.get("score") or 0),
-                "website": website,
-                "catalog_url": catalog_url,
-                "contact_name": contact_name,
-                "contact_email": email,
-                "contact_phone": phone,
-                "known_payment_terms": payment_terms_known,
-                "has_direct_contact": bool(email or phone or website or catalog_url),
-                "contact_lookup_needed": not bool(email or phone),
-            }
+        # Determine product-level specificity vs broad general-category fallback!
+        sup_brands = {
+            str(b).strip().lower()
+            for b in ((s_obj.brands if s_obj else None) or [])
+            if str(b or "").strip()
+        }
+        reasons_txt = " ".join(str(x) for x in (m.get("reasons") or [])).lower()
+        score = int(m.get("score") or 0)
+        brand_hit = bool(
+            sol_brands
+            and (
+                (sup_brands & sol_brands)
+                or any(
+                    (sb in b or b in sb)
+                    for sb in sup_brands
+                    for b in sol_brands
+                    if len(sb) >= 3 and len(b) >= 3
+                )
+                or any(b in name.lower() or name.lower() in b for b in sol_brands if len(b) >= 3)
+            )
         )
+        catalog_hit = bool(sid in catalog_supplier_names or name.lower() in catalog_supplier_names)
+        explicit_product_hit = bool(
+            brand_hit
+            or catalog_hit
+            or "brand" in reasons_txt
+            or "mpn" in reasons_txt
+            or "part_number" in reasons_txt
+            or score >= 25
+        )
+        tier = "verified_product_supplier" if explicit_product_hit else "general_category_match"
+        match_basis = (
+            "db_brand_match"
+            if brand_hit
+            else (
+                "db_catalog_mpn_match"
+                if catalog_hit
+                else ("db_high_specificity_product_match" if explicit_product_hit else "general_category_fallback")
+            )
+        )
+
+        rec = {
+            "supplier_id": sid,
+            "name": name,
+            "source": "m3_supplier_database",
+            "supplier_tier": tier,
+            "match_basis": match_basis,
+            "match_score": score,
+            "website": website,
+            "catalog_url": catalog_url,
+            "rfq_portal_url": catalog_url if (catalog_url and any(k in str(catalog_url).lower() for k in ("quote", "rfq", "contact"))) else None,
+            "contact_name": contact_name,
+            "contact_email": email,
+            "contact_phone": phone,
+            "known_payment_terms": payment_terms_known,
+            "has_direct_contact": bool(email or phone),
+            "contact_lookup_needed": not bool(email or phone),
+        }
+        if tier == "verified_product_supplier":
+            verified_product_list.append(rec)
+        else:
+            general_category_list.append(rec)
+
         # Link DB supplier to opportunity for ops visibility
         if s_obj is not None:
             try:
@@ -1039,7 +1949,7 @@ def _identify_verified_suppliers(
                     opportunity_id=opp.id,
                     org_id=s_obj.id,
                     link_role="supplier",
-                    notes=f"Step 4 matched supplier (score={m.get('score')})",
+                    notes=f"Step 4 matched supplier ({tier}, score={score})",
                 )
             except Exception:
                 pass
@@ -1066,37 +1976,62 @@ def _identify_verified_suppliers(
         oem_web = _clean_contact_val(o.get("website"))
         oem_email = _clean_contact_val(o.get("email"))
         oem_phone = _clean_contact_val(o.get("phone"))
-        verified_list.append(
+        verified_product_list.append(
             {
                 "supplier_id": None,
                 "name": name,
                 "source": f"solicitation_named_{_clean_contact_val(o.get('role')) or 'oem'}",
-                "match_score": 5,
+                "supplier_tier": "verified_product_supplier",
+                "match_basis": "solicitation_named_oem_or_distributor",
+                "match_score": 20,
                 "website": oem_web,
                 "catalog_url": None,
+                "rfq_portal_url": None,
                 "contact_name": None,
                 "contact_email": oem_email,
                 "contact_phone": oem_phone,
                 "known_payment_terms": [],
-                "has_direct_contact": bool(oem_email or oem_phone or oem_web),
+                "has_direct_contact": bool(oem_email or oem_phone),
                 "contact_lookup_needed": not bool(oem_email or oem_phone),
             }
         )
 
-    # Sort best DB-matched & direct-contact suppliers first
-    verified_list.sort(
+    # Independently discover new legitimate commercial product suppliers when below target WITH direct contact!
+    independent_discovered: list[dict[str, Any]] = []
+    direct_contact_verified = [s for s in verified_product_list if s.get("has_direct_contact")]
+    if len(direct_contact_verified) < int(target_count) and (allow_independent_discovery or discovery_search_fn is not None):
+        independent_discovered = _discover_independent_product_suppliers(
+            db,
+            review=review,
+            opp=opp,
+            existing_names=seen_names,
+            winner_norm=winner_norm,
+            max_new=max(3, int(target_count) - len(direct_contact_verified) + 1),
+            allow_network=allow_independent_discovery,
+            search_fn=discovery_search_fn,
+            fetch_page_fn=discovery_fetch_fn,
+        )
+        verified_product_list.extend(independent_discovered)
+
+    # Sort verified product suppliers first (direct email/phone & DB/independent matches first)
+    verified_product_list.sort(
         key=lambda x: (
-            0 if x["source"] == "m3_supplier_database" else 1,
-            0 if x["contact_email"] else 1,
+            0 if x["has_direct_contact"] else 1,
+            0 if x["source"] == "m3_supplier_database" else (1 if x["source"] == "independent_web_discovery" else 2),
             -(x["match_score"] or 0),
         )
     )
+    general_category_list.sort(key=lambda x: (0 if x["has_direct_contact"] else 1, -(x["match_score"] or 0)))
 
     return {
-        "verified_suppliers": verified_list[: max(6, target_count * 2)],
-        "verified_supplier_count": len(verified_list),
+        "verified_suppliers": verified_product_list[: max(6, target_count * 2)],
+        "verified_product_supplier_count": len(verified_product_list),
+        "verified_supplier_count": len(verified_product_list),
+        "general_category_matches": general_category_list[:6],
+        "general_category_supplier_count": len(general_category_list),
+        "independently_discovered_count": len(independent_discovered),
         "target_supplier_count": int(target_count),
-        "meets_target_supplier_count": len(verified_list) >= int(target_count),
+        "meets_target_supplier_count": len(verified_product_list) >= int(target_count),
         "prior_winners_excluded_count": int(filtered.get("excluded_count") or 0),
     }
 
@@ -1105,37 +2040,44 @@ def _compute_preliminary_profitability(
     review: dict[str, Any],
     pricing: dict[str, Any],
 ) -> dict[str, Any]:
-    """Preliminary profitability benchmark under Owner Rules 8, 9, 10 (NO hard 20% margin rule!)."""
+    """Preliminary profitability benchmark under Owner Rules 8, 9, 10 (NO hard 20% margin rule!).
+
+    Check #4 strict policy:
+      - Historical contract-level total award values without verified quantity, UOM,
+        and compatible scope NEVER establish profitability or estimated revenue!
+      - Verified profitability is ALWAYS False until firm written supplier quotes
+        and freight are on file!
+    """
     qv = review.get("quantity_verification") or {}
     units = qv.get("total_firm_units")
     hist_unit = pricing.get("historical_median_unit_price_usd")
     comm_unit = pricing.get("commercial_median_unit_price_usd")
-    hist_total = pricing.get("historical_median_award_total_usd")
+    hist_comparable_total = pricing.get("historical_median_award_total_usd")
 
     est_revenue: float | None = None
     revenue_basis: str | None = None
     if hist_unit and units:
         est_revenue = round(float(hist_unit) * float(units), 2)
-        revenue_basis = "historical_median_unit_price_x_firm_qty"
+        revenue_basis = "verified_historical_unit_price_x_firm_qty"
     elif comm_unit and units:
-        # Published retail/distributor benchmark as conservative commercial reference
         est_revenue = round(float(comm_unit) * float(units), 2)
-        revenue_basis = "commercial_benchmark_unit_price_x_firm_qty"
-    elif hist_total:
-        est_revenue = round(float(hist_total), 2)
-        revenue_basis = "historical_median_total_award"
+        revenue_basis = "commercial_unit_benchmark_x_firm_qty"
+    elif hist_comparable_total:
+        # Only populated when exact/close match + verified qty + matching UOM + compatible scope!
+        est_revenue = round(float(hist_comparable_total), 2)
+        revenue_basis = "scope_and_qty_verified_historical_comparable_award"
 
     est_supplier_cost: float | None = None
     cost_basis: str | None = None
     if comm_unit and units and hist_unit:
         est_supplier_cost = round(float(comm_unit) * float(units), 2)
-        cost_basis = "commercial_published_benchmark_before_reseller_discount"
-    elif est_revenue is not None:
-        # Conservative preliminary modeling placeholder ONLY labeled clearly as unquoted benchmark
+        cost_basis = "commercial_published_unit_benchmark_before_reseller_discount"
+    elif est_revenue is not None and (hist_unit or comm_unit):
+        # Preliminary unquoted modeling ONLY from verified unit-level pricing — NEVER from raw contract totals!
         est_supplier_cost = round(est_revenue * 0.78, 2)
-        cost_basis = "preliminary_unquoted_benchmark_placeholder_requires_firm_rfq"
+        cost_basis = "preliminary_unquoted_unit_benchmark_placeholder_requires_firm_rfq"
 
-    est_freight: float | None = round(est_revenue * 0.04, 2) if est_revenue is not None else None
+    est_freight: float | None = round(est_revenue * 0.04, 2) if (est_revenue is not None and est_supplier_cost is not None) else None
     est_pretax_profit: float | None = None
     if est_revenue is not None and est_supplier_cost is not None:
         est_pretax_profit = round(est_revenue - est_supplier_cost - (est_freight or 0.0), 2)
@@ -1149,10 +2091,12 @@ def _compute_preliminary_profitability(
         track_hint = "track_b_supplier_credit"
 
     return {
+        "profitability_verified": False,
         "estimated_benchmark_only": True,
         "firm_supplier_quote_required_for_bid_ready": True,
         "estimated_award_revenue_usd": est_revenue,
         "revenue_basis": revenue_basis,
+        "historical_context_only_median_usd": pricing.get("historical_median_context_award_usd"),
         "estimated_supplier_cost_usd": est_supplier_cost,
         "cost_basis": cost_basis,
         "estimated_freight_allowance_usd": est_freight,
@@ -1163,7 +2107,7 @@ def _compute_preliminary_profitability(
         ),
         "hard_gross_margin_enforced": HARD_GROSS_MARGIN_REQUIREMENT_ENFORCED,
         "financing_track_hint": track_hint,
-        "zero_owner_cash_note": "Verify $0 owner cash before government payment via lender direct-pay (Track A) or Net-30/45/60 supplier credit (Track B) once firm quotes return.",
+        "zero_owner_cash_note": "Historical award values alone do not establish verified profitability; obtain firm written supplier quotes + freight and verify $0 owner cash (Track A financed or Track B Net-30/45/60 supplier credit) before Final Bid Readiness.",
     }
 
 
@@ -1175,11 +2119,20 @@ def _build_supplier_rfq_packets(
     pkg_info: dict[str, Any],
     supplier_info: dict[str, Any],
 ) -> dict[str, Any]:
-    """Prepare verified supplier RFQ draft packets (STRICTLY DRAFT ONLY — NEVER AUTO-SENT)."""
+    """Prepare verified supplier RFQ draft packets (STRICTLY DRAFT ONLY — NEVER AUTO-SENT).
+
+    Only ``verified_product_supplier`` matches receive RFQ packets; ``general_category_match``
+    records are listed separately for owner visibility and never inflate complete RFQ counts.
+    """
     ship = review.get("shipping_destination") or {}
     dlv = review.get("delivery_timeline") or {}
     lines = list(review.get("line_items") or [])
-    suppliers = list(supplier_info.get("verified_suppliers") or [])
+    cov = review.get("coverage_ledger") or {}
+    suppliers = [
+        s
+        for s in (supplier_info.get("verified_suppliers") or [])
+        if s.get("supplier_tier") == "verified_product_supplier"
+    ]
     attachments = [
         {
             "filename": d.get("filename"),
@@ -1192,10 +2145,14 @@ def _build_supplier_rfq_packets(
 
     # Check mandatory solicitation-side RFQ fields (zero fabrication!)
     shared_missing: list[str] = []
+    if not cov.get("dual_pass_complete"):
+        shared_missing.append("incomplete_full_document_dual_pass_coverage")
     if not lines or not review.get("exact_product_identified"):
         shared_missing.append("exact_specifications_and_part_numbers")
     qv = review.get("quantity_verification") or {}
-    if not qv.get("verified_quantity_uom"):
+    if qv.get("idiq_without_guaranteed_minimum"):
+        shared_missing.append("idiq_lacks_firm_guaranteed_minimum_quantity")
+    elif not qv.get("verified_quantity_uom"):
         shared_missing.append("verified_firm_quantities_and_uom")
     if not ship.get("complete_address_found") or not ship.get("zip_code"):
         shared_missing.append("complete_shipping_address_with_zip_code")
@@ -1203,7 +2160,7 @@ def _build_supplier_rfq_packets(
         shared_missing.append("required_delivery_timeline")
     if len(suppliers) < TARGET_SUPPLIER_COUNT:
         shared_missing.append(
-            f"minimum_{TARGET_SUPPLIER_COUNT}_verified_suppliers_found_{len(suppliers)}"
+            f"minimum_{TARGET_SUPPLIER_COUNT}_verified_product_suppliers_found_{len(suppliers)}"
         )
 
     ship_lines = [
@@ -1231,13 +2188,17 @@ def _build_supplier_rfq_packets(
         "Quote validity period (minimum 30 days preferred)",
         "Payment terms (Net 30/45/60 credit or third-party lender direct-pay; confirm $0 upfront deposit)",
     ]
+    if bool((review.get("compliance_and_disqualifiers") or {}).get("oem_authorized_reseller_only")):
+        quote_requests.append(
+            "Confirmation of authorized reseller/distributor letter or manufacturer authorization to resell for this solicitation"
+        )
 
     packets: list[dict[str, Any]] = []
     for sup in suppliers[: max(4, TARGET_SUPPLIER_COUNT)]:
         rfq_ref = f"M3-RFQ-{_slug(item.notice_id or opp.solicitation_number or 'OPP')}-{_slug(sup['name'])}"
         packet_missing = list(shared_missing)
-        if not sup.get("has_direct_contact"):
-            packet_missing.append("supplier_contact_info_missing")
+        if not (sup.get("contact_email") or sup.get("contact_phone") or sup.get("rfq_portal_url")):
+            packet_missing.append("direct_rfq_contact_email_or_phone_missing")
 
         line_txt = []
         for ln in lines:
@@ -1305,8 +2266,12 @@ def _build_supplier_rfq_packets(
                     "supplier_id": sup.get("supplier_id"),
                     "name": sup.get("name"),
                     "source": sup.get("source"),
+                    "supplier_tier": sup.get("supplier_tier") or "verified_product_supplier",
+                    "match_basis": sup.get("match_basis"),
                     "website": sup.get("website"),
+                    "product_url": sup.get("product_url"),
                     "catalog_url": sup.get("catalog_url"),
+                    "rfq_portal_url": sup.get("rfq_portal_url"),
                     "contact_name": sup.get("contact_name"),
                     "contact_email": sup.get("contact_email"),
                     "contact_phone": sup.get("contact_phone"),
@@ -1328,6 +2293,15 @@ def _build_supplier_rfq_packets(
         "complete_packets_count": len(complete_packets),
         "meets_two_supplier_rfq_ready": len(complete_packets) >= TARGET_SUPPLIER_COUNT,
         "shared_missing_fields": shared_missing,
+        "general_category_matches_excluded_from_rfq": [
+            {
+                "name": g.get("name"),
+                "supplier_tier": "general_category_match",
+                "match_basis": g.get("match_basis"),
+                "match_score": g.get("match_score"),
+            }
+            for g in (supplier_info.get("general_category_matches") or [])
+        ],
         "packets": packets,
     }
 
@@ -1411,6 +2385,141 @@ def _select_step4_candidates(
     return [(it, pa) for _, it, pa in scored[: int(limit)]]
 
 
+def _merge_pass1_segment_outputs(segment_outputs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge multi-segment Pass 1 structured extractions into one complete Pass 1 payload."""
+    if not segment_outputs:
+        return {}
+    if len(segment_outputs) == 1:
+        return dict(segment_outputs[0])
+
+    merged = dict(segment_outputs[0])
+    seen_lines: set[tuple[str, str, str]] = set()
+    all_lines: list[dict[str, Any]] = []
+    seen_oems: set[str] = set()
+    all_oems: list[dict[str, Any]] = []
+    all_amends: list[str] = []
+    all_risks: list[str] = []
+    all_unresolved: list[str] = []
+
+    for seg in segment_outputs:
+        for ln in (seg.get("line_items") or []):
+            if not isinstance(ln, dict):
+                continue
+            key = (
+                str(ln.get("clin") or "").strip().lower(),
+                str(ln.get("part_number") or "").strip().lower(),
+                str(ln.get("description") or "").strip().lower()[:60],
+            )
+            if key not in seen_lines:
+                seen_lines.add(key)
+                all_lines.append(ln)
+        for o in (seg.get("named_oems_or_distributors") or []):
+            if not isinstance(o, dict):
+                continue
+            nm = str(o.get("name") or "").strip().lower()
+            if nm and nm not in seen_oems:
+                seen_oems.add(nm)
+                all_oems.append(o)
+        for a in (seg.get("amendments_reviewed") or []):
+            s = str(a).strip()
+            if s and s not in all_amends:
+                all_amends.append(s)
+        for r in (seg.get("special_risks") or []):
+            s = str(r).strip()
+            if s and s not in all_risks:
+                all_risks.append(s)
+        for u in (seg.get("unresolved_questions") or []):
+            s = str(u).strip()
+            if s and s not in all_unresolved:
+                all_unresolved.append(s)
+
+        # Prefer non-null shipping/delivery/quantity fields discovered in later segments (e.g. Price Schedule at end!)
+        ship_m = dict(merged.get("shipping_destination") or {})
+        ship_s = seg.get("shipping_destination") or {}
+        if ship_s.get("zip_code") and not ship_m.get("zip_code"):
+            merged["shipping_destination"] = dict(ship_s)
+        elif ship_s.get("complete_address_found") and not ship_m.get("complete_address_found"):
+            merged["shipping_destination"] = dict(ship_s)
+
+        dlv_m = dict(merged.get("delivery_timeline") or {})
+        dlv_s = seg.get("delivery_timeline") or {}
+        if (dlv_s.get("verified") or dlv_s.get("required_delivery_date") or dlv_s.get("aro_days")) and not (
+            dlv_m.get("verified") or dlv_m.get("required_delivery_date") or dlv_m.get("aro_days")
+        ):
+            merged["delivery_timeline"] = dict(dlv_s)
+
+        qv_m = dict(merged.get("quantity_verification") or {})
+        qv_s = seg.get("quantity_verification") or {}
+        if qv_s.get("verified_quantity_uom") and not qv_m.get("verified_quantity_uom"):
+            merged["quantity_verification"] = dict(qv_s)
+        elif qv_s.get("idiq_or_bpa"):
+            qv_m["idiq_or_bpa"] = True
+            if qv_s.get("guaranteed_minimum_qty") not in (None, ""):
+                qv_m["guaranteed_minimum_qty"] = qv_s["guaranteed_minimum_qty"]
+                qv_m["firm_guaranteed_quantity"] = True
+            merged["quantity_verification"] = qv_m
+
+        # Disqualifiers / holds OR-aggregate across all segments (a hidden blocker in segment 3 MUST trigger!)
+        c_m = dict(merged.get("compliance_and_disqualifiers") or {})
+        c_s = seg.get("compliance_and_disqualifiers") or {}
+        for bk in (
+            "verified_mandatory_origin_inspection",
+            "verified_mandatory_fat",
+            "verified_prohibited_dealer_license",
+            "mandatory_piee_submission",
+            "jcp_or_export_controlled",
+            "confirmed_unheld_set_aside",
+            "oem_authorized_reseller_required",
+            "bundled_service_or_maintenance_required",
+            "prohibited_hazmat_or_gas_service",
+            "brand_name_mandatory",
+            "or_equal_allowed",
+        ):
+            if c_s.get(bk):
+                c_m[bk] = True
+        if c_s.get("brand_name_required") and not c_m.get("brand_name_required"):
+            c_m["brand_name_required"] = c_s["brand_name_required"]
+        merged["compliance_and_disqualifiers"] = c_m
+
+        if seg.get("confirmed_pure_service_or_construction"):
+            merged["confirmed_pure_service_or_construction"] = True
+        if seg.get("exact_product_identified"):
+            merged["exact_product_identified"] = True
+
+    # Drop unattributed FAR-segment placeholder lines when real part/manufacturer lines exist!
+    attributed = [
+        ln
+        for ln in all_lines
+        if (str(ln.get("manufacturer") or "").strip().lower() not in {"", "null", "none"})
+        or (str(ln.get("part_number") or "").strip().lower() not in {"", "null", "none"})
+        or (str(ln.get("nsn") or "").strip().lower() not in {"", "null", "none"})
+    ]
+    if attributed:
+        all_lines = attributed
+        sum_qty = 0.0
+        for ln in all_lines:
+            try:
+                q_v = float(ln.get("quantity") or 0)
+                if q_v > 0:
+                    sum_qty += q_v
+            except Exception:
+                pass
+        if sum_qty > 0:
+            qv_final = dict(merged.get("quantity_verification") or {})
+            qv_final["total_firm_units"] = sum_qty
+            qv_final["verified_quantity_uom"] = True
+            if not qv_final.get("primary_uom") and all_lines[0].get("uom"):
+                qv_final["primary_uom"] = all_lines[0].get("uom")
+            merged["quantity_verification"] = qv_final
+
+    merged["line_items"] = all_lines
+    merged["named_oems_or_distributors"] = all_oems
+    merged["amendments_reviewed"] = all_amends
+    merged["special_risks"] = all_risks
+    merged["unresolved_questions"] = all_unresolved
+    return merged
+
+
 def run_batch_step4_orchestrator(
     db: Session,
     batch_id: uuid.UUID,
@@ -1425,15 +2534,19 @@ def run_batch_step4_orchestrator(
     allow_live_doc_acquisition: bool = True,
     allow_live_historical: bool = True,
     allow_live_supplier_site_fetch: bool = False,
+    allow_independent_supplier_discovery: bool = True,
     comprehensive_ai_fn: Callable[..., dict[str, Any]] | None = None,
     prelim_ai_fn: Callable[..., dict[str, Any]] | None = None,
     historical_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     list_resources_fn: Callable[..., dict[str, Any]] | None = None,
     download_resource_fn: Callable[..., dict[str, Any]] | None = None,
+    discovery_search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    discovery_fetch_fn: Callable[[str], str] | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Single-writer Step 4 orchestrator: targeted investigation -> comprehensive
-    research -> authoritative 3-stage commercial qualification -> verified RFQ drafts.
+    """Single-writer Step 4 orchestrator: targeted investigation -> FULL-DOCUMENT
+    DUAL-PASS comprehensive research -> authoritative 3-stage commercial qualification
+    -> verified product-level supplier discovery & draft RFQs.
 
     Resumable across daily budget boundaries with zero duplicate paid research and
     zero automatic supplier email sending or bid submission.
@@ -1462,6 +2575,7 @@ def run_batch_step4_orchestrator(
         "investigations_resolved_to_comprehensive": 0,
         "comprehensive_completed": 0,
         "comprehensive_reused_zero_cost": 0,
+        "incomplete_package_blocked": 0,
         "rfq_ready_count": 0,
         "rfq_packets_prepared": 0,
         "hold_owner_action_count": 0,
@@ -1485,14 +2599,39 @@ def run_batch_step4_orchestrator(
         if opp is None:
             continue
 
+        # 0. EXPLICIT OWNER-REVIEW RECONCILIATION HOLD (e.g. 36C24727Q0150 version/PIEE reconciliation)
+        pinned_hold = owner_review_hold_reason(
+            item.notice_id,
+            item.solicitation_number or opp.solicitation_number,
+        )
+        if pinned_hold:
+            item.stage = STAGE4_HOLD_OWNER_ACTION
+            item.hold_reason = pinned_hold[:240]
+            merge_raw_evidence_keys(
+                db,
+                opp,
+                {
+                    "step4_owner_review_hold": {
+                        "version": STEP4_VERSION,
+                        "reason": pinned_hold,
+                        "checked_at": _utc_now().isoformat(),
+                    }
+                },
+            )
+            db.add(item)
+            stats["hold_owner_action_count"] += 1
+            if commit:
+                db.commit()
+            continue
+
         # 1. LIVE DEADLINE RECHECK BEFORE SPENDING ANY API OR OPENAI CALL (Owner Rule 2)
-        days_left = calendar_days_remaining(item.deadline_at or opp.due_date, reference_date=spend_date)
+        days_left = calendar_days_remaining(item.deadline_at or opp.deadline_at, reference_date=spend_date)
         if days_left is not None and days_left < MIN_CALENDAR_DAYS_BEFORE_CLOSE:
             item.stage = STAGE4_DISQUALIFIED
             item.hold_reason = f"deadline_expired_under_{MIN_CALENDAR_DAYS_BEFORE_CLOSE}_days:{days_left}d"
             db.add(item)
             qual = evaluate_commercial_qualification(
-                deadline_at=item.deadline_at or opp.due_date,
+                deadline_at=item.deadline_at or opp.deadline_at,
                 reference_date=spend_date,
                 set_aside=item.set_aside or opp.set_aside,
                 preliminary_tier=pa.tier,
@@ -1535,6 +2674,7 @@ def run_batch_step4_orchestrator(
             needs_docs = (
                 pkg_info["extracted_doc_count"] == 0
                 or pkg_info["unacquired_public_count"] > 0
+                or pkg_info["failed_extract_count"] > 0
                 or (int(item.public_attachment_count or 0) > pkg_info["extracted_doc_count"])
             )
             if needs_docs and allow_live_doc_acquisition:
@@ -1566,7 +2706,6 @@ def run_batch_step4_orchestrator(
                     db.commit()
                 continue
 
-            # If still 0 extracted docs after targeted acquisition, record remaining blocker cleanly
             if pkg_info["extracted_doc_count"] == 0:
                 item.stage = STAGE4_NEEDS_INVESTIGATION
                 item.hold_reason = "no_extracted_solicitation_documents_available"
@@ -1576,8 +2715,7 @@ def run_batch_step4_orchestrator(
                     db.commit()
                 continue
 
-            # We now have extracted documents — if the prior Step 3 assessment ran before docs existed,
-            # refresh Step 3 v4 preliminary qualification with the new document evidence!
+            # Refresh Step 3 v4 preliminary qualification if prior Step 3 ran before docs existed
             if int((pa_payload.get("extracted_docs_count") or 0)) == 0 and item.stage != STAGE_DOCS_READY:
                 item.stage = STAGE_DOCS_READY
                 db.add(item)
@@ -1615,7 +2753,6 @@ def run_batch_step4_orchestrator(
                     pa_payload = new_pa.payload_json if isinstance(new_pa.payload_json, dict) else {}
                     unresolved_qs = list(pa_payload.get("unresolved_questions") or [])
 
-            # If refreshed Step 3 reclassified to REJECT / HOLD / LOW, respect immediately
             if current_tier == TIER_REJECT_CONFIRMED_DISQUALIFIER:
                 item.stage = STAGE4_DISQUALIFIED
                 item.hold_reason = pa_payload.get("confirmed_disqualifier") or "rejected_in_reassessment"
@@ -1640,15 +2777,17 @@ def run_batch_step4_orchestrator(
                     db.commit()
                 continue
 
-            # Otherwise (HIGH, MEDIUM, or NEEDS_M3_INVESTIGATION WITH extracted docs) -> proceed into
-            # comprehensive review to resolve the exact unresolved questions!
             stats["investigations_resolved_to_comprehensive"] += 1
 
-        # For HIGH_PRIORITY / MEDIUM_PRIORITY with remaining unacquired public attachments, pull them first
+        # For HIGH_PRIORITY / MEDIUM_PRIORITY with remaining unacquired/unextracted public docs, pull them first!
         if (
             current_tier in {TIER_HIGH_PRIORITY, TIER_MEDIUM_PRIORITY}
             and allow_live_doc_acquisition
-            and (pkg_info["unacquired_public_count"] > 0 or int(item.public_attachment_count or 0) > pkg_info["extracted_doc_count"])
+            and (
+                pkg_info["unacquired_public_count"] > 0
+                or pkg_info["failed_extract_count"] > 0
+                or int(item.public_attachment_count or 0) > pkg_info["extracted_doc_count"]
+            )
         ):
             acquire_documents_for_batch_item(
                 db,
@@ -1659,16 +2798,134 @@ def run_batch_step4_orchestrator(
             )
             pkg_info = _collect_full_package_text(db, opp)
 
-        if pkg_info["extracted_doc_count"] == 0:
-            item.stage = STAGE4_NEEDS_INVESTIGATION
-            item.hold_reason = "awaiting_extracted_solicitation_documents"
+        # CHECK #2 HARD GATE: NEVER run abbreviated/incomplete comprehensive reviews as "complete"!
+        if not pkg_info.get("package_complete_for_dual_pass"):
+            reasons = list(pkg_info.get("incomplete_reasons") or ["incomplete_solicitation_package"])
+            # Check if deterministic full-text scan ALREADY found a confirmed disqualifier/owner hold
+            f_flags = pkg_info.get("full_text_rule_flags") or {}
+            if (
+                f_flags.get("prohibited_vehicle_or_powersports_dealer")
+                or f_flags.get("bundled_maintenance_or_onsite_service")
+                or f_flags.get("prohibited_hazmat_gas_service")
+            ):
+                disq_key = (
+                    "prohibited_dealer_license"
+                    if f_flags.get("prohibited_vehicle_or_powersports_dealer")
+                    else (
+                        "prohibited_hazmat_or_gas_service"
+                        if f_flags.get("prohibited_hazmat_gas_service")
+                        else "bundled_service_or_maintenance_required"
+                    )
+                )
+                item.stage = STAGE4_DISQUALIFIED
+                item.hold_reason = f"confirmed_disqualifier:{disq_key}"
+                stats["disqualified_count"] += 1
+            elif f_flags.get("jcp_dd2345_or_nnpi_in_text") or f_flags.get("mandatory_piee_submission_in_text"):
+                hold_key = (
+                    "jcp_dd2345_export_controlled"
+                    if f_flags.get("jcp_dd2345_or_nnpi_in_text")
+                    else "mandatory_piee_submission"
+                )
+                item.stage = STAGE4_HOLD_OWNER_ACTION
+                item.hold_reason = hold_key
+                stats["hold_owner_action_count"] += 1
+            else:
+                item.stage = STAGE4_NEEDS_INVESTIGATION
+                item.hold_reason = ("incomplete_package_blocked_before_dual_pass:" + ",".join(reasons))[:240]
+                stats["needs_investigation_remaining"] += 1
+                stats["incomplete_package_blocked"] += 1
+            merge_raw_evidence_keys(
+                db,
+                opp,
+                {
+                    "step4_package_gate": {
+                        "version": STEP4_VERSION,
+                        "package_complete_for_dual_pass": False,
+                        "reasons": reasons,
+                        "extracted_doc_count": pkg_info["extracted_doc_count"],
+                        "unacquired_public_count": pkg_info["unacquired_public_count"],
+                        "scanned_unreadable_count": pkg_info["scanned_unreadable_count"],
+                        "full_text_rule_flags": f_flags,
+                        "checked_at": _utc_now().isoformat(),
+                    }
+                },
+            )
             db.add(item)
-            stats["needs_investigation_remaining"] += 1
             if commit:
                 db.commit()
             continue
 
-        # 3. COMPLETE SOLICITATION & AMENDMENT REVIEW (Reuse valid paid work at $0!)
+        # Deterministic verbatim full-text rule short-circuit BEFORE spending OpenAI!
+        f_flags_pre = pkg_info.get("full_text_rule_flags") or {}
+        if (
+            f_flags_pre.get("prohibited_vehicle_or_powersports_dealer")
+            or f_flags_pre.get("bundled_maintenance_or_onsite_service")
+            or f_flags_pre.get("prohibited_hazmat_gas_service")
+        ):
+            qual_pre = evaluate_commercial_qualification(
+                deadline_at=item.deadline_at or opp.deadline_at,
+                reference_date=spend_date,
+                set_aside=item.set_aside or opp.set_aside,
+                preliminary_tier=current_tier,
+                verified_prohibited_dealer_license=bool(f_flags_pre.get("prohibited_vehicle_or_powersports_dealer")),
+                bundled_service_or_maintenance_required=bool(f_flags_pre.get("bundled_maintenance_or_onsite_service")),
+                prohibited_hazmat_or_gas_service=bool(f_flags_pre.get("prohibited_hazmat_gas_service")),
+            )
+            item.stage = STAGE4_DISQUALIFIED
+            item.hold_reason = ";".join(qual_pre["disqualifiers"])[:240]
+            merge_raw_evidence_keys(
+                db,
+                opp,
+                {
+                    "step4_qualification": qual_pre,
+                    "step4_deterministic_rule_gate": {
+                        "version": STEP4_VERSION,
+                        "action": "disqualified_zero_openai_spend",
+                        "full_text_rule_flags": f_flags_pre,
+                        "checked_at": _utc_now().isoformat(),
+                    },
+                },
+            )
+            db.add(item)
+            stats["disqualified_count"] += 1
+            if commit:
+                db.commit()
+            continue
+
+        if (
+            f_flags_pre.get("jcp_dd2345_or_nnpi_in_text")
+            or f_flags_pre.get("mandatory_piee_submission_in_text")
+        ):
+            qual_pre = evaluate_commercial_qualification(
+                deadline_at=item.deadline_at or opp.deadline_at,
+                reference_date=spend_date,
+                set_aside=item.set_aside or opp.set_aside,
+                preliminary_tier=current_tier,
+                jcp_or_export_controlled=bool(f_flags_pre.get("jcp_dd2345_or_nnpi_in_text")),
+                mandatory_piee_required=bool(f_flags_pre.get("mandatory_piee_submission_in_text")),
+            )
+            item.stage = STAGE4_HOLD_OWNER_ACTION
+            item.hold_reason = ";".join(qual_pre["owner_holds"])[:240]
+            merge_raw_evidence_keys(
+                db,
+                opp,
+                {
+                    "step4_qualification": qual_pre,
+                    "step4_deterministic_rule_gate": {
+                        "version": STEP4_VERSION,
+                        "action": "hold_owner_action_zero_openai_spend",
+                        "full_text_rule_flags": f_flags_pre,
+                        "checked_at": _utc_now().isoformat(),
+                    },
+                },
+            )
+            db.add(item)
+            stats["hold_owner_action_count"] += 1
+            if commit:
+                db.commit()
+            continue
+
+        # 3. COMPLETE FULL-DOCUMENT DUAL-PASS SOLICITATION & AMENDMENT REVIEW (Zero Truncation!)
         meta = {
             "notice_id": item.notice_id or "",
             "solicitation_number": item.solicitation_number or opp.solicitation_number or "",
@@ -1684,9 +2941,17 @@ def run_batch_step4_orchestrator(
         if review is not None:
             stats["comprehensive_reused_zero_cost"] += 1
         else:
-            # Shared OpenAI budget gate BEFORE calling OpenAI
-            est_in = min(14000, max(1200, sum(len(b["text"]) for b in pkg_info["text_blocks"]) // 4 + 900))
-            est_cost = estimate_tokens_cost_usd(model, est_in, 1200)
+            segments: list[list[dict[str, Any]]] = list(pkg_info.get("segments") or [])
+            if not segments:
+                segments = [pkg_info["text_blocks"]]
+            seg_count = len(segments)
+
+            # Shared OpenAI budget gate BEFORE calling OpenAI for full 2-pass segmented review
+            total_chars = sum(len(b["text"]) for seg in segments for b in seg)
+            # Estimate total input+output across BOTH Pass 1 and Pass 2 across ALL segments
+            est_in_total = max(2400, int((total_chars // 4 + 900 * seg_count) * 2))
+            est_out_total = 1200 * seg_count * 2
+            est_cost = estimate_tokens_cost_usd(model, est_in_total, est_out_total)
             ok_budget, why_stop, _ = check_step3_openai_budget(
                 db,
                 reserve_usd=est_cost,
@@ -1705,57 +2970,130 @@ def run_batch_step4_orchestrator(
             spend_ev = ResearchSpendEvent(
                 spend_date=spend_date,
                 batch_id=batch_id,
-                objective="step4_comprehensive_review",
+                objective="step4_comprehensive_dual_pass_review",
                 model=model,
                 status="reserved",
                 estimated_cost_usd=est_cost,
-                input_tokens=est_in,
-                output_tokens=1200,
-                meta={"notice_id": item.notice_id, "opportunity_id": str(opp.id), "version": STEP4_VERSION},
+                input_tokens=est_in_total,
+                output_tokens=est_out_total,
+                meta={
+                    "notice_id": item.notice_id,
+                    "opportunity_id": str(opp.id),
+                    "version": STEP4_VERSION,
+                    "segment_count": seg_count,
+                },
             )
             db.add(spend_ev)
             db.flush()
 
-            ai_res = ai_fn(
-                metadata=meta,
-                text_blocks=pkg_info["text_blocks"],
-                unresolved_questions=unresolved_qs,
-                model=model,
-            )
-            if not ai_res.get("ok"):
-                spend_ev.status = "released"
-                spend_ev.estimated_cost_usd = 0.0
-                spend_ev.meta = {**(spend_ev.meta or {}), "release_reason": str(ai_res.get("error") or "step4_ai_error")[:200]}
+            pass1_outputs: list[dict[str, Any]] = []
+            pass2_outputs: list[dict[str, Any]] = []
+            total_in_tok = 0
+            total_out_tok = 0
+            last_resp_id: str | None = None
+            ai_failed_reason: str | None = None
+
+            def _invoke_ai(
+                seg_blocks: list[dict[str, Any]],
+                *,
+                pass_name: str,
+                seg_idx: int,
+                pass1_data: dict[str, Any] | None = None,
+            ) -> dict[str, Any]:
+                try:
+                    return ai_fn(
+                        metadata=meta,
+                        text_blocks=seg_blocks,
+                        unresolved_questions=unresolved_qs,
+                        model=model,
+                        pass_name=pass_name,
+                        pass1_data=pass1_data,
+                        segment_index=seg_idx,
+                        segment_count=seg_count,
+                    )
+                except TypeError:
+                    # Backwards-compatible with test stubs accepting the original 4-kwarg signature!
+                    return ai_fn(
+                        metadata=meta,
+                        text_blocks=seg_blocks,
+                        unresolved_questions=unresolved_qs,
+                        model=model,
+                    )
+
+            # PASS 1 across 100% of segments (1..N)
+            for idx, seg_blocks in enumerate(segments, start=1):
+                r1 = _invoke_ai(seg_blocks, pass_name="pass1", seg_idx=idx)
+                if not r1.get("ok"):
+                    ai_failed_reason = str(r1.get("error") or f"pass1_seg{idx}_failed")
+                    break
+                total_in_tok += int(r1.get("input_tokens") or 0)
+                total_out_tok += int(r1.get("output_tokens") or 0)
+                if r1.get("response_id"):
+                    last_resp_id = str(r1["response_id"])[:128]
+                pass1_outputs.append(r1.get("data") or {})
+
+            # PASS 2 independent verification across 100% of segments (1..N)
+            pass1_merged = _merge_pass1_segment_outputs(pass1_outputs) if not ai_failed_reason else {}
+            if not ai_failed_reason:
+                for idx, seg_blocks in enumerate(segments, start=1):
+                    r2 = _invoke_ai(
+                        seg_blocks,
+                        pass_name="pass2",
+                        seg_idx=idx,
+                        pass1_data=pass1_merged,
+                    )
+                    if not r2.get("ok"):
+                        ai_failed_reason = str(r2.get("error") or f"pass2_seg{idx}_failed")
+                        break
+                    total_in_tok += int(r2.get("input_tokens") or 0)
+                    total_out_tok += int(r2.get("output_tokens") or 0)
+                    if r2.get("response_id"):
+                        last_resp_id = str(r2["response_id"])[:128]
+                    pass2_outputs.append(r2.get("data") or {})
+
+            if ai_failed_reason:
+                actual_partial_cost = estimate_tokens_cost_usd(model, total_in_tok, total_out_tok)
+                if total_in_tok > 0 or total_out_tok > 0:
+                    spend_ev.status = "committed"
+                    spend_ev.estimated_cost_usd = actual_partial_cost
+                    spend_ev.input_tokens = total_in_tok
+                    spend_ev.output_tokens = total_out_tok
+                    stats["run_openai_cost_usd"] = round(stats["run_openai_cost_usd"] + actual_partial_cost, 6)
+                    stats["run_openai_input_tokens"] += total_in_tok
+                    stats["run_openai_output_tokens"] += total_out_tok
+                else:
+                    spend_ev.status = "released"
+                    spend_ev.estimated_cost_usd = 0.0
+                spend_ev.meta = {**(spend_ev.meta or {}), "error": ai_failed_reason[:200]}
                 db.add(spend_ev)
                 stats["errors"] += 1
                 if commit:
                     db.commit()
                 continue
 
-            in_tok = int(ai_res.get("input_tokens") or 0)
-            out_tok = int(ai_res.get("output_tokens") or 0)
-            actual_cost = estimate_tokens_cost_usd(model, in_tok, out_tok)
+            actual_cost = estimate_tokens_cost_usd(model, total_in_tok, total_out_tok)
             spend_ev.status = "committed"
             spend_ev.estimated_cost_usd = actual_cost
-            spend_ev.input_tokens = in_tok
-            spend_ev.output_tokens = out_tok
-            spend_ev.response_id = str(ai_res.get("response_id") or "")[:128] or None
+            spend_ev.input_tokens = total_in_tok
+            spend_ev.output_tokens = total_out_tok
+            spend_ev.response_id = last_resp_id
             db.add(spend_ev)
             stats["run_openai_cost_usd"] = round(stats["run_openai_cost_usd"] + actual_cost, 6)
-            stats["run_openai_input_tokens"] += in_tok
-            stats["run_openai_output_tokens"] += out_tok
+            stats["run_openai_input_tokens"] += total_in_tok
+            stats["run_openai_output_tokens"] += total_out_tok
 
             review = _normalize_comprehensive_review(
-                ai_res.get("data") or {},
+                pass1_merged,
                 metadata=meta,
                 pkg_info=pkg_info,
             )
+            review = _reconcile_pass2_into_review(review, pass2_outputs, pkg_info=pkg_info)
             review["reused"] = False
             review["openai_cost_usd"] = actual_cost
-            review["openai_input_tokens"] = in_tok
-            review["openai_output_tokens"] = out_tok
+            review["openai_input_tokens"] = total_in_tok
+            review["openai_output_tokens"] = total_out_tok
 
-        # 4. HISTORICAL AWARD & COMMERCIAL PRICING RESEARCH (Preserves prior evidence!)
+        # 4. HISTORICAL AWARD & COMMERCIAL PRICING RESEARCH (Preserves prior evidence + Check #4 policy!)
         pricing = _run_historical_and_commercial_pricing(
             db,
             opp,
@@ -1765,16 +3103,19 @@ def run_batch_step4_orchestrator(
             allow_live_supplier_site_fetch=allow_live_supplier_site_fetch,
         )
 
-        # 5. MANUFACTURER & SUPPLIER IDENTIFICATION (Target >= 2, excludes prior award winners!)
+        # 5. MANUFACTURER & INDEPENDENT SUPPLIER IDENTIFICATION (Check #5: DB + public web discovery, 2-tier!)
         supplier_info = _identify_verified_suppliers(
             db,
             opp,
             review,
             pricing,
             target_count=TARGET_SUPPLIER_COUNT,
+            allow_independent_discovery=allow_independent_supplier_discovery,
+            discovery_search_fn=discovery_search_fn,
+            discovery_fetch_fn=discovery_fetch_fn,
         )
 
-        # 6. PRELIMINARY PROFITABILITY ANALYSIS (Rule 8/9/10 — NO hard 20% gross margin rule)
+        # 6. PRELIMINARY PROFITABILITY ANALYSIS (Rule 8/9/10 + Check #4 strict scope/qty/UOM rule)
         profit = _compute_preliminary_profitability(review, pricing)
 
         # 7. VERIFIED SUPPLIER RFQ DRAFT PREPARATION (STRICTLY DRAFT ONLY — NEVER AUTO-SENT)
@@ -1791,30 +3132,37 @@ def run_batch_step4_orchestrator(
         qv = review["quantity_verification"]
         ship = review["shipping_destination"]
         dlv = review["delivery_timeline"]
+        cov = review.get("coverage_ledger") or {}
 
         qualification = evaluate_commercial_qualification(
-            deadline_at=item.deadline_at or opp.due_date,
+            deadline_at=item.deadline_at or opp.deadline_at,
             reference_date=spend_date,
             set_aside=item.set_aside or opp.set_aside,
             confirmed_unheld_set_aside=bool(comp.get("confirmed_unheld_set_aside")),
             is_tangible_product=bool(review.get("is_tangible_product")),
             confirmed_pure_service_or_construction=bool(review.get("confirmed_pure_service_or_construction")),
+            bundled_service_or_maintenance_required=bool(comp.get("bundled_service_or_maintenance_required")),
+            prohibited_hazmat_or_gas_service=bool(comp.get("prohibited_hazmat_or_gas_service")),
             verified_mandatory_origin_inspection=bool(comp.get("verified_mandatory_origin_inspection")),
             verified_mandatory_fat=bool(comp.get("verified_mandatory_fat")),
             verified_prohibited_dealer_license=bool(comp.get("verified_prohibited_dealer_license")),
             mandatory_piee_required=bool(comp.get("mandatory_piee_submission")),
             jcp_or_export_controlled=bool(comp.get("jcp_or_export_controlled")),
+            oem_authorized_reseller_unverified=bool(comp.get("oem_authorized_reseller_only")),
             preliminary_tier=current_tier,
             solicitation_and_amendments_reviewed=bool(review.get("solicitation_and_amendments_reviewed")),
+            dual_pass_full_coverage_complete=bool(cov.get("dual_pass_complete")),
             exact_product_identified=bool(review.get("exact_product_identified")),
             firm_guaranteed_quantity=bool(qv.get("firm_guaranteed_quantity")),
+            idiq_without_guaranteed_minimum=bool(qv.get("idiq_without_guaranteed_minimum")),
             verified_quantity_uom=bool(qv.get("verified_quantity_uom")),
             shipping_address_complete=bool(ship.get("complete_address_found")),
             shipping_zip_code=ship.get("zip_code"),
             delivery_timeline_verified=bool(dlv.get("verified")),
             pricing_benchmark_available=bool(pricing.get("pricing_benchmark_available")),
             estimated_pretax_profit_usd=profit.get("estimated_pretax_profit_usd"),
-            verified_supplier_count=int(supplier_info.get("verified_supplier_count") or 0),
+            verified_supplier_count=int(supplier_info.get("verified_product_supplier_count") or 0),
+            general_category_supplier_count=int(supplier_info.get("general_category_supplier_count") or 0),
             target_supplier_count=TARGET_SUPPLIER_COUNT,
             # Final Bid Readiness remains distinct — firm supplier quote NOT yet received!
             firm_supplier_quote_on_file=False,
@@ -1832,8 +3180,11 @@ def run_batch_step4_orchestrator(
                 "historical_award_count": pricing["historical_award_count"],
                 "historical_exact_match_count": pricing["historical_exact_match_count"],
                 "historical_market_context_count": pricing["historical_market_context_count"],
+                "historical_comparisons": pricing["historical_comparisons"],
                 "historical_median_unit_price_usd": pricing["historical_median_unit_price_usd"],
+                "historical_comparable_award_totals_usd": pricing["historical_comparable_award_totals_usd"],
                 "historical_median_award_total_usd": pricing["historical_median_award_total_usd"],
+                "historical_median_context_award_usd": pricing["historical_median_context_award_usd"],
                 "commercial_benchmark_count": pricing["commercial_benchmark_count"],
                 "commercial_median_unit_price_usd": pricing["commercial_median_unit_price_usd"],
                 "prior_award_winners_excluded_from_rfq": pricing["prior_award_winners_excluded_from_rfq"],
@@ -1859,18 +3210,21 @@ def run_batch_step4_orchestrator(
             item.stage = STAGE4_HOLD_OWNER_ACTION
             item.hold_reason = ";".join(qualification["owner_holds"])[:240]
             stats["hold_owner_action_count"] += 1
-        elif overall == "rfq_ready":
+        elif overall == "rfq_ready" and rfq_bundle.get("meets_two_supplier_rfq_ready"):
             item.stage = STAGE4_RFQ_READY
             item.hold_reason = None
             stats["rfq_ready_count"] += 1
         else:
             item.stage = STAGE4_NEEDS_INVESTIGATION
-            rfq_missing = qualification["stages"][QUAL_STAGE_RFQ_READINESS]["missing_requirements"]
+            rfq_missing = list(qualification["stages"][QUAL_STAGE_RFQ_READINESS]["missing_requirements"])
+            if overall == "rfq_ready" and not rfq_bundle.get("meets_two_supplier_rfq_ready"):
+                rfq_missing.append("fewer_than_2_complete_verified_product_supplier_rfq_packets")
             item.hold_reason = (";".join(rfq_missing[:3]) or "missing_rfq_evidence")[:240]
             stats["needs_investigation_remaining"] += 1
 
         db.add(item)
-        stats["comprehensive_completed"] += 1
+        if bool(cov.get("dual_pass_complete")):
+            stats["comprehensive_completed"] += 1
         stats["rfq_packets_prepared"] += int(rfq_bundle.get("packets_prepared") or 0)
 
         if commit:
@@ -1880,14 +3234,31 @@ def run_batch_step4_orchestrator(
     return stats
 
 
+def _is_full_dual_pass_complete(comp: dict[str, Any] | None) -> bool:
+    """True ONLY when a review meets full-document coverage AND dual-pass acceptance criteria."""
+    if not isinstance(comp, dict):
+        return False
+    cov = comp.get("coverage_ledger")
+    if not isinstance(cov, dict):
+        return False
+    return bool(
+        comp.get("solicitation_and_amendments_reviewed")
+        and cov.get("dual_pass_complete")
+        and float(cov.get("coverage_pct") or 0.0) >= 100.0
+        and int(cov.get("truncated_docs") or 0) == 0
+        and int(cov.get("unacquired_public_docs") or 0) == 0
+        and int(cov.get("scanned_unreadable_docs") or 0) == 0
+    )
+
+
 def batch_step4_visibility(
     db: Session,
     batch_id: uuid.UUID,
     *,
     as_of_date: date | None = None,
 ) -> dict[str, Any]:
-    """Comprehensive Step 4 batch report: completions, 3-stage qualification,
-    verified supplier matches, RFQ-ready opportunities, pricing evidence, costs & blockers.
+    """Comprehensive Step 4 batch report: ONLY counts true full-document dual-pass
+    completions and verified product-level supplier complete RFQ packets!
     """
     batch = db.query(UploadBatch).filter(UploadBatch.id == batch_id).one_or_none()
     if batch is None:
@@ -1905,9 +3276,12 @@ def batch_step4_visibility(
     stage_counts: dict[str, int] = {}
     blocker_counts: dict[str, int] = {}
     comprehensive_done = 0
+    abbreviated_reviews_excluded = 0
     rfq_ready_list: list[dict[str, Any]] = []
     qualified_commercial_list: list[dict[str, Any]] = []
-    total_verified_suppliers = 0
+    total_verified_product_suppliers = 0
+    total_general_category_suppliers = 0
+    total_independently_discovered = 0
     total_rfq_packets = 0
     total_complete_rfq_packets = 0
     with_historical_pricing = 0
@@ -1924,13 +3298,28 @@ def batch_step4_visibility(
         prf = raw.get("step4_profitability") if isinstance(raw.get("step4_profitability"), dict) else {}
         rfq = raw.get("step4_rfq_packets") if isinstance(raw.get("step4_rfq_packets"), dict) else {}
 
-        if comp and comp.get("solicitation_and_amendments_reviewed"):
+        full_dual_ok = _is_full_dual_pass_complete(comp)
+        if full_dual_ok:
             comprehensive_done += 1
+        elif comp:
+            abbreviated_reviews_excluded += 1
+
         if int(prc.get("historical_award_count") or 0) > 0:
             with_historical_pricing += 1
         if int(prc.get("commercial_benchmark_count") or 0) > 0:
             with_commercial_pricing += 1
-        total_verified_suppliers += int(sup.get("verified_supplier_count") or 0)
+
+        v_prod = int(
+            sup.get("verified_product_supplier_count")
+            if sup.get("verified_product_supplier_count") is not None
+            else (
+                len([s for s in (sup.get("verified_suppliers") or []) if s.get("supplier_tier") == "verified_product_supplier"])
+            )
+        )
+        g_cat = int(sup.get("general_category_supplier_count") or 0)
+        total_verified_product_suppliers += v_prod
+        total_general_category_suppliers += g_cat
+        total_independently_discovered += int(sup.get("independently_discovered_count") or 0)
         total_rfq_packets += int(rfq.get("packets_prepared") or 0)
         total_complete_rfq_packets += int(rfq.get("complete_packets_count") or 0)
 
@@ -1941,6 +3330,11 @@ def batch_step4_visibility(
             for h in (qual.get("owner_holds") or []):
                 blocker_counts[f"owner_hold:{h}"] = blocker_counts.get(f"owner_hold:{h}", 0) + 1
 
+            is_true_rfq_ready = bool(
+                full_dual_ok
+                and rfq_stage.get("rfq_ready")
+                and rfq.get("meets_two_supplier_rfq_ready")
+            )
             summary_row = {
                 "notice_id": it.notice_id,
                 "solicitation_number": it.solicitation_number or (opp.solicitation_number if opp else None),
@@ -1948,22 +3342,26 @@ def batch_step4_visibility(
                 "buyer": (opp.buyer_name if opp else None),
                 "deadline_at": it.deadline_at.date().isoformat() if it.deadline_at else None,
                 "overall_status": qual.get("overall_status"),
-                "rfq_ready": bool(rfq_stage.get("rfq_ready")),
+                "dual_pass_complete": full_dual_ok,
+                "rfq_ready": is_true_rfq_ready,
                 "bid_ready": bool(((qual.get("stages") or {}).get(QUAL_STAGE_FINAL_BID_READINESS) or {}).get("bid_ready")),
                 "shipping_zip": (comp.get("shipping_destination") or {}).get("zip_code") if comp else None,
                 "firm_qty": (comp.get("quantity_verification") or {}).get("total_firm_units") if comp else None,
                 "uom": (comp.get("quantity_verification") or {}).get("primary_uom") if comp else None,
-                "verified_supplier_count": int(sup.get("verified_supplier_count") or 0),
+                "verified_product_supplier_count": v_prod,
+                "general_category_supplier_count": g_cat,
                 "rfq_packets_prepared": int(rfq.get("packets_prepared") or 0),
+                "complete_rfq_packets": int(rfq.get("complete_packets_count") or 0),
                 "estimated_award_revenue_usd": prf.get("estimated_award_revenue_usd"),
                 "estimated_pretax_profit_usd": prf.get("estimated_pretax_profit_usd"),
+                "profitability_verified": bool(prf.get("profitability_verified")),
                 "historical_award_count": int(prc.get("historical_award_count") or 0),
                 "commercial_benchmark_count": int(prc.get("commercial_benchmark_count") or 0),
                 "missing_for_rfq": list(rfq_stage.get("missing_requirements") or []),
             }
             if qual.get("overall_status") not in {"disqualified", "hold_owner_action"} and comp and comp.get("is_tangible_product"):
                 qualified_commercial_list.append(summary_row)
-            if rfq_stage.get("rfq_ready"):
+            if is_true_rfq_ready:
                 rfq_ready_list.append(summary_row)
         elif it.hold_reason:
             blocker_counts[it.hold_reason] = blocker_counts.get(it.hold_reason, 0) + 1
@@ -1974,13 +3372,17 @@ def batch_step4_visibility(
         "ok": True,
         "batch_id": str(batch_id),
         "filename": batch.filename,
-        "policy_version": "owner_rules_consolidated_v1_20261218",
+        "policy_version": "owner_rules_consolidated_v2_20261218",
         "auto_send_disabled": True,
         "actionable_total": len(actionable),
         "comprehensive_research_completed": comprehensive_done,
+        "abbreviated_or_incomplete_reviews_excluded": abbreviated_reviews_excluded,
         "qualified_commercial_count": len(qualified_commercial_list),
         "rfq_ready_count": len(rfq_ready_list),
-        "verified_supplier_matches_total": total_verified_suppliers,
+        "verified_product_supplier_matches_total": total_verified_product_suppliers,
+        "verified_supplier_matches_total": total_verified_product_suppliers,
+        "general_category_matches_total": total_general_category_suppliers,
+        "independently_discovered_suppliers_total": total_independently_discovered,
         "rfq_packets_prepared_total": total_rfq_packets,
         "complete_rfq_packets_total": total_complete_rfq_packets,
         "pricing_evidence": {
@@ -2003,3 +3405,348 @@ def batch_step4_visibility(
             "sam_keyed_daily_limit": int(SAM_KEYED_DAILY_LIMIT),
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Automatic End-to-End Batch Pipeline Orchestrator (Checks #6, #7, #8)
+# ---------------------------------------------------------------------------
+# Single in-app background worker that automatically advances every uploaded
+# batch from:
+#   CSV Upload -> Intake & Screening -> Attachment Acquisition & Resumption
+#   -> Preliminary AI Qualification -> Progressive Dual-Pass Comprehensive
+#   Research -> Pricing & Independent Supplier Discovery -> Verified Draft RFQs
+# with ZERO manual endpoint invocation required!
+# ---------------------------------------------------------------------------
+
+_ORCH_LOCK = threading.Lock()
+_ORCH_WAKE = threading.Event()
+_ORCH_STOP = threading.Event()
+_ORCH_THREAD: threading.Thread | None = None
+_ORCH_STATE: dict[str, Any] = {
+    "started": False,
+    "last_heartbeat": None,
+    "last_cycle_at": None,
+    "last_batch_id": None,
+    "cycles_completed": 0,
+    "last_summary": None,
+    "last_error": None,
+}
+
+
+def batch_orchestrator_enabled() -> bool:
+    """True when the Option B Batch Pipeline Orchestrator is the active canonical engine.
+
+    When True, legacy research pipelines (`parallel_lanes` and standalone
+    `auto-pipeline-drain`) are strictly isolated and disabled so they cannot
+    compete for DB connections, OpenAI budget, or SAM.gov API calls!
+    """
+    raw = os.environ.get("M3_BATCH_ORCHESTRATOR_ENABLED")
+    if raw is not None:
+        return raw.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(getattr(get_settings(), "batch_orchestrator_enabled", True))
+
+
+def resume_incomplete_batch_attachments(
+    db: Session,
+    batch_id: uuid.UUID,
+    *,
+    max_items: int = 12,
+    list_resources_fn: Callable[..., dict[str, Any]] | None = None,
+    download_resource_fn: Callable[..., dict[str, Any]] | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Automatically resume incomplete attachment acquisition across processing waves and restarts.
+
+    Re-queues and acquires attachments for ANY actionable item in ``batch_id`` whose
+    attachments are still incomplete:
+      - ``STAGE_DOCS_PENDING`` (never acquired yet OR partial/interrupted prior wave)
+      - ``STAGE_DOCS_READY`` / ``STAGE_PRELIM_READY`` / ``STAGE4_NEEDS_INVESTIGATION``
+        that STILL has ``unacquired_public_count > 0`` or ``failed_extract_count > 0``
+        or fewer extracted docs than ``public_attachment_count``!
+    """
+    resumable_stages = {
+        STAGE_DOCS_PENDING,
+        STAGE_DOCS_READY,
+        STAGE_PRELIM_READY,
+        STAGE4_NEEDS_INVESTIGATION,
+    }
+    items = (
+        db.query(UploadBatchItem)
+        .filter(UploadBatchItem.batch_id == batch_id)
+        .filter(UploadBatchItem.stage1_result == "actionable")
+        .filter(UploadBatchItem.stage.in_(list(resumable_stages)))
+        .order_by(asc(UploadBatchItem.priority_band), desc(UploadBatchItem.priority_score))
+        .all()
+    )
+
+    to_resume: list[UploadBatchItem] = []
+    for it in items:
+        if it.opportunity_id is None:
+            continue
+        if it.stage == STAGE_DOCS_PENDING:
+            to_resume.append(it)
+            continue
+        opp = db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one_or_none()
+        if opp is None:
+            continue
+        pkg = _collect_full_package_text(db, opp)
+        if (
+            pkg["unacquired_public_count"] > 0
+            or pkg["failed_extract_count"] > 0
+            or int(it.public_attachment_count or 0) > pkg["extracted_doc_count"]
+        ):
+            to_resume.append(it)
+
+    processed = 0
+    docs_ready = 0
+    still_partial = 0
+    for it in to_resume[: int(max_items)]:
+        res = acquire_documents_for_batch_item(
+            db,
+            it,
+            allow_ocr=True,
+            list_resources_fn=list_resources_fn,
+            download_resource_fn=download_resource_fn,
+        )
+        processed += 1
+        if res.get("stage") == STAGE_DOCS_READY:
+            docs_ready += 1
+        else:
+            still_partial += 1
+        if commit:
+            db.commit()
+
+    return {
+        "ok": True,
+        "batch_id": str(batch_id),
+        "incomplete_found": len(to_resume),
+        "processed": processed,
+        "docs_ready": docs_ready,
+        "still_partial": still_partial,
+        "remaining_after_wave": max(0, len(to_resume) - processed),
+    }
+
+
+def run_automatic_batch_pipeline_cycle(
+    db: Session,
+    *,
+    batch_id: uuid.UUID | None = None,
+    doc_wave_limit: int = 12,
+    prelim_wave_limit: int = 25,
+    step4_wave_limit: int = 6,
+    as_of_date: date | None = None,
+    allow_live_doc_acquisition: bool = True,
+    allow_live_historical: bool = True,
+    allow_independent_supplier_discovery: bool = True,
+    list_resources_fn: Callable[..., dict[str, Any]] | None = None,
+    download_resource_fn: Callable[..., dict[str, Any]] | None = None,
+    prelim_ai_fn: Callable[..., dict[str, Any]] | None = None,
+    comprehensive_ai_fn: Callable[..., dict[str, Any]] | None = None,
+    historical_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    discovery_search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    discovery_fetch_fn: Callable[[str], str] | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Execute one complete automatic wave across Stages 2 -> 3 -> 4 for active batches.
+
+    Zero manual endpoints required: once an owner uploads a CSV (Stage 1), this
+    cycle automatically drives attachment acquisition & resumption (Stage 2),
+    preliminary AI qualification (Stage 3), and progressive full-doc dual-pass
+    comprehensive research + pricing + independent supplier discovery + draft
+    RFQs (Stage 4), respecting all OpenAI/SAM daily & monthly budget safeguards.
+    """
+    spend_date = as_of_date or _default_business_date()
+    if batch_id is not None:
+        batches = [b for b in [db.query(UploadBatch).filter(UploadBatch.id == batch_id).one_or_none()] if b is not None]
+    else:
+        batches = (
+            db.query(UploadBatch)
+            .filter(UploadBatch.status.in_(["completed", "in_progress", "active"]))
+            .order_by(desc(UploadBatch.created_at))
+            .limit(3)
+            .all()
+        )
+
+    if not batches:
+        return {"ok": True, "active_batches": 0, "work_done": False}
+
+    results: list[dict[str, Any]] = []
+    any_work = False
+
+    for b in batches:
+        # Wave A: Resume incomplete attachment acquisition (Stage 2 across waves & restarts!)
+        doc_res = {"processed": 0, "incomplete_found": 0}
+        if allow_live_doc_acquisition:
+            doc_res = resume_incomplete_batch_attachments(
+                db,
+                b.id,
+                max_items=doc_wave_limit,
+                list_resources_fn=list_resources_fn,
+                download_resource_fn=download_resource_fn,
+                commit=commit,
+            )
+
+        # Wave B: Preliminary AI qualification (Stage 3)
+        prelim_res = run_batch_preliminary_qualification(
+            db,
+            b.id,
+            max_items=prelim_wave_limit,
+            include_pending_docs=False,
+            as_of_date=spend_date,
+            respect_preferred_cap=True,
+            ai_call_fn=prelim_ai_fn,
+            commit=commit,
+        )
+
+        # Wave C: Progressive full-document dual-pass comprehensive research + RFQs (Stage 4)
+        step4_res = run_batch_step4_orchestrator(
+            db,
+            b.id,
+            max_items=step4_wave_limit,
+            include_investigations=True,
+            include_medium_priority=True,
+            as_of_date=spend_date,
+            respect_preferred_cap=True,
+            allow_live_doc_acquisition=allow_live_doc_acquisition,
+            allow_live_historical=allow_live_historical,
+            allow_independent_supplier_discovery=allow_independent_supplier_discovery,
+            comprehensive_ai_fn=comprehensive_ai_fn,
+            prelim_ai_fn=prelim_ai_fn,
+            historical_fn=historical_fn,
+            list_resources_fn=list_resources_fn,
+            download_resource_fn=download_resource_fn,
+            discovery_search_fn=discovery_search_fn,
+            discovery_fetch_fn=discovery_fetch_fn,
+            commit=commit,
+        )
+
+        prelim_assessed = int(prelim_res.get("assessed_total") or prelim_res.get("assessed_ai") or prelim_res.get("assessed") or 0)
+        wave_work = bool(
+            int(doc_res.get("processed") or 0) > 0
+            or prelim_assessed > 0
+            or int(step4_res.get("candidates_selected") or 0) > 0
+        )
+        if wave_work:
+            any_work = True
+
+        results.append(
+            {
+                "batch_id": str(b.id),
+                "filename": b.filename,
+                "stage2_docs": {
+                    "incomplete_found": doc_res.get("incomplete_found", 0),
+                    "processed": doc_res.get("processed", 0),
+                    "docs_ready": doc_res.get("docs_ready", 0),
+                    "remaining_after_wave": doc_res.get("remaining_after_wave", 0),
+                },
+                "stage3_prelim": {
+                    "assessed": prelim_assessed,
+                    "stopped_reason": prelim_res.get("stopped_reason"),
+                },
+                "stage4_comprehensive": {
+                    "candidates_selected": step4_res.get("candidates_selected", 0),
+                    "comprehensive_completed": step4_res.get("comprehensive_completed", 0),
+                    "rfq_ready_count": step4_res.get("rfq_ready_count", 0),
+                    "stopped_reason": step4_res.get("stopped_reason"),
+                },
+            }
+        )
+
+    return {
+        "ok": True,
+        "active_batches": len(batches),
+        "work_done": any_work,
+        "batches": results,
+    }
+
+
+def wake_batch_orchestrator(batch_id: uuid.UUID | str | None = None) -> None:
+    """Wake the automatic in-app Batch Orchestrator immediately (e.g. after CSV upload)."""
+    if batch_id is not None:
+        _ORCH_STATE["last_batch_id"] = str(batch_id)
+    _ORCH_WAKE.set()
+
+
+def batch_orchestrator_status() -> dict[str, Any]:
+    """Live health & telemetry snapshot of the canonical Batch Pipeline Orchestrator."""
+    return {
+        "enabled": batch_orchestrator_enabled(),
+        "alive": bool(_ORCH_THREAD is not None and _ORCH_THREAD.is_alive()),
+        "legacy_research_isolated": batch_orchestrator_enabled(),
+        **dict(_ORCH_STATE),
+    }
+
+
+def _batch_orchestrator_loop() -> None:
+    from m3.db import SessionLocal
+
+    poll_sec = max(15, int(os.environ.get("M3_BATCH_ORCH_POLL_SECONDS") or "45"))
+    change_watch_interval = max(600, int(os.environ.get("M3_CHANGE_WATCH_INTERVAL_SECONDS") or "3600"))
+    last_cw_mono = 0.0
+    _ORCH_STATE["started"] = True
+    while not _ORCH_STOP.is_set():
+        _ORCH_STATE["last_heartbeat"] = _utc_now().isoformat()
+        if not batch_orchestrator_enabled():
+            _ORCH_WAKE.wait(timeout=poll_sec)
+            _ORCH_WAKE.clear()
+            continue
+        try:
+            # Respect owner PAUSE file if set
+            pause_file = os.path.join(os.environ.get("M3_DATA_DIR") or ".", "PAUSE")
+            if os.path.isfile(pause_file):
+                _ORCH_WAKE.wait(timeout=poll_sec)
+                _ORCH_WAKE.clear()
+                continue
+
+            db = SessionLocal()
+            try:
+                summary = run_automatic_batch_pipeline_cycle(db)
+            finally:
+                db.close()
+            _ORCH_STATE["last_cycle_at"] = _utc_now().isoformat()
+            _ORCH_STATE["cycles_completed"] = int(_ORCH_STATE.get("cycles_completed") or 0) + 1
+            _ORCH_STATE["last_summary"] = summary
+            _ORCH_STATE["last_error"] = None
+
+            # Periodic active bids & awards change-watch (read-only metadata fingerprinting,
+            # $0 OpenAI, 0 SAM API calls — never reactivates historical backlog!)
+            now_mono = time.monotonic()
+            if (now_mono - last_cw_mono) >= change_watch_interval:
+                try:
+                    from m3.research.nextbid_schedule import _run_change_watch_pass
+
+                    cw_res = _run_change_watch_pass()
+                    _ORCH_STATE["last_change_watch_at"] = _utc_now().isoformat()
+                    _ORCH_STATE["last_change_watch"] = cw_res
+                    last_cw_mono = now_mono
+                except Exception as cw_exc:
+                    _ORCH_STATE["last_change_watch_error"] = f"{type(cw_exc).__name__}:{cw_exc}"[:200]
+
+            wait_time = 5 if summary.get("work_done") else poll_sec
+        except Exception as exc:
+            _ORCH_STATE["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            log.exception("Batch orchestrator cycle error")
+            wait_time = poll_sec
+
+        _ORCH_WAKE.wait(timeout=wait_time)
+        _ORCH_WAKE.clear()
+
+
+def start_batch_orchestrator_loop() -> bool:
+    """Start the single canonical in-app Batch Pipeline Orchestrator daemon thread."""
+    global _ORCH_THREAD
+    if not batch_orchestrator_enabled():
+        return False
+    with _ORCH_LOCK:
+        if _ORCH_THREAD is not None and _ORCH_THREAD.is_alive():
+            return False
+        _ORCH_STOP.clear()
+        _ORCH_THREAD = threading.Thread(
+            target=_batch_orchestrator_loop,
+            name="m3-batch-orchestrator",
+            daemon=True,
+        )
+        _ORCH_THREAD.start()
+        log.info("Started canonical m3-batch-orchestrator background loop")
+        return True
+

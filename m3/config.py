@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "M3 Supply"
-    build_id: str = "20261122-m3-2-build-002m"
+    build_id: str = "20261219-option-b-cutover"
     secret_key: str = ""
     database_url: str = "postgresql://localhost/m3"
     m3_data_root: str = ""
@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # Four-phase research (Find / Understand / Research / Decide). Default off
     # so the legacy ladder remains the production path until the owner enables it.
     four_phase_research_enabled: bool = False
+    # Option B Batch Pipeline Orchestrator: single canonical automatic research loop
+    # for uploaded SAM CSV batches (isolates legacy parallel_lanes & auto_pipeline).
+    batch_orchestrator_enabled: bool = True
     # Discovery — no artificial commercial ceiling; page size is display/slice only
     research_display_page_size: int = 100
     research_socrata_page_size: int = 500

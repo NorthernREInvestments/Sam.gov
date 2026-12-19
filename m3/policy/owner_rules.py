@@ -337,6 +337,167 @@ def is_tangible_food_or_medical_product(
     return bool(_TANGIBLE_FOOD_OR_MEDICAL_RE.search(text))
 
 
+# --- Full-Document Deterministic Business Rule Detectors ----------------------
+
+_MANDATORY_PIEE_SUBMIT_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:quotes?|offers?|proposals?|responses?|bids?)\s+(?:must|shall|are\s+required\s+to)\s+be\s+submitted\s+(?:exclusively\s+|only\s+)?(?:through|via|in|using)\s+(?:the\s+)?(?:piee|procurement\s+integrated\s+enterprise\s+environment)"
+    r"|piee\s+solicitation\s+module\s+(?:is\s+required|must\s+be\s+used|shall\s+be\s+used)"
+    r"|submit\s+(?:your\s+)?(?:quote|offer|proposal|response)\s+(?:via|through|in)\s+(?:the\s+)?piee\s+solicitation\s+module"
+    r")"
+)
+_JCP_DD2345_NNPI_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bdd\s*-?\s*2345\b"
+    r"|security\s+agreement\s+for\s+protection\s+of\s+nnpi"
+    r"|naval\s+nuclear\s+propulsion\s+information"
+    r"|joint\s+certification\s+program\s*\(?\s*jcp\s*\)?"
+    r"|distribution\s+statement\s+[cde]\b"
+    r")"
+)
+_VEHICLE_POWERSPORTS_HEAD_RE = re.compile(
+    r"(?i)\b("
+    r"snowmobiles?|all[- ]terrain\s+vehicles?|\batvs?\b|\butvs?\b|utility\s+terrain\s+vehicles?|"
+    r"utility/all[- ]terrain\s+vehicle|side[- ]by[- ]side\s+(?:utility\s+)?vehicle|"
+    r"motor\s+vehicles?|passenger\s+vehicles?|pickup\s+trucks?|police\s+interceptor|"
+    r"patrol\s+vehicles?|motorcycles?"
+    r")\b"
+)
+_VEHICLE_POWERSPORTS_BODY_RE = re.compile(
+    r"(?i)(?:"
+    r"\bsnowmobiles?\b"
+    r"|\ball[- ]terrain\s+vehicles?\b"
+    r"|\butility\s+terrain\s+vehicles?\b"
+    r"|\butility/all[- ]terrain\s+vehicles?\b"
+    r"|\bside[- ]by[- ]side\s+(?:utility\s+)?vehicles?\b"
+    r"|\butility\s+vehicle\b.{0,220}?(?:\b4wd\b|hard\s+cab|enclosed\s+cab|\batv\b|\butv\b|off[- ]?road|horsepower|\bhvac\b)"
+    r"|(?:4wd|hard\s+cab|enclosed\s+cab).{0,160}?\butility\s+vehicle\b"
+    r")",
+    re.S,
+)
+_HAZMAT_GAS_SERVICE_RE = re.compile(
+    r"(?i)(?:"
+    r"hydrogen\s+gas.*?(?:cylinder|cradle|swap|rental|hazmat|regular\s+intervals)"
+    r"|(?:compressed|industrial|medical)\s+gas.*?(?:cylinder\s+rental|cradle\s+swap|on[- ]?site\s+refill|recurring\s+delivery)"
+    r"|rental\s+\$?[_ ]*per\s+cylinder\s+per\s+day"
+    r")",
+    re.S,
+)
+_BUNDLED_ONSITE_MAINT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:contractor\s+)?must\s+be\s+able\s+to\s+be\s+on[- ]?site\s+with(?:in)?\s+\d+\s+hours"
+    r"|monthly\s+service\s+fee.*?(?:parts\s+and\s+labor|maintenance)"
+    r"|removal,\s+shipping\s+and\s+installation\s+service"
+    r"|preventive\s+maintenance\s+(?:and\s+repair\s+)?(?:plan|service|agreement|visits?)"
+    r"|contractor\s+installation\s+workmanship\s+shall\s+be\s+warranted"
+    r"|furnish,\s+install,\s+test,\s+document,\s+and\s+deliver"
+    r")",
+    re.S,
+)
+_IDIQ_CONTRACT_RE = re.compile(
+    r"(?i)\b(?:idiq|indefinite[- ]delivery|indefinite[- ]quantity|52\.216-22|blanket\s+purchase\s+agreement|\bbpa\b)\b"
+)
+_IDIQ_GUARANTEED_MIN_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:guaranteed\s+minimum|minimum\s+guarantee|idiq\s+contract\s+minimum)\s*(?:quantity|order|of|:)?\s*(?:\$?\s*[1-9][\d,]*(?:\.\d+)?)"
+    r"|minimum\s+of\s+[1-9][\d,]*\s+(?:units?|each|ea|boxes?|kits?|sets?|cases?)\s+up\s+to\s+a\s+maximum"
+    r")"
+)
+_OEM_AUTH_RESELLER_ONLY_RE = re.compile(
+    r"(?i)(?:"
+    r"authorized\s+resellers?\s+only"
+    r"|must\s+provide\s+proof\s+of\s+pricing\s+from\s+the\s+manufacturer.*?authorization\s+to\s+resell"
+    r"|authorization\s+letter\s+issued\s+by\s+[a-z0-9 &.,'-]+?satisfy\s+the\s+authorized\s+reseller\s+requirement"
+    r"|satisfy\s+the\s+authorized\s+reseller\s+requirement"
+    r"|authorized\s+reseller\s+letter\s+(?:directly\s+)?from\s+(?:the\s+)?(?:oem|manufacturer)"
+    r"|cannot\s+accept\s+letters?\s+from\s+(?:an?\s+)?(?:oem[- ]authorized\s+)?distributor"
+    r"|must\s+provide\s+a\s+statement\s+that\s+they\s+are\s+an\s+authorized\s+reseller/?distributor"
+    r")",
+    re.S,
+)
+
+
+def detect_full_text_business_rule_flags(
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    full_text: str | None = None,
+) -> dict[str, Any]:
+    """Deterministically audit full solicitation text against owner business rules.
+
+    Never relies solely on truncated AI summaries. Flags confirmed disqualifiers
+    (motor-vehicle/ATV/snowmobile dealer licensing, hazmat gas swap/rental service,
+    bundled on-site maintenance/installation), owner holds (mandatory PIEE quote
+    submission vs WAWF invoicing, JCP/DD2345/NNPI, unverified OEM-only reseller
+    mandates), and IDIQ guaranteed-minimum presence.
+    """
+    head = " ".join(str(x or "") for x in (title, description)).strip()
+    body = str(full_text or "")
+    combined = f"{head}\n{body}".strip()
+    flags: dict[str, Any] = {
+        "mandatory_piee_submission_in_text": False,
+        "jcp_dd2345_or_nnpi_in_text": False,
+        "prohibited_vehicle_or_powersports_dealer": False,
+        "prohibited_hazmat_gas_service": False,
+        "bundled_maintenance_or_onsite_service": False,
+        "oem_authorized_reseller_only": False,
+        "is_idiq_or_bpa": False,
+        "idiq_guaranteed_minimum_found": False,
+        "evidence": [],
+    }
+    if not combined:
+        return flags
+
+    def _ev(label: str, m: re.Match[str]) -> None:
+        s = max(0, m.start() - 40)
+        e = min(len(combined), m.end() + 90)
+        snippet = re.sub(r"\s+", " ", combined[s:e]).strip()[:200]
+        flags["evidence"].append(f"{label}: {snippet}")
+
+    m = _MANDATORY_PIEE_SUBMIT_TEXT_RE.search(combined)
+    if m:
+        flags["mandatory_piee_submission_in_text"] = True
+        _ev("mandatory_piee_submission", m)
+
+    m = _JCP_DD2345_NNPI_TEXT_RE.search(combined)
+    if m:
+        flags["jcp_dd2345_or_nnpi_in_text"] = True
+        _ev("jcp_dd2345_or_nnpi", m)
+
+    # Check title/description AND opening CLIN/specification text for motor vehicles / snowmobiles / ATVs / UTVs
+    m = _VEHICLE_POWERSPORTS_HEAD_RE.search(head) or _VEHICLE_POWERSPORTS_BODY_RE.search(body[:16000])
+    if m:
+        flags["prohibited_vehicle_or_powersports_dealer"] = True
+        _ev("vehicle_or_powersports_dealer_licensing", m)
+
+    m = _HAZMAT_GAS_SERVICE_RE.search(combined)
+    if m:
+        flags["prohibited_hazmat_gas_service"] = True
+        _ev("hazmat_gas_cylinder_swap_or_rental_service", m)
+
+    m = _BUNDLED_ONSITE_MAINT_RE.search(combined)
+    if m:
+        flags["bundled_maintenance_or_onsite_service"] = True
+        _ev("bundled_onsite_maintenance_or_installation", m)
+
+    m = _OEM_AUTH_RESELLER_ONLY_RE.search(combined)
+    if m:
+        flags["oem_authorized_reseller_only"] = True
+        _ev("oem_authorized_reseller_required", m)
+
+    m_idiq = _IDIQ_CONTRACT_RE.search(combined)
+    if m_idiq:
+        flags["is_idiq_or_bpa"] = True
+        m_min = _IDIQ_GUARANTEED_MIN_RE.search(combined)
+        if m_min:
+            flags["idiq_guaranteed_minimum_found"] = True
+            _ev("idiq_guaranteed_minimum", m_min)
+        else:
+            _ev("idiq_without_verified_guaranteed_minimum", m_idiq)
+
+    return flags
+
+
 # --- Authoritative Consolidated 3-Stage Commercial Qualification Policy -------
 # Stages:
 #   1. PRELIMINARY_QUALIFICATION  (Step 3 — triage / prioritization)
@@ -350,6 +511,28 @@ QUAL_STAGE_FINAL_BID_READINESS = "FINAL_BID_READINESS"
 _ZIP5_RE = re.compile(r"\b\d{5}(?:-\d{4})?\b")
 
 
+OWNER_REVIEW_RECONCILIATION_HOLDS: dict[str, str] = {
+    # Owner 2026-12-19 cutover directive #2: preserve 36C24727Q0150 on owner review
+    # until solicitation version & submission requirements are reconciled with prior PIEE exclusion.
+    "36C24727Q0150": "owner_review_reconcile_36C24727Q0150_version_and_piee_exclusion",
+}
+
+
+def owner_review_hold_reason(
+    notice_id: str | None = None,
+    solicitation_number: str | None = None,
+) -> str | None:
+    """Return an explicit owner-review hold reason when a solicitation is pinned for manual reconciliation."""
+    for raw in (notice_id, solicitation_number):
+        tok = str(raw or "").strip().upper()
+        if not tok:
+            continue
+        for prefix, reason in OWNER_REVIEW_RECONCILIATION_HOLDS.items():
+            if tok == prefix or tok.startswith(prefix + "_") or tok.startswith(prefix + "-"):
+                return reason
+    return None
+
+
 def evaluate_commercial_qualification(
     *,
     deadline_at: datetime | date | None = None,
@@ -358,16 +541,21 @@ def evaluate_commercial_qualification(
     confirmed_unheld_set_aside: bool = False,
     is_tangible_product: bool | None = None,
     confirmed_pure_service_or_construction: bool = False,
+    bundled_service_or_maintenance_required: bool = False,
+    prohibited_hazmat_or_gas_service: bool = False,
     verified_mandatory_origin_inspection: bool = False,
     verified_mandatory_fat: bool = False,
     verified_prohibited_dealer_license: bool = False,
     mandatory_piee_required: bool = False,
     jcp_or_export_controlled: bool = False,
+    oem_authorized_reseller_unverified: bool = False,
     preliminary_tier: str | None = None,
     # Comprehensive solicitation / RFQ readiness evidence
     solicitation_and_amendments_reviewed: bool = False,
+    dual_pass_full_coverage_complete: bool | None = None,
     exact_product_identified: bool = False,
     firm_guaranteed_quantity: bool | None = None,
+    idiq_without_guaranteed_minimum: bool = False,
     verified_quantity_uom: bool = False,
     shipping_address_complete: bool = False,
     shipping_zip_code: str | None = None,
@@ -375,6 +563,8 @@ def evaluate_commercial_qualification(
     pricing_benchmark_available: bool = False,
     estimated_pretax_profit_usd: float | None = None,
     verified_supplier_count: int = 0,
+    verified_product_supplier_count: int | None = None,
+    general_category_supplier_count: int = 0,
     target_supplier_count: int = 2,
     # Final Bid-Readiness evidence (distinct from RFQ Readiness!)
     firm_supplier_quote_on_file: bool = False,
@@ -387,7 +577,8 @@ def evaluate_commercial_qualification(
 
     Explicitly separates:
       - ``preliminary_qualification``
-      - ``rfq_readiness`` (firm supplier quote NOT required)
+      - ``rfq_readiness`` (firm supplier quote NOT required; requires 100% dual-pass doc coverage
+        and >= 2 verified product-level suppliers — never general category fallbacks)
       - ``final_bid_readiness`` (requires firm supplier quote + >= $3,000 pre-tax profit + $0 owner cash)
 
     Never invents a hard 20% gross margin rule, never auto-rejects on missing info,
@@ -403,6 +594,10 @@ def evaluate_commercial_qualification(
         disqualifiers.append(f"deadline_under_{MIN_CALENDAR_DAYS_BEFORE_CLOSE}_calendar_days:{days_left}d")
     if confirmed_pure_service_or_construction:
         disqualifiers.append("confirmed_pure_service_or_construction_not_product")
+    if bundled_service_or_maintenance_required:
+        disqualifiers.append("bundled_onsite_maintenance_or_service_requirement")
+    if prohibited_hazmat_or_gas_service:
+        disqualifiers.append("prohibited_hazmat_gas_delivery_or_rental_service")
     if verified_mandatory_origin_inspection and VERIFIED_MANDATORY_ORIGIN_INSPECTION_DISQUALIFIES:
         disqualifiers.append("verified_mandatory_origin_inspection")
     if verified_mandatory_fat and VERIFIED_MANDATORY_FAT_DISQUALIFIES:
@@ -420,6 +615,10 @@ def evaluate_commercial_qualification(
         owner_holds.append("jcp_dd2345_or_export_controlled_tdp")
     if mandatory_piee_required:
         owner_holds.append("mandatory_piee_access_required")
+    # Owner 2026-12-19 cutover directive #3: normal authorized reseller requirements remain
+    # ACCEPTABLE at Preliminary & RFQ Readiness stages when M3 can obtain authorization
+    # during supplier RFQ outreach; authorization verification is enforced at Final Bid Readiness.
+    authorized_reseller_required = bool(oem_authorized_reseller_unverified)
 
     # --- Stage 1: Preliminary Qualification ---
     if disqualifiers:
@@ -435,13 +634,22 @@ def evaluate_commercial_qualification(
 
     # --- Stage 2: RFQ Readiness (firm supplier quote NOT required) ---
     rfq_missing: list[str] = []
+    full_cov_ok = (
+        bool(solicitation_and_amendments_reviewed)
+        if dual_pass_full_coverage_complete is None
+        else bool(solicitation_and_amendments_reviewed and dual_pass_full_coverage_complete)
+    )
     if not solicitation_and_amendments_reviewed:
         rfq_missing.append("complete_solicitation_and_amendment_review")
+    elif not full_cov_ok:
+        rfq_missing.append("incomplete_full_document_dual_pass_coverage")
     if is_tangible_product is not True:
         rfq_missing.append("confirm_tangible_commercial_product")
     if not exact_product_identified:
         rfq_missing.append("exact_product_specifications_and_part_numbers")
-    if firm_guaranteed_quantity is not True or not verified_quantity_uom:
+    if idiq_without_guaranteed_minimum:
+        rfq_missing.append("idiq_lacks_firm_guaranteed_minimum_quantity")
+    elif firm_guaranteed_quantity is not True or not verified_quantity_uom:
         rfq_missing.append("verified_firm_guaranteed_quantity_and_uom")
     zip_ok = bool(shipping_zip_code and _ZIP5_RE.search(str(shipping_zip_code)))
     if not shipping_address_complete or not zip_ok:
@@ -454,9 +662,14 @@ def evaluate_commercial_qualification(
             "No verified product-level historical or commercial pricing benchmark found yet — "
             "obtain >= 2 firm supplier quotes via RFQ to establish cost and profitability before bidding."
         )
-    if int(verified_supplier_count or 0) < int(target_supplier_count or 2):
+    effective_verified_suppliers = (
+        int(verified_product_supplier_count)
+        if verified_product_supplier_count is not None
+        else int(verified_supplier_count or 0)
+    )
+    if effective_verified_suppliers < int(target_supplier_count or 2):
         rfq_missing.append(
-            f"verified_suppliers_below_target:{int(verified_supplier_count or 0)}_of_{int(target_supplier_count or 2)}"
+            f"verified_product_suppliers_below_target:{effective_verified_suppliers}_of_{int(target_supplier_count or 2)}"
         )
 
     profit_floor = float(BID_READY_PRETAX_PROFIT_MIN_USD)
@@ -490,6 +703,8 @@ def evaluate_commercial_qualification(
         bid_missing.append("verified_zero_owner_cash_financing_or_supplier_credit")
     if not compliance_all_verified:
         bid_missing.append("all_mandatory_compliance_requirements_verified")
+    if authorized_reseller_required and not compliance_all_verified:
+        bid_missing.append("obtain_oem_or_distributor_reseller_authorization")
 
     if disqualifiers:
         bid_status = "disqualified"
@@ -503,7 +718,7 @@ def evaluate_commercial_qualification(
         bid_status = "not_ready"
 
     return {
-        "policy_version": "owner_rules_consolidated_v1_20261218",
+        "policy_version": "owner_rules_consolidated_v2_20261219",
         "calendar_days_remaining": days_left,
         "set_aside": sa_info,
         "disqualifiers": disqualifiers,
@@ -520,11 +735,20 @@ def evaluate_commercial_qualification(
             QUAL_STAGE_RFQ_READINESS: {
                 "status": rfq_status,
                 "rfq_ready": rfq_status == "rfq_ready",
+                "dual_pass_full_coverage_complete": full_cov_ok,
+                "authorized_reseller_required": authorized_reseller_required,
+                "authorized_reseller_note": (
+                    "Normal authorized reseller requirement — acceptable when M3 obtains OEM/distributor authorization during RFQ outreach."
+                    if authorized_reseller_required
+                    else None
+                ),
                 "missing_requirements": rfq_missing,
                 "pricing_evidence_verified": bool(pricing_benchmark_available),
                 "pricing_advisory": pricing_advisory,
                 "preliminary_profit_note": prelim_profit_note,
-                "verified_supplier_count": int(verified_supplier_count or 0),
+                "verified_product_supplier_count": effective_verified_suppliers,
+                "general_category_supplier_count": int(general_category_supplier_count or 0),
+                "verified_supplier_count": effective_verified_suppliers,
                 "target_supplier_count": int(target_supplier_count or 2),
             },
             QUAL_STAGE_FINAL_BID_READINESS: {

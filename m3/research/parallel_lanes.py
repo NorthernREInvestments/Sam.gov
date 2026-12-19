@@ -68,6 +68,15 @@ def _write_status(payload: dict[str, Any]) -> None:
 
 
 def parallel_lanes_enabled() -> bool:
+    # Option B isolation: legacy parallel lanes must NEVER compete with the canonical
+    # Batch Pipeline Orchestrator when it is active!
+    try:
+        from m3.research.batch_comprehensive import batch_orchestrator_enabled
+
+        if batch_orchestrator_enabled():
+            return False
+    except Exception:
+        pass
     # Durable pause on volume — survives SSH stop that only hits a one-off process.
     try:
         if (LOG_DIR / "PAUSE").exists():

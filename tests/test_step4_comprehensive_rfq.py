@@ -909,8 +909,8 @@ def test_usaspending_exact_vs_market_context_separation_and_null_contact_sanitiz
         assert ctx_only["historical_median_award_total_usd"] is None
         assert ctx_only["pricing_benchmark_available"] is False
 
-        # Case 2: Exact MPN match ($27,893) -> populates exact benchmark accurately!
-        exact_res = _run_historical_and_commercial_pricing(
+        # Case 2a: Exact MPN match WITHOUT verified quantity -> stays context-only (Check #4)!
+        no_qty_res = _run_historical_and_commercial_pricing(
             db,
             opp,
             review,
@@ -927,12 +927,42 @@ def test_usaspending_exact_vs_market_context_separation_and_null_contact_sanitiz
                 ]
             },
         )
+        assert no_qty_res["historical_exact_match_count"] == 1
+        assert no_qty_res["historical_median_award_total_usd"] is None
+        assert no_qty_res["historical_context_award_totals_usd"] == [27893.0]
+        assert no_qty_res["pricing_benchmark_available"] is False
+
+        # Case 2b: Exact MPN match WITH verified quantity, UOM, and compatible supply scope -> populates benchmark!
+        review["quantity_verification"]["primary_uom"] = "EA"
+        exact_res = _run_historical_and_commercial_pricing(
+            db,
+            opp,
+            review,
+            allow_live_historical=False,
+            allow_live_supplier_site_fetch=False,
+            historical_fn=lambda _: {
+                "normalized_awards": [
+                    {
+                        "awardee": "PRIOR WINNER INC",
+                        "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+                        "total_award_value": 27893.0,
+                        "quantity": 1,
+                        "uom": "EA",
+                        "unit_price": 27893.0,
+                    }
+                ]
+            },
+        )
         assert exact_res["historical_exact_match_count"] == 1
         assert exact_res["historical_median_award_total_usd"] == 27893.0
+        assert exact_res["historical_comparisons"][0]["uom_match"] is True
+        assert exact_res["historical_comparisons"][0]["award_scope"] == "verified_single_item_comparable_qty"
         assert exact_res["pricing_benchmark_available"] is True
 
         # Literal "null" / "N/A" / "none" contact strings on Barry Control Group must sanitize to None!
-        sups = _identify_verified_suppliers(db, opp, review, exact_res)
+        sups = _identify_verified_suppliers(
+            db, opp, review, exact_res, allow_independent_discovery=False
+        )
         by_name = {s["name"]: s for s in sups["verified_suppliers"]}
         assert by_name["Barry Control Group"]["contact_email"] is None
         assert by_name["Barry Control Group"]["contact_phone"] is None
@@ -964,4 +994,541 @@ def test_usaspending_exact_vs_market_context_separation_and_null_contact_sanitiz
     finally:
         db.close()
         eng.dispose()
+
+
+def test_final_acceptance_check1_owner_business_rules_five_specific_solicitations():
+    """Check #1: Deterministic owner business-rule enforcement on all 5 owner-flagged cases
+    plus hazmat gas swap & OEM-authorized-reseller-only mandates."""
+    from m3.policy.owner_rules import detect_full_text_business_rule_flags
+
+    # 1. SPMYM327Q4014: IDIQ HAS guaranteed minimum (50 units), BUT NNPI/DD2345 triggers HOLD_OWNER_ACTION!
+    f_mount = detect_full_text_business_rule_flags(
+        title="Isolation Mount IDIQ",
+        full_text="Base Year CLIN 0001: Minimum of 50 units up to a maximum of 75 units. "
+        "Security Agreement For Protection of NNPI 4014. Must submit approved form DD2345.",
+    )
+    assert f_mount["is_idiq_or_bpa"] is True
+    assert f_mount["idiq_guaranteed_minimum_found"] is True
+    assert f_mount["jcp_dd2345_or_nnpi_in_text"] is True
+    q_mount = evaluate_commercial_qualification(
+        deadline_at=date(2026, 12, 28),
+        reference_date=date(2026, 12, 18),
+        jcp_or_export_controlled=f_mount["jcp_dd2345_or_nnpi_in_text"],
+        firm_guaranteed_quantity=True,
+    )
+    assert q_mount["overall_status"] == "hold_owner_action"
+
+    # 2. 36C24727Q0150_1: Email submission + VAAR invoicing -> NO mandatory PIEE hold!
+    f_va = detect_full_text_business_rule_flags(
+        title="Desktop Barcode and Mobile Printers",
+        full_text="Email your quote to Steven.timmons@va.gov. Electronic invoicing per VAAR 852.232-72.",
+    )
+    assert f_va["mandatory_piee_submission_in_text"] is False
+
+    # 3. 12444527Q0015: Snowmobiles + emergency vehicle upfitting/installation -> DISQUALIFIED!
+    f_snow = detect_full_text_business_rule_flags(
+        title="WO LEI 900cc Class Trail/Crossover Snowmobiles",
+        full_text="Contractor shall furnish, install, test, document, and deliver three snowmobiles with LED warning lights.",
+    )
+    assert f_snow["prohibited_vehicle_or_powersports_dealer"] is True
+    assert f_snow["bundled_maintenance_or_onsite_service"] is True
+    q_snow = evaluate_commercial_qualification(
+        deadline_at=date(2026, 12, 28),
+        reference_date=date(2026, 12, 18),
+        verified_prohibited_dealer_license=f_snow["prohibited_vehicle_or_powersports_dealer"],
+        bundled_service_or_maintenance_required=f_snow["bundled_maintenance_or_onsite_service"],
+    )
+    assert q_snow["overall_status"] == "disqualified"
+
+    # 4. W911RX-27-Q-A009: Utility/All-terrain Vehicle (4WD hard cab HVAC) -> DISQUALIFIED!
+    f_atv = detect_full_text_business_rule_flags(
+        title="Utility/All-terrain Vehicle",
+        full_text="4WD Utility Vehicle with enclosed hard cab and HVAC system.",
+    )
+    assert f_atv["prohibited_vehicle_or_powersports_dealer"] is True
+    q_atv = evaluate_commercial_qualification(
+        deadline_at=date(2026, 12, 28),
+        reference_date=date(2026, 12, 18),
+        verified_prohibited_dealer_license=f_atv["prohibited_vehicle_or_powersports_dealer"],
+    )
+    assert q_atv["overall_status"] == "disqualified"
+
+    # 5. SV0109-27: Mimaki Ink + 72-hour on-site maintenance service -> DISQUALIFIED!
+    f_mimaki = detect_full_text_business_rule_flags(
+        title="Mimaki Ink and Maintenance",
+        full_text="Contractor must be able to be on-site within 72 hours. Monthly service fee covering parts and labor.",
+    )
+    assert f_mimaki["bundled_maintenance_or_onsite_service"] is True
+    q_mimaki = evaluate_commercial_qualification(
+        deadline_at=date(2026, 12, 28),
+        reference_date=date(2026, 12, 18),
+        bundled_service_or_maintenance_required=f_mimaki["bundled_maintenance_or_onsite_service"],
+    )
+    assert q_mimaki["overall_status"] == "disqualified"
+
+    # 6. Bonus: Unguaranteed IDIQ without minimum -> blocks RFQ readiness!
+    q_idiq_un = evaluate_commercial_qualification(
+        deadline_at=date(2026, 12, 28),
+        reference_date=date(2026, 12, 18),
+        solicitation_and_amendments_reviewed=True,
+        dual_pass_full_coverage_complete=True,
+        exact_product_identified=True,
+        firm_guaranteed_quantity=False,
+        idiq_without_guaranteed_minimum=True,
+        verified_quantity_uom=False,
+        shipping_address_complete=True,
+        shipping_zip_code="39529",
+        delivery_timeline_verified=True,
+        verified_supplier_count=2,
+    )
+    assert q_idiq_un["overall_status"] == "needs_investigation"
+    assert "idiq_lacks_firm_guaranteed_minimum_quantity" in q_idiq_un["stages"][QUAL_STAGE_RFQ_READINESS]["missing_requirements"]
+
+    # 7. Cutover Check #2: 36C24727Q0150 / 36C24727Q0150_1 pinned on owner review until reconciled!
+    from m3.policy.owner_rules import owner_review_hold_reason
+
+    assert owner_review_hold_reason("36C24727Q0150") is not None
+    assert owner_review_hold_reason("36C24727Q0150_1") is not None
+    assert owner_review_hold_reason("N0042127Q1059") is None
+
+    # 8. Cutover Check #3: Normal authorized reseller requirement remains ACCEPTABLE for RFQ_READINESS
+    # when M3 can obtain authorization during supplier RFQ outreach (enforced at Final Bid Readiness)!
+    q_auth = evaluate_commercial_qualification(
+        deadline_at=date(2026, 12, 28),
+        reference_date=date(2026, 12, 18),
+        is_tangible_product=True,
+        oem_authorized_reseller_unverified=True,
+        solicitation_and_amendments_reviewed=True,
+        dual_pass_full_coverage_complete=True,
+        exact_product_identified=True,
+        firm_guaranteed_quantity=True,
+        verified_quantity_uom=True,
+        shipping_address_complete=True,
+        shipping_zip_code="39529",
+        delivery_timeline_verified=True,
+        verified_supplier_count=2,
+    )
+    assert q_auth["overall_status"] == "rfq_ready"
+    assert q_auth["stages"][QUAL_STAGE_RFQ_READINESS]["rfq_ready"] is True
+    assert q_auth["stages"][QUAL_STAGE_RFQ_READINESS]["authorized_reseller_required"] is True
+    assert q_auth["stages"][QUAL_STAGE_FINAL_BID_READINESS]["bid_ready"] is False
+    assert "obtain_oem_or_distributor_reseller_authorization" in q_auth["stages"][QUAL_STAGE_FINAL_BID_READINESS]["missing_requirements"]
+
+
+def test_final_acceptance_check2_full_doc_dual_pass_blocks_abbreviated_and_incomplete(tmp_path, monkeypatch):
+    """Check #2: Large multi-segment docs execute BOTH Pass 1 and Pass 2 across 100% of
+    segments with 0% truncation; unacquired or scanned-unreadable docs NEVER count as complete!"""
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    try:
+        csv_path = _write_csv(
+            tmp_path / "check2.csv",
+            [
+                _row("FULLDUAL01", title="Honeywell PM45 Barcode Printers", deadline="2026-12-30", att_count="1"),
+                _row("INCOMP02", title="Industrial Compressor Incomplete", deadline="2026-12-30", att_count="2"),
+            ],
+        )
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+        items = {it.notice_id: it for it in db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all()}
+        opps = {nid: db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one() for nid, it in items.items()}
+
+        # FULLDUAL01: 30,000+ chars across 2 pages -> forces 2 segments (0% truncation!)
+        long_p1 = "Section A Solicitation Instructions. " + ("Standard FAR clauses text. " * 1000)
+        long_p2 = "B.2 Price Schedule: CLIN 0001 8 EA Honeywell PM45 MPM45-PM45-VA. Ship to Atlanta VA Medical Center, 1670 Clairmont Rd, Decatur, GA 30033. Delivery 30 days ARO."
+        pkg1 = SolicitationPackage(identity_key=opps["FULLDUAL01"].external_key, opportunity_id=opps["FULLDUAL01"].id, source_key="sam_gov", package_status="complete")
+        db.add(pkg1)
+        db.flush()
+        raw_bytes = (long_p1 + "\n" + long_p2).encode("utf-8")
+        chash = hashlib.sha256(raw_bytes).hexdigest()
+        fpath = data_dir / "va_printers.docx"
+        fpath.write_bytes(raw_bytes)
+        from m3.research import documents as doc_extract
+        doc_extract.save_extracted_document_cache(
+            chash,
+            {"version": doc_extract.EXTRACTION_VERSION, "content_hash": chash, "pages": {"1": long_p1, "2": long_p2}, "page_count": 2, "char_count": len(long_p1) + len(long_p2)},
+            version=doc_extract.EXTRACTION_VERSION,
+        )
+        db.add(
+            PackageDocument(
+                package_id=pkg1.id,
+                source_url="https://sam.gov/api/prod/opps/v3/opportunities/resources/files/va1/download",
+                source_url_hash=hashlib.sha256(b"va1").hexdigest(),
+                original_filename="36C24727Q0150_1.docx",
+                document_type="solicitation",
+                download_status="downloaded",
+                extraction_status="extracted",
+                storage_path=str(fpath),
+                content_hash=chash,
+                file_size=len(raw_bytes),
+                meta={"page_count": 2, "extracted_char_count": len(long_p1) + len(long_p2), "access_classification": {"public_file": True}},
+            )
+        )
+
+        # INCOMP02: 1 extracted doc + 1 unacquired public doc -> MUST BE BLOCKED before dual-pass!
+        _seed_extracted_doc(db, opps["INCOMP02"], data_dir, filename="Base.pdf", text="10 EA Rotary Compressor Ship to ZIP 21226.")
+        pkg2 = db.query(SolicitationPackage).filter(SolicitationPackage.opportunity_id == opps["INCOMP02"].id).one()
+        db.add(
+            PackageDocument(
+                package_id=pkg2.id,
+                source_url="https://sam.gov/api/prod/opps/v3/opportunities/resources/files/inc2/download",
+                source_url_hash=hashlib.sha256(b"inc2").hexdigest(),
+                original_filename="Amendment_Missing.pdf",
+                document_type="amendment",
+                download_status="failed",
+                extraction_status="pending",
+                failure_reason="http_503",
+                meta={"access_classification": {"public_file": True}},
+            )
+        )
+
+        for nid in ("FULLDUAL01", "INCOMP02"):
+            items[nid].stage = "stage3_prelim_ready"
+            db.add(items[nid])
+            db.add(PreliminaryAssessment(opportunity_id=opps[nid].id, tier="HIGH_PRIORITY", model="gpt-4o-mini", payload_json={"commercial_promise_score": 90, "extracted_docs_count": 1}))
+        db.commit()
+
+        seen_calls: list[tuple[str, str, int, int]] = []
+
+        def dual_ai(*, metadata, text_blocks, unresolved_questions, model, pass_name="pass1", pass1_data=None, segment_index=1, segment_count=1):
+            seen_calls.append((metadata["notice_id"], pass_name, segment_index, segment_count))
+            if pass_name == "pass1":
+                if segment_index == 1:
+                    return {"ok": True, "data": {"solicitation_and_amendments_reviewed": True, "is_tangible_product": True, "line_items": []}, "input_tokens": 500, "output_tokens": 120}
+                return {
+                    "ok": True,
+                    "data": {
+                        "solicitation_and_amendments_reviewed": True,
+                        "is_tangible_product": True,
+                        "product_summary": "Honeywell PM45 Barcode Printer",
+                        "line_items": [{"clin": "0001", "description": "Honeywell PM45", "manufacturer": "Honeywell", "part_number": "MPM45-PM45-VA", "quantity": 8, "uom": "EA", "firm_guaranteed": True}],
+                        "quantity_verification": {"firm_guaranteed_quantity": True, "contract_type": "firm_fixed_price", "total_firm_units": 8, "primary_uom": "EA"},
+                        "shipping_destination": {"complete_address_found": True, "city": "Decatur", "state": "GA", "zip_code": "30033"},
+                        "delivery_timeline": {"verified": True, "aro_days": 30},
+                        "compliance_and_disqualifiers": {},
+                    },
+                    "input_tokens": 500,
+                    "output_tokens": 180,
+                }
+            return {"ok": True, "data": {"confirmed_pure_service_or_construction": False, "firm_guaranteed_quantity_confirmed": True, "disagreements": [], "audit_notes": "Verified full segment."}, "input_tokens": 400, "output_tokens": 80}
+
+        res = run_batch_step4_orchestrator(
+            db,
+            batch_id,
+            max_items=10,
+            as_of_date=date(2026, 12, 18),
+            allow_live_doc_acquisition=False,
+            allow_live_historical=False,
+            allow_independent_supplier_discovery=False,
+            comprehensive_ai_fn=dual_ai,
+            commit=True,
+        )
+        # FULLDUAL01 ran Pass 1 (seg 1 & 2) + Pass 2 (seg 1 & 2) = 4 calls; INCOMP02 was BLOCKED at $0!
+        assert seen_calls == [
+            ("FULLDUAL01", "pass1", 1, 2),
+            ("FULLDUAL01", "pass1", 2, 2),
+            ("FULLDUAL01", "pass2", 1, 2),
+            ("FULLDUAL01", "pass2", 2, 2),
+        ]
+        assert res["incomplete_package_blocked"] == 1
+        assert res["comprehensive_completed"] == 1
+        assert res["visibility"]["comprehensive_research_completed"] == 1
+        db.refresh(opps["FULLDUAL01"])
+        cov = opps["FULLDUAL01"].raw_evidence["step4_comprehensive"]["coverage_ledger"]
+        assert cov["dual_pass_complete"] is True
+        assert cov["coverage_pct"] == 100.0
+        assert cov["truncated_docs"] == 0
+        assert cov["segment_count"] == 2
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_final_acceptance_check3_and_5_independent_supplier_discovery_and_two_tier_rfq_gate(tmp_path, monkeypatch):
+    """Checks #3 & #5: Broad category DB fallbacks (Global Industrial / Wynn Depot) stay in
+    general_category_match and NEVER inflate RFQ readiness; M3 independently discovers new
+    legitimate product-level suppliers beyond its existing DB with real contact info!"""
+    from m3.research.batch_comprehensive import (
+        _build_supplier_rfq_packets,
+        _identify_verified_suppliers,
+    )
+
+    eng, db, _ = _make_session(tmp_path, monkeypatch)
+    try:
+        # Seed ONLY broad general-category fallback suppliers (NOT Honeywell barcode printer dealers!)
+        g1 = Supplier(name="Global Industrial", normalized_key="global_industrial", organization_kind="supplier", record_status="active", website="https://www.globalindustrial.com", product_categories=["industrial", "equipment"], brands=[])
+        g2 = Supplier(name="Wynn Depot", normalized_key="wynn_depot", organization_kind="supplier", record_status="active", website="https://www.wynndepot.com", product_categories=["industrial", "equipment"], brands=[])
+        db.add_all([g1, g2])
+        db.flush()
+        db.add_all([
+            SupplierContact(supplier_id=g1.id, name="Sales", email="sales@globalindustrial.com", is_primary=True),
+            SupplierContact(supplier_id=g2.id, name="Sales", email="sales@wynndepot.com", is_primary=True),
+        ])
+        opp = Opportunity(external_key="sam_csv:36C24727Q0150_1", solicitation_number="36C24727Q0150_1", title="Desktop Barcode and Mobile Printers", buyer_name="VA", product_category="equipment", raw_evidence={})
+        db.add(opp)
+        db.commit()
+
+        review = {
+            "product_summary": "Honeywell PM45 Barcode Printer",
+            "exact_product_identified": True,
+            "line_items": [{"clin": "0001", "description": "Honeywell PM45 Industrial Barcode Printer", "manufacturer": "Honeywell", "part_number": "MPM45-PM45-VA", "quantity": 8, "uom": "EA"}],
+            "quantity_verification": {"verified_quantity_uom": True, "firm_guaranteed_quantity": True, "total_firm_units": 8, "primary_uom": "EA"},
+            "shipping_destination": {"complete_address_found": True, "city": "Decatur", "state": "GA", "zip_code": "30033"},
+            "delivery_timeline": {"verified": True, "aro_days": 30},
+            "coverage_ledger": {"dual_pass_complete": True, "coverage_pct": 100.0},
+            "named_oems_or_distributors": [],
+        }
+        pricing = {"prior_award_winners_excluded_from_rfq": ["Incumbent Printers LLC"]}
+
+        # Case A: Without independent discovery -> Global Industrial & Wynn Depot stay general_category_match (0 verified product suppliers!)
+        no_disc = _identify_verified_suppliers(db, opp, review, pricing, allow_independent_discovery=False)
+        assert no_disc["verified_product_supplier_count"] == 0
+        assert no_disc["general_category_supplier_count"] >= 0
+
+        # Case B: With independent public web discovery -> discovers 2 NEW legitimate product-level barcode distributors!
+        def fake_search(query: str):
+            return [
+                {"url": "https://www.amazon.com/dp/B000FAKE", "title": "Amazon marketplace (must exclude)"},
+                {"url": "https://www.sam.gov/opp/123", "title": "SAM gov (must exclude)"},
+                {"url": "https://www.barcodesinc.com/honeywell/part-mpm45-pm45-va.htm", "title": "Honeywell PM45 at BarcodesInc", "supplier_name": "BarcodesInc"},
+                {"url": "https://www.posguys.com/barcode-printers/honeywell-pm45", "title": "Honeywell PM45 at POSGuys", "supplier_name": "POSGuys"},
+            ]
+
+        def fake_fetch(url: str) -> str:
+            if "barcodesinc" in url:
+                return '<html><body>Contact sales@barcodesinc.com or 800-351-9962 <a href="/request-a-quote">Quote</a></body></html>'
+            return '<html><body>Call 800-903-6571 or email quotes@posguys.com</body></html>'
+
+        with_disc = _identify_verified_suppliers(
+            db,
+            opp,
+            review,
+            pricing,
+            allow_independent_discovery=True,
+            discovery_search_fn=fake_search,
+            discovery_fetch_fn=fake_fetch,
+        )
+        assert with_disc["verified_product_supplier_count"] == 2
+        assert with_disc["independently_discovered_count"] == 2
+        names = {s["name"] for s in with_disc["verified_suppliers"]}
+        assert names == {"BarcodesInc", "POSGuys"}
+        assert all(s["supplier_tier"] == "verified_product_supplier" for s in with_disc["verified_suppliers"])
+        assert all(s["has_direct_contact"] is True for s in with_disc["verified_suppliers"])
+        # Newly discovered suppliers are persisted as candidate rows in Supplier table for reuse!
+        assert db.query(Supplier).filter(Supplier.name == "BarcodesInc").first() is not None
+
+        # Verify RFQ draft packets pass ONLY for verified_product_supplier with direct contact!
+        fake_item = UploadBatchItem(notice_id="36C24727Q0150_1", solicitation_number="36C24727Q0150_1", deadline_at=datetime(2026, 12, 30, tzinfo=timezone.utc))
+        bundle = _build_supplier_rfq_packets(
+            item=fake_item,
+            opp=opp,
+            review=review,
+            pkg_info={"documents": [{"filename": "36C24727Q0150_1.docx", "version_label": "Base", "is_amendment": False, "content_hash": "abc"}]},
+            supplier_info=with_disc,
+        )
+        assert bundle["auto_send_disabled"] is True
+        assert bundle["complete_packets_count"] == 2
+        assert bundle["meets_two_supplier_rfq_ready"] is True
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_final_acceptance_check4_historical_pricing_scope_qty_uom_never_verifies_profit(tmp_path, monkeypatch):
+    """Check #4: Historical award values alone (missing qty/UOM or bundled services) NEVER
+    establish verified profitability or estimated profit."""
+    from m3.research.batch_comprehensive import (
+        _compute_preliminary_profitability,
+        _run_historical_and_commercial_pricing,
+    )
+
+    eng, db, _ = _make_session(tmp_path, monkeypatch)
+    try:
+        opp = Opportunity(external_key="sam_csv:CHECK4", solicitation_number="CHECK4", title="Signal Generator", raw_evidence={})
+        db.add(opp)
+        db.commit()
+
+        review = {
+            "line_items": [{"part_number": "AP5002A", "description": "Keysight AP5002A Signal Generator", "manufacturer": "Keysight"}],
+            "quantity_verification": {"total_firm_units": 2.0, "primary_uom": "EA", "verified_quantity_uom": True},
+            "compliance_and_disqualifiers": {"bundled_service_or_maintenance_required": False},
+        }
+        pricing = _run_historical_and_commercial_pricing(
+            db,
+            opp,
+            review,
+            allow_live_historical=False,
+            allow_live_supplier_site_fetch=False,
+            historical_fn=lambda _: {
+                "normalized_awards": [
+                    {
+                        "awardee": "CONTRACTOR A",
+                        "match_class": "EXACT_MANUFACTURER_PART_NUMBER_MATCH",
+                        "total_award_value": 150000.0,
+                        "unit_price": None,
+                        "description": "Supply and on-site installation and preventive maintenance",
+                    }
+                ]
+            },
+        )
+        assert pricing["historical_median_award_total_usd"] is None
+        assert pricing["historical_median_context_award_usd"] == 150000.0
+        assert pricing["historical_comparisons"][0]["award_scope"] in {
+            "service_or_install_bundled",
+            "contract_level_total_unknown_qty_or_scope",
+        }
+
+        prof = _compute_preliminary_profitability(review, pricing)
+        assert prof["profitability_verified"] is False
+        assert prof["firm_supplier_quote_required_for_bid_ready"] is True
+        assert prof["estimated_award_revenue_usd"] is None
+        assert prof["estimated_pretax_profit_usd"] is None
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_final_acceptance_checks_6_7_8_automatic_workflow_resumption_and_legacy_isolation(tmp_path, monkeypatch):
+    """Checks #6, #7, #8: Automatic CSV->Docs->Prelim->Step4 cycle with multi-wave attachment
+    resumption across restarts, plus strict runtime isolation of legacy parallel_lanes/drain."""
+    from types import SimpleNamespace
+
+    from m3.research import nextbid_schedule as nbs
+    from m3.research import parallel_lanes as pl
+    from m3.research import scheduler as sched
+    from m3.research.batch_comprehensive import (
+        resume_incomplete_batch_attachments,
+        run_automatic_batch_pipeline_cycle,
+    )
+
+    # Check #8: Strict legacy isolation when M3_BATCH_ORCHESTRATOR_ENABLED=1
+    monkeypatch.setenv("M3_BATCH_ORCHESTRATOR_ENABLED", "1")
+    assert pl.parallel_lanes_enabled() is False
+    assert nbs.start_auto_pipeline_scheduler() is False
+    drain_res = nbs.run_auto_pipeline_drain(force=False)
+    assert drain_res.get("skipped") == "isolated_by_batch_orchestrator"
+
+    calls: list[str] = []
+    fake_settings = SimpleNamespace(
+        nextbid_emergency_stop=True,
+        nextbid_enabled=False,
+        batch_orchestrator_enabled=True,
+    )
+    monkeypatch.setattr(sched, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr("m3.research.nextbid_killswitch.engage_emergency_stop", lambda **kw: None)
+    monkeypatch.setattr("m3.research.nextbid_schedule.pause_scheduler", lambda **kw: None)
+    monkeypatch.setattr(sched, "start_unified_watchdog", lambda: calls.append("watchdog") or True)
+    monkeypatch.setattr("m3.research.batch_comprehensive.start_batch_orchestrator_loop", lambda: calls.append("batch_orch") or True)
+    monkeypatch.setattr("m3.research.sam_sheet.start_sheet_import_worker", lambda: calls.append("sheet") or True)
+    monkeypatch.setattr("m3.research.parallel_lanes.start_parallel_lanes", lambda: calls.append("LEGACY_LANES") or True)
+    monkeypatch.setattr(sched, "start_auto_pipeline_scheduler", lambda: calls.append("LEGACY_DRAIN") or True)
+
+    boot = sched.start_active_schedulers()
+    assert boot["batch_orchestrator_started"] is True
+    assert boot["legacy_research_isolated"] is True
+    assert boot["parallel_lanes_started"] is False
+    assert boot["standalone_auto_pipeline_started"] is False
+    assert "LEGACY_LANES" not in calls
+    assert "LEGACY_DRAIN" not in calls
+
+    # Checks #6 & #7: Automatic end-to-end cycle + multi-wave attachment resumption across restart!
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    try:
+        csv_path = _write_csv(
+            tmp_path / "auto_wave.csv",
+            [
+                _row("AUTO01", title="Keysight AP5002A Signal Generator Qty 2", deadline="2026-12-30", att_count="1"),
+                _row("AUTO02", title="Easy-Laser XT770 Alignment System Qty 1", deadline="2026-12-30", att_count="1"),
+            ],
+        )
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+        for it in db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all():
+            opp = db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one()
+            opp.official_url = f"https://sam.gov/opp/{uuid.uuid4().hex}/view"
+            db.add(opp)
+        db.commit()
+
+        def fake_list(hex_id: str, **kw):
+            return {
+                "ok": True,
+                "resources": [
+                    {"resourceId": f"res_{hex_id[:8]}", "name": f"{hex_id[:8]}_RFQ.txt", "type": "file", "accessLevel": "public"}
+                ],
+            }
+
+        def fake_dl(*, notice_id: str, resource_id: str, filename: str, attachment_meta=None):
+            p = data_dir / f"dl_{notice_id}_{filename}"
+            txt = b"Solicitation RFQ: 2 EA Keysight AP5002A Signal Generator. Ship to Patuxent River, MD 20670. Delivery 30 days ARO."
+            p.write_bytes(txt)
+            return {"ok": True, "status_code": 200, "path": str(p), "content_hash": hashlib.sha256(txt).hexdigest(), "byte_size": len(txt)}
+
+        # Wave 1 processes ONLY 1 of 2 items (simulating wave limit / restart interruption!)
+        w1 = resume_incomplete_batch_attachments(db, batch_id, max_items=1, list_resources_fn=fake_list, download_resource_fn=fake_dl, commit=True)
+        assert w1["incomplete_found"] == 2
+        assert w1["processed"] == 1
+        assert w1["remaining_after_wave"] == 1
+
+        # Wave 2 automatically resumes the remaining 1 item + advances Prelim -> Step 4 with ZERO manual endpoints!
+        def stub_prelim(*, system_prompt, user_prompt, model, max_output_tokens=500):
+            return {"ok": True, "data": {"tier": "HIGH_PRIORITY", "commercial_promise_score": 88, "is_tangible_product": True, "likely_supply_fit": True, "reasons": ["Clear product"], "unresolved_questions": []}, "input_tokens": 200, "output_tokens": 80}
+
+        def stub_comp(*, metadata, text_blocks, unresolved_questions, model, pass_name="pass1", **kw):
+            if pass_name == "pass2":
+                return {"ok": True, "data": {"firm_guaranteed_quantity_confirmed": True, "disagreements": []}, "input_tokens": 150, "output_tokens": 50}
+            return {
+                "ok": True,
+                "data": {
+                    "solicitation_and_amendments_reviewed": True,
+                    "is_tangible_product": True,
+                    "product_summary": "Keysight AP5002A Signal Generator",
+                    "line_items": [{"clin": "0001", "description": "Keysight AP5002A", "manufacturer": "Keysight", "part_number": "AP5002A", "quantity": 2, "uom": "EA", "firm_guaranteed": True}],
+                    "quantity_verification": {"firm_guaranteed_quantity": True, "contract_type": "firm_fixed_price", "total_firm_units": 2, "primary_uom": "EA"},
+                    "shipping_destination": {
+                        "complete_address_found": True,
+                        "recipient_facility": "NAWCAD Patuxent River",
+                        "street": "22473 Millstone Rd",
+                        "city": "Patuxent River",
+                        "state": "MD",
+                        "zip_code": "20670",
+                    },
+                    "delivery_timeline": {"verified": True, "aro_days": 30},
+                    "compliance_and_disqualifiers": {},
+                },
+                "input_tokens": 250,
+                "output_tokens": 100,
+            }
+
+        def stub_search(q: str):
+            return [
+                {"url": "https://www.testequity.com/product/keysight-ap5002a", "title": "TestEquity Keysight", "supplier_name": "TestEquity", "email": "sales@testequity.com"},
+                {"url": "https://www.transcat.com/keysight-ap5002a", "title": "Transcat Keysight", "supplier_name": "Transcat", "email": "quotes@transcat.com"},
+            ]
+
+        cyc = run_automatic_batch_pipeline_cycle(
+            db,
+            batch_id=batch_id,
+            doc_wave_limit=5,
+            prelim_wave_limit=5,
+            step4_wave_limit=5,
+            as_of_date=date(2026, 12, 18),
+            allow_live_historical=False,
+            list_resources_fn=fake_list,
+            download_resource_fn=fake_dl,
+            prelim_ai_fn=stub_prelim,
+            comprehensive_ai_fn=stub_comp,
+            discovery_search_fn=stub_search,
+            commit=True,
+        )
+        assert cyc["ok"] is True
+        assert cyc["work_done"] is True
+        b0 = cyc["batches"][0]
+        assert b0["stage2_docs"]["processed"] == 1
+        assert b0["stage2_docs"]["remaining_after_wave"] == 0
+        assert b0["stage3_prelim"]["assessed"] == 2
+        assert b0["stage4_comprehensive"]["comprehensive_completed"] == 2
+        assert b0["stage4_comprehensive"]["rfq_ready_count"] == 2
+    finally:
+        db.close()
+        eng.dispose()
+
 

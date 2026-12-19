@@ -2,6 +2,36 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-19 — Option B Production Cutover (`BUILD_ID=20261219-option-b-cutover`)
+
+- **Owner-authorized production cutover** following Step 4 final acceptance corrections and all 7 pre-deployment checks:
+  - **Check #1 — Full-document segmented dual-pass & supplier verification (`m3/research/batch_comprehensive.py`, `m3/policy/owner_rules.py`)**: Full package text analyzed across ordered `<= 22,000`-char segments with Pass 1 + Pass 2 reconciliation, zero silent truncation, incomplete/scanned packages blocked before OpenAI spend, strict 2-tier supplier separation (`verified_product_supplier` vs `general_category_match`), independent public web supplier discovery, and scope/quantity/UOM historical pricing comparison policy.
+  - **Check #2 — Preserve `36C24727Q0150` on owner review (`m3/policy/owner_rules.py`, `m3/research/batch_comprehensive.py`)**: Added explicit `OWNER_REVIEW_RECONCILIATION_HOLDS` pinning `36C24727Q0150` (and `_1` revision variants) to `stage4_hold_owner_action` until exact solicitation version and submission requirements are reconciled against the previous PIEE exclusion.
+  - **Check #3 — Normal authorized reseller requirements (`m3/policy/owner_rules.py`, `m3/research/batch_comprehensive.py`)**: Normal OEM/authorized-reseller requirements remain acceptable at Stage 1/2 (`RFQ_READINESS`) when M3 can obtain authorization, with reseller authorization confirmation included in draft RFQ requests and verified before Stage 3 (`FINAL_BID_READINESS`).
+  - **Check #4 — Recoverable production backup**: Full Postgres logical export (42 tables, 39,667 rows, `SHA-256: 75ca31ba91cc3231...`) and research state/ledgers archive (`SHA-256: dfbaedac369d43d7...`) stored on Railway volume at `/data/backups/option_b_cutover_20261219/`.
+  - **Check #5 — Regression suite vs `359f01d` baseline**: Verified zero newly introduced failures relative to deployed baseline `359f01d`; all 63 Option B Step 1–4 / Wave S1 / pool / historical / budget / SAM tests pass.
+  - **Check #6 — Single authoritative orchestrator, restart recovery & active bid/award monitoring (`m3/config.py`, `m3/research/scheduler.py`, `m3/research/parallel_lanes.py`, `m3/research/nextbid_schedule.py`, `m3/research/sam_sheet.py`, `app.py`)**: Single `m3-batch-orchestrator` supervised by `m3-runtime-watchdog`; legacy `parallel_lanes`, standalone `auto-pipeline-drain`, and NextBid isolated; hourly read-only `_run_change_watch_pass()` active bid/award monitoring preserved; `/healthz/detail` exposes `batch_orchestrator` and `scheduler` runtime telemetry; automatic supplier email sending remains disabled (`AUTO_SEND=false`, `QUOTE_OUTREACH_DRY_RUN=true`).
+  - **Check #7 — Preserved budgets**: `$1.50` preferred daily OpenAI, `$2.00` absolute daily OpenAI, `$60.00` monthly OpenAI, `100` daily keyed SAM API calls; historical backlog remains isolated and is not automatically reactivated.
+
+## 2026-12-18 — Option B Step 4 Final Acceptance Checks & Targeted Corrections
+
+- **Step 4 local checkpoint committed (`54e5e91`)** prior to final acceptance checks (no push, no Railway deploy).
+- **Check #1 — Owner business-rule enforcement (`m3/policy/owner_rules.py`, `m3/research/batch_comprehensive.py`)**:
+  - Added deterministic full-text audit `detect_full_text_business_rule_flags()` detecting mandatory PIEE quote submission (distinct from WAWF invoicing), JCP/DD2345/NNPI, motor-vehicle/snowmobile/ATV/UTV dealer licensing, bundled on-site maintenance/installation/upfitting, hazmat compressed-gas cylinder swap/rental services, OEM-authorized-reseller-only mandates, and IDIQ/BPA with vs. without firm guaranteed minimums.
+  - Short-circuits confirmed verbatim disqualifiers & owner holds before OpenAI spend (`$0.00`).
+- **Check #2 — Full-document segmented dual-pass (`STEP4_VERSION="step4_comp_v2_dualpass_20261218"`)**:
+  - Removed silent 24,000-char single-pass truncation: full package text is partitioned into ordered `<= 22,000`-char segments with **Pass 1** and **Pass 2** executed across 100% of segments and conservatively reconciled; removed hardcoded `"quantity": 100` placeholder from prompt schema.
+  - Packages with unacquired public attachments, extraction failures, or scanned `< 25`-char unreadable PDFs are blocked before dual-pass; `batch_step4_visibility()` only counts `comprehensive_research_completed` when `dual_pass_complete=True`, `coverage_pct=100.0`, `truncated_docs=0`, `unacquired_public_docs=0`, and `scanned_unreadable_docs=0`.
+- **Checks #3 & #5 — Two-tier supplier separation, independent public web discovery & strict RFQ completeness**:
+  - Strictly separated `verified_product_supplier` (brand/MPN/catalog/OEM/independently discovered product-level supplier) from `general_category_match` (broad fallbacks like `Global Industrial`/`Wynn Depot`, excluded from RFQ readiness & complete packet counts).
+  - Added `_discover_independent_product_suppliers()` (free public Bing/DDG search with root-domain dedup, junk/media/subdomain blocklist, mandatory product+commercial relevance verification on fetched pages, same-domain non-asset RFQ URL validation, prior-winner exclusion, and candidate `Supplier` persistence).
+  - `rfq_packet_complete` requires `verified_product_supplier`, direct contact (email/phone/verified same-domain RFQ portal), 100% dual-pass coverage, verified firm qty/UOM, complete shipping ZIP, and delivery timeline.
+- **Check #4 — Historical pricing scope/quantity/UOM policy**:
+  - Every award is enriched via `enrich_award_with_comparison_policy()` recording `part_number_match`, `historical_qty`, `solicitation_qty`, `quantity_comparability`, `historical_uom`, `solicitation_uom`, `uom_match`, and `award_scope`. Contract-level totals without verified qty/UOM/compatible scope remain context-only and never populate estimated revenue/profit; `profitability_verified` remains `False` until firm written supplier quotes + freight exist.
+- **Checks #6, #7, #8 — Automatic end-to-end batch workflow, attachment resumption & strict legacy isolation (`m3/config.py`, `m3/research/sam_sheet.py`, `m3/research/scheduler.py`, `m3/research/parallel_lanes.py`, `m3/research/nextbid_schedule.py`)**:
+  - Added canonical in-app `m3-batch-orchestrator` (`run_automatic_batch_pipeline_cycle`, `resume_incomplete_batch_attachments`, `start_batch_orchestrator_loop`, `wake_batch_orchestrator`), woken automatically upon CSV import completion (`run_batch_sheet_import_file`) and supervised by `m3-runtime-watchdog`.
+  - Enabled `batch_orchestrator_enabled: bool = True` by default, strictly isolating legacy `parallel_lanes` (`parallel_lanes_enabled() == False`) and standalone `auto-pipeline-drain` (`skipped="isolated_by_batch_orchestrator"`).
+
 ## 2026-12-18 — Option B Step 4: Comprehensive Research, Consolidated Qualification, Supplier Matching & Draft RFQs (local, not deployed)
 
 - **Step 3 local checkpoint committed (`1d017db`)** prior to Step 4 work (no push, no Railway deploy).

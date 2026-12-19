@@ -1327,6 +1327,20 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
     now_local = local_now()
     if not force and not funnel_drain_all_days() and not is_acquisition_weekday(now_local):
         return {"ok": True, "skipped": "weekend", "at": datetime.now(timezone.utc).isoformat()}
+    # Option B isolation: when the canonical Batch Pipeline Orchestrator is active,
+    # legacy auto-pipeline drain is isolated and cannot compete for DB/OpenAI/SAM!
+    if not force:
+        try:
+            from m3.research.batch_comprehensive import batch_orchestrator_enabled
+
+            if batch_orchestrator_enabled():
+                return {
+                    "ok": True,
+                    "skipped": "isolated_by_batch_orchestrator",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+        except Exception:
+            pass
     if not force and not (free_scheduler_enabled() or sam_scheduler_enabled()):
         return {"ok": True, "skipped": "schedulers_disabled"}
 
@@ -1501,6 +1515,13 @@ def run_auto_pipeline_drain(*, force: bool = False) -> dict[str, Any]:
 def start_auto_pipeline_scheduler() -> bool:
     """Start weekday funnel-drain daemon so new keeps reach Manual next steps / Worth reviewing."""
     global _auto_pipe_scheduler_started
+    try:
+        from m3.research.batch_comprehensive import batch_orchestrator_enabled
+
+        if batch_orchestrator_enabled():
+            return False
+    except Exception:
+        pass
     with _auto_pipe_scheduler_lock:
         if _auto_pipe_scheduler_started:
             return False
