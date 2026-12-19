@@ -2,6 +2,13 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-18 — Option B Steps 1–2: Batch Intake, Attachment Acquisition & Phase 2 Extraction (local, not deployed)
+
+- **Step 1 checkpoint (`86198d6`)**: additive batch schema (`upload_batches`, `upload_batch_items`, `preliminary_assessments`, `research_spend_events.batch_id`), locked-in 10 owner rules (`m3/policy/owner_rules.py`), conservative SAM CSV adapter & deduplication (`m3/research/batch_intake.py`), priority Bands 1–3, historical isolation, and DIBBS deferral (`DeferredSourceError`).
+- **Step 2 (`m3/research/batch_documents.py`)**: priority-ordered public attachment & amendment acquisition; free-first SAM 32-hex resolution (stored/cache → GSA free public daily CSV stream → budget-capped keyed SAM fallback `<= 100/day`); reuse of valid downloaded `PackageDocument`s + Phase 2 `extract_document_pages_cached` (`doc_extract_v2_20261218`); exact amendment provenance (`is_amendment`, `version_label`, `content_hash`, `source_url`, `retrieved_at`); strict separation of genuine access restrictions (`401`/`403`, `exportControlled`, `explicitAccess`, JCP/DD 2345, PIEE → `hold_owner_action`, zero auto-retries) from resolvable missing info (`needs_m3_investigation`, bounded retries `<= 3`); cross-batch overlap prevention for unchanged solicitations; historical evidence preservation via `merge_raw_evidence_keys`.
+- **Web upload & visibility integration (`m3/research/sam_sheet.py`, `app.py`, `opportunities_upload.html`)**: wired existing `sam-sheet-import-worker` to `run_batch_sheet_import_file()` (zero new schedulers/workers), added `/ops/batches`, `/ops/batches/{batch_id}/visibility`, `/ops/batches/{batch_id}/acquire-docs`, and surfaced all 7 batch visibility metrics on `/opportunities/upload`.
+- **Validation**: read-only production Postgres overlap check (`837/2,013` matched; `181` with `714` downloaded docs; `475` extracted text; `52` dual-pass complete); isolated PostgreSQL 17.9 validation (`tests/test_step2_batch_documents.py` 5/5 pass + full 2,084-row `12-17-26.csv` run resolving `1,749/1,751` via free public extract with `0` keyed SAM calls and `$0.00` OpenAI spend).
+
 ## 2026-12-18 — Wave S1 runtime & concurrency hygiene + pool/repair safety (local, not deployed)
 
 - Canonical scheduler & unified watchdog (`m3/research/scheduler.py`): routes startup through `start_active_schedulers()`, enforces NextBid emergency stop, skips duplicate standalone `auto-pipeline-drain` when `parallel_lanes` is enabled, removes duplicate scheduler boots from `parallel_lanes._funnel_loop`, and merges `drain_watchdog` + `parallel_lanes_watchdog` into one `m3-runtime-watchdog`.

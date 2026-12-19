@@ -40,6 +40,37 @@
 </div>
 {% endif %}
 
+{% if latest_batch_visibility and latest_batch_visibility.ok %}
+<section class="panel" style="margin-bottom:1rem">
+  <h2 style="margin-top:0">Latest Upload Batch — Document &amp; API Visibility</h2>
+  <p class="muted" style="margin-top:0">
+    Batch <code>{{ latest_batch_visibility.batch_id }}</code> · {{ latest_batch_visibility.filename }}
+    · Actionable: <strong>{{ latest_batch_visibility.actionable_items }}</strong> / {{ latest_batch_visibility.total_items }}
+  </p>
+  <dl class="kv">
+    <dt>Attachments identified</dt>
+    <dd><strong>{{ latest_batch_visibility.attachments_identified }}</strong> (package: {{ latest_batch_visibility.attachments_identified_breakdown.package_identified_documents }}, CSV public: {{ latest_batch_visibility.attachments_identified_breakdown.csv_declared_public_attachments }}, amendments: {{ latest_batch_visibility.attachments_identified_breakdown.amendment_documents_tracked }})</dd>
+    <dt>Attachments downloaded</dt>
+    <dd><strong>{{ latest_batch_visibility.attachments_downloaded }}</strong></dd>
+    <dt>Existing documents reused</dt>
+    <dd><strong>{{ latest_batch_visibility.existing_documents_reused }}</strong> (overlapping unchanged items reused: {{ latest_batch_visibility.overlapping_batch_reused_items }})</dd>
+    <dt>Documents extracted</dt>
+    <dd><strong>{{ latest_batch_visibility.documents_extracted }}</strong> (new: {{ latest_batch_visibility.documents_extracted_breakdown.newly_extracted_this_batch }}, cache reused: {{ latest_batch_visibility.documents_extracted_breakdown.extraction_cache_reused }})</dd>
+    <dt>Documents inaccessible</dt>
+    <dd><strong>{{ latest_batch_visibility.documents_inaccessible }}</strong> (access-restricted owner hold: {{ latest_batch_visibility.documents_inaccessible_breakdown.access_restricted_owner_action }}, transient/missing: {{ latest_batch_visibility.documents_inaccessible_breakdown.failed_or_missing_transient }})</dd>
+    <dt>Opportunities requiring investigation</dt>
+    <dd><strong>{{ latest_batch_visibility.opportunities_requiring_investigation }}</strong> (M3 investigation: {{ latest_batch_visibility.opportunities_requiring_investigation_breakdown.needs_m3_investigation }}, owner-action hold: {{ latest_batch_visibility.opportunities_requiring_investigation_breakdown.hold_owner_action }}, retries exhausted: {{ latest_batch_visibility.opportunities_requiring_investigation_breakdown.retries_exhausted }})</dd>
+    <dt>Actual API usage</dt>
+    <dd>
+      Free daily extract resolved: <strong>{{ latest_batch_visibility.actual_api_usage.sam_free_public_extract_resolved }}</strong> ·
+      Unkeyed list/dl: <strong>{{ latest_batch_visibility.actual_api_usage.sam_unkeyed_list_calls }}/{{ latest_batch_visibility.actual_api_usage.sam_unkeyed_download_calls }}</strong> ·
+      Keyed SAM: <strong>{{ latest_batch_visibility.actual_api_usage.sam_keyed_calls_batch }}</strong> batch / {{ latest_batch_visibility.actual_api_usage.sam_keyed_calls_today }} of {{ latest_batch_visibility.actual_api_usage.sam_keyed_daily_limit }} today ·
+      OpenAI: <strong>${{ "%.2f"|format(latest_batch_visibility.actual_api_usage.openai_spend_batch_usd) }}</strong> (pref ${{ "%.2f"|format(latest_batch_visibility.actual_api_usage.openai_preferred_daily_usd) }} / abs ${{ "%.2f"|format(latest_batch_visibility.actual_api_usage.openai_absolute_daily_usd) }} / mo ${{ "%.0f"|format(latest_batch_visibility.actual_api_usage.openai_monthly_ceiling_usd) }})
+    </dd>
+  </dl>
+</section>
+{% endif %}
+
 {% if sam_sheet_last %}
 <section class="inbox-section">
   <h2>Last import</h2>

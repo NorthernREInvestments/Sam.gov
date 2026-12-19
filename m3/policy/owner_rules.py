@@ -55,6 +55,13 @@ TRACK_B_CREDIT_HARD_FLOOR_USD: Decimal | None = None
 # verify financing / supplier credit separately from estimated profit.
 MAX_OWNER_CASH_BEFORE_GOV_PAYMENT_USD = Decimal("0")
 
+# --- Locked-in Operational Spend & Retry Ceilings -----------------------------
+OPENAI_PREFERRED_DAILY_USD = Decimal("1.50")
+OPENAI_ABSOLUTE_DAILY_USD = Decimal("2.00")
+OPENAI_MONTHLY_CEILING_USD = Decimal("60.00")
+SAM_KEYED_DAILY_LIMIT = 100
+MAX_DOC_ACQUISITION_RETRIES = 3
+
 
 _SET_ASIDE_PROGRAMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hubzone", re.compile(r"(?i)hub\s*zone")),
@@ -201,4 +208,9 @@ def owner_rules_snapshot() -> dict[str, Any]:
         "hard_gross_margin_requirement_enforced": HARD_GROSS_MARGIN_REQUIREMENT_ENFORCED,
         "contract_value_is_prioritization_only": CONTRACT_VALUE_IS_PRIORITIZATION_ONLY,
         "max_owner_cash_before_gov_payment_usd": float(MAX_OWNER_CASH_BEFORE_GOV_PAYMENT_USD),
+        "openai_preferred_daily_usd": float(OPENAI_PREFERRED_DAILY_USD),
+        "openai_absolute_daily_usd": float(OPENAI_ABSOLUTE_DAILY_USD),
+        "openai_monthly_ceiling_usd": float(OPENAI_MONTHLY_CEILING_USD),
+        "sam_keyed_daily_limit": int(SAM_KEYED_DAILY_LIMIT),
+        "max_doc_acquisition_retries": int(MAX_DOC_ACQUISITION_RETRIES),
     }

@@ -1058,6 +1058,100 @@ def enqueue_sheet_import(
     return {"ok": True, "job_id": job_id, "file": path.name, "status": "queued"}
 
 
+def run_batch_sheet_import_file(
+    path: Path,
+    stored_file: str | None = None,
+    *,
+    auto_acquire_docs: bool = True,
+    max_doc_items: int = 50,
+    uploaded_by: Any = None,
+) -> dict[str, Any]:
+    """Option B Step 2: ingest web-uploaded SAM CSV into UploadBatch + bounded doc pass.
+
+    Runs inside the single existing ``sam-sheet-import-worker`` — no competing
+    schedulers and no legacy ``auto_pipeline`` dependencies.
+    """
+    import uuid as _uuid
+
+    from m3.db import SessionLocal
+    from m3.research.batch_documents import (
+        batch_document_visibility,
+        run_batch_document_acquisition,
+    )
+    from m3.research.batch_intake import ingest_upload_batch
+
+    fname = stored_file or path.name
+    db = SessionLocal()
+    try:
+        uid = None
+        if uploaded_by:
+            try:
+                uid = uploaded_by if isinstance(uploaded_by, _uuid.UUID) else _uuid.UUID(str(uploaded_by))
+            except Exception:
+                uid = None
+
+        intake = ingest_upload_batch(
+            db,
+            path,
+            filename=fname,
+            persist_new_opportunities=True,
+            uploaded_by=uid,
+            commit=True,
+        )
+        batch_id = _uuid.UUID(str(intake["batch_id"]))
+        counts = dict(intake.get("counts") or {})
+
+        doc_run: dict[str, Any] | None = None
+        if auto_acquire_docs and not intake.get("duplicate_file_skipped"):
+            try:
+                doc_run = run_batch_document_acquisition(
+                    db,
+                    batch_id,
+                    max_items=int(max_doc_items),
+                    use_public_daily_extract=True,
+                    allow_keyed_fallback=False,
+                    max_keyed_calls=0,
+                    commit=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                doc_run = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:240]}
+
+        visibility = (
+            doc_run.get("visibility")
+            if isinstance(doc_run, dict) and isinstance(doc_run.get("visibility"), dict)
+            else batch_document_visibility(db, batch_id)
+        )
+        actionable = int(counts.get("actionable_total") or 0)
+        unique_total = int(counts.get("unique_solicitations") or 0)
+        excluded = max(0, unique_total - actionable)
+        summary = {
+            "ok": True,
+            "batch_id": str(batch_id),
+            "file": fname,
+            "imported_at": datetime.now(timezone.utc).isoformat(),
+            "rows_in_file": int(counts.get("total_rows_in_file") or 0),
+            "shortlisted": actionable,
+            "kept_count": actionable,
+            "trashed_count": excluded,
+            "duplicates_removed": int(counts.get("duplicates_collapsed_in_file") or 0),
+            "identical_file_skipped": bool(intake.get("duplicate_file_skipped")),
+            "counts": counts,
+            "doc_acquisition": (
+                {k: v for k, v in doc_run.items() if k != "visibility"}
+                if isinstance(doc_run, dict)
+                else None
+            ),
+            "visibility": visibility,
+        }
+        try:
+            _last_import_path().write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+        except Exception:
+            pass
+        return summary
+    finally:
+        db.close()
+
+
 def _run_one_import_job(job_path: Path) -> None:
     try:
         job = json.loads(job_path.read_text(encoding="utf-8"))
@@ -1080,7 +1174,7 @@ def _run_one_import_job(job_path: Path) -> None:
             "job_id": job.get("id"),
             "file": job.get("stored_file"),
             "started_at": job["started_at"],
-            "message": "Scanning and screening on Railway (tab can be closed).",
+            "message": "Ingesting upload batch & checking public attachments (tab can be closed).",
         }
     )
     inbox = sheet_store_dir() / "inbox"
@@ -1088,11 +1182,12 @@ def _run_one_import_job(job_path: Path) -> None:
     try:
         if not path.exists():
             raise FileNotFoundError(f"sheet_missing:{path.name}")
-        summary = run_sheet_import_file(
+        summary = run_batch_sheet_import_file(
             path,
             path.name,
-            mapping_override=job.get("mapping_override") or None,
-            max_new=job.get("max_new"),
+            auto_acquire_docs=bool(job.get("auto_acquire_docs", True)),
+            max_doc_items=int(job.get("max_doc_items") or 50),
+            uploaded_by=job.get("uploaded_by"),
         )
         job["status"] = "done"
         job["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -1100,6 +1195,7 @@ def _run_one_import_job(job_path: Path) -> None:
             k: summary.get(k)
             for k in (
                 "ok",
+                "batch_id",
                 "rows_in_file",
                 "shortlisted",
                 "kept_count",

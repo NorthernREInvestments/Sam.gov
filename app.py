@@ -826,6 +826,8 @@ def opportunities_upload(
         return _login_redirect()
     if not has_perm(user.role, user.extra_permissions, "opportunities.read"):
         return RedirectResponse("/", status_code=303)
+    from m3.models import UploadBatch
+    from m3.research.batch_documents import batch_document_visibility
     from m3.research.sam_sheet import load_import_status, load_last_import, start_sheet_import_worker
     from m3.research.workflow import tab_counts, ui_pipeline_tabs
 
@@ -834,6 +836,16 @@ def opportunities_upload(
     except Exception:
         pass
     counts = tab_counts(db)
+    recent_batches = (
+        db.query(UploadBatch)
+        .filter(UploadBatch.is_shadow.is_(False))
+        .order_by(UploadBatch.created_at.desc())
+        .limit(10)
+        .all()
+    )
+    latest_batch_visibility = (
+        batch_document_visibility(db, recent_batches[0].id) if recent_batches else None
+    )
     return TEMPLATES.TemplateResponse(
         "opportunities_upload.html",
         _ctx(
@@ -844,8 +856,92 @@ def opportunities_upload(
             pipeline_active="upload",
             sam_sheet_last=load_last_import(),
             sam_sheet_import=load_import_status(),
+            recent_batches=recent_batches,
+            latest_batch_visibility=latest_batch_visibility,
         ),
     )
+
+
+@app.get("/ops/batches")
+def ops_list_batches(
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.models import UploadBatch
+
+    batches = (
+        db.query(UploadBatch)
+        .order_by(UploadBatch.created_at.desc())
+        .limit(25)
+        .all()
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "batches": [
+                {
+                    "id": str(b.id),
+                    "filename": b.filename,
+                    "source_type": b.source_type,
+                    "status": b.status,
+                    "is_shadow": bool(b.is_shadow),
+                    "reference_date": b.reference_date.isoformat() if b.reference_date else None,
+                    "counts": dict(b.counts_json or {}),
+                    "created_at": b.created_at.isoformat() if b.created_at else None,
+                }
+                for b in batches
+            ],
+        }
+    )
+
+
+@app.get("/ops/batches/{batch_id}/visibility")
+def ops_batch_visibility(
+    batch_id: str,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.batch_documents import batch_document_visibility
+
+    try:
+        bid = uuid.UUID(batch_id)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid_batch_id"}, status_code=400)
+    vis = batch_document_visibility(db, bid)
+    return JSONResponse(vis, status_code=200 if vis.get("ok") else 404)
+
+
+@app.post("/ops/batches/{batch_id}/acquire-docs")
+def ops_batch_acquire_docs(
+    batch_id: str,
+    max_items: int = Form(25),
+    allow_keyed_fallback: bool = Form(False),
+    max_keyed_calls: int = Form(0),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.batch_documents import run_batch_document_acquisition
+
+    try:
+        bid = uuid.UUID(batch_id)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid_batch_id"}, status_code=400)
+    res = run_batch_document_acquisition(
+        db,
+        bid,
+        max_items=max(1, min(int(max_items or 25), 200)),
+        use_public_daily_extract=True,
+        allow_keyed_fallback=bool(allow_keyed_fallback),
+        max_keyed_calls=max(0, min(int(max_keyed_calls or 0), 100)),
+        commit=True,
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 404)
 
 
 # ---- Opportunities ----

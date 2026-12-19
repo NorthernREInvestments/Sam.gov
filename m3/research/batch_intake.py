@@ -693,25 +693,66 @@ def _stage_with_reused_evidence(
     screen: dict[str, Any],
     import_disposition: str,
     existing_evidence: dict[str, Any],
-) -> tuple[str, str, str | None]:
-    """Advance initial stage when unchanged valid research already exists — never reset."""
+    *,
+    prior_active_item: UploadBatchItem | None = None,
+    row_fingerprint: str = "",
+) -> tuple[str, str, str | None, dict[str, Any]]:
+    """Advance initial stage when unchanged valid research already exists — never reset.
+
+    Also prevents overlapping active batches from independently reprocessing the
+    same unchanged solicitation (matching ``row_fingerprint``).
+    """
+    overlap_meta: dict[str, Any] = {}
     if screen["stage1_result"] == "excluded":
-        return STAGE_EXCLUDED, HOLD_KIND_NONE, None
+        return STAGE_EXCLUDED, HOLD_KIND_NONE, None, overlap_meta
 
     if import_disposition == "amended":
         # Amended notice keeps existing unchanged docs/evidence, but must re-check attachments.
-        return STAGE_DOCS_PENDING, HOLD_KIND_NEEDS_M3_INVESTIGATION, "amendment_detected_check_new_attachments"
+        return (
+            STAGE_DOCS_PENDING,
+            HOLD_KIND_NEEDS_M3_INVESTIGATION,
+            "amendment_detected_check_new_attachments",
+            overlap_meta,
+        )
+
+    # Cross-batch overlap coordination: if an active prior batch already processed
+    # (or confirmed an owner access hold on) this exact unchanged solicitation,
+    # inherit its stage/hold instead of queueing redundant downloads/extraction.
+    if (
+        import_disposition == "unchanged_reused"
+        and prior_active_item is not None
+        and row_fingerprint
+        and prior_active_item.row_fingerprint == row_fingerprint
+    ):
+        prior_stage = str(prior_active_item.stage or "")
+        prior_hold = str(prior_active_item.hold_kind or HOLD_KIND_NONE)
+        if prior_stage in {STAGE_DOCS_READY, STAGE_PRELIM_READY, STAGE_DEEP_RESEARCH, STAGE_QUALIFIED}:
+            overlap_meta = {
+                "reused_from_overlapping_batch_id": str(prior_active_item.batch_id),
+                "reused_from_item_id": str(prior_active_item.id),
+                "inherited_stage": prior_stage,
+                "reason": "unchanged_solicitation_already_processed_in_active_batch",
+            }
+            return prior_stage, prior_hold, prior_active_item.hold_reason, overlap_meta
+        if prior_hold == HOLD_KIND_OWNER_ACTION:
+            overlap_meta = {
+                "reused_from_overlapping_batch_id": str(prior_active_item.batch_id),
+                "reused_from_item_id": str(prior_active_item.id),
+                "inherited_stage": prior_stage or STAGE_DOCS_PENDING,
+                "reason": "unchanged_solicitation_owner_hold_inherited",
+            }
+            return prior_stage or STAGE_DOCS_PENDING, HOLD_KIND_OWNER_ACTION, prior_active_item.hold_reason, overlap_meta
 
     if import_disposition == "unchanged_reused" and existing_evidence:
         readiness = str(existing_evidence.get("readiness_stage") or "")
         if readiness in {"quote_worthy", "commercially_verified", "financeable_candidate", "bid_ready", "owner_approved", "submitted", "awarded"}:
-            return STAGE_QUALIFIED, HOLD_KIND_NONE, None
+            return STAGE_QUALIFIED, HOLD_KIND_NONE, None, overlap_meta
         if existing_evidence.get("dual_pass_complete"):
-            return STAGE_DEEP_RESEARCH, HOLD_KIND_NONE, None
-        if existing_evidence.get("has_docs"):
-            return STAGE_DOCS_READY, HOLD_KIND_NONE, None
+            return STAGE_DEEP_RESEARCH, HOLD_KIND_NONE, None, overlap_meta
+        if existing_evidence.get("has_docs") and existing_evidence.get("has_extracted_text"):
+            return STAGE_DOCS_READY, HOLD_KIND_NONE, None, overlap_meta
 
-    return screen["stage"], screen["hold_kind"], screen["hold_reason"]
+    return screen["stage"], screen["hold_kind"], screen["hold_reason"], overlap_meta
 
 
 def _load_existing_opportunity_index(
@@ -780,7 +821,7 @@ def _load_prior_batch_items(
     db: Session,
     ext_keys: list[str],
 ) -> dict[str, UploadBatchItem]:
-    """Load most recent non-shadow UploadBatchItem per external_key for amendment tracking."""
+    """Load most recent active non-shadow UploadBatchItem per external_key for amendment & overlap tracking."""
     if not ext_keys:
         return {}
     prior: dict[str, UploadBatchItem] = {}
@@ -791,6 +832,7 @@ def _load_prior_batch_items(
             db.query(UploadBatchItem)
             .join(UploadBatch, UploadBatch.id == UploadBatchItem.batch_id)
             .filter(UploadBatch.is_shadow.is_(False))
+            .filter(UploadBatch.status != "archived")
             .filter(UploadBatchItem.external_key.in_(chunk))
             .order_by(desc(UploadBatchItem.created_at))
             .all()
@@ -880,6 +922,7 @@ def ingest_upload_batch(
     set_aside_counts: Counter[str] = Counter()
     reusable_docs = 0
     reusable_dual_complete = 0
+    overlapping_unchanged_reused = 0
     actionable_attachments = 0
     actionable_with_attachments = 0
     now_utc = datetime.now(timezone.utc)
@@ -915,7 +958,16 @@ def ingest_upload_batch(
             min_lead_days=min_lead_days,
             held_set_aside_programs=held_set_aside_programs,
         )
-        stage, hold_kind, hold_reason = _stage_with_reused_evidence(screen, import_disp, existing_ev)
+        stage, hold_kind, hold_reason, overlap_meta = _stage_with_reused_evidence(
+            screen,
+            import_disp,
+            existing_ev,
+            prior_active_item=prior_item,
+            row_fingerprint=row.row_fingerprint,
+        )
+        if overlap_meta:
+            overlapping_unchanged_reused += 1
+            existing_ev = {**existing_ev, "overlapping_batch_reuse": overlap_meta}
         signals = screen["signals"]
 
         # Create a clean Opportunity record for brand-new actionable rows only when
@@ -1035,6 +1087,7 @@ def ingest_upload_batch(
         "actionable_public_attachments_total": actionable_attachments,
         "reusable_existing_docs_count": reusable_docs,
         "reusable_existing_dual_pass_complete_count": reusable_dual_complete,
+        "overlapping_unchanged_reused": overlapping_unchanged_reused,
     }
     batch.counts_json = counts
     db.add(batch)
