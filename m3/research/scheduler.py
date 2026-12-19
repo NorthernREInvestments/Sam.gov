@@ -79,14 +79,48 @@ def _watchdog_tick(
     try:
         from m3.research.batch_comprehensive import (
             batch_orchestrator_enabled,
+            batch_orchestrator_status,
             start_batch_orchestrator_loop,
+            wake_batch_orchestrator,
         )
 
         if batch_orchestrator_enabled():
             start_batch_orchestrator_loop()
+            orch_st = batch_orchestrator_status()
+            stalled = bool(orch_st.get("stalled"))
+            stall_reason = orch_st.get("stall_reason")
+            consec_errs = int(orch_st.get("consecutive_error_cycles") or 0)
             with _WATCHDOG_LOCK:
                 _WATCHDOG_STATE["last_batch_orch_check_at"] = _utc()
                 _WATCHDOG_STATE["batch_orch_checks"] = int(_WATCHDOG_STATE.get("batch_orch_checks") or 0) + 1
+                _WATCHDOG_STATE["batch_orch_stalled"] = stalled
+                _WATCHDOG_STATE["batch_orch_stall_reason"] = stall_reason
+                _WATCHDOG_STATE["batch_orch_consecutive_errors"] = consec_errs
+                _WATCHDOG_STATE["batch_orch_last_progress_at"] = orch_st.get("last_progress_at")
+            if stalled:
+                print(
+                    f"runtime_watchdog batch_orch_stalled reason={stall_reason} "
+                    f"consec_errs={consec_errs} alive={orch_st.get('alive')}",
+                    flush=True,
+                )
+                # Safe, rate-limited pool reset + wake on repeated DB error stalls
+                now_mono = time.monotonic()
+                last_rec = float(_WATCHDOG_STATE.get("_last_batch_orch_recovery_mono") or 0.0)
+                if consec_errs >= 3 and (now_mono - last_rec) >= 120.0:
+                    try:
+                        from m3.db import get_engine
+
+                        get_engine().dispose()
+                        wake_batch_orchestrator()
+                        with _WATCHDOG_LOCK:
+                            _WATCHDOG_STATE["_last_batch_orch_recovery_mono"] = now_mono
+                            _WATCHDOG_STATE["batch_orch_recoveries"] = (
+                                int(_WATCHDOG_STATE.get("batch_orch_recoveries") or 0) + 1
+                            )
+                            _WATCHDOG_STATE["last_batch_orch_recovery_at"] = _utc()
+                    except Exception as rec_exc:  # noqa: BLE001
+                        with _WATCHDOG_LOCK:
+                            _WATCHDOG_STATE["last_error"] = f"batch_orch_rec:{type(rec_exc).__name__}:{rec_exc}"[:200]
             return
     except Exception as exc:  # noqa: BLE001
         with _WATCHDOG_LOCK:

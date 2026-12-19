@@ -972,6 +972,10 @@ def run_batch_preliminary_qualification(
         nonlocal assessed_ai, errors, run_cost_usd, run_input_tokens, run_output_tokens
         if not pending_ai_jobs:
             return
+        # Release any open DB transaction BEFORE external OpenAI calls so Postgres
+        # does not sit idle-in-transaction across network latency.
+        if commit:
+            db.commit()
         results: list[dict[str, Any]]
         if workers == 1 or len(pending_ai_jobs) == 1:
             results = []

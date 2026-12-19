@@ -2,6 +2,19 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-19 — Option B Stall-Recovery & Session-Lifetime Fix (`BUILD_ID=20261219-option-b-stall-fix`)
+
+- **Short DB session lifetimes across external HTTP & OpenAI calls (`m3/research/batch_comprehensive.py`, `m3/research/batch_preliminary.py`)**:
+  - Released open DB transactions (`_release_idle_txn`) before SAM attachment downloads, Step 3 OpenAI calls, Step 4 Pass 1/Pass 2 OpenAI calls, USAspending/FPDS historical HTTP lookups, and Bing/DDG supplier discovery so PostgreSQL's `idle_in_transaction_session_timeout=90000` does not sever idle sockets mid-cycle.
+  - Isolated Stage 2, Stage 3, and Stage 4 waves in `run_automatic_batch_pipeline_cycle` on short-lived per-stage `SessionLocal()` sessions closed immediately after each wave.
+- **PostgreSQL disconnect recovery, per-item isolation, Pass 1→Pass 2 checkpointing & OpenAI spend reconciliation (`m3/research/batch_comprehensive.py`)**:
+  - Added `_is_db_connection_error`, `_recover_db_session`, and `_query_with_reconnect` with 1-time session recovery on unexpected PostgreSQL disconnects.
+  - Persisted durable `step4_pass1_checkpoint` immediately after Pass 1 and durable `step4_comprehensive` + `committed` spend immediately after Pass 2 (before downstream HTTP) so recovery never repeats paid Pass 1 or completed dual-pass OpenAI calls.
+  - Reconciled interrupted/failed OpenAI reservations immediately and added `reconcile_stale_spend_reservations()` to release orphaned `reserved` rows left by process crashes.
+  - Isolated per-item failures with `step4_item_error` cooldown (`15m`) and bounded quarantine (`>= 2` errors) so one failing item never stalls a batch.
+- **Active-heartbeat stall detection (`m3/research/batch_comprehensive.py`, `m3/research/scheduler.py`)**:
+  - Added `last_progress_at`, `consecutive_error_cycles`, `consecutive_no_progress_cycles`, `budget_paused`, `stalled`, and `stall_reason` to `batch_orchestrator_status()` and `m3-runtime-watchdog` (surfaced on `/healthz/detail`), with rate-limited pool disposal + wake on repeating DB error stalls.
+
 ## 2026-12-19 — Option B Production Cutover (`BUILD_ID=20261219-option-b-cutover`)
 
 - **Owner-authorized production cutover** following Step 4 final acceptance corrections and all 7 pre-deployment checks:

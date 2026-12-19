@@ -27,11 +27,12 @@ import threading
 import time
 import urllib.parse
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
 from sqlalchemy import asc, desc
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from m3.config import get_settings
@@ -111,6 +112,150 @@ SEGMENT_MAX_CHARS = 22000
 DEFAULT_COMPREHENSIVE_MODEL = os.getenv("M3_STEP4_MODEL") or DEFAULT_PRELIM_MODEL
 TARGET_SUPPLIER_COUNT = 2
 MAX_INVESTIGATION_PASSES = 2
+MAX_STEP4_ITEM_ERRORS = 2
+STEP4_ITEM_ERROR_COOLDOWN_MINUTES = 15
+
+_DB_CONN_ERR_MARKERS = (
+    "ssl connection has been closed",
+    "server closed the connection",
+    "connection already closed",
+    "terminating connection",
+    "idle-in-transaction",
+    "idle in transaction",
+    "broken pipe",
+    "eof detected",
+    "connection not open",
+    "cannot connect",
+    "connection reset",
+    "could not receive data from server",
+)
+
+
+def _is_db_connection_error(exc: BaseException) -> bool:
+    """True if ``exc`` represents a dropped/closed PostgreSQL connection or pool disconnect."""
+    if isinstance(exc, DisconnectionError):
+        return True
+    if isinstance(exc, DBAPIError) and getattr(exc, "connection_invalidated", False):
+        return True
+    if isinstance(exc, (OperationalError, InterfaceError, DBAPIError)):
+        msg = str(exc).lower()
+        if any(m in msg for m in _DB_CONN_ERR_MARKERS):
+            return True
+    orig = getattr(exc, "orig", None)
+    if orig is not None and orig is not exc:
+        msg = str(orig).lower()
+        if any(m in msg for m in _DB_CONN_ERR_MARKERS):
+            return True
+    return False
+
+
+def _release_idle_txn(db: Session, *, commit: bool) -> None:
+    """End any open DB transaction BEFORE long external HTTP or OpenAI I/O.
+
+    PostgreSQL enforces ``idle_in_transaction_session_timeout`` (90s in production);
+    releasing open transactions before external I/O prevents Railway's Postgres
+    proxy from severing idle SSL sockets mid-cycle.
+    """
+    if not commit:
+        return
+    try:
+        if db.in_transaction():
+            db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _recover_db_session(
+    db: Session,
+    *,
+    session_factory: Callable[[], Session] | None = None,
+) -> Session:
+    """Safely discard a broken PostgreSQL session and return a healthy Session."""
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    try:
+        db.invalidate()
+    except Exception:
+        pass
+    if session_factory is not None:
+        try:
+            db.close()
+        except Exception:
+            pass
+        return session_factory()
+    # Caller-managed session (e.g. tests): close resets the connection checkout so
+    # the next query acquires a fresh pre-pinged connection from the pool.
+    try:
+        db.close()
+    except Exception:
+        pass
+    return db
+
+
+def _query_with_reconnect(
+    db: Session,
+    fn: Callable[[Session], Any],
+    *,
+    session_factory: Callable[[], Session] | None = None,
+) -> tuple[Session, Any]:
+    """Execute ``fn(db)`` with 1 automatic recovery retry on unexpected DB disconnect."""
+    try:
+        return db, fn(db)
+    except Exception as exc:
+        if not _is_db_connection_error(exc):
+            raise
+        log.warning("Recovering from DB connection closure during Step 4 query: %s", str(exc)[:200])
+        fresh_db = _recover_db_session(db, session_factory=session_factory)
+        return fresh_db, fn(fresh_db)
+
+
+def reconcile_stale_spend_reservations(
+    db: Session,
+    *,
+    max_age_minutes: int = 15,
+    commit: bool = True,
+) -> int:
+    """Release orphaned OpenAI ``reserved`` spend rows left behind by process crashes/restarts.
+
+    Any ``ResearchSpendEvent`` in ``status='reserved'`` for Step 3/Step 4 older than
+    ``max_age_minutes`` cannot belong to a live in-flight OpenAI request and is
+    reconciled to ``status='released'`` ($0.00) so interrupted runs never permanently
+    leak daily or monthly OpenAI budget.
+    """
+    cutoff = _utc_now() - timedelta(minutes=max(1, int(max_age_minutes)))
+    stale = (
+        db.query(ResearchSpendEvent)
+        .filter(ResearchSpendEvent.status == "reserved")
+        .filter(
+            ResearchSpendEvent.objective.in_(
+                ["step3_prelim_qual", "step4_comprehensive_dual_pass_review"]
+            )
+        )
+        .filter(ResearchSpendEvent.created_at < cutoff)
+        .all()
+    )
+    if not stale:
+        return 0
+    now_iso = _utc_now().isoformat()
+    for ev in stale:
+        ev.status = "released"
+        ev.estimated_cost_usd = 0.0
+        ev.meta = {
+            **(ev.meta or {}),
+            "reconciled_reason": "stale_interrupted_reservation_released",
+            "reconciled_at": now_iso,
+        }
+        db.add(ev)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return len(stale)
 
 # BatchItem Stage 4 terminal & working states
 STAGE4_RFQ_READY = "stage4_rfq_ready"
@@ -1070,6 +1215,8 @@ def _run_historical_and_commercial_pricing(
     historical_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     allow_live_historical: bool = True,
     allow_live_supplier_site_fetch: bool = False,
+    commit: bool = True,
+    session_factory: Callable[[], Session] | None = None,
 ) -> dict[str, Any]:
     """Run/reuse free historical award research + commercial pricing benchmarks."""
     raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
@@ -1230,6 +1377,8 @@ def _run_historical_and_commercial_pricing(
             "manufacturer": mfr,
             "quantity": (review.get("quantity_verification") or {}).get("total_firm_units"),
         }
+        # Release any open DB transaction before external USAspending/FPDS HTTP calls
+        _release_idle_txn(db, commit=commit)
         try:
             hres = hfn(h_item) or {}
         except Exception as exc:  # noqa: BLE001
@@ -1249,62 +1398,83 @@ def _run_historical_and_commercial_pricing(
     # 2. Commercial pricing research (cached benchmarks + imported CatalogProduct + optional public site fetch)
     commercial_hits: list[dict[str, Any]] = []
     seen_mpns: set[str] = set()
-    for ln in lines[:6]:
-        part = str(ln.get("part_number") or "").strip()
-        if not part or part.lower() in seen_mpns:
-            continue
-        seen_mpns.add(part.lower())
-        for b in load_cached_benchmarks(part):
-            if isinstance(b, dict) and b.get("unit_price") not in (None, ""):
-                commercial_hits.append(b)
-        cat_rows = (
-            db.query(CatalogProduct)
-            .filter(CatalogProduct.mpn.ilike(f"%{part}%"))
-            .limit(8)
-            .all()
-        )
-        for cr in cat_rows:
-            if cr.published_price is not None and float(cr.published_price) > 0:
-                hit = {
-                    "supplier": str(getattr(cr, "manufacturer", None) or "imported_catalog"),
-                    "mpn": cr.mpn,
-                    "unit_price": float(cr.published_price),
-                    "source": "imported_catalog",
-                    "pricing_tier": "published_distributor",
-                    "firm_quote": False,
-                }
-                commercial_hits.append(hit)
-                try:
-                    persist_benchmark_hit(
-                        mpn=part,
-                        supplier=hit["supplier"],
-                        unit_price=hit["unit_price"],
-                        source="imported_catalog",
-                        pricing_tier="published_distributor",
-                    )
-                except Exception:
-                    pass
+    _local_db = db
+    _owns_local_db = False
+    try:
+        for ln in lines[:6]:
+            part = str(ln.get("part_number") or "").strip()
+            if not part or part.lower() in seen_mpns:
+                continue
+            seen_mpns.add(part.lower())
+            for b in load_cached_benchmarks(part):
+                if isinstance(b, dict) and b.get("unit_price") not in (None, ""):
+                    commercial_hits.append(b)
+            _prev_db = _local_db
+            _local_db, cat_rows = _query_with_reconnect(
+                _local_db,
+                lambda s, _p=part: s.query(CatalogProduct)
+                .filter(CatalogProduct.mpn.ilike(f"%{_p}%"))
+                .limit(8)
+                .all(),
+                session_factory=session_factory,
+            )
+            if _local_db is not _prev_db and _local_db is not db:
+                _owns_local_db = True
+            for cr in cat_rows:
+                if cr.published_price is not None and float(cr.published_price) > 0:
+                    hit = {
+                        "supplier": str(getattr(cr, "manufacturer", None) or "imported_catalog"),
+                        "mpn": cr.mpn,
+                        "unit_price": float(cr.published_price),
+                        "source": "imported_catalog",
+                        "pricing_tier": "published_distributor",
+                        "firm_quote": False,
+                    }
+                    commercial_hits.append(hit)
+                    try:
+                        persist_benchmark_hit(
+                            mpn=part,
+                            supplier=hit["supplier"],
+                            unit_price=hit["unit_price"],
+                            source="imported_catalog",
+                            pricing_tier="published_distributor",
+                        )
+                    except Exception:
+                        pass
 
-    if allow_live_supplier_site_fetch and lines:
-        try:
-            active_suppliers = (
-                db.query(Supplier)
-                .filter(Supplier.record_status == "active")
-                .limit(20)
-                .all()
-            )
-            site_res = search_suppliers_for_lines(
-                lines=[
-                    {"mpn": ln.get("part_number") or "", "description": ln.get("description") or ""}
-                    for ln in lines[:3]
-                ],
-                suppliers=active_suppliers,
-            )
-            for h in (site_res.get("hits") or []):
-                if isinstance(h, dict) and h.get("unit_price") not in (None, ""):
-                    commercial_hits.append(h)
-        except Exception:
-            pass
+        if allow_live_supplier_site_fetch and lines:
+            try:
+                _prev_db = _local_db
+                _local_db, active_suppliers = _query_with_reconnect(
+                    _local_db,
+                    lambda s: s.query(Supplier)
+                    .filter(Supplier.record_status == "active")
+                    .limit(20)
+                    .all(),
+                    session_factory=session_factory,
+                )
+                if _local_db is not _prev_db and _local_db is not db:
+                    _owns_local_db = True
+                # Release transaction before external supplier site HTTP requests
+                _release_idle_txn(_local_db, commit=commit)
+                site_res = search_suppliers_for_lines(
+                    lines=[
+                        {"mpn": ln.get("part_number") or "", "description": ln.get("description") or ""}
+                        for ln in lines[:3]
+                    ],
+                    suppliers=active_suppliers,
+                )
+                for h in (site_res.get("hits") or []):
+                    if isinstance(h, dict) and h.get("unit_price") not in (None, ""):
+                        commercial_hits.append(h)
+            except Exception:
+                pass
+    finally:
+        if _owns_local_db and _local_db is not db:
+            try:
+                _local_db.close()
+            except Exception:
+                pass
 
     comm_unit_prices: list[float] = []
     for h in commercial_hits:
@@ -1783,6 +1953,8 @@ def _identify_verified_suppliers(
     allow_independent_discovery: bool = True,
     discovery_search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
     discovery_fetch_fn: Callable[[str], str] | None = None,
+    commit: bool = True,
+    session_factory: Callable[[], Session] | None = None,
 ) -> dict[str, Any]:
     """Identify >= 2 legitimate non-prior-winner product-level suppliers.
 
@@ -1816,16 +1988,33 @@ def _identify_verified_suppliers(
         for ln in lines
         if str(ln.get("part_number") or "").strip()
     }
-    # Check CatalogProduct exact MPN hits in DB
+    # Check CatalogProduct exact MPN hits in DB (disconnect-safe)
     catalog_supplier_names: set[str] = set()
-    for part in list(sol_mpns)[:6]:
-        if len(part) < 3:
-            continue
-        for cr in db.query(CatalogProduct).filter(CatalogProduct.mpn.ilike(f"%{part}%")).limit(10).all():
-            if getattr(cr, "manufacturer", None):
-                catalog_supplier_names.add(str(cr.manufacturer).strip().lower())
-            if getattr(cr, "supplier_id", None):
-                catalog_supplier_names.add(str(cr.supplier_id))
+    _cat_db = db
+    _owns_cat_db = False
+    try:
+        for part in list(sol_mpns)[:6]:
+            if len(part) < 3:
+                continue
+            _prev_cdb = _cat_db
+            _cat_db, cat_matches = _query_with_reconnect(
+                _cat_db,
+                lambda s, _p=part: s.query(CatalogProduct).filter(CatalogProduct.mpn.ilike(f"%{_p}%")).limit(10).all(),
+                session_factory=session_factory,
+            )
+            if _cat_db is not _prev_cdb and _cat_db is not db:
+                _owns_cat_db = True
+            for cr in cat_matches:
+                if getattr(cr, "manufacturer", None):
+                    catalog_supplier_names.add(str(cr.manufacturer).strip().lower())
+                if getattr(cr, "supplier_id", None):
+                    catalog_supplier_names.add(str(cr.supplier_id))
+    finally:
+        if _owns_cat_db and _cat_db is not db:
+            try:
+                _cat_db.close()
+            except Exception:
+                pass
 
     # Hydrate full Supplier + SupplierContact details from DB (only real stored data!)
     supplier_ids = []
@@ -2000,6 +2189,8 @@ def _identify_verified_suppliers(
     independent_discovered: list[dict[str, Any]] = []
     direct_contact_verified = [s for s in verified_product_list if s.get("has_direct_contact")]
     if len(direct_contact_verified) < int(target_count) and (allow_independent_discovery or discovery_search_fn is not None):
+        # Release any open DB transaction before external Bing/DDG/supplier-website HTTP fetches
+        _release_idle_txn(db, commit=commit)
         independent_discovered = _discover_independent_product_suppliers(
             db,
             review=review,
@@ -2355,6 +2546,7 @@ def _select_step4_candidates(
         TIER_MEDIUM_PRIORITY: 2,
         TIER_NEEDS_M3_INVESTIGATION: 3,
     }
+    now_utc = _utc_now()
     scored: list[tuple[tuple[Any, ...], UploadBatchItem, PreliminaryAssessment]] = []
     for it in items:
         if it.opportunity_id is None:
@@ -2362,10 +2554,27 @@ def _select_step4_candidates(
         pa = latest_pa.get(it.opportunity_id)
         if pa is None or pa.tier not in allowed_tiers:
             continue
+        rp = it.row_payload_json if isinstance(it.row_payload_json, dict) else {}
         # Respect bounded investigation attempts so unresolvable items do not loop forever
-        payload_inv = (it.row_payload_json or {}).get("step4_investigation_passes") or 0
+        payload_inv = rp.get("step4_investigation_passes") or 0
         if it.stage == STAGE4_NEEDS_INVESTIGATION and int(payload_inv) >= MAX_INVESTIGATION_PASSES:
             continue
+        # Respect per-item error cooldown / quarantine so one failing item never stalls the batch
+        item_err = rp.get("step4_item_error") if isinstance(rp.get("step4_item_error"), dict) else None
+        if item_err:
+            err_cnt = int(item_err.get("error_count") or 0)
+            if err_cnt >= MAX_STEP4_ITEM_ERRORS:
+                continue
+            cd_raw = item_err.get("cooldown_until")
+            if cd_raw:
+                try:
+                    cd_dt = datetime.fromisoformat(str(cd_raw))
+                    if cd_dt.tzinfo is None:
+                        cd_dt = cd_dt.replace(tzinfo=timezone.utc)
+                    if now_utc < cd_dt:
+                        continue
+                except Exception:
+                    pass
         p = pa.payload_json if isinstance(pa.payload_json, dict) else {}
         prom = int(p.get("commercial_promise_score") or 0)
         # Prefer extracted-doc items first within NEEDS_M3_INVESTIGATION
@@ -2542,20 +2751,27 @@ def run_batch_step4_orchestrator(
     download_resource_fn: Callable[..., dict[str, Any]] | None = None,
     discovery_search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
     discovery_fetch_fn: Callable[[str], str] | None = None,
+    session_factory: Callable[[], Session] | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
     """Single-writer Step 4 orchestrator: targeted investigation -> FULL-DOCUMENT
     DUAL-PASS comprehensive research -> authoritative 3-stage commercial qualification
     -> verified product-level supplier discovery & draft RFQs.
 
-    Resumable across daily budget boundaries with zero duplicate paid research and
-    zero automatic supplier email sending or bid submission.
+    Resumable across daily budget boundaries with zero duplicate paid research,
+    short DB transaction lifetimes across external HTTP/OpenAI calls, automatic
+    PostgreSQL connection-closure recovery, per-item failure isolation, and zero
+    automatic supplier email sending or bid submission.
     """
     batch = db.query(UploadBatch).filter(UploadBatch.id == batch_id).one_or_none()
     if batch is None:
         return {"ok": False, "error": "batch_not_found"}
 
     spend_date = as_of_date or _default_business_date()
+    try:
+        reconcile_stale_spend_reservations(db, commit=commit)
+    except Exception:
+        pass
     candidates = _select_step4_candidates(
         db,
         batch_id,
@@ -2563,12 +2779,13 @@ def run_batch_step4_orchestrator(
         include_investigations=include_investigations,
         include_medium_priority=include_medium_priority,
     )
+    candidate_ids: list[tuple[uuid.UUID, uuid.UUID]] = [(it.id, pa.id) for it, pa in candidates]
 
     stats: dict[str, Any] = {
         "ok": True,
         "batch_id": str(batch_id),
         "spend_date": spend_date.isoformat(),
-        "candidates_selected": len(candidates),
+        "candidates_selected": len(candidate_ids),
         "deadline_expired_skipped": 0,
         "deferred_dibbs_routed": 0,
         "investigations_attempted": 0,
@@ -2586,18 +2803,52 @@ def run_batch_step4_orchestrator(
         "run_openai_output_tokens": 0,
         "stopped_reason": None,
         "errors": 0,
+        "db_recoveries": 0,
+        "item_errors": [],
     }
 
     ai_fn = comprehensive_ai_fn or _call_openai_comprehensive
+    work_db = db
+    owns_work_db = False
 
-    for item, pa in candidates:
-        opp = (
-            db.query(Opportunity).filter(Opportunity.id == item.opportunity_id).one_or_none()
-            if item.opportunity_id
-            else None
-        )
+    def _record_isolated_item_error(err_db: Session, item_id: uuid.UUID, exc: BaseException) -> None:
+        try:
+            it_err = err_db.query(UploadBatchItem).filter(UploadBatchItem.id == item_id).one_or_none()
+            if it_err is None:
+                return
+            rp = dict(it_err.row_payload_json or {})
+            prev = rp.get("step4_item_error") if isinstance(rp.get("step4_item_error"), dict) else {}
+            err_cnt = int(prev.get("error_count") or 0) + 1
+            now_err = _utc_now()
+            rp["step4_item_error"] = {
+                "error_count": err_cnt,
+                "last_error": f"{type(exc).__name__}: {exc}"[:300],
+                "last_error_at": now_err.isoformat(),
+                "cooldown_until": (now_err + timedelta(minutes=STEP4_ITEM_ERROR_COOLDOWN_MINUTES)).isoformat(),
+                "quarantined": err_cnt >= MAX_STEP4_ITEM_ERRORS,
+            }
+            it_err.row_payload_json = rp
+            if err_cnt >= MAX_STEP4_ITEM_ERRORS and it_err.stage not in _STEP4_DONE_STAGES:
+                it_err.stage = STAGE4_NEEDS_INVESTIGATION
+                it_err.hold_reason = f"step4_item_error:{type(exc).__name__}"[:240]
+            err_db.add(it_err)
+            if commit:
+                err_db.commit()
+        except Exception:
+            try:
+                err_db.rollback()
+            except Exception:
+                pass
+
+    def _process_one(active_db: Session, item_id: uuid.UUID, pa_id: uuid.UUID) -> tuple[Session, str]:
+        db = active_db
+        item = db.query(UploadBatchItem).filter(UploadBatchItem.id == item_id).one_or_none()
+        pa = db.query(PreliminaryAssessment).filter(PreliminaryAssessment.id == pa_id).one_or_none()
+        if item is None or pa is None or not item.opportunity_id:
+            return db, "continue"
+        opp = db.query(Opportunity).filter(Opportunity.id == item.opportunity_id).one_or_none()
         if opp is None:
-            continue
+            return db, "continue"
 
         # 0. EXPLICIT OWNER-REVIEW RECONCILIATION HOLD (e.g. 36C24727Q0150 version/PIEE reconciliation)
         pinned_hold = owner_review_hold_reason(
@@ -2622,7 +2873,7 @@ def run_batch_step4_orchestrator(
             stats["hold_owner_action_count"] += 1
             if commit:
                 db.commit()
-            continue
+            return db, "continue"
 
         # 1. LIVE DEADLINE RECHECK BEFORE SPENDING ANY API OR OPENAI CALL (Owner Rule 2)
         days_left = calendar_days_remaining(item.deadline_at or opp.deadline_at, reference_date=spend_date)
@@ -2645,7 +2896,7 @@ def run_batch_step4_orchestrator(
             stats["disqualified_count"] += 1
             if commit:
                 db.commit()
-            continue
+            return db, "continue"
 
         pkg_info = _collect_full_package_text(db, opp)
 
@@ -2668,7 +2919,7 @@ def run_batch_step4_orchestrator(
                 stats["deferred_dibbs_routed"] += 1
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
 
             # If public attachments remain unacquired/unextracted, run targeted Step 2 acquisition first!
             needs_docs = (
@@ -2678,6 +2929,7 @@ def run_batch_step4_orchestrator(
                 or (int(item.public_attachment_count or 0) > pkg_info["extracted_doc_count"])
             )
             if needs_docs and allow_live_doc_acquisition:
+                _release_idle_txn(db, commit=commit)
                 acquire_documents_for_batch_item(
                     db,
                     item,
@@ -2695,7 +2947,7 @@ def run_batch_step4_orchestrator(
                 stats["deferred_dibbs_routed"] += 1
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
 
             if (pkg_info["mandatory_piee_docs"] or pkg_info["jcp_docs"]) and pkg_info["extracted_doc_count"] == 0:
                 item.stage = STAGE4_HOLD_OWNER_ACTION
@@ -2704,7 +2956,7 @@ def run_batch_step4_orchestrator(
                 stats["hold_owner_action_count"] += 1
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
 
             if pkg_info["extracted_doc_count"] == 0:
                 item.stage = STAGE4_NEEDS_INVESTIGATION
@@ -2713,13 +2965,16 @@ def run_batch_step4_orchestrator(
                 stats["needs_investigation_remaining"] += 1
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
 
             # Refresh Step 3 v4 preliminary qualification if prior Step 3 ran before docs existed
             if int((pa_payload.get("extracted_docs_count") or 0)) == 0 and item.stage != STAGE_DOCS_READY:
                 item.stage = STAGE_DOCS_READY
                 db.add(item)
-                db.flush()
+                if commit:
+                    db.commit()
+                else:
+                    db.flush()
                 p_res = run_batch_preliminary_qualification(
                     db,
                     batch_id,
@@ -2729,7 +2984,7 @@ def run_batch_step4_orchestrator(
                     as_of_date=spend_date,
                     respect_preferred_cap=respect_preferred_cap,
                     ai_call_fn=prelim_ai_fn,
-                    commit=False,
+                    commit=commit,
                 )
                 stats["run_openai_cost_usd"] = round(
                     stats["run_openai_cost_usd"] + float(p_res.get("run_cost_usd") or 0.0), 6
@@ -2740,7 +2995,7 @@ def run_batch_step4_orchestrator(
                     stats["stopped_reason"] = p_res["stopped_reason"]
                     if commit:
                         db.commit()
-                    break
+                    return db, "break"
                 new_pa = (
                     db.query(PreliminaryAssessment)
                     .filter(PreliminaryAssessment.opportunity_id == opp.id)
@@ -2760,7 +3015,7 @@ def run_batch_step4_orchestrator(
                 stats["disqualified_count"] += 1
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
             if current_tier == TIER_HOLD_OWNER_ACTION:
                 item.stage = STAGE4_HOLD_OWNER_ACTION
                 item.hold_reason = "owner_action_required_after_doc_review"
@@ -2768,14 +3023,14 @@ def run_batch_step4_orchestrator(
                 stats["hold_owner_action_count"] += 1
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
             if current_tier == TIER_LOW_PRIORITY:
                 item.stage = STAGE4_LOW_PRIORITY_DEFERRED
                 item.hold_reason = "low_priority_commercial_fit"
                 db.add(item)
                 if commit:
                     db.commit()
-                continue
+                return db, "continue"
 
             stats["investigations_resolved_to_comprehensive"] += 1
 
@@ -2789,6 +3044,7 @@ def run_batch_step4_orchestrator(
                 or int(item.public_attachment_count or 0) > pkg_info["extracted_doc_count"]
             )
         ):
+            _release_idle_txn(db, commit=commit)
             acquire_documents_for_batch_item(
                 db,
                 item,
@@ -2832,6 +3088,9 @@ def run_batch_step4_orchestrator(
             else:
                 item.stage = STAGE4_NEEDS_INVESTIGATION
                 item.hold_reason = ("incomplete_package_blocked_before_dual_pass:" + ",".join(reasons))[:240]
+                rp_inc = dict(item.row_payload_json or {})
+                rp_inc["step4_investigation_passes"] = int(rp_inc.get("step4_investigation_passes") or 0) + 1
+                item.row_payload_json = rp_inc
                 stats["needs_investigation_remaining"] += 1
                 stats["incomplete_package_blocked"] += 1
             merge_raw_evidence_keys(
@@ -2853,7 +3112,7 @@ def run_batch_step4_orchestrator(
             db.add(item)
             if commit:
                 db.commit()
-            continue
+            return db, "continue"
 
         # Deterministic verbatim full-text rule short-circuit BEFORE spending OpenAI!
         f_flags_pre = pkg_info.get("full_text_rule_flags") or {}
@@ -2890,7 +3149,7 @@ def run_batch_step4_orchestrator(
             stats["disqualified_count"] += 1
             if commit:
                 db.commit()
-            continue
+            return db, "continue"
 
         if (
             f_flags_pre.get("jcp_dd2345_or_nnpi_in_text")
@@ -2923,7 +3182,7 @@ def run_batch_step4_orchestrator(
             stats["hold_owner_action_count"] += 1
             if commit:
                 db.commit()
-            continue
+            return db, "continue"
 
         # 3. COMPLETE FULL-DOCUMENT DUAL-PASS SOLICITATION & AMENDMENT REVIEW (Zero Truncation!)
         meta = {
@@ -2946,11 +3205,24 @@ def run_batch_step4_orchestrator(
                 segments = [pkg_info["text_blocks"]]
             seg_count = len(segments)
 
-            # Shared OpenAI budget gate BEFORE calling OpenAI for full 2-pass segmented review
+            # Check for a durable Pass 1 checkpoint matching this exact version + doc_fingerprint
+            # so recovery between Pass 1 and Pass 2 NEVER repeats already-paid Pass 1 calls!
+            raw_ev_now = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+            p1_ckpt = raw_ev_now.get("step4_pass1_checkpoint")
+            resumed_pass1 = bool(
+                isinstance(p1_ckpt, dict)
+                and p1_ckpt.get("version") == STEP4_VERSION
+                and p1_ckpt.get("doc_fingerprint") == pkg_info.get("doc_fingerprint")
+                and not p1_ckpt.get("completed")
+                and isinstance(p1_ckpt.get("pass1_merged"), dict)
+                and bool(p1_ckpt.get("pass1_merged"))
+            )
+            passes_remaining = 1 if resumed_pass1 else 2
+
+            # Shared OpenAI budget gate BEFORE calling OpenAI for remaining pass(es)
             total_chars = sum(len(b["text"]) for seg in segments for b in seg)
-            # Estimate total input+output across BOTH Pass 1 and Pass 2 across ALL segments
-            est_in_total = max(2400, int((total_chars // 4 + 900 * seg_count) * 2))
-            est_out_total = 1200 * seg_count * 2
+            est_in_total = max(2400, int((total_chars // 4 + 900 * seg_count) * passes_remaining))
+            est_out_total = 1200 * seg_count * passes_remaining
             est_cost = estimate_tokens_cost_usd(model, est_in_total, est_out_total)
             ok_budget, why_stop, _ = check_step3_openai_budget(
                 db,
@@ -2965,7 +3237,7 @@ def run_batch_step4_orchestrator(
                 stats["stopped_reason"] = why_stop
                 if commit:
                     db.commit()
-                break
+                return db, "break"
 
             spend_ev = ResearchSpendEvent(
                 spend_date=spend_date,
@@ -2981,10 +3253,17 @@ def run_batch_step4_orchestrator(
                     "opportunity_id": str(opp.id),
                     "version": STEP4_VERSION,
                     "segment_count": seg_count,
+                    "resumed_from_pass1_checkpoint": resumed_pass1,
                 },
             )
             db.add(spend_ev)
             db.flush()
+            spend_ev_id = spend_ev.id
+            opp_id = opp.id
+            # CRITICAL: Commit reserved spend row BEFORE external OpenAI HTTP calls so
+            # no PostgreSQL transaction sits idle-in-transaction during multi-segment AI!
+            if commit:
+                db.commit()
 
             pass1_outputs: list[dict[str, Any]] = []
             pass2_outputs: list[dict[str, Any]] = []
@@ -3013,27 +3292,74 @@ def run_batch_step4_orchestrator(
                     )
                 except TypeError:
                     # Backwards-compatible with test stubs accepting the original 4-kwarg signature!
-                    return ai_fn(
-                        metadata=meta,
-                        text_blocks=seg_blocks,
-                        unresolved_questions=unresolved_qs,
-                        model=model,
-                    )
+                    try:
+                        return ai_fn(
+                            metadata=meta,
+                            text_blocks=seg_blocks,
+                            unresolved_questions=unresolved_qs,
+                            model=model,
+                        )
+                    except Exception as exc_inner:  # noqa: BLE001
+                        return {"ok": False, "error": f"{type(exc_inner).__name__}:{exc_inner}"}
+                except Exception as exc_ai:  # noqa: BLE001
+                    return {"ok": False, "error": f"{type(exc_ai).__name__}:{exc_ai}"}
 
-            # PASS 1 across 100% of segments (1..N)
-            for idx, seg_blocks in enumerate(segments, start=1):
-                r1 = _invoke_ai(seg_blocks, pass_name="pass1", seg_idx=idx)
-                if not r1.get("ok"):
-                    ai_failed_reason = str(r1.get("error") or f"pass1_seg{idx}_failed")
-                    break
-                total_in_tok += int(r1.get("input_tokens") or 0)
-                total_out_tok += int(r1.get("output_tokens") or 0)
-                if r1.get("response_id"):
-                    last_resp_id = str(r1["response_id"])[:128]
-                pass1_outputs.append(r1.get("data") or {})
+            prior_p1_in_tok = 0
+            prior_p1_out_tok = 0
+            prior_p1_cost = 0.0
+
+            if resumed_pass1:
+                pass1_merged = dict(p1_ckpt["pass1_merged"])
+                prior_p1_in_tok = int(p1_ckpt.get("pass1_input_tokens") or 0)
+                prior_p1_out_tok = int(p1_ckpt.get("pass1_output_tokens") or 0)
+                prior_p1_cost = float(p1_ckpt.get("pass1_cost_usd") or 0.0)
+            else:
+                # PASS 1 across 100% of segments (1..N)
+                for idx, seg_blocks in enumerate(segments, start=1):
+                    r1 = _invoke_ai(seg_blocks, pass_name="pass1", seg_idx=idx)
+                    if not r1.get("ok"):
+                        ai_failed_reason = str(r1.get("error") or f"pass1_seg{idx}_failed")
+                        break
+                    total_in_tok += int(r1.get("input_tokens") or 0)
+                    total_out_tok += int(r1.get("output_tokens") or 0)
+                    if r1.get("response_id"):
+                        last_resp_id = str(r1["response_id"])[:128]
+                    pass1_outputs.append(r1.get("data") or {})
+
+                pass1_merged = _merge_pass1_segment_outputs(pass1_outputs) if not ai_failed_reason else {}
+                # DURABLE PASS 1 CHECKPOINT BEFORE PASS 2:
+                # If Pass 2 fails, times out, or the worker restarts mid-Pass 2,
+                # recovery resumes directly at Pass 2 without repeating paid Pass 1 calls!
+                if not ai_failed_reason and pass1_merged:
+                    p1_cost_now = estimate_tokens_cost_usd(model, total_in_tok, total_out_tok)
+                    ckpt_payload = {
+                        "version": STEP4_VERSION,
+                        "doc_fingerprint": pkg_info.get("doc_fingerprint"),
+                        "pass1_merged": pass1_merged,
+                        "pass1_input_tokens": total_in_tok,
+                        "pass1_output_tokens": total_out_tok,
+                        "pass1_cost_usd": p1_cost_now,
+                        "completed": False,
+                        "saved_at": _utc_now().isoformat(),
+                    }
+
+                    def _save_pass1_checkpoint(s: Session) -> Opportunity | None:
+                        o_p1 = s.query(Opportunity).filter(Opportunity.id == opp_id).one_or_none()
+                        if o_p1 is not None:
+                            merge_raw_evidence_keys(s, o_p1, {"step4_pass1_checkpoint": ckpt_payload})
+                        if commit:
+                            s.commit()
+                        return o_p1
+
+                    db, o_after_p1 = _query_with_reconnect(
+                        db,
+                        _save_pass1_checkpoint,
+                        session_factory=session_factory,
+                    )
+                    if o_after_p1 is not None:
+                        opp = o_after_p1
 
             # PASS 2 independent verification across 100% of segments (1..N)
-            pass1_merged = _merge_pass1_segment_outputs(pass1_outputs) if not ai_failed_reason else {}
             if not ai_failed_reason:
                 for idx, seg_blocks in enumerate(segments, start=1):
                     r2 = _invoke_ai(
@@ -3053,35 +3379,34 @@ def run_batch_step4_orchestrator(
 
             if ai_failed_reason:
                 actual_partial_cost = estimate_tokens_cost_usd(model, total_in_tok, total_out_tok)
+
+                def _reconcile_failed_spend(s: Session) -> None:
+                    se = s.query(ResearchSpendEvent).filter(ResearchSpendEvent.id == spend_ev_id).one_or_none()
+                    if se is not None:
+                        if total_in_tok > 0 or total_out_tok > 0:
+                            se.status = "committed"
+                            se.estimated_cost_usd = actual_partial_cost
+                            se.input_tokens = total_in_tok
+                            se.output_tokens = total_out_tok
+                        else:
+                            se.status = "released"
+                            se.estimated_cost_usd = 0.0
+                            se.input_tokens = 0
+                            se.output_tokens = 0
+                        se.meta = {**(se.meta or {}), "error": ai_failed_reason[:200]}
+                        s.add(se)
+                    if commit:
+                        s.commit()
+
+                db, _ = _query_with_reconnect(db, _reconcile_failed_spend, session_factory=session_factory)
                 if total_in_tok > 0 or total_out_tok > 0:
-                    spend_ev.status = "committed"
-                    spend_ev.estimated_cost_usd = actual_partial_cost
-                    spend_ev.input_tokens = total_in_tok
-                    spend_ev.output_tokens = total_out_tok
                     stats["run_openai_cost_usd"] = round(stats["run_openai_cost_usd"] + actual_partial_cost, 6)
                     stats["run_openai_input_tokens"] += total_in_tok
                     stats["run_openai_output_tokens"] += total_out_tok
-                else:
-                    spend_ev.status = "released"
-                    spend_ev.estimated_cost_usd = 0.0
-                spend_ev.meta = {**(spend_ev.meta or {}), "error": ai_failed_reason[:200]}
-                db.add(spend_ev)
                 stats["errors"] += 1
-                if commit:
-                    db.commit()
-                continue
+                return db, "continue"
 
             actual_cost = estimate_tokens_cost_usd(model, total_in_tok, total_out_tok)
-            spend_ev.status = "committed"
-            spend_ev.estimated_cost_usd = actual_cost
-            spend_ev.input_tokens = total_in_tok
-            spend_ev.output_tokens = total_out_tok
-            spend_ev.response_id = last_resp_id
-            db.add(spend_ev)
-            stats["run_openai_cost_usd"] = round(stats["run_openai_cost_usd"] + actual_cost, 6)
-            stats["run_openai_input_tokens"] += total_in_tok
-            stats["run_openai_output_tokens"] += total_out_tok
-
             review = _normalize_comprehensive_review(
                 pass1_merged,
                 metadata=meta,
@@ -3089,9 +3414,56 @@ def run_batch_step4_orchestrator(
             )
             review = _reconcile_pass2_into_review(review, pass2_outputs, pkg_info=pkg_info)
             review["reused"] = False
-            review["openai_cost_usd"] = actual_cost
-            review["openai_input_tokens"] = total_in_tok
-            review["openai_output_tokens"] = total_out_tok
+            review["resumed_from_pass1_checkpoint"] = resumed_pass1
+            review["openai_cost_usd"] = round(actual_cost + prior_p1_cost, 6)
+            review["openai_input_tokens"] = total_in_tok + prior_p1_in_tok
+            review["openai_output_tokens"] = total_out_tok + prior_p1_out_tok
+
+            # DURABLE CHECKPOINT BEFORE EXTERNAL PRICING / SUPPLIER HTTP CALLS:
+            # Persist committed OpenAI spend AND completed dual-pass review immediately so
+            # any downstream DB disconnect or HTTP error NEVER discards paid research or
+            # triggers duplicate OpenAI calls on recovery!
+            def _persist_paid_dual_pass(s: Session) -> tuple[Opportunity | None, UploadBatchItem | None]:
+                se = s.query(ResearchSpendEvent).filter(ResearchSpendEvent.id == spend_ev_id).one_or_none()
+                if se is not None:
+                    se.status = "committed"
+                    se.estimated_cost_usd = actual_cost
+                    se.input_tokens = total_in_tok
+                    se.output_tokens = total_out_tok
+                    se.response_id = last_resp_id
+                    s.add(se)
+                o_live = s.query(Opportunity).filter(Opportunity.id == opp_id).one_or_none()
+                it_live = s.query(UploadBatchItem).filter(UploadBatchItem.id == item_id).one_or_none()
+                if o_live is not None:
+                    merge_raw_evidence_keys(
+                        s,
+                        o_live,
+                        {
+                            "step4_comprehensive": review,
+                            "step4_pass1_checkpoint": {
+                                "version": STEP4_VERSION,
+                                "doc_fingerprint": pkg_info.get("doc_fingerprint"),
+                                "completed": True,
+                                "completed_at": _utc_now().isoformat(),
+                            },
+                        },
+                    )
+                if commit:
+                    s.commit()
+                return o_live, it_live
+
+            db, (opp_live, item_live) = _query_with_reconnect(
+                db,
+                _persist_paid_dual_pass,
+                session_factory=session_factory,
+            )
+            if opp_live is not None:
+                opp = opp_live
+            if item_live is not None:
+                item = item_live
+            stats["run_openai_cost_usd"] = round(stats["run_openai_cost_usd"] + actual_cost, 6)
+            stats["run_openai_input_tokens"] += total_in_tok
+            stats["run_openai_output_tokens"] += total_out_tok
 
         # 4. HISTORICAL AWARD & COMMERCIAL PRICING RESEARCH (Preserves prior evidence + Check #4 policy!)
         pricing = _run_historical_and_commercial_pricing(
@@ -3101,6 +3473,8 @@ def run_batch_step4_orchestrator(
             historical_fn=historical_fn,
             allow_live_historical=allow_live_historical,
             allow_live_supplier_site_fetch=allow_live_supplier_site_fetch,
+            commit=commit,
+            session_factory=session_factory,
         )
 
         # 5. MANUFACTURER & INDEPENDENT SUPPLIER IDENTIFICATION (Check #5: DB + public web discovery, 2-tier!)
@@ -3113,6 +3487,8 @@ def run_batch_step4_orchestrator(
             allow_independent_discovery=allow_independent_supplier_discovery,
             discovery_search_fn=discovery_search_fn,
             discovery_fetch_fn=discovery_fetch_fn,
+            commit=commit,
+            session_factory=session_factory,
         )
 
         # 6. PRELIMINARY PROFITABILITY ANALYSIS (Rule 8/9/10 + Check #4 strict scope/qty/UOM rule)
@@ -3199,38 +3575,114 @@ def run_batch_step4_orchestrator(
         if not pricing["historical_reused"] and pricing.get("historical_payload"):
             updates["historical_research"] = pricing["historical_payload"]
 
-        merge_raw_evidence_keys(db, opp, updates)
+        opp_pk = opp.id
 
-        overall = qualification["overall_status"]
-        if overall == "disqualified":
-            item.stage = STAGE4_DISQUALIFIED
-            item.hold_reason = ";".join(qualification["disqualifiers"])[:240]
+        def _finalize_item(s: Session) -> str:
+            o_fin = s.query(Opportunity).filter(Opportunity.id == opp_pk).one_or_none()
+            it_fin = s.query(UploadBatchItem).filter(UploadBatchItem.id == item_id).one_or_none()
+            if o_fin is not None:
+                merge_raw_evidence_keys(s, o_fin, updates)
+            if it_fin is not None:
+                overall = qualification["overall_status"]
+                rp_fin = dict(it_fin.row_payload_json or {})
+                rp_fin.pop("step4_item_error", None)
+                if overall == "disqualified":
+                    it_fin.stage = STAGE4_DISQUALIFIED
+                    it_fin.hold_reason = ";".join(qualification["disqualifiers"])[:240]
+                    res_kind = "disqualified"
+                elif overall == "hold_owner_action":
+                    it_fin.stage = STAGE4_HOLD_OWNER_ACTION
+                    it_fin.hold_reason = ";".join(qualification["owner_holds"])[:240]
+                    res_kind = "hold_owner_action"
+                elif overall == "rfq_ready" and rfq_bundle.get("meets_two_supplier_rfq_ready"):
+                    it_fin.stage = STAGE4_RFQ_READY
+                    it_fin.hold_reason = None
+                    res_kind = "rfq_ready"
+                else:
+                    it_fin.stage = STAGE4_NEEDS_INVESTIGATION
+                    rfq_missing = list(qualification["stages"][QUAL_STAGE_RFQ_READINESS]["missing_requirements"])
+                    if overall == "rfq_ready" and not rfq_bundle.get("meets_two_supplier_rfq_ready"):
+                        rfq_missing.append("fewer_than_2_complete_verified_product_supplier_rfq_packets")
+                    it_fin.hold_reason = (";".join(rfq_missing[:3]) or "missing_rfq_evidence")[:240]
+                    rp_fin["step4_investigation_passes"] = int(rp_fin.get("step4_investigation_passes") or 0) + 1
+                    res_kind = "needs_investigation"
+                it_fin.row_payload_json = rp_fin
+                s.add(it_fin)
+            else:
+                res_kind = "needs_investigation"
+            if commit:
+                s.commit()
+            return res_kind
+
+        db, res_kind = _query_with_reconnect(db, _finalize_item, session_factory=session_factory)
+        if res_kind == "disqualified":
             stats["disqualified_count"] += 1
-        elif overall == "hold_owner_action":
-            item.stage = STAGE4_HOLD_OWNER_ACTION
-            item.hold_reason = ";".join(qualification["owner_holds"])[:240]
+        elif res_kind == "hold_owner_action":
             stats["hold_owner_action_count"] += 1
-        elif overall == "rfq_ready" and rfq_bundle.get("meets_two_supplier_rfq_ready"):
-            item.stage = STAGE4_RFQ_READY
-            item.hold_reason = None
+        elif res_kind == "rfq_ready":
             stats["rfq_ready_count"] += 1
         else:
-            item.stage = STAGE4_NEEDS_INVESTIGATION
-            rfq_missing = list(qualification["stages"][QUAL_STAGE_RFQ_READINESS]["missing_requirements"])
-            if overall == "rfq_ready" and not rfq_bundle.get("meets_two_supplier_rfq_ready"):
-                rfq_missing.append("fewer_than_2_complete_verified_product_supplier_rfq_packets")
-            item.hold_reason = (";".join(rfq_missing[:3]) or "missing_rfq_evidence")[:240]
             stats["needs_investigation_remaining"] += 1
 
-        db.add(item)
         if bool(cov.get("dual_pass_complete")):
             stats["comprehensive_completed"] += 1
         stats["rfq_packets_prepared"] += int(rfq_bundle.get("packets_prepared") or 0)
+        return db, "continue"
 
-        if commit:
-            db.commit()
+    try:
+        for item_id, pa_id in candidate_ids:
+            attempt = 0
+            while attempt < 2:
+                attempt += 1
+                try:
+                    prev_db = work_db
+                    work_db, action = _process_one(work_db, item_id, pa_id)
+                    if work_db is not prev_db and work_db is not db:
+                        owns_work_db = True
+                    if action == "break":
+                        break
+                    break
+                except Exception as item_exc:  # noqa: BLE001
+                    is_conn_err = _is_db_connection_error(item_exc)
+                    if is_conn_err and attempt == 1:
+                        stats["db_recoveries"] += 1
+                        log.warning(
+                            "Step 4 item %s hit DB connection closure; recovering session and retrying once: %s",
+                            item_id,
+                            str(item_exc)[:200],
+                        )
+                        work_db = _recover_db_session(work_db, session_factory=session_factory)
+                        if work_db is not db:
+                            owns_work_db = True
+                        continue
+                    # Per-item error isolation: quarantine/log THIS item and continue batch!
+                    stats["errors"] += 1
+                    stats["item_errors"].append(
+                        {"item_id": str(item_id), "error": f"{type(item_exc).__name__}: {item_exc}"[:240]}
+                    )
+                    log.exception("Step 4 isolated item error for %s", item_id)
+                    work_db = _recover_db_session(work_db, session_factory=session_factory)
+                    if work_db is not db:
+                        owns_work_db = True
+                    _record_isolated_item_error(work_db, item_id, item_exc)
+                    break
+            if stats.get("stopped_reason"):
+                break
 
-    stats["visibility"] = batch_step4_visibility(db, batch_id, as_of_date=spend_date)
+        work_db, vis = _query_with_reconnect(
+            work_db,
+            lambda s: batch_step4_visibility(s, batch_id, as_of_date=spend_date),
+            session_factory=session_factory,
+        )
+        if work_db is not db:
+            owns_work_db = True
+        stats["visibility"] = vis
+    finally:
+        if owns_work_db and work_db is not db:
+            try:
+                work_db.close()
+            except Exception:
+                pass
     return stats
 
 
@@ -3426,8 +3878,13 @@ _ORCH_STATE: dict[str, Any] = {
     "started": False,
     "last_heartbeat": None,
     "last_cycle_at": None,
+    "last_progress_at": None,
     "last_batch_id": None,
+    "active_batches": 0,
     "cycles_completed": 0,
+    "consecutive_error_cycles": 0,
+    "consecutive_no_progress_cycles": 0,
+    "budget_paused": False,
     "last_summary": None,
     "last_error": None,
 }
@@ -3453,6 +3910,7 @@ def resume_incomplete_batch_attachments(
     max_items: int = 12,
     list_resources_fn: Callable[..., dict[str, Any]] | None = None,
     download_resource_fn: Callable[..., dict[str, Any]] | None = None,
+    session_factory: Callable[[], Session] | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
     """Automatically resume incomplete attachment acquisition across processing waves and restarts.
@@ -3479,12 +3937,12 @@ def resume_incomplete_batch_attachments(
         .all()
     )
 
-    to_resume: list[UploadBatchItem] = []
+    to_resume_ids: list[uuid.UUID] = []
     for it in items:
         if it.opportunity_id is None:
             continue
         if it.stage == STAGE_DOCS_PENDING:
-            to_resume.append(it)
+            to_resume_ids.append(it.id)
             continue
         opp = db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one_or_none()
         if opp is None:
@@ -3495,35 +3953,69 @@ def resume_incomplete_batch_attachments(
             or pkg["failed_extract_count"] > 0
             or int(it.public_attachment_count or 0) > pkg["extracted_doc_count"]
         ):
-            to_resume.append(it)
+            to_resume_ids.append(it.id)
 
     processed = 0
     docs_ready = 0
     still_partial = 0
-    for it in to_resume[: int(max_items)]:
-        res = acquire_documents_for_batch_item(
-            db,
-            it,
-            allow_ocr=True,
-            list_resources_fn=list_resources_fn,
-            download_resource_fn=download_resource_fn,
-        )
-        processed += 1
-        if res.get("stage") == STAGE_DOCS_READY:
-            docs_ready += 1
-        else:
-            still_partial += 1
-        if commit:
-            db.commit()
+    doc_errors = 0
+    work_db = db
+    owns_work_db = False
+
+    try:
+        for it_id in to_resume_ids[: int(max_items)]:
+            attempt = 0
+            while attempt < 2:
+                attempt += 1
+                try:
+                    it_live = work_db.query(UploadBatchItem).filter(UploadBatchItem.id == it_id).one_or_none()
+                    if it_live is None:
+                        break
+                    # Release any open read transaction before external SAM HTTP downloads
+                    _release_idle_txn(work_db, commit=commit)
+                    res = acquire_documents_for_batch_item(
+                        work_db,
+                        it_live,
+                        allow_ocr=True,
+                        list_resources_fn=list_resources_fn,
+                        download_resource_fn=download_resource_fn,
+                    )
+                    processed += 1
+                    if res.get("stage") == STAGE_DOCS_READY:
+                        docs_ready += 1
+                    else:
+                        still_partial += 1
+                    if commit:
+                        work_db.commit()
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if _is_db_connection_error(exc) and attempt == 1:
+                        work_db = _recover_db_session(work_db, session_factory=session_factory)
+                        if work_db is not db:
+                            owns_work_db = True
+                        continue
+                    doc_errors += 1
+                    log.warning("Stage 2 isolated attachment error for item %s: %s", it_id, str(exc)[:200])
+                    work_db = _recover_db_session(work_db, session_factory=session_factory)
+                    if work_db is not db:
+                        owns_work_db = True
+                    break
+    finally:
+        if owns_work_db and work_db is not db:
+            try:
+                work_db.close()
+            except Exception:
+                pass
 
     return {
         "ok": True,
         "batch_id": str(batch_id),
-        "incomplete_found": len(to_resume),
+        "incomplete_found": len(to_resume_ids),
         "processed": processed,
         "docs_ready": docs_ready,
         "still_partial": still_partial,
-        "remaining_after_wave": max(0, len(to_resume) - processed),
+        "errors": doc_errors,
+        "remaining_after_wave": max(0, len(to_resume_ids) - processed),
     }
 
 
@@ -3545,6 +4037,7 @@ def run_automatic_batch_pipeline_cycle(
     historical_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     discovery_search_fn: Callable[[str], list[dict[str, Any]]] | None = None,
     discovery_fetch_fn: Callable[[str], str] | None = None,
+    session_factory: Callable[[], Session] | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
     """Execute one complete automatic wave across Stages 2 -> 3 -> 4 for active batches.
@@ -3554,8 +4047,16 @@ def run_automatic_batch_pipeline_cycle(
     preliminary AI qualification (Stage 3), and progressive full-doc dual-pass
     comprehensive research + pricing + independent supplier discovery + draft
     RFQs (Stage 4), respecting all OpenAI/SAM daily & monthly budget safeguards.
+
+    When ``session_factory`` is provided (production daemon loop), each stage
+    wave runs on its own short-lived database session closed immediately after
+    the wave completes so PostgreSQL connections never linger across stages.
     """
     spend_date = as_of_date or _default_business_date()
+    try:
+        reconcile_stale_spend_reservations(db, commit=commit)
+    except Exception:
+        pass
     if batch_id is not None:
         batches = [b for b in [db.query(UploadBatch).filter(UploadBatch.id == batch_id).one_or_none()] if b is not None]
     else:
@@ -3567,95 +4068,160 @@ def run_automatic_batch_pipeline_cycle(
             .all()
         )
 
-    if not batches:
-        return {"ok": True, "active_batches": 0, "work_done": False}
+    batch_meta = [(b.id, b.filename) for b in batches]
+    _release_idle_txn(db, commit=commit)
+
+    if not batch_meta:
+        return {"ok": True, "active_batches": 0, "work_done": False, "progress_units": 0, "budget_paused": False}
 
     results: list[dict[str, Any]] = []
     any_work = False
+    total_progress_units = 0
+    stage_errors: list[str] = []
+    any_budget_paused = False
 
-    for b in batches:
+    def _run_stage_with_short_session(fn: Callable[[Session], dict[str, Any]]) -> dict[str, Any]:
+        if session_factory is None:
+            return fn(db)
+        s = session_factory()
+        try:
+            return fn(s)
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    for b_id, b_filename in batch_meta:
         # Wave A: Resume incomplete attachment acquisition (Stage 2 across waves & restarts!)
-        doc_res = {"processed": 0, "incomplete_found": 0}
+        doc_res: dict[str, Any] = {"processed": 0, "incomplete_found": 0}
         if allow_live_doc_acquisition:
-            doc_res = resume_incomplete_batch_attachments(
-                db,
-                b.id,
-                max_items=doc_wave_limit,
-                list_resources_fn=list_resources_fn,
-                download_resource_fn=download_resource_fn,
-                commit=commit,
-            )
+            try:
+                doc_res = _run_stage_with_short_session(
+                    lambda s, _bid=b_id: resume_incomplete_batch_attachments(
+                        s,
+                        _bid,
+                        max_items=doc_wave_limit,
+                        list_resources_fn=list_resources_fn,
+                        download_resource_fn=download_resource_fn,
+                        session_factory=session_factory,
+                        commit=commit,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                stage_errors.append(f"stage2:{type(exc).__name__}:{str(exc)[:140]}")
+                log.exception("Stage 2 wave error for batch %s", b_id)
 
         # Wave B: Preliminary AI qualification (Stage 3)
-        prelim_res = run_batch_preliminary_qualification(
-            db,
-            b.id,
-            max_items=prelim_wave_limit,
-            include_pending_docs=False,
-            as_of_date=spend_date,
-            respect_preferred_cap=True,
-            ai_call_fn=prelim_ai_fn,
-            commit=commit,
-        )
+        prelim_res: dict[str, Any] = {"assessed_ai": 0, "reused_cached": 0}
+        try:
+            prelim_res = _run_stage_with_short_session(
+                lambda s, _bid=b_id: run_batch_preliminary_qualification(
+                    s,
+                    _bid,
+                    max_items=prelim_wave_limit,
+                    include_pending_docs=False,
+                    as_of_date=spend_date,
+                    respect_preferred_cap=True,
+                    ai_call_fn=prelim_ai_fn,
+                    commit=commit,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            stage_errors.append(f"stage3:{type(exc).__name__}:{str(exc)[:140]}")
+            log.exception("Stage 3 wave error for batch %s", b_id)
 
         # Wave C: Progressive full-document dual-pass comprehensive research + RFQs (Stage 4)
-        step4_res = run_batch_step4_orchestrator(
-            db,
-            b.id,
-            max_items=step4_wave_limit,
-            include_investigations=True,
-            include_medium_priority=True,
-            as_of_date=spend_date,
-            respect_preferred_cap=True,
-            allow_live_doc_acquisition=allow_live_doc_acquisition,
-            allow_live_historical=allow_live_historical,
-            allow_independent_supplier_discovery=allow_independent_supplier_discovery,
-            comprehensive_ai_fn=comprehensive_ai_fn,
-            prelim_ai_fn=prelim_ai_fn,
-            historical_fn=historical_fn,
-            list_resources_fn=list_resources_fn,
-            download_resource_fn=download_resource_fn,
-            discovery_search_fn=discovery_search_fn,
-            discovery_fetch_fn=discovery_fetch_fn,
-            commit=commit,
-        )
+        step4_res: dict[str, Any] = {"candidates_selected": 0, "comprehensive_completed": 0, "rfq_ready_count": 0}
+        try:
+            step4_res = _run_stage_with_short_session(
+                lambda s, _bid=b_id: run_batch_step4_orchestrator(
+                    s,
+                    _bid,
+                    max_items=step4_wave_limit,
+                    include_investigations=True,
+                    include_medium_priority=True,
+                    as_of_date=spend_date,
+                    respect_preferred_cap=True,
+                    allow_live_doc_acquisition=allow_live_doc_acquisition,
+                    allow_live_historical=allow_live_historical,
+                    allow_independent_supplier_discovery=allow_independent_supplier_discovery,
+                    comprehensive_ai_fn=comprehensive_ai_fn,
+                    prelim_ai_fn=prelim_ai_fn,
+                    historical_fn=historical_fn,
+                    list_resources_fn=list_resources_fn,
+                    download_resource_fn=download_resource_fn,
+                    discovery_search_fn=discovery_search_fn,
+                    discovery_fetch_fn=discovery_fetch_fn,
+                    session_factory=session_factory,
+                    commit=commit,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            stage_errors.append(f"stage4:{type(exc).__name__}:{str(exc)[:140]}")
+            log.exception("Stage 4 wave error for batch %s", b_id)
 
-        prelim_assessed = int(prelim_res.get("assessed_total") or prelim_res.get("assessed_ai") or prelim_res.get("assessed") or 0)
-        wave_work = bool(
-            int(doc_res.get("processed") or 0) > 0
-            or prelim_assessed > 0
-            or int(step4_res.get("candidates_selected") or 0) > 0
+        doc_processed = int(doc_res.get("processed") or 0)
+        prelim_assessed = int(
+            prelim_res.get("assessed_total")
+            or prelim_res.get("assessed_ai")
+            or prelim_res.get("assessed")
+            or 0
+        ) + int(prelim_res.get("reused_cached") or 0) + int(prelim_res.get("deterministic_owner_holds") or 0)
+        step4_transitions = (
+            int(step4_res.get("comprehensive_completed") or 0)
+            + int(step4_res.get("disqualified_count") or 0)
+            + int(step4_res.get("hold_owner_action_count") or 0)
+            + int(step4_res.get("rfq_ready_count") or 0)
+            + int(step4_res.get("needs_investigation_remaining") or 0)
+            + int(step4_res.get("deferred_dibbs_routed") or 0)
         )
+        progress_units = doc_processed + prelim_assessed + step4_transitions
+        total_progress_units += progress_units
+        wave_work = bool(progress_units > 0)
         if wave_work:
             any_work = True
 
+        p_stop = str(prelim_res.get("stopped_reason") or "").lower()
+        s4_stop = str(step4_res.get("stopped_reason") or "").lower()
+        if any(k in (p_stop + " " + s4_stop) for k in ("budget", "ceiling", "cap", "limit")):
+            any_budget_paused = True
+
         results.append(
             {
-                "batch_id": str(b.id),
-                "filename": b.filename,
+                "batch_id": str(b_id),
+                "filename": b_filename,
+                "progress_units": progress_units,
                 "stage2_docs": {
                     "incomplete_found": doc_res.get("incomplete_found", 0),
-                    "processed": doc_res.get("processed", 0),
+                    "processed": doc_processed,
                     "docs_ready": doc_res.get("docs_ready", 0),
+                    "errors": doc_res.get("errors", 0),
                     "remaining_after_wave": doc_res.get("remaining_after_wave", 0),
                 },
                 "stage3_prelim": {
                     "assessed": prelim_assessed,
+                    "errors": prelim_res.get("errors", 0),
                     "stopped_reason": prelim_res.get("stopped_reason"),
                 },
                 "stage4_comprehensive": {
                     "candidates_selected": step4_res.get("candidates_selected", 0),
                     "comprehensive_completed": step4_res.get("comprehensive_completed", 0),
                     "rfq_ready_count": step4_res.get("rfq_ready_count", 0),
+                    "errors": step4_res.get("errors", 0),
+                    "db_recoveries": step4_res.get("db_recoveries", 0),
                     "stopped_reason": step4_res.get("stopped_reason"),
                 },
             }
         )
 
     return {
-        "ok": True,
-        "active_batches": len(batches),
+        "ok": len(stage_errors) == 0,
+        "active_batches": len(batch_meta),
         "work_done": any_work,
+        "progress_units": total_progress_units,
+        "budget_paused": any_budget_paused and not any_work,
+        "stage_errors": stage_errors,
         "batches": results,
     }
 
@@ -3668,12 +4234,64 @@ def wake_batch_orchestrator(batch_id: uuid.UUID | str | None = None) -> None:
 
 
 def batch_orchestrator_status() -> dict[str, Any]:
-    """Live health & telemetry snapshot of the canonical Batch Pipeline Orchestrator."""
+    """Live health, forward-progress & stall telemetry of the canonical Batch Orchestrator.
+
+    Detects stalls EVEN WHEN the background thread and ``last_heartbeat`` remain alive
+    (e.g. repeating DB errors or active batches with zero forward progress).
+    """
+    enabled = batch_orchestrator_enabled()
+    alive = bool(_ORCH_THREAD is not None and _ORCH_THREAD.is_alive())
+    state = dict(_ORCH_STATE)
+    now_dt = _utc_now()
+
+    def _age_sec(ts: Any) -> float | None:
+        if not ts:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(ts))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return round(max(0.0, (now_dt - dt).total_seconds()), 1)
+        except Exception:
+            return None
+
+    hb_age = _age_sec(state.get("last_heartbeat"))
+    prog_age = _age_sec(state.get("last_progress_at"))
+    hb_stall_sec = max(60, int(os.environ.get("M3_BATCH_ORCH_HEARTBEAT_STALL_SEC") or "300"))
+    prog_stall_sec = max(120, int(os.environ.get("M3_BATCH_ORCH_PROGRESS_STALL_SEC") or "600"))
+    active_batches = int(state.get("active_batches") or 0)
+    consec_errors = int(state.get("consecutive_error_cycles") or 0)
+    consec_no_prog = int(state.get("consecutive_no_progress_cycles") or 0)
+    budget_paused = bool(state.get("budget_paused"))
+
+    stalled = False
+    stall_reason: str | None = None
+    if enabled and state.get("started") and not alive:
+        stalled = True
+        stall_reason = "orchestrator_thread_dead"
+    elif enabled and hb_age is not None and hb_age > hb_stall_sec:
+        stalled = True
+        stall_reason = f"heartbeat_stale:{int(hb_age)}s"
+    elif enabled and consec_errors >= 3:
+        stalled = True
+        stall_reason = f"consecutive_cycle_errors:{consec_errors}"
+    elif enabled and active_batches > 0 and not budget_paused:
+        if prog_age is not None and prog_age > prog_stall_sec:
+            stalled = True
+            stall_reason = f"no_forward_progress_while_heartbeat_alive:{int(prog_age)}s"
+        elif consec_no_prog >= 5:
+            stalled = True
+            stall_reason = f"no_forward_progress_cycles:{consec_no_prog}"
+
     return {
-        "enabled": batch_orchestrator_enabled(),
-        "alive": bool(_ORCH_THREAD is not None and _ORCH_THREAD.is_alive()),
-        "legacy_research_isolated": batch_orchestrator_enabled(),
-        **dict(_ORCH_STATE),
+        "enabled": enabled,
+        "alive": alive,
+        "legacy_research_isolated": enabled,
+        "stalled": stalled,
+        "stall_reason": stall_reason,
+        "heartbeat_age_sec": hb_age,
+        "progress_age_sec": prog_age,
+        **state,
     }
 
 
@@ -3700,13 +4318,37 @@ def _batch_orchestrator_loop() -> None:
 
             db = SessionLocal()
             try:
-                summary = run_automatic_batch_pipeline_cycle(db)
+                summary = run_automatic_batch_pipeline_cycle(db, session_factory=SessionLocal)
             finally:
                 db.close()
-            _ORCH_STATE["last_cycle_at"] = _utc_now().isoformat()
+
+            now_iso = _utc_now().isoformat()
+            _ORCH_STATE["last_cycle_at"] = now_iso
             _ORCH_STATE["cycles_completed"] = int(_ORCH_STATE.get("cycles_completed") or 0) + 1
             _ORCH_STATE["last_summary"] = summary
-            _ORCH_STATE["last_error"] = None
+            active_cnt = int(summary.get("active_batches") or 0)
+            _ORCH_STATE["active_batches"] = active_cnt
+            _ORCH_STATE["budget_paused"] = bool(summary.get("budget_paused"))
+
+            stage_errs = list(summary.get("stage_errors") or [])
+            prog_units = int(summary.get("progress_units") or 0)
+            if prog_units > 0:
+                _ORCH_STATE["last_progress_at"] = now_iso
+                _ORCH_STATE["consecutive_no_progress_cycles"] = 0
+            elif active_cnt > 0 and not summary.get("budget_paused"):
+                _ORCH_STATE["consecutive_no_progress_cycles"] = int(_ORCH_STATE.get("consecutive_no_progress_cycles") or 0) + 1
+            else:
+                _ORCH_STATE["consecutive_no_progress_cycles"] = 0
+
+            if stage_errs:
+                _ORCH_STATE["last_error"] = "; ".join(stage_errs)[:300]
+                if prog_units == 0:
+                    _ORCH_STATE["consecutive_error_cycles"] = int(_ORCH_STATE.get("consecutive_error_cycles") or 0) + 1
+                else:
+                    _ORCH_STATE["consecutive_error_cycles"] = 0
+            else:
+                _ORCH_STATE["last_error"] = None
+                _ORCH_STATE["consecutive_error_cycles"] = 0
 
             # Periodic active bids & awards change-watch (read-only metadata fingerprinting,
             # $0 OpenAI, 0 SAM API calls — never reactivates historical backlog!)
@@ -3725,6 +4367,8 @@ def _batch_orchestrator_loop() -> None:
             wait_time = 5 if summary.get("work_done") else poll_sec
         except Exception as exc:
             _ORCH_STATE["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            _ORCH_STATE["consecutive_error_cycles"] = int(_ORCH_STATE.get("consecutive_error_cycles") or 0) + 1
+            _ORCH_STATE["consecutive_no_progress_cycles"] = int(_ORCH_STATE.get("consecutive_no_progress_cycles") or 0) + 1
             log.exception("Batch orchestrator cycle error")
             wait_time = poll_sec
 

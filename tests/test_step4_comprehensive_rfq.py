@@ -1532,3 +1532,525 @@ def test_final_acceptance_checks_6_7_8_automatic_workflow_resumption_and_legacy_
         eng.dispose()
 
 
+def test_step4_recovers_from_postgres_ssl_disconnect_without_duplicate_openai(tmp_path, monkeypatch):
+    """Reproduce exact production failure: PostgreSQL SSL connection closed unexpectedly
+    inside Step 4 pricing/catalog lookup AFTER dual-pass OpenAI completes.
+
+    Verifies:
+      1. OpenAI transaction is released BEFORE external AI/HTTP calls (no idle-in-txn).
+      2. Paid dual-pass review is durably committed BEFORE downstream pricing/supplier HTTP.
+      3. Recovery reconnects on a fresh session and finishes the item cleanly.
+      4. ZERO duplicate paid OpenAI calls occur on recovery!
+    """
+    from sqlalchemy.exc import OperationalError as SAOperationalError
+
+    from m3.research import batch_comprehensive as bc
+
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    SessionMaker = sessionmaker(bind=eng, autoflush=False, autocommit=False)
+    try:
+        csv_path = _write_csv(
+            tmp_path / "ssl_recovery.csv",
+            [_row("REC-SSL-001", title="Actuator Assembly Part 264367001-29", deadline="2027-01-25")],
+        )
+        ing = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 19), commit=True)
+        batch_id = uuid.UUID(ing["batch_id"])
+        item = db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).one()
+        opp = db.query(Opportunity).filter(Opportunity.id == item.opportunity_id).one()
+        _seed_extracted_doc(
+            db,
+            opp,
+            data_dir,
+            filename="REC_SSL_001.txt",
+            text=(
+                "Solicitation REC-SSL-001. Supply 4 EA Honeywell Actuator P/N 264367001-29. "
+                "Ship to DLA Distribution, 2001 Mission Dr, New Cumberland, PA 17070. "
+                "Delivery required within 30 days ARO."
+            ),
+        )
+        item.stage = "stage3_prelim_ready"
+        db.add(item)
+        db.add(
+            PreliminaryAssessment(
+                batch_item_id=item.id,
+                opportunity_id=opp.id,
+                doc_fingerprint="fp-rec-ssl-001",
+                prompt_version="step3_prelim_v4_20261218",
+                model="gpt-4o-mini",
+                tier="HIGH_PRIORITY",
+                confidence=0.9,
+                payload_json={"classification": "HIGH_PRIORITY", "commercial_promise_score": 95, "extracted_docs_count": 1},
+            )
+        )
+        db.commit()
+
+        ai_calls: list[str] = []
+        in_txn_during_ai: list[bool] = []
+        in_txn_during_hist: list[bool] = []
+
+        def stub_ai(*, metadata, text_blocks, unresolved_questions, model, pass_name="pass1", **kw):
+            ai_calls.append(pass_name)
+            in_txn_during_ai.append(db.in_transaction())
+            if pass_name == "pass2":
+                return {"ok": True, "data": {"firm_guaranteed_quantity_confirmed": True, "disagreements": []}, "input_tokens": 120, "output_tokens": 40}
+            return {
+                "ok": True,
+                "data": {
+                    "solicitation_and_amendments_reviewed": True,
+                    "is_tangible_product": True,
+                    "product_summary": "Honeywell Actuator P/N 264367001-29",
+                    "line_items": [
+                        {
+                            "clin": "0001",
+                            "description": "Honeywell Actuator",
+                            "manufacturer": "Honeywell",
+                            "part_number": "264367001-29",
+                            "quantity": 4,
+                            "uom": "EA",
+                            "firm_guaranteed": True,
+                        }
+                    ],
+                    "quantity_verification": {"firm_guaranteed_quantity": True, "contract_type": "firm_fixed_price", "total_firm_units": 4, "primary_uom": "EA"},
+                    "shipping_destination": {
+                        "complete_address_found": True,
+                        "recipient_facility": "DLA Distribution",
+                        "street": "2001 Mission Dr",
+                        "city": "New Cumberland",
+                        "state": "PA",
+                        "zip_code": "17070",
+                    },
+                    "delivery_timeline": {"verified": True, "aro_days": 30},
+                    "compliance_and_disqualifiers": {},
+                },
+                "input_tokens": 200,
+                "output_tokens": 80,
+            }
+
+        def stub_hist(h_item: dict):
+            in_txn_during_hist.append(db.in_transaction())
+            return {"ok": True, "normalized_awards": []}
+
+        # Inject the EXACT production PostgreSQL OperationalError on the first
+        # post-dual-pass supplier lookup so item-level recovery MUST trigger!
+        orig_identify = bc._identify_verified_suppliers
+        injected = {"count": 0}
+
+        def flaky_identify(*args, **kwargs):
+            if injected["count"] == 0:
+                injected["count"] += 1
+                raise SAOperationalError(
+                    "SELECT catalog_products.id FROM catalog_products WHERE mpn ILIKE :mpn",
+                    {"mpn": "%264367001-29%"},
+                    Exception("SSL connection has been closed unexpectedly"),
+                )
+            return orig_identify(*args, **kwargs)
+
+        monkeypatch.setattr(bc, "_identify_verified_suppliers", flaky_identify)
+
+        def stub_search(q: str):
+            return [
+                {"url": "https://www.grainger-dist.example/264367001-29", "title": "Honeywell 264367001-29", "supplier_name": "Alpha Controls", "email": "sales@alphacontrols.example"},
+                {"url": "https://www.beta-supply.example/264367001-29", "title": "Honeywell 264367001-29", "supplier_name": "Beta Supply", "email": "rfq@betasupply.example"},
+            ]
+
+        res = run_batch_step4_orchestrator(
+            db,
+            batch_id,
+            max_items=5,
+            as_of_date=date(2026, 12, 19),
+            allow_live_doc_acquisition=False,
+            allow_live_historical=True,
+            allow_independent_supplier_discovery=True,
+            comprehensive_ai_fn=stub_ai,
+            historical_fn=stub_hist,
+            discovery_search_fn=stub_search,
+            session_factory=SessionMaker,
+            commit=True,
+        )
+
+        # 1. Zero open DB transaction during external OpenAI & historical HTTP calls!
+        assert in_txn_during_ai == [False, False]
+        assert in_txn_during_hist == [False, False]
+        # 2. Exact 1x Pass 1 + 1x Pass 2 — ZERO duplicate paid OpenAI calls on recovery!
+        assert ai_calls == ["pass1", "pass2"]
+        assert res["db_recoveries"] == 1
+        assert res["comprehensive_reused_zero_cost"] == 1
+        assert res["comprehensive_completed"] == 1
+        assert res["rfq_ready_count"] == 1
+        assert res["errors"] == 0
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_step4_failed_item_isolated_and_does_not_block_batch(tmp_path, monkeypatch):
+    """A persistently failing individual research item must NEVER block subsequent items
+    in the same batch, and must enter cooldown/quarantine so it cannot infinite-loop."""
+    from m3.research import batch_comprehensive as bc
+
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    SessionMaker = sessionmaker(bind=eng, autoflush=False, autocommit=False)
+    try:
+        csv_path = _write_csv(
+            tmp_path / "poison_batch.csv",
+            [
+                _row("POISON-ITEM-001", title="Poison Item Actuator", deadline="2027-01-25"),
+                _row("HEALTHY-ITEM-002", title="Healthy Item Pressure Gauge", deadline="2027-01-25"),
+            ],
+        )
+        ing = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 19), commit=True)
+        batch_id = uuid.UUID(ing["batch_id"])
+        items = db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all()
+        by_notice = {it.notice_id: it for it in items}
+        item1 = by_notice["POISON-ITEM-001"]
+        item1_id = item1.id
+        item2 = by_notice["HEALTHY-ITEM-002"]
+        opp1 = db.query(Opportunity).filter(Opportunity.id == item1.opportunity_id).one()
+        opp2 = db.query(Opportunity).filter(Opportunity.id == item2.opportunity_id).one()
+
+        _seed_extracted_doc(
+            db,
+            opp1,
+            data_dir,
+            filename="poison.txt",
+            text="Solicitation POISON-ITEM-001. 5 EA Honeywell Valve P/N V-999. Ship to Denver, CO 80202. 30 days ARO.",
+        )
+        _seed_extracted_doc(
+            db,
+            opp2,
+            data_dir,
+            filename="healthy.txt",
+            text="Solicitation HEALTHY-ITEM-002. 10 EA Ashcroft Pressure Gauge P/N 1009-SW. Ship to Columbus, OH 43218. 20 days ARO.",
+        )
+        for it, opp, score in ((item1, opp1, 99), (item2, opp2, 85)):
+            it.stage = "stage3_prelim_ready"
+            db.add(it)
+            db.add(
+                PreliminaryAssessment(
+                    batch_item_id=it.id,
+                    opportunity_id=opp.id,
+                    doc_fingerprint=f"fp-{it.notice_id}",
+                    prompt_version="step3_prelim_v4_20261218",
+                    model="gpt-4o-mini",
+                    tier="HIGH_PRIORITY",
+                    confidence=0.9,
+                    payload_json={"classification": "HIGH_PRIORITY", "commercial_promise_score": score, "extracted_docs_count": 1},
+                )
+            )
+        db.commit()
+
+        orig_pricing = bc._run_historical_and_commercial_pricing
+
+        def poison_first_item(s, opp, review, **kw):
+            if opp.solicitation_number == "POISON-ITEM-001":
+                raise RuntimeError("simulated_persistent_poison_failure")
+            return orig_pricing(s, opp, review, **kw)
+
+        monkeypatch.setattr(bc, "_run_historical_and_commercial_pricing", poison_first_item)
+
+        def stub_ai(*, metadata, text_blocks, unresolved_questions, model, pass_name="pass1", **kw):
+            if pass_name == "pass2":
+                return {"ok": True, "data": {"firm_guaranteed_quantity_confirmed": True, "disagreements": []}, "input_tokens": 100, "output_tokens": 40}
+            return {
+                "ok": True,
+                "data": {
+                    "solicitation_and_amendments_reviewed": True,
+                    "is_tangible_product": True,
+                    "product_summary": metadata["title"],
+                    "line_items": [{"clin": "0001", "description": metadata["title"], "manufacturer": "Ashcroft", "part_number": "1009-SW", "quantity": 10, "uom": "EA", "firm_guaranteed": True}],
+                    "quantity_verification": {"firm_guaranteed_quantity": True, "contract_type": "firm_fixed_price", "total_firm_units": 10, "primary_uom": "EA"},
+                    "shipping_destination": {
+                        "complete_address_found": True,
+                        "recipient_facility": "DLA Land and Maritime",
+                        "street": "3990 E Broad St",
+                        "city": "Columbus",
+                        "state": "OH",
+                        "zip_code": "43218",
+                    },
+                    "delivery_timeline": {"verified": True, "aro_days": 20},
+                    "compliance_and_disqualifiers": {},
+                },
+                "input_tokens": 150,
+                "output_tokens": 60,
+            }
+
+        def stub_search(q: str):
+            return [
+                {"url": "https://www.gauge-dist1.example/1009", "title": "Ashcroft 1009-SW", "supplier_name": "Gauge Dist 1", "email": "sales@gaugedist1.example"},
+                {"url": "https://www.gauge-dist2.example/1009", "title": "Ashcroft 1009-SW", "supplier_name": "Gauge Dist 2", "email": "rfq@gaugedist2.example"},
+            ]
+
+        res1 = run_batch_step4_orchestrator(
+            db,
+            batch_id,
+            max_items=5,
+            as_of_date=date(2026, 12, 19),
+            allow_live_doc_acquisition=False,
+            allow_live_historical=False,
+            allow_independent_supplier_discovery=True,
+            comprehensive_ai_fn=stub_ai,
+            discovery_search_fn=stub_search,
+            session_factory=SessionMaker,
+            commit=True,
+        )
+
+        # Item 1 failed cleanly in isolation while Item 2 completed full dual-pass + RFQ ready!
+        assert res1["errors"] == 1
+        assert res1["comprehensive_completed"] == 1
+        assert res1["rfq_ready_count"] == 1
+
+        with SessionMaker() as check_db:
+            it1_db = check_db.query(UploadBatchItem).filter(UploadBatchItem.id == item1_id).one()
+            err_meta = (it1_db.row_payload_json or {}).get("step4_item_error") or {}
+            assert err_meta.get("error_count") == 1
+            assert err_meta.get("cooldown_until")
+
+            # Immediate next cycle skips Item 1 while in cooldown (zero repeated poison loop!)
+            res2 = run_batch_step4_orchestrator(
+                check_db,
+                batch_id,
+                max_items=5,
+                as_of_date=date(2026, 12, 19),
+                allow_live_doc_acquisition=False,
+                allow_live_historical=False,
+                comprehensive_ai_fn=stub_ai,
+                session_factory=SessionMaker,
+                commit=True,
+            )
+            assert res2["candidates_selected"] == 0
+            assert res2["errors"] == 0
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_orchestrator_and_watchdog_detect_stall_while_heartbeat_alive(monkeypatch):
+    """Detect a stalled batch orchestrator even when its thread & heartbeat remain fresh,
+    and ensure legitimate budget pauses are NOT falsely flagged as stalls."""
+    from datetime import timedelta
+
+    from m3.research import batch_comprehensive as bc
+    from m3.research import scheduler as sched
+
+    orig_state = dict(bc._ORCH_STATE)
+    orig_thread = bc._ORCH_THREAD
+
+    class _AliveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    try:
+        now = datetime.now(timezone.utc)
+        bc._ORCH_THREAD = _AliveThread()  # type: ignore[assignment]
+        monkeypatch.setenv("M3_BATCH_ORCHESTRATOR_ENABLED", "1")
+        monkeypatch.setattr(bc, "start_batch_orchestrator_loop", lambda: False)
+
+        # Case 1: Fresh heartbeat + alive thread, but 3 consecutive error cycles -> STALLED!
+        bc._ORCH_STATE.update(
+            {
+                "started": True,
+                "last_heartbeat": now.isoformat(),
+                "last_progress_at": now.isoformat(),
+                "active_batches": 1,
+                "consecutive_error_cycles": 3,
+                "consecutive_no_progress_cycles": 3,
+                "budget_paused": False,
+                "last_error": "OperationalError: SSL connection has been closed unexpectedly",
+            }
+        )
+        st1 = bc.batch_orchestrator_status()
+        assert st1["alive"] is True
+        assert st1["stalled"] is True
+        assert st1["stall_reason"] == "consecutive_cycle_errors:3"
+
+        # Watchdog surfaces the stall cleanly on /healthz/detail telemetry!
+        monkeypatch.setattr("m3.db.get_engine", lambda: type("_E", (), {"dispose": lambda self: None})())
+        sched._watchdog_tick(tick_index=1)
+        wd = sched.unified_watchdog_status()
+        assert wd["batch_orch_stalled"] is True
+        assert wd["batch_orch_stall_reason"] == "consecutive_cycle_errors:3"
+
+        # Case 2: Fresh heartbeat + 0 errors, but active batch with no progress for 15 min -> STALLED!
+        bc._ORCH_STATE.update(
+            {
+                "last_heartbeat": now.isoformat(),
+                "last_progress_at": (now - timedelta(minutes=15)).isoformat(),
+                "active_batches": 1,
+                "consecutive_error_cycles": 0,
+                "consecutive_no_progress_cycles": 2,
+                "budget_paused": False,
+            }
+        )
+        st2 = bc.batch_orchestrator_status()
+        assert st2["alive"] is True
+        assert st2["stalled"] is True
+        assert str(st2["stall_reason"]).startswith("no_forward_progress_while_heartbeat_alive:")
+
+        # Case 3: Legitimate daily budget pause with active batch -> NOT falsely stalled!
+        bc._ORCH_STATE["budget_paused"] = True
+        st3 = bc.batch_orchestrator_status()
+        assert st3["stalled"] is False
+        assert st3["stall_reason"] is None
+    finally:
+        bc._ORCH_STATE.clear()
+        bc._ORCH_STATE.update(orig_state)
+        bc._ORCH_THREAD = orig_thread
+
+
+def test_step4_pass1_to_pass2_recovery_and_interrupted_spend_reconciliation(tmp_path, monkeypatch):
+    """Verify:
+    1. If Pass 2 fails/raises after Pass 1 completes, Pass 1 is durably checkpointed and
+       NEVER repeated on recovery (only Pass 2 runs on the second attempt!).
+    2. Interrupted OpenAI spending reservations (both mid-call exceptions and stale
+       orphaned 'reserved' rows from a process crash) are cleanly reconciled so daily
+       and monthly OpenAI budgets never leak.
+    """
+    from datetime import timedelta
+
+    from m3.models import ResearchSpendEvent
+    from m3.research.batch_comprehensive import reconcile_stale_spend_reservations
+
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    SessionMaker = sessionmaker(bind=eng, autoflush=False, autocommit=False)
+    try:
+        csv_path = _write_csv(
+            tmp_path / "p1_p2_recovery.csv",
+            [_row("P1P2-REC-001", title="Fluke 87V Multimeter", deadline="2027-01-25")],
+        )
+        ing = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 19), commit=True)
+        batch_id = uuid.UUID(ing["batch_id"])
+        item = db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).one()
+        opp = db.query(Opportunity).filter(Opportunity.id == item.opportunity_id).one()
+        _seed_extracted_doc(
+            db,
+            opp,
+            data_dir,
+            filename="P1P2_REC_001.txt",
+            text=(
+                "Solicitation P1P2-REC-001. Supply 6 EA Fluke 87V Industrial Multimeter. "
+                "Ship to Naval Station Norfolk, 1530 Gilbert St, Norfolk, VA 23511. "
+                "Delivery required within 21 days ARO."
+            ),
+        )
+        item.stage = "stage3_prelim_ready"
+        db.add(item)
+        db.add(
+            PreliminaryAssessment(
+                batch_item_id=item.id,
+                opportunity_id=opp.id,
+                doc_fingerprint="fp-p1p2-rec-001",
+                prompt_version="step3_prelim_v4_20261218",
+                model="gpt-4o-mini",
+                tier="HIGH_PRIORITY",
+                confidence=0.9,
+                payload_json={"classification": "HIGH_PRIORITY", "commercial_promise_score": 92, "extracted_docs_count": 1},
+            )
+        )
+        # Seed a stale orphaned 'reserved' spend event from a simulated prior container crash (30m ago)
+        stale_ev = ResearchSpendEvent(
+            spend_date=date(2026, 12, 19),
+            batch_id=batch_id,
+            objective="step4_comprehensive_dual_pass_review",
+            model="gpt-4o-mini",
+            status="reserved",
+            estimated_cost_usd=0.25,
+            input_tokens=5000,
+            output_tokens=1000,
+            meta={"notice_id": "CRASHED-OLD"},
+        )
+        stale_ev.created_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        db.add(stale_ev)
+        db.commit()
+        stale_id = stale_ev.id
+
+        calls: list[str] = []
+        p2_attempts = {"n": 0}
+
+        def stub_ai(*, metadata, text_blocks, unresolved_questions, model, pass_name="pass1", **kw):
+            calls.append(pass_name)
+            if pass_name == "pass1":
+                return {
+                    "ok": True,
+                    "data": {
+                        "solicitation_and_amendments_reviewed": True,
+                        "is_tangible_product": True,
+                        "product_summary": "Fluke 87V Industrial Multimeter",
+                        "line_items": [{"clin": "0001", "description": "Fluke 87V", "manufacturer": "Fluke", "part_number": "87V", "quantity": 6, "uom": "EA", "firm_guaranteed": True}],
+                        "quantity_verification": {"firm_guaranteed_quantity": True, "contract_type": "firm_fixed_price", "total_firm_units": 6, "primary_uom": "EA"},
+                        "shipping_destination": {
+                            "complete_address_found": True,
+                            "recipient_facility": "Naval Station Norfolk",
+                            "street": "1530 Gilbert St",
+                            "city": "Norfolk",
+                            "state": "VA",
+                            "zip_code": "23511",
+                        },
+                        "delivery_timeline": {"verified": True, "aro_days": 21},
+                        "compliance_and_disqualifiers": {},
+                    },
+                    "input_tokens": 220,
+                    "output_tokens": 90,
+                }
+            p2_attempts["n"] += 1
+            if p2_attempts["n"] == 1:
+                raise TimeoutError("simulated_pass2_network_timeout")
+            return {"ok": True, "data": {"firm_guaranteed_quantity_confirmed": True, "disagreements": []}, "input_tokens": 110, "output_tokens": 45}
+
+        def stub_search(q: str):
+            return [
+                {"url": "https://www.fluke-dist1.example/87v", "title": "Fluke 87V", "supplier_name": "Fluke Dist 1", "email": "sales@flukedist1.example"},
+                {"url": "https://www.fluke-dist2.example/87v", "title": "Fluke 87V", "supplier_name": "Fluke Dist 2", "email": "rfq@flukedist2.example"},
+            ]
+
+        # Run 1: Pass 1 succeeds & checkpoints; Pass 2 raises TimeoutError.
+        # Stale reservation from crash MUST be released; Run 1 spend event MUST be reconciled to committed (Pass 1 actuals, not stuck reserved!).
+        res1 = run_batch_step4_orchestrator(
+            db,
+            batch_id,
+            max_items=5,
+            as_of_date=date(2026, 12, 19),
+            allow_live_doc_acquisition=False,
+            allow_live_historical=False,
+            allow_independent_supplier_discovery=True,
+            comprehensive_ai_fn=stub_ai,
+            discovery_search_fn=stub_search,
+            session_factory=SessionMaker,
+            commit=True,
+        )
+        assert res1["errors"] == 1
+        assert calls == ["pass1", "pass2"]
+
+        with SessionMaker() as s_chk:
+            stale_after = s_chk.query(ResearchSpendEvent).filter(ResearchSpendEvent.id == stale_id).one()
+            assert stale_after.status == "released"
+            assert float(stale_after.estimated_cost_usd) == 0.0
+            reserved_left = s_chk.query(ResearchSpendEvent).filter(ResearchSpendEvent.status == "reserved").count()
+            assert reserved_left == 0
+
+            # Run 2: Recovery resumes directly at Pass 2 WITHOUT repeating Pass 1!
+            res2 = run_batch_step4_orchestrator(
+                s_chk,
+                batch_id,
+                max_items=5,
+                as_of_date=date(2026, 12, 19),
+                allow_live_doc_acquisition=False,
+                allow_live_historical=False,
+                allow_independent_supplier_discovery=True,
+                comprehensive_ai_fn=stub_ai,
+                discovery_search_fn=stub_search,
+                session_factory=SessionMaker,
+                commit=True,
+            )
+            assert res2["errors"] == 0
+            assert res2["comprehensive_completed"] == 1
+            assert res2["rfq_ready_count"] == 1
+            # Pass 1 ran ONCE total across both runs; Pass 2 ran on retry and succeeded!
+            assert calls == ["pass1", "pass2", "pass2"]
+            assert s_chk.query(ResearchSpendEvent).filter(ResearchSpendEvent.status == "reserved").count() == 0
+            assert reconcile_stale_spend_reservations(s_chk, commit=True) == 0
+    finally:
+        db.close()
+        eng.dispose()
+
+
+
