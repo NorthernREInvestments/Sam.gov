@@ -828,6 +828,7 @@ def opportunities_upload(
         return RedirectResponse("/", status_code=303)
     from m3.models import UploadBatch
     from m3.research.batch_documents import batch_document_visibility
+    from m3.research.batch_preliminary import batch_preliminary_visibility
     from m3.research.sam_sheet import load_import_status, load_last_import, start_sheet_import_worker
     from m3.research.workflow import tab_counts, ui_pipeline_tabs
 
@@ -846,6 +847,9 @@ def opportunities_upload(
     latest_batch_visibility = (
         batch_document_visibility(db, recent_batches[0].id) if recent_batches else None
     )
+    latest_prelim_visibility = (
+        batch_preliminary_visibility(db, recent_batches[0].id) if recent_batches else None
+    )
     return TEMPLATES.TemplateResponse(
         "opportunities_upload.html",
         _ctx(
@@ -858,6 +862,7 @@ def opportunities_upload(
             sam_sheet_import=load_import_status(),
             recent_batches=recent_batches,
             latest_batch_visibility=latest_batch_visibility,
+            latest_prelim_visibility=latest_prelim_visibility,
         ),
     )
 
@@ -939,6 +944,57 @@ def ops_batch_acquire_docs(
         use_public_daily_extract=True,
         allow_keyed_fallback=bool(allow_keyed_fallback),
         max_keyed_calls=max(0, min(int(max_keyed_calls or 0), 100)),
+        commit=True,
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 404)
+
+
+@app.get("/ops/batches/{batch_id}/preliminary")
+def ops_batch_preliminary_visibility(
+    batch_id: str,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.batch_preliminary import (
+        batch_preliminary_visibility,
+        query_progressive_research_queue,
+    )
+
+    try:
+        bid = uuid.UUID(batch_id)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid_batch_id"}, status_code=400)
+    vis = batch_preliminary_visibility(db, bid)
+    if not vis.get("ok"):
+        return JSONResponse(vis, status_code=404)
+    vis["progressive_queue_top25"] = query_progressive_research_queue(db, bid, limit=25)
+    return JSONResponse(vis)
+
+
+@app.post("/ops/batches/{batch_id}/qualify-prelim")
+def ops_batch_qualify_prelim(
+    batch_id: str,
+    max_items: int = Form(50),
+    include_pending_docs: bool = Form(True),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.batch_preliminary import run_batch_preliminary_qualification
+
+    try:
+        bid = uuid.UUID(batch_id)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid_batch_id"}, status_code=400)
+    res = run_batch_preliminary_qualification(
+        db,
+        bid,
+        max_items=max(1, min(int(max_items or 50), 500)),
+        include_pending_docs=bool(include_pending_docs),
+        respect_preferred_cap=True,
         commit=True,
     )
     return JSONResponse(res, status_code=200 if res.get("ok") else 404)

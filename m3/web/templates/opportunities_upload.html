@@ -68,6 +68,28 @@
       OpenAI: <strong>${{ "%.2f"|format(latest_batch_visibility.actual_api_usage.openai_spend_batch_usd) }}</strong> (pref ${{ "%.2f"|format(latest_batch_visibility.actual_api_usage.openai_preferred_daily_usd) }} / abs ${{ "%.2f"|format(latest_batch_visibility.actual_api_usage.openai_absolute_daily_usd) }} / mo ${{ "%.0f"|format(latest_batch_visibility.actual_api_usage.openai_monthly_ceiling_usd) }})
     </dd>
   </dl>
+  {% if latest_prelim_visibility and latest_prelim_visibility.ok and latest_prelim_visibility.assessed_total > 0 %}
+  <h3 style="margin-top:1rem">Step 3 — Preliminary AI Qualification</h3>
+  <dl class="kv">
+    <dt>Progress</dt>
+    <dd>Assessed <strong>{{ latest_prelim_visibility.assessed_total }}</strong> / {{ latest_prelim_visibility.actionable_total }} · Remaining to resume: <strong>{{ latest_prelim_visibility.unassessed_remaining }}</strong> · Reused cached: {{ latest_prelim_visibility.reused_assessments }}</dd>
+    <dt>Classifications</dt>
+    <dd>
+      HIGH: <strong>{{ latest_prelim_visibility.classifications.HIGH_PRIORITY }}</strong> ·
+      MEDIUM: <strong>{{ latest_prelim_visibility.classifications.MEDIUM_PRIORITY }}</strong> ·
+      LOW: {{ latest_prelim_visibility.classifications.LOW_PRIORITY }} ·
+      INVESTIGATE: <strong>{{ latest_prelim_visibility.classifications.NEEDS_M3_INVESTIGATION }}</strong> ·
+      OWNER HOLD: <strong>{{ latest_prelim_visibility.classifications.HOLD_OWNER_ACTION }}</strong> ·
+      REJECTED: {{ latest_prelim_visibility.classifications.REJECT_CONFIRMED_DISQUALIFIER }}
+    </dd>
+    <dt>Step 3 OpenAI spend</dt>
+    <dd>
+      Batch: <strong>${{ "%.4f"|format(latest_prelim_visibility.openai_usage.batch_cost_usd) }}</strong> ({{ latest_prelim_visibility.openai_usage.batch_calls }} calls) ·
+      Today: ${{ "%.4f"|format(latest_prelim_visibility.openai_usage.daily_spent_usd) }} / ${{ "%.2f"|format(latest_prelim_visibility.openai_usage.preferred_daily_usd) }} pref (${{ "%.2f"|format(latest_prelim_visibility.openai_usage.absolute_daily_usd) }} abs) ·
+      Month: ${{ "%.4f"|format(latest_prelim_visibility.openai_usage.monthly_spent_usd) }} / ${{ "%.0f"|format(latest_prelim_visibility.openai_usage.monthly_ceiling_usd) }}
+    </dd>
+  </dl>
+  {% endif %}
 </section>
 {% endif %}
 

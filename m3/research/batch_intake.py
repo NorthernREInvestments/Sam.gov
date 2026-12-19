@@ -1052,6 +1052,7 @@ def ingest_upload_batch(
                 "poc_name": row.poc_name,
                 "poc_email": row.poc_email,
                 "description_sha": row.description_sha,
+                "description_excerpt": (row.description or "")[:1500],
             },
             last_progressed_at=now_utc if stage != STAGE_EXCLUDED else None,
         )

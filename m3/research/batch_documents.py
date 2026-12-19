@@ -1517,6 +1517,8 @@ def run_batch_document_acquisition(
             agg["overlapping_batch_skipped"] += 1
         for k, v in (r.get("metrics") or {}).items():
             agg[k] += int(v or 0)
+        if commit:
+            db.commit()
 
     # Persist cumulative Step 2 API telemetry on batch.meta_json so visibility stays accurate across runs.
     meta = dict(batch.meta_json or {})
