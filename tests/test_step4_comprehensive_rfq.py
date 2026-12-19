@@ -1855,6 +1855,7 @@ def test_orchestrator_and_watchdog_detect_stall_while_heartbeat_alive(monkeypatc
                 "consecutive_error_cycles": 3,
                 "consecutive_no_progress_cycles": 3,
                 "budget_paused": False,
+                "idle_reason": None,
                 "last_error": "OperationalError: SSL connection has been closed unexpectedly",
             }
         )
@@ -2048,6 +2049,513 @@ def test_step4_pass1_to_pass2_recovery_and_interrupted_spend_reconciliation(tmp_
             assert calls == ["pass1", "pass2", "pass2"]
             assert s_chk.query(ResearchSpendEvent).filter(ResearchSpendEvent.status == "reserved").count() == 0
             assert reconcile_stale_spend_reservations(s_chk, commit=True) == 0
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_stage2_twelve_exhausted_items_cannot_block_healthy_thirteenth_and_public_extract_resolves(tmp_path, monkeypatch):
+    """Twelve exhausted high-priority items MUST NOT starve a healthy thirteenth item,
+    and free public-extract SAM notice ID resolution must work during automatic resumption.
+    """
+    from m3.research.batch_comprehensive import resume_incomplete_batch_attachments
+    from m3.research.batch_documents import (
+        STAGE_DOCS_PENDING,
+        STAGE_DOCS_READY,
+        select_next_batch_items_for_docs,
+    )
+
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    try:
+        rows = [
+            _row(f"EXH{i:02d}", title=f"Exhausted Industrial Pump {i}", deadline="2026-12-28", att_count="1")
+            for i in range(1, 13)
+        ]
+        # 13th item has later deadline (lower priority than all 12 exhausted items) and NO hex notice ID yet!
+        h13_row = _row("HEALTHY13", title="Healthy Fluke 87V Multimeter Qty 5", deadline="2027-01-15", att_count="1")
+        h13_row["Link"] = ""
+        rows.append(h13_row)
+        csv_path = _write_csv(tmp_path / "twelve_exhausted.csv", rows)
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+
+        items = db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all()
+        for it in items:
+            if str(it.notice_id).startswith("EXH"):
+                it.priority_band = 1
+                it.priority_score = 100
+                it.stage = STAGE_DOCS_PENDING
+                it.hold_reason = "doc_acquisition_retries_exhausted:sam_hex_notice_id_unresolved"
+                it.existing_evidence_json = {
+                    "doc_acquisition": {
+                        "attempts": 3,
+                        "retries_exhausted": True,
+                        "next_retry_at": None,
+                    }
+                }
+                db.add(it)
+            else:
+                it.priority_band = 2
+                it.priority_score = 50
+                it.stage = STAGE_DOCS_PENDING
+                it.hold_reason = "public_attachments_awaiting_acquisition"
+                it.existing_evidence_json = {}
+                opp_h = db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one()
+                opp_h.official_url = None
+                opp_h.raw_evidence = {}
+                db.add(opp_h)
+                db.add(it)
+        db.commit()
+
+        # Unified selector skips all 12 exhausted items and selects ONLY HEALTHY13!
+        unified_selected = select_next_batch_items_for_docs(db, batch_id, limit=12)
+        assert [it.notice_id for it in unified_selected] == ["HEALTHY13"]
+
+        healthy_hex = uuid.uuid4().hex
+        extract_calls: list[set[str]] = []
+
+        def fake_public_extract(needed: set[str]):
+            extract_calls.append(set(needed))
+            return {"ok": True, "mapped": {"HEALTHY13": healthy_hex}, "matched": 1, "rows_scanned": 50}
+
+        def fake_list(hex_id: str, **kw):
+            assert hex_id == healthy_hex
+            return {
+                "ok": True,
+                "resources": [
+                    {"resourceId": "res_h13", "name": "HEALTHY13_RFQ.txt", "type": "file", "accessLevel": "public"}
+                ],
+            }
+
+        def fake_dl(*, notice_id: str, resource_id: str, filename: str, attachment_meta=None):
+            p = data_dir / f"dl_{notice_id}_{filename}"
+            txt = b"RFQ HEALTHY13: 5 EA Fluke 87V Industrial Multimeter. Ship to Denver, CO 80202."
+            p.write_bytes(txt)
+            return {
+                "ok": True,
+                "status_code": 200,
+                "path": str(p),
+                "content_hash": hashlib.sha256(txt).hexdigest(),
+                "byte_size": len(txt),
+            }
+
+        res = resume_incomplete_batch_attachments(
+            db,
+            batch_id,
+            max_items=12,
+            use_public_daily_extract=True,
+            stream_public_extract_fn=fake_public_extract,
+            list_resources_fn=fake_list,
+            download_resource_fn=fake_dl,
+            commit=True,
+        )
+        assert res["processed"] == 1
+        assert res["docs_ready"] == 1
+        assert res["hex_resolved"] >= 1
+        assert res["genuine_progress_units"] >= 2
+        assert res["queue_diag"]["skipped_retries_exhausted"] == 12
+        assert len(extract_calls) == 1
+
+        healthy_after = db.query(UploadBatchItem).filter(UploadBatchItem.notice_id == "HEALTHY13").one()
+        assert healthy_after.stage == STAGE_DOCS_READY
+        # Exhausted items remain untouched (attempts still 3).
+        for exh in db.query(UploadBatchItem).filter(UploadBatchItem.notice_id.like("EXH%")).all():
+            assert exh.existing_evidence_json["doc_acquisition"]["attempts"] == 3
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_stage2_backoff_and_owner_held_items_cannot_cause_spin_loops(tmp_path, monkeypatch):
+    """Future-backoff, owner-held, and non-retryable items MUST NOT spin-loop
+    or trigger false stall alarms.
+    """
+    from datetime import timedelta
+
+    from m3.policy.owner_rules import HOLD_KIND_OWNER_ACTION
+    from m3.research import batch_comprehensive as bc
+    from m3.research.batch_documents import STAGE_DOCS_PENDING
+
+    eng, db, _ = _make_session(tmp_path, monkeypatch)
+    orig_state = dict(bc._ORCH_STATE)
+    orig_thread = bc._ORCH_THREAD
+
+    class _AliveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    try:
+        csv_path = _write_csv(
+            tmp_path / "backoff_owner.csv",
+            [
+                _row("OWN01", title="PIEE Controlled Valve", deadline="2026-12-30", att_count="1"),
+                _row("NONRET01", title="Non-retryable Restricted Gear", deadline="2026-12-30", att_count="1"),
+                _row("BACKOFF01", title="Transient Retry Delay Sensor", deadline="2026-12-30", att_count="1"),
+            ],
+        )
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+        t0 = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+
+        for it in db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all():
+            it.stage = STAGE_DOCS_PENDING
+            if it.notice_id == "OWN01":
+                it.hold_kind = HOLD_KIND_OWNER_ACTION
+                it.hold_reason = "piee_login_required"
+            elif it.notice_id == "NONRET01":
+                it.existing_evidence_json = {"doc_acquisition": {"attempts": 1, "retryable": False}}
+            else:
+                it.existing_evidence_json = {
+                    "doc_acquisition": {
+                        "attempts": 1,
+                        "next_retry_at": (t0 + timedelta(minutes=30)).isoformat(),
+                    }
+                }
+            db.add(it)
+        db.commit()
+
+        bc._ORCH_THREAD = _AliveThread()  # type: ignore[assignment]
+        monkeypatch.setenv("M3_BATCH_ORCHESTRATOR_ENABLED", "1")
+        bc._ORCH_STATE.update(
+            {
+                "started": True,
+                "last_heartbeat": datetime.now(timezone.utc).isoformat(),
+                "last_progress_at": (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(),
+                "consecutive_error_cycles": 0,
+                "consecutive_no_progress_cycles": 0,
+                "budget_paused": False,
+                "idle_reason": None,
+            }
+        )
+
+        for _ in range(6):
+            summary = bc.run_automatic_batch_pipeline_cycle(
+                db,
+                batch_id=batch_id,
+                now=t0,
+                as_of_date=date(2026, 12, 19),
+                use_public_daily_extract=False,
+                commit=True,
+            )
+            assert summary["work_done"] is False
+            assert summary["progress_units"] == 0
+            assert summary["eligible_work_pending"] is False
+            assert summary["idle_reason"] == "awaiting_retry_backoff"
+            assert summary["next_retry_at"] is not None
+            assert summary["batches"][0]["stage2_docs"]["processed"] == 0
+
+            wait_sec = bc._record_orchestrator_cycle_state(summary)
+            assert wait_sec >= 15  # Must sleep poll_sec, NEVER 5s spin-loop!
+
+        st = bc.batch_orchestrator_status()
+        assert st["stalled"] is False
+        assert st["idle_reason"] == "awaiting_retry_backoff"
+        assert st["consecutive_no_progress_cycles"] == 0
+    finally:
+        bc._ORCH_STATE.clear()
+        bc._ORCH_STATE.update(orig_state)
+        bc._ORCH_THREAD = orig_thread
+        db.close()
+        eng.dispose()
+
+
+def test_stage2_repeated_noop_cycles_cannot_reset_progress_watchdog(tmp_path, monkeypatch):
+    """Repeated Stage 2 attempts that produce zero durable downloads/extractions/transitions
+    MUST NOT reset ``last_progress_at`` and MUST trigger genuine stall detection.
+    """
+    from datetime import timedelta
+
+    from m3.research import batch_comprehensive as bc
+    from m3.research.batch_documents import STAGE_DOCS_PENDING
+
+    eng, db, _ = _make_session(tmp_path, monkeypatch)
+    orig_state = dict(bc._ORCH_STATE)
+    orig_thread = bc._ORCH_THREAD
+
+    class _AliveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    try:
+        rows = [
+            _row(f"NOOP{i:02d}", title=f"Transient Failing Pump {i}", deadline="2026-12-30", att_count="1")
+            for i in range(1, 15)
+        ]
+        csv_path = _write_csv(tmp_path / "noop_watchdog.csv", rows)
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+        for it in db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all():
+            opp = db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one()
+            opp.official_url = f"https://sam.gov/opp/{uuid.uuid4().hex}/view"
+            it.stage = STAGE_DOCS_PENDING
+            db.add(opp)
+            db.add(it)
+        db.commit()
+
+        def failing_list(hex_id: str, **kw):
+            return {"ok": False, "status_code": 503, "error": "upstream_unavailable"}
+
+        initial_prog_ts = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        bc._ORCH_THREAD = _AliveThread()  # type: ignore[assignment]
+        monkeypatch.setenv("M3_BATCH_ORCHESTRATOR_ENABLED", "1")
+        bc._ORCH_STATE.update(
+            {
+                "started": True,
+                "last_heartbeat": datetime.now(timezone.utc).isoformat(),
+                "last_progress_at": initial_prog_ts,
+                "consecutive_error_cycles": 0,
+                "consecutive_no_progress_cycles": 0,
+                "budget_paused": False,
+                "idle_reason": None,
+            }
+        )
+
+        t_cursor = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+        for idx in range(5):
+            summary = bc.run_automatic_batch_pipeline_cycle(
+                db,
+                batch_id=batch_id,
+                doc_wave_limit=2,
+                now=t_cursor + timedelta(minutes=idx),
+                as_of_date=date(2026, 12, 19),
+                use_public_daily_extract=False,
+                list_resources_fn=failing_list,
+                commit=True,
+            )
+            assert summary["batches"][0]["stage2_docs"]["processed"] == 2
+            assert summary["batches"][0]["stage2_docs"]["genuine_progress_units"] == 0
+            assert summary["progress_units"] == 0
+            assert summary["work_done"] is False
+            assert summary["eligible_work_pending"] is True
+            bc._record_orchestrator_cycle_state(summary)
+
+        st = bc.batch_orchestrator_status()
+        assert st["last_progress_at"] == initial_prog_ts  # NEVER reset by no-op attempts!
+        assert st["consecutive_no_progress_cycles"] == 5
+        assert st["stalled"] is True
+        assert st["stall_reason"] == "no_forward_progress_cycles:5"
+    finally:
+        bc._ORCH_STATE.clear()
+        bc._ORCH_STATE.update(orig_state)
+        bc._ORCH_THREAD = orig_thread
+        db.close()
+        eng.dispose()
+
+
+def test_stage2_amendments_and_pending_extractions_cannot_be_indefinitely_starved(tmp_path, monkeypatch):
+    """Amendments and already-downloaded pending extractions MUST receive guaranteed
+    processing slots even behind a larger queue of higher-score fresh items.
+    """
+    from m3.research.batch_documents import STAGE_DOCS_PENDING, select_stage2_queue_items
+
+    eng, db, _ = _make_session(tmp_path, monkeypatch)
+    try:
+        rows = [
+            _row(f"FRESH{i:02d}", title=f"High Score Fresh Item {i}", deadline="2026-12-25", att_count="2")
+            for i in range(1, 21)
+        ]
+        rows.append(_row("PENDEX01", title="Downloaded Pending Extract 1", deadline="2027-01-20", att_count="1"))
+        rows.append(_row("PENDEX02", title="Downloaded Pending Extract 2", deadline="2027-01-21", att_count="1"))
+        rows.append(_row("AMEND01", title="Amended Solicitation 1", deadline="2027-01-22", att_count="1"))
+        rows.append(_row("AMEND02", title="Amended Solicitation 2", deadline="2027-01-23", att_count="1"))
+
+        csv_path = _write_csv(tmp_path / "anti_starve.csv", rows)
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+
+        for it in db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).all():
+            it.stage = STAGE_DOCS_PENDING
+            if str(it.notice_id).startswith("FRESH"):
+                it.priority_band = 1
+                it.priority_score = 100
+                it.hold_reason = "public_attachments_awaiting_acquisition"
+            elif str(it.notice_id).startswith("PENDEX"):
+                it.priority_band = 3
+                it.priority_score = 20
+                it.hold_reason = "documents_pending_extraction"
+            else:
+                it.priority_band = 3
+                it.priority_score = 20
+                it.import_disposition = "amended"
+                it.hold_reason = "amendment_detected_check_new_attachments"
+            db.add(it)
+        db.commit()
+
+        selected, diag = select_stage2_queue_items(db, batch_id, limit=12)
+        selected_ids = {it.notice_id for it in selected}
+        assert len(selected) == 12
+        assert "PENDEX01" in selected_ids and "PENDEX02" in selected_ids
+        assert "AMEND01" in selected_ids and "AMEND02" in selected_ids
+        assert diag["eligible_pending_extraction"] == 2
+        assert diag["eligible_amendments"] == 2
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_restart_cannot_duplicate_paid_research_and_download_counter_never_decreases(tmp_path, monkeypatch):
+    """Restarting / re-running cycles MUST NOT duplicate paid Step 3 or Step 4 OpenAI
+    research, and ``attachments_downloaded`` MUST NEVER decrease on re-attempts.
+    """
+    from m3.models import ResearchSpendEvent
+    from m3.research.batch_comprehensive import run_automatic_batch_pipeline_cycle
+    from m3.research.batch_documents import acquire_documents_for_batch_item, batch_document_visibility
+
+    eng, db, data_dir = _make_session(tmp_path, monkeypatch)
+    try:
+        csv_path = _write_csv(
+            tmp_path / "restart_idempotent.csv",
+            [_row("IDEMP01", title="Keysight AP5002A Signal Generator Qty 2", deadline="2026-12-30", att_count="2")],
+        )
+        intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
+        batch_id = uuid.UUID(intake["batch_id"])
+        item = db.query(UploadBatchItem).filter(UploadBatchItem.batch_id == batch_id).one()
+        opp = db.query(Opportunity).filter(Opportunity.id == item.opportunity_id).one()
+        opp.official_url = f"https://sam.gov/opp/{uuid.uuid4().hex}/view"
+        db.add(opp)
+        db.commit()
+
+        def fake_list(hex_id: str, **kw):
+            return {
+                "ok": True,
+                "resources": [
+                    {"resourceId": "r1", "name": "RFQ_Part1.txt", "type": "file", "accessLevel": "public"},
+                    {"resourceId": "r2", "name": "RFQ_Part2.txt", "type": "file", "accessLevel": "public"},
+                ],
+            }
+
+        def fake_dl(*, notice_id: str, resource_id: str, filename: str, attachment_meta=None):
+            p = data_dir / f"dl_{notice_id}_{resource_id}_{filename}"
+            txt = f"Doc {resource_id}: 2 EA Keysight AP5002A Signal Generator. Ship to Patuxent River, MD 20670. Delivery 30 days ARO.".encode()
+            p.write_bytes(txt)
+            return {
+                "ok": True,
+                "status_code": 200,
+                "path": str(p),
+                "content_hash": hashlib.sha256(txt).hexdigest(),
+                "byte_size": len(txt),
+            }
+
+        ai_counts = {"prelim": 0, "pass1": 0, "pass2": 0}
+
+        def stub_prelim(*, system_prompt, user_prompt, model, max_output_tokens=500):
+            ai_counts["prelim"] += 1
+            return {
+                "ok": True,
+                "data": {
+                    "tier": "HIGH_PRIORITY",
+                    "commercial_promise_score": 90,
+                    "is_tangible_product": True,
+                    "likely_supply_fit": True,
+                    "reasons": ["Clear product"],
+                    "unresolved_questions": [],
+                },
+                "input_tokens": 200,
+                "output_tokens": 80,
+            }
+
+        def stub_comp(*, metadata, text_blocks, unresolved_questions, model, pass_name="pass1", **kw):
+            ai_counts[pass_name] += 1
+            if pass_name == "pass2":
+                return {
+                    "ok": True,
+                    "data": {"firm_guaranteed_quantity_confirmed": True, "disagreements": []},
+                    "input_tokens": 150,
+                    "output_tokens": 50,
+                }
+            return {
+                "ok": True,
+                "data": {
+                    "solicitation_and_amendments_reviewed": True,
+                    "is_tangible_product": True,
+                    "product_summary": "Keysight AP5002A Signal Generator",
+                    "line_items": [
+                        {
+                            "clin": "0001",
+                            "description": "Keysight AP5002A",
+                            "manufacturer": "Keysight",
+                            "part_number": "AP5002A",
+                            "quantity": 2,
+                            "uom": "EA",
+                            "firm_guaranteed": True,
+                        }
+                    ],
+                    "quantity_verification": {
+                        "firm_guaranteed_quantity": True,
+                        "contract_type": "firm_fixed_price",
+                        "total_firm_units": 2,
+                        "primary_uom": "EA",
+                    },
+                    "shipping_destination": {
+                        "complete_address_found": True,
+                        "recipient_facility": "NAWCAD Patuxent River",
+                        "street": "22473 Millstone Rd",
+                        "city": "Patuxent River",
+                        "state": "MD",
+                        "zip_code": "20670",
+                    },
+                    "delivery_timeline": {"verified": True, "aro_days": 30},
+                    "compliance_and_disqualifiers": {},
+                },
+                "input_tokens": 250,
+                "output_tokens": 100,
+            }
+
+        # Run 1: Acquires 2 docs + Prelim + Dual-Pass Step 4
+        r1 = run_automatic_batch_pipeline_cycle(
+            db,
+            batch_id=batch_id,
+            as_of_date=date(2026, 12, 19),
+            use_public_daily_extract=False,
+            allow_live_historical=False,
+            allow_independent_supplier_discovery=False,
+            list_resources_fn=fake_list,
+            download_resource_fn=fake_dl,
+            prelim_ai_fn=stub_prelim,
+            comprehensive_ai_fn=stub_comp,
+            commit=True,
+        )
+        assert r1["progress_units"] > 0
+        vis1 = batch_document_visibility(db, batch_id)
+        assert vis1["attachments_downloaded"] == 2
+        assert ai_counts == {"prelim": 1, "pass1": 1, "pass2": 1}
+
+        # Re-attempt Stage 2 on the same item (e.g. amendment check / restart reuse):
+        # attachments_downloaded MUST stay 2 (NEVER drop to 0!).
+        db.refresh(item)
+        acquire_documents_for_batch_item(
+            db,
+            item,
+            allow_ocr=True,
+            list_resources_fn=fake_list,
+            download_resource_fn=fake_dl,
+        )
+        db.commit()
+        vis2 = batch_document_visibility(db, batch_id)
+        assert vis2["attachments_downloaded"] == 2
+
+        # Run 2 (simulated restart): ZERO duplicate paid OpenAI calls!
+        r2 = run_automatic_batch_pipeline_cycle(
+            db,
+            batch_id=batch_id,
+            as_of_date=date(2026, 12, 19),
+            use_public_daily_extract=False,
+            allow_live_historical=False,
+            allow_independent_supplier_discovery=False,
+            list_resources_fn=fake_list,
+            download_resource_fn=fake_dl,
+            prelim_ai_fn=stub_prelim,
+            comprehensive_ai_fn=stub_comp,
+            commit=True,
+        )
+        assert r2["progress_units"] == 0
+        assert ai_counts == {"prelim": 1, "pass1": 1, "pass2": 1}
+        committed_events = (
+            db.query(ResearchSpendEvent)
+            .filter(ResearchSpendEvent.batch_id == batch_id, ResearchSpendEvent.status == "committed")
+            .all()
+        )
+        assert len(committed_events) == 2  # Exactly 1 Step 3 + 1 Step 4!
     finally:
         db.close()
         eng.dispose()

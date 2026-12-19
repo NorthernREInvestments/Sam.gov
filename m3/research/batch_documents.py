@@ -126,6 +126,12 @@ _PROCESSED_OR_LATER_STAGES = {
     STAGE_PRELIM_READY,
     STAGE_DEEP_RESEARCH,
     STAGE_QUALIFIED,
+    "rejected_confirmed",
+    "stage4_rfq_ready",
+    "stage4_disqualified",
+    "stage4_hold_owner_action",
+    "stage4_needs_investigation",
+    "stage4_deferred_dibbs",
 }
 
 
@@ -454,33 +460,97 @@ def _record_sam_spend_event(
     db.add(ev)
 
 
-def select_next_batch_items_for_docs(
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _is_pending_extraction_item(item: UploadBatchItem) -> bool:
+    hr = str(item.hold_reason or "").strip().lower()
+    return hr == "documents_pending_extraction"
+
+
+def _is_amendment_stage2_item(item: UploadBatchItem) -> bool:
+    hr = str(item.hold_reason or "").strip().lower()
+    return item.import_disposition == "amended" or hr == "amendment_detected_check_new_attachments"
+
+
+def evaluate_stage2_item_eligibility(
+    item: UploadBatchItem,
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, str, datetime | None]:
+    """Single canonical Stage 2 eligibility check shared by acquisition AND resumption.
+
+    Returns ``(eligible, reason, next_retry_at)`` where ``reason`` is one of:
+      - ``"eligible"``
+      - ``"not_actionable"``
+      - ``"owner_action"``
+      - ``"non_retryable"``
+      - ``"retries_exhausted"``
+      - ``"backoff_delayed"``
+      - ``"leased"``
+    """
+    now_dt = now or _utc_now()
+    if item.stage1_result != "actionable" or item.opportunity_id is None:
+        return False, "not_actionable", None
+    if item.hold_kind == HOLD_KIND_OWNER_ACTION:
+        return False, "owner_action", None
+
+    ev = item.existing_evidence_json if isinstance(item.existing_evidence_json, dict) else {}
+    doc_state = ev.get("doc_acquisition") if isinstance(ev.get("doc_acquisition"), dict) else {}
+
+    if item.stage == STAGE_DOCS_PENDING and doc_state.get("retryable") is False:
+        return False, "non_retryable", None
+
+    attempts = int(doc_state.get("attempts") or 0)
+    if doc_state.get("retries_exhausted") or attempts >= MAX_DOC_ACQUISITION_RETRIES:
+        return False, "retries_exhausted", None
+
+    next_retry_dt = _parse_iso_dt(doc_state.get("next_retry_at"))
+    if next_retry_dt is not None and next_retry_dt > now_dt:
+        return False, "backoff_delayed", next_retry_dt
+
+    lease_dt = _parse_iso_dt(doc_state.get("processing_lease_until"))
+    if lease_dt is not None and lease_dt > now_dt:
+        return False, "leased", lease_dt
+
+    return True, "eligible", None
+
+
+def select_stage2_queue_items(
     db: Session,
     batch_id: uuid.UUID,
     *,
     limit: int = 100,
     now: datetime | None = None,
-) -> list[UploadBatchItem]:
-    """Return highest-priority actionable items eligible for Step 2 acquisition.
+    include_stages: set[str] | None = None,
+    later_stage_incomplete_fn: Callable[[UploadBatchItem], bool] | None = None,
+) -> tuple[list[UploadBatchItem], dict[str, Any]]:
+    """Unified Stage 2 queue selector for BOTH acquisition and automatic resumption.
 
-    Ordering:
-      1. ``priority_band`` ASC (Band 1 → Band 2 → Band 3)
-      2. ``priority_score`` DESC
-      3. ``deadline_at`` ASC NULLS LAST (nearest valid deadline first)
-      4. ``public_attachment_count`` DESC
-
-    Skips:
-      - ``hold_kind == "hold_owner_action"`` (genuine access restrictions)
-      - items that exhausted ``MAX_DOC_ACQUISITION_RETRIES``
-      - items still inside retry backoff cooldown
+    1. Filters out owner-held, non-retryable, retry-exhausted, backoff-delayed,
+       and actively leased items using ``evaluate_stage2_item_eligibility``.
+    2. Preserves priority ordering (Band 1 → 2 → 3, score DESC, deadline ASC,
+       public attachment count DESC).
+    3. Guarantees bounded processing slices for already-downloaded pending
+       extractions and amendment checks when ``limit >= 3`` so neither category
+       can be indefinitely starved by a large fresh-acquisition queue.
     """
     now_dt = now or _utc_now()
+    stages = list(include_stages or {STAGE_DOCS_PENDING})
     candidates = (
         db.query(UploadBatchItem)
         .filter(UploadBatchItem.batch_id == batch_id)
         .filter(UploadBatchItem.stage1_result == "actionable")
-        .filter(UploadBatchItem.stage == STAGE_DOCS_PENDING)
-        .filter(UploadBatchItem.hold_kind != HOLD_KIND_OWNER_ACTION)
+        .filter(UploadBatchItem.stage.in_(stages))
         .order_by(
             asc(UploadBatchItem.priority_band),
             desc(UploadBatchItem.priority_score),
@@ -491,29 +561,110 @@ def select_next_batch_items_for_docs(
         .all()
     )
 
-    eligible: list[UploadBatchItem] = []
+    diag: dict[str, Any] = {
+        "candidates_scanned": len(candidates),
+        "eligible_total": 0,
+        "eligible_pending_extraction": 0,
+        "eligible_amendments": 0,
+        "eligible_general": 0,
+        "skipped_owner_action": 0,
+        "skipped_non_retryable": 0,
+        "skipped_retries_exhausted": 0,
+        "skipped_backoff_delayed": 0,
+        "skipped_leased": 0,
+        "earliest_next_retry_at": None,
+    }
+    earliest_retry: datetime | None = None
+
+    eligible_all: list[UploadBatchItem] = []
+    pending_extraction_bucket: list[UploadBatchItem] = []
+    amendment_bucket: list[UploadBatchItem] = []
+    general_bucket: list[UploadBatchItem] = []
+
     for item in candidates:
-        ev = item.existing_evidence_json if isinstance(item.existing_evidence_json, dict) else {}
-        doc_state = ev.get("doc_acquisition") if isinstance(ev.get("doc_acquisition"), dict) else {}
-        attempts = int(doc_state.get("attempts") or 0)
-        if attempts >= MAX_DOC_ACQUISITION_RETRIES:
+        ok, reason, next_dt = evaluate_stage2_item_eligibility(item, now=now_dt)
+        if not ok:
+            key = f"skipped_{reason}"
+            if key in diag:
+                diag[key] += 1
+            if next_dt is not None and reason in {"backoff_delayed", "leased"}:
+                if earliest_retry is None or next_dt < earliest_retry:
+                    earliest_retry = next_dt
             continue
-        if doc_state.get("retries_exhausted"):
-            continue
-        next_retry_raw = doc_state.get("next_retry_at")
-        if next_retry_raw:
-            try:
-                next_retry_dt = datetime.fromisoformat(str(next_retry_raw).replace("Z", "+00:00"))
-                if next_retry_dt.tzinfo is None:
-                    next_retry_dt = next_retry_dt.replace(tzinfo=timezone.utc)
-                if next_retry_dt > now_dt:
-                    continue
-            except ValueError:
-                pass
-        eligible.append(item)
-        if len(eligible) >= int(limit):
+
+        if item.stage != STAGE_DOCS_PENDING:
+            if later_stage_incomplete_fn is None or not later_stage_incomplete_fn(item):
+                continue
+
+        eligible_all.append(item)
+        if _is_pending_extraction_item(item):
+            pending_extraction_bucket.append(item)
+        elif _is_amendment_stage2_item(item):
+            amendment_bucket.append(item)
+        else:
+            general_bucket.append(item)
+
+    diag["eligible_total"] = len(eligible_all)
+    diag["eligible_pending_extraction"] = len(pending_extraction_bucket)
+    diag["eligible_amendments"] = len(amendment_bucket)
+    diag["eligible_general"] = len(general_bucket)
+    diag["earliest_next_retry_at"] = earliest_retry.isoformat() if earliest_retry else None
+
+    lim = max(0, int(limit))
+    if lim == 0 or not eligible_all:
+        return [], diag
+    if lim < 3 or len(eligible_all) <= lim:
+        return eligible_all[:lim], diag
+
+    # Guarantee non-starvation slices for pending extractions and amendments
+    # while filling remaining slots in strict overall priority order.
+    selected: list[UploadBatchItem] = []
+    selected_ids: set[uuid.UUID] = set()
+    slice_cap = max(1, lim // 6)  # e.g. 2 slots each when lim == 12
+
+    for bucket in (pending_extraction_bucket, amendment_bucket):
+        taken = 0
+        for item in bucket:
+            if len(selected) >= lim or taken >= slice_cap:
+                break
+            if item.id in selected_ids:
+                continue
+            selected.append(item)
+            selected_ids.add(item.id)
+            taken += 1
+
+    for item in eligible_all:
+        if len(selected) >= lim:
             break
-    return eligible
+        if item.id in selected_ids:
+            continue
+        selected.append(item)
+        selected_ids.add(item.id)
+
+    return selected, diag
+
+
+def select_next_batch_items_for_docs(
+    db: Session,
+    batch_id: uuid.UUID,
+    *,
+    limit: int = 100,
+    now: datetime | None = None,
+) -> list[UploadBatchItem]:
+    """Return highest-priority actionable items eligible for Step 2 acquisition.
+
+    Delegates directly to ``select_stage2_queue_items`` so initial acquisition
+    and automatic resumption enforce identical eligibility, backoff, exhaustion,
+    owner-hold, and anti-starvation rules.
+    """
+    selected, _ = select_stage2_queue_items(
+        db,
+        batch_id,
+        limit=limit,
+        now=now,
+        include_stages={STAGE_DOCS_PENDING},
+    )
+    return selected
 
 
 def find_overlapping_active_item_state(
@@ -1425,13 +1576,66 @@ def acquire_documents_for_batch_item(
     pkg_summary = _sync_package_summary_and_opportunity(db, pkg, opp, access_issues=access_issues)
 
     # 4) Determine item disposition: docs_ready vs hold_owner_action vs bounded retry.
+    prev_stage = str(item.stage or "")
+    prev_hold_kind = str(item.hold_kind or "")
+    prev_cum = (
+        dict(doc_state.get("cumulative_metrics"))
+        if isinstance(doc_state.get("cumulative_metrics"), dict)
+        else dict(doc_state.get("metrics"))
+        if isinstance(doc_state.get("metrics"), dict)
+        else {}
+    )
+    cumulative_metrics = {
+        "attachments_identified": max(
+            int(prev_cum.get("attachments_identified") or 0),
+            int(metrics.get("attachments_identified") or 0),
+        ),
+        "attachments_downloaded": int(prev_cum.get("attachments_downloaded") or 0)
+        + int(metrics.get("attachments_downloaded") or 0),
+        "existing_documents_reused": max(
+            int(prev_cum.get("existing_documents_reused") or 0),
+            int(metrics.get("existing_documents_reused") or 0),
+        ),
+        "documents_extracted": max(
+            int(prev_cum.get("documents_extracted") or 0),
+            int(metrics.get("documents_extracted") or 0),
+        ),
+        "documents_newly_extracted": int(prev_cum.get("documents_newly_extracted") or 0)
+        + int(metrics.get("documents_newly_extracted") or 0),
+        "extraction_cache_hits": max(
+            int(prev_cum.get("extraction_cache_hits") or 0),
+            int(metrics.get("extraction_cache_hits") or 0),
+        ),
+        "documents_access_restricted": max(
+            int(prev_cum.get("documents_access_restricted") or 0),
+            int(metrics.get("documents_access_restricted") or 0),
+        ),
+        "documents_failed": max(
+            int(prev_cum.get("documents_failed") or 0),
+            int(metrics.get("documents_failed") or 0),
+        ),
+        "unkeyed_list_calls": int(prev_cum.get("unkeyed_list_calls") or 0)
+        + int(metrics.get("unkeyed_list_calls") or 0),
+        "unkeyed_list_reused": int(prev_cum.get("unkeyed_list_reused") or 0)
+        + int(metrics.get("unkeyed_list_reused") or 0),
+        "unkeyed_download_calls": int(prev_cum.get("unkeyed_download_calls") or 0)
+        + int(metrics.get("unkeyed_download_calls") or 0),
+    }
+
     attempts = int(doc_state.get("attempts") or 0) + 1
     doc_state["attempts"] = attempts
     doc_state["last_attempt_at"] = now_dt.isoformat()
     doc_state["processing_lease_until"] = None
     doc_state["package_id"] = str(pkg.id)
     doc_state["metrics"] = metrics
+    doc_state["cumulative_metrics"] = cumulative_metrics
     doc_state["last_errors"] = transient_errors[:10]
+
+    new_durable_docs = (
+        int(metrics.get("attachments_downloaded") or 0) > 0
+        or int(metrics.get("documents_newly_extracted") or 0) > 0
+    )
+    already_past_stage2 = prev_stage in _PROCESSED_OR_LATER_STAGES and prev_stage != STAGE_DOCS_READY
 
     if genuine_restriction_reason and pkg_summary["extracted"] == 0:
         # Pure genuine access restriction -> owner-action hold, ZERO auto-retries.
@@ -1442,17 +1646,28 @@ def acquire_documents_for_batch_item(
         doc_state["next_retry_at"] = None
     elif pkg_summary["extracted"] > 0:
         # Valid extracted documents are ready for Stage 3 preliminary screening.
-        item.stage = STAGE_DOCS_READY
-        if genuine_restriction_reason:
-            # Public docs extracted AND restricted attachment noted -> preserve owner-action flag.
-            item.hold_kind = HOLD_KIND_OWNER_ACTION
-            item.hold_reason = f"partial_docs_ready_plus_{genuine_restriction_reason}"
+        # Do NOT demote items that already advanced to Stage 3/4 when a partial-package
+        # recheck finds no new attachments; apply bounded retry backoff/exhaustion instead.
+        if already_past_stage2 and not new_durable_docs:
+            if attempts >= MAX_DOC_ACQUISITION_RETRIES:
+                doc_state["retries_exhausted"] = True
+                doc_state["next_retry_at"] = None
+            else:
+                backoff_min = _RETRY_BACKOFF_MINUTES[min(attempts - 1, len(_RETRY_BACKOFF_MINUTES) - 1)]
+                doc_state["next_retry_at"] = (now_dt + timedelta(minutes=backoff_min)).isoformat()
         else:
-            item.hold_kind = HOLD_KIND_NONE
-            item.hold_reason = None
-        doc_state["retryable"] = False
-        doc_state["next_retry_at"] = None
-        doc_state["ready_at"] = now_dt.isoformat()
+            if not already_past_stage2:
+                item.stage = STAGE_DOCS_READY
+            if genuine_restriction_reason:
+                # Public docs extracted AND restricted attachment noted -> preserve owner-action flag.
+                item.hold_kind = HOLD_KIND_OWNER_ACTION
+                item.hold_reason = f"partial_docs_ready_plus_{genuine_restriction_reason}"
+            else:
+                item.hold_kind = HOLD_KIND_NONE
+                item.hold_reason = None
+            doc_state["retryable"] = False
+            doc_state["next_retry_at"] = None
+            doc_state["ready_at"] = now_dt.isoformat()
     elif pkg_summary["identified"] == 0 and not transient_errors and hex_id:
         # Public listing succeeded with 0 downloadable attachments -> needs M3 investigation, bounded retries.
         item.stage = STAGE_DOCS_PENDING
@@ -1479,7 +1694,12 @@ def acquire_documents_for_batch_item(
             item.hold_reason = primary_err[:200]
             doc_state["next_retry_at"] = (now_dt + timedelta(minutes=backoff_min)).isoformat()
 
-    item.last_progressed_at = now_dt
+    exited_stage2_pending = prev_stage == STAGE_DOCS_PENDING and item.stage == STAGE_DOCS_READY
+    newly_owner_held = prev_hold_kind != HOLD_KIND_OWNER_ACTION and item.hold_kind == HOLD_KIND_OWNER_ACTION
+    genuine_progress = bool(new_durable_docs or exited_stage2_pending or newly_owner_held)
+
+    if genuine_progress:
+        item.last_progressed_at = now_dt
     ev["doc_acquisition"] = doc_state
     item.existing_evidence_json = ev
     flag_modified(item, "existing_evidence_json")
@@ -1494,9 +1714,148 @@ def acquire_documents_for_batch_item(
         "hold_kind": item.hold_kind,
         "hold_reason": item.hold_reason,
         "attempts": attempts,
+        "genuine_progress": genuine_progress,
+        "exited_stage2_pending": exited_stage2_pending,
+        "newly_owner_held": newly_owner_held,
         "metrics": metrics,
+        "cumulative_metrics": cumulative_metrics,
         "package": pkg_summary,
     }
+
+
+def _record_batch_step2_api_usage(
+    db: Session,
+    batch_id: uuid.UUID,
+    *,
+    resolve_summary: dict[str, Any] | None = None,
+    agg: Counter | dict[str, int] | None = None,
+    now_dt: datetime | None = None,
+    mark_public_extract_streamed: bool = False,
+) -> None:
+    """Persist cumulative Step 2 API telemetry onto ``UploadBatch.meta_json``."""
+    batch = db.query(UploadBatch).filter(UploadBatch.id == batch_id).first()
+    if batch is None:
+        return
+    now_val = now_dt or _utc_now()
+    rs = resolve_summary or {}
+    ag = agg or {}
+    meta = dict(batch.meta_json or {})
+    api_hist = dict(meta.get("step2_api_usage") or {})
+    api_hist["sam_free_public_extract_resolved"] = int(api_hist.get("sam_free_public_extract_resolved") or 0) + int(
+        rs.get("resolved_from_public_extract") or 0
+    )
+    api_hist["sam_cache_hex_resolved"] = int(api_hist.get("sam_cache_hex_resolved") or 0) + int(
+        rs.get("resolved_from_cache") or 0
+    )
+    api_hist["sam_unkeyed_list_calls"] = int(api_hist.get("sam_unkeyed_list_calls") or 0) + int(
+        ag.get("unkeyed_list_calls") or 0
+    )
+    api_hist["sam_unkeyed_list_reused"] = int(api_hist.get("sam_unkeyed_list_reused") or 0) + int(
+        ag.get("unkeyed_list_reused") or 0
+    )
+    api_hist["sam_unkeyed_download_calls"] = int(api_hist.get("sam_unkeyed_download_calls") or 0) + int(
+        ag.get("unkeyed_download_calls") or 0
+    )
+    api_hist["sam_keyed_calls_batch"] = int(api_hist.get("sam_keyed_calls_batch") or 0) + int(
+        rs.get("keyed_calls_spent") or 0
+    )
+    if mark_public_extract_streamed:
+        api_hist["last_public_extract_stream_at"] = now_val.isoformat()
+    api_hist["last_run_at"] = now_val.isoformat()
+    meta["step2_api_usage"] = api_hist
+    batch.meta_json = meta
+    flag_modified(batch, "meta_json")
+    db.add(batch)
+
+
+def ensure_batch_public_extract_hex_resolution(
+    db: Session,
+    batch_id: uuid.UUID,
+    items: list[UploadBatchItem],
+    *,
+    use_public_daily_extract: bool = True,
+    now: datetime | None = None,
+    min_refresh_interval_minutes: int = 360,
+    stream_public_extract_fn: Callable[[set[str]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Resolve missing 32-hex SAM notice IDs from cache + throttled free GSA daily stream.
+
+    - Always checks durable local resolve cache first (0 network).
+    - When unresolved eligible items remain and ``use_public_daily_extract=True``,
+      streams the free GSA daily CSV at most once per ``min_refresh_interval_minutes``
+      (unless an injectable ``stream_public_extract_fn`` is provided), scanning ALL
+      unresolved eligible items in the batch in a single streaming pass so we never
+      re-stream the daily extract wave-by-wave and never store a local mirror.
+    - Strictly 0 keyed SAM API calls.
+    """
+    now_dt = now or _utc_now()
+    if not items:
+        return {
+            "already_had_hex": 0,
+            "resolved_from_cache": 0,
+            "resolved_from_public_extract": 0,
+            "resolved_from_keyed": 0,
+            "keyed_calls_spent": 0,
+            "keyed_cap_blocked": 0,
+            "still_unresolved": 0,
+            "public_extract": {"ran": False},
+        }
+
+    # First pass: resolve from local cache only (0 network).
+    cache_res = resolve_batch_notice_identifiers(
+        db,
+        batch_id,
+        items,
+        use_public_daily_extract=False,
+        allow_keyed_fallback=False,
+        max_keyed_calls=0,
+    )
+    unresolved_after_cache = max(
+        0,
+        len(items)
+        - int(cache_res.get("already_had_hex") or 0)
+        - int(cache_res.get("resolved_from_cache") or 0),
+    )
+    if not use_public_daily_extract or unresolved_after_cache == 0:
+        return cache_res
+
+    # Throttle live free GSA daily CSV streaming per batch unless an explicit test fn is injected.
+    should_stream = stream_public_extract_fn is not None
+    if not should_stream:
+        batch = db.query(UploadBatch).filter(UploadBatch.id == batch_id).first()
+        api_hist = dict(((batch.meta_json or {}).get("step2_api_usage") or {})) if batch else {}
+        last_stream_dt = _parse_iso_dt(api_hist.get("last_public_extract_stream_at"))
+        if last_stream_dt is None or (now_dt - last_stream_dt) >= timedelta(minutes=int(min_refresh_interval_minutes)):
+            should_stream = True
+
+    if not should_stream:
+        return cache_res
+
+    # Stream ONCE across ALL unresolved eligible Stage 2 items in this batch (not just 12!).
+    all_eligible, _ = select_stage2_queue_items(
+        db,
+        batch_id,
+        limit=5000,
+        now=now_dt,
+        include_stages={STAGE_DOCS_PENDING},
+    )
+    target_by_id = {it.id: it for it in items}
+    for it in all_eligible:
+        target_by_id.setdefault(it.id, it)
+
+    stream_res = resolve_batch_notice_identifiers(
+        db,
+        batch_id,
+        list(target_by_id.values()),
+        use_public_daily_extract=True,
+        allow_keyed_fallback=False,
+        max_keyed_calls=0,
+        stream_public_extract_fn=stream_public_extract_fn,
+    )
+    stream_res["resolved_from_cache"] = int(cache_res.get("resolved_from_cache") or 0) + int(
+        stream_res.get("resolved_from_cache") or 0
+    )
+    return stream_res
 
 
 def run_batch_document_acquisition(
@@ -1564,31 +1923,15 @@ def run_batch_document_acquisition(
             db.commit()
 
     # Persist cumulative Step 2 API telemetry on batch.meta_json so visibility stays accurate across runs.
-    meta = dict(batch.meta_json or {})
-    api_hist = dict(meta.get("step2_api_usage") or {})
-    api_hist["sam_free_public_extract_resolved"] = int(api_hist.get("sam_free_public_extract_resolved") or 0) + int(
-        resolve_summary.get("resolved_from_public_extract") or 0
+    pe_meta = resolve_summary.get("public_extract") if isinstance(resolve_summary.get("public_extract"), dict) else {}
+    _record_batch_step2_api_usage(
+        db,
+        batch_id,
+        resolve_summary=resolve_summary,
+        agg=agg,
+        now_dt=now_dt,
+        mark_public_extract_streamed=bool(pe_meta.get("ran") and pe_meta.get("ok")),
     )
-    api_hist["sam_cache_hex_resolved"] = int(api_hist.get("sam_cache_hex_resolved") or 0) + int(
-        resolve_summary.get("resolved_from_cache") or 0
-    )
-    api_hist["sam_unkeyed_list_calls"] = int(api_hist.get("sam_unkeyed_list_calls") or 0) + int(
-        agg["unkeyed_list_calls"]
-    )
-    api_hist["sam_unkeyed_list_reused"] = int(api_hist.get("sam_unkeyed_list_reused") or 0) + int(
-        agg["unkeyed_list_reused"]
-    )
-    api_hist["sam_unkeyed_download_calls"] = int(api_hist.get("sam_unkeyed_download_calls") or 0) + int(
-        agg["unkeyed_download_calls"]
-    )
-    api_hist["sam_keyed_calls_batch"] = int(api_hist.get("sam_keyed_calls_batch") or 0) + int(
-        resolve_summary.get("keyed_calls_spent") or 0
-    )
-    api_hist["last_run_at"] = now_dt.isoformat()
-    meta["step2_api_usage"] = api_hist
-    batch.meta_json = meta
-    flag_modified(batch, "meta_json")
-    db.add(batch)
 
     if commit:
         db.commit()
@@ -1654,7 +1997,13 @@ def batch_document_visibility(db: Session, batch_id: uuid.UUID) -> dict[str, Any
             overlapping_reused += 1
         if ds.get("retries_exhausted"):
             retries_exhausted += 1
-        m = ds.get("metrics") if isinstance(ds.get("metrics"), dict) else {}
+        m = (
+            ds.get("cumulative_metrics")
+            if isinstance(ds.get("cumulative_metrics"), dict)
+            else ds.get("metrics")
+            if isinstance(ds.get("metrics"), dict)
+            else {}
+        )
         item_run_reused_docs += int(m.get("existing_documents_reused") or 0)
         item_run_downloaded_docs += int(m.get("attachments_downloaded") or 0)
         item_run_cache_hits += int(m.get("extraction_cache_hits") or 0)
@@ -1675,30 +2024,57 @@ def batch_document_visibility(db: Session, batch_id: uuid.UUID) -> dict[str, Any
 
     pkg_identified = 0
     pkg_downloaded_total = 0
+    pkg_downloaded_this_batch = 0
     pkg_extracted_total = 0
     pkg_access_restricted = 0
     pkg_failed = 0
     pkg_amendment_docs = 0
     pkg_cache_reused = 0
+    packages_complete = 0
+    packages_partial = 0
+    packages_extracted = 0
 
+    batch_id_str = str(batch_id)
     pkg_id_list = list(pkg_ids)
     for i in range(0, len(pkg_id_list), 400):
         chunk = pkg_id_list[i : i + 400]
+        for pkg_row in db.query(SolicitationPackage).filter(SolicitationPackage.id.in_(chunk)).all():
+            pstat = str(pkg_row.package_status or "").upper()
+            estat = str(pkg_row.extraction_status or "").upper()
+            if pstat == "COMPLETE":
+                packages_complete += 1
+            elif pstat == "PARTIAL":
+                packages_partial += 1
+            if estat == "EXTRACTED":
+                packages_extracted += 1
         docs = db.query(PackageDocument).filter(PackageDocument.package_id.in_(chunk)).all()
         for d in docs:
             pkg_identified += 1
+            d_meta = d.meta if isinstance(d.meta, dict) else {}
             if d.download_status == "downloaded":
                 pkg_downloaded_total += 1
+                if str(d_meta.get("batch_id") or "") == batch_id_str and not d_meta.get("reused_download"):
+                    pkg_downloaded_this_batch += 1
             elif d.download_status == "access_restricted":
                 pkg_access_restricted += 1
             elif d.download_status in {"failed", "missing"}:
                 pkg_failed += 1
             if d.extraction_status == "extracted":
                 pkg_extracted_total += 1
-                if isinstance(d.meta, dict) and d.meta.get("cache_hit"):
+                if d_meta.get("cache_hit"):
                     pkg_cache_reused += 1
             if d.is_amendment:
                 pkg_amendment_docs += 1
+
+    # Reconcile batch download count monotonically against both cumulative per-item
+    # metrics and durable PackageDocument provenance so re-attempts can NEVER cause
+    # attachments_downloaded to decrease.
+    reconciled_downloaded = max(item_run_downloaded_docs, pkg_downloaded_this_batch)
+    items_past_stage2 = sum(
+        cnt
+        for st, cnt in stage_counts.items()
+        if st not in {STAGE_EXCLUDED, STAGE_DOCS_PENDING}
+    )
 
     # Spend ledger for this batch from ResearchSpendEvent + batch meta.
     keyed_events = (
@@ -1738,8 +2114,8 @@ def batch_document_visibility(db: Session, batch_id: uuid.UUID) -> dict[str, Any
             "csv_declared_public_attachments": csv_public_attachments_total,
             "amendment_documents_tracked": pkg_amendment_docs,
         },
-        "attachments_downloaded": item_run_downloaded_docs,
-        "existing_documents_reused": max(item_run_reused_docs, max(0, pkg_downloaded_total - item_run_downloaded_docs)),
+        "attachments_downloaded": reconciled_downloaded,
+        "existing_documents_reused": max(item_run_reused_docs, max(0, pkg_downloaded_total - reconciled_downloaded)),
         "documents_extracted": pkg_extracted_total,
         "documents_extracted_breakdown": {
             "total_extracted": pkg_extracted_total,
@@ -1747,6 +2123,10 @@ def batch_document_visibility(db: Session, batch_id: uuid.UUID) -> dict[str, Any
             "extraction_cache_reused": max(item_run_cache_hits, pkg_cache_reused),
             "extraction_version": doc_extract.EXTRACTION_VERSION,
         },
+        "packages_complete": packages_complete,
+        "packages_partial": packages_partial,
+        "packages_extracted": packages_extracted,
+        "items_past_stage2": items_past_stage2,
         "documents_inaccessible": pkg_access_restricted + pkg_failed,
         "documents_inaccessible_breakdown": {
             "access_restricted_owner_action": pkg_access_restricted,

@@ -2,6 +2,19 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-19 — Stage 2 Queue-Rotation, Public-Extract Hex Resolution & True-Progress Fix (`BUILD_ID=20261219-stage2-queue-progress-fix`)
+
+- **Unified Stage 2 eligibility & anti-starvation queue selection (`m3/research/batch_documents.py`, `m3/research/batch_comprehensive.py`)**:
+  - Unified acquisition (`select_next_batch_items_for_docs`) and automatic resumption (`resume_incomplete_batch_attachments`) on `evaluate_stage2_item_eligibility` + `select_stage2_queue_items`, skipping owner-held, non-retryable, retry-exhausted, backoff-delayed, and leased items so exhausted high-priority rows cannot starve eligible opportunities.
+  - Reserved bounded per-wave slices for `documents_pending_extraction` and amendment checks so neither category can be indefinitely starved.
+  - Restored throttled free GSA public daily extract SAM 32-hex notice ID resolution (`ensure_batch_public_extract_hex_resolution`, 0 keyed SAM API calls, no local bulk mirror) during automatic resumption.
+  - Protected already-advanced `stage4_*` items from being demoted back to `stage2_docs_ready` during partial-package rechecks and guarded Step 4 against triggering redundant Step 3 paid AI refreshes.
+- **Genuine durable progress & legitimate idle-state separation (`m3/research/batch_documents.py`, `m3/research/batch_comprehensive.py`)**:
+  - Replaced attempted-count progress with `genuine_progress_units` (new downloads, new extractions, durable Stage 2 exit, new owner holds, durable hex resolution, or durable Step 4 stage/dual-pass/supplier/RFQ transitions) so repeated no-op cycles never reset `last_progress_at` or trigger 5s spin loops.
+  - Surfaced `eligible_work_pending`, `idle_reason` (`budget_paused`, `awaiting_retry_backoff`, `owner_action_or_complete`, `eligible_work_no_progress`), and `next_retry_at` in `batch_orchestrator_status()` to distinguish genuine stalls from legitimate waits.
+- **Monotonic Stage 2 visibility counters (`m3/research/batch_documents.py`)**:
+  - Accumulated per-item `cumulative_metrics` and reconciled `attachments_downloaded` against durable `PackageDocument` provenance so re-attempts can never cause `attachments_downloaded` to decrease; added `packages_complete`, `packages_partial`, `packages_extracted`, and `items_past_stage2`.
+
 ## 2026-12-19 — Option B Stall-Recovery & Session-Lifetime Fix (`BUILD_ID=20261219-option-b-stall-fix`)
 
 - **Short DB session lifetimes across external HTTP & OpenAI calls (`m3/research/batch_comprehensive.py`, `m3/research/batch_preliminary.py`)**:

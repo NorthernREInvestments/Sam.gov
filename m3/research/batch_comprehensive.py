@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable
@@ -74,9 +75,12 @@ from m3.research import documents as doc_extract
 from m3.research.batch_documents import (
     STAGE_DOCS_PENDING,
     STAGE_DOCS_READY,
+    _record_batch_step2_api_usage,
     acquire_documents_for_batch_item,
+    ensure_batch_public_extract_hex_resolution,
     sam_keyed_calls_remaining_today,
     sam_keyed_calls_used_today,
+    select_stage2_queue_items,
 )
 from m3.research.batch_preliminary import (
     DEFAULT_PRELIM_MODEL,
@@ -2798,6 +2802,7 @@ def run_batch_step4_orchestrator(
         "hold_owner_action_count": 0,
         "disqualified_count": 0,
         "needs_investigation_remaining": 0,
+        "genuine_progress_units": 0,
         "run_openai_cost_usd": 0.0,
         "run_openai_input_tokens": 0,
         "run_openai_output_tokens": 0,
@@ -2850,6 +2855,14 @@ def run_batch_step4_orchestrator(
         if opp is None:
             return db, "continue"
 
+        prev_stage = str(item.stage or "")
+        prev_raw = opp.raw_evidence if isinstance(opp.raw_evidence, dict) else {}
+        prev_dual_done = _is_full_dual_pass_complete(
+            prev_raw.get("step4_comprehensive") if isinstance(prev_raw.get("step4_comprehensive"), dict) else None
+        )
+        prev_v_sup = int(((prev_raw.get("step4_supplier_matches") or {}).get("verified_product_supplier_count")) or 0)
+        prev_c_rfq = int(((prev_raw.get("step4_rfq_packets") or {}).get("complete_packets_count")) or 0)
+
         # 0. EXPLICIT OWNER-REVIEW RECONCILIATION HOLD (e.g. 36C24727Q0150 version/PIEE reconciliation)
         pinned_hold = owner_review_hold_reason(
             item.notice_id,
@@ -2871,6 +2884,8 @@ def run_batch_step4_orchestrator(
             )
             db.add(item)
             stats["hold_owner_action_count"] += 1
+            if prev_stage != STAGE4_HOLD_OWNER_ACTION:
+                stats["genuine_progress_units"] += 1
             if commit:
                 db.commit()
             return db, "continue"
@@ -2894,6 +2909,8 @@ def run_batch_step4_orchestrator(
             )
             stats["deadline_expired_skipped"] += 1
             stats["disqualified_count"] += 1
+            if prev_stage != STAGE4_DISQUALIFIED:
+                stats["genuine_progress_units"] += 1
             if commit:
                 db.commit()
             return db, "continue"
@@ -2967,8 +2984,15 @@ def run_batch_step4_orchestrator(
                     db.commit()
                 return db, "continue"
 
-            # Refresh Step 3 v4 preliminary qualification if prior Step 3 ran before docs existed
-            if int((pa_payload.get("extracted_docs_count") or 0)) == 0 and item.stage != STAGE_DOCS_READY:
+            # Refresh Step 3 preliminary qualification ONLY if prior Step 3 explicitly ran
+            # before extracted docs existed (avoid duplicate paid Step 3 calls when docs
+            # were already extracted at Step 3 time).
+            pa_extracted_cnt = pa_payload.get("extracted_docs_count")
+            pa_ran_without_docs = (
+                (pa_extracted_cnt is not None and int(pa_extracted_cnt) == 0)
+                or str(getattr(pa, "model", "") or "") == "deterministic_access_hold"
+            )
+            if pa_ran_without_docs and item.stage != STAGE_DOCS_READY:
                 item.stage = STAGE_DOCS_READY
                 db.add(item)
                 if commit:
@@ -3608,13 +3632,15 @@ def run_batch_step4_orchestrator(
                     res_kind = "needs_investigation"
                 it_fin.row_payload_json = rp_fin
                 s.add(it_fin)
+                final_stage = str(it_fin.stage or "")
             else:
                 res_kind = "needs_investigation"
+                final_stage = prev_stage
             if commit:
                 s.commit()
-            return res_kind
+            return res_kind, final_stage
 
-        db, res_kind = _query_with_reconnect(db, _finalize_item, session_factory=session_factory)
+        db, (res_kind, final_stage) = _query_with_reconnect(db, _finalize_item, session_factory=session_factory)
         if res_kind == "disqualified":
             stats["disqualified_count"] += 1
         elif res_kind == "hold_owner_action":
@@ -3623,6 +3649,17 @@ def run_batch_step4_orchestrator(
             stats["rfq_ready_count"] += 1
         else:
             stats["needs_investigation_remaining"] += 1
+
+        now_dual_done = _is_full_dual_pass_complete(comp)
+        now_v_sup = int(supplier_info.get("verified_product_supplier_count") or 0)
+        now_c_rfq = int(rfq_bundle.get("complete_packets_count") or 0)
+        if (
+            final_stage != prev_stage
+            or (now_dual_done and not prev_dual_done)
+            or now_v_sup > prev_v_sup
+            or now_c_rfq > prev_c_rfq
+        ):
+            stats["genuine_progress_units"] += 1
 
         if bool(cov.get("dual_pass_complete")):
             stats["comprehensive_completed"] += 1
@@ -3885,6 +3922,9 @@ _ORCH_STATE: dict[str, Any] = {
     "consecutive_error_cycles": 0,
     "consecutive_no_progress_cycles": 0,
     "budget_paused": False,
+    "eligible_work_pending": False,
+    "idle_reason": None,
+    "next_retry_at": None,
     "last_summary": None,
     "last_error": None,
 }
@@ -3908,6 +3948,9 @@ def resume_incomplete_batch_attachments(
     batch_id: uuid.UUID,
     *,
     max_items: int = 12,
+    now: datetime | None = None,
+    use_public_daily_extract: bool = True,
+    stream_public_extract_fn: Callable[[set[str]], dict[str, Any]] | None = None,
     list_resources_fn: Callable[..., dict[str, Any]] | None = None,
     download_resource_fn: Callable[..., dict[str, Any]] | None = None,
     session_factory: Callable[[], Session] | None = None,
@@ -3915,55 +3958,93 @@ def resume_incomplete_batch_attachments(
 ) -> dict[str, Any]:
     """Automatically resume incomplete attachment acquisition across processing waves and restarts.
 
-    Re-queues and acquires attachments for ANY actionable item in ``batch_id`` whose
-    attachments are still incomplete:
-      - ``STAGE_DOCS_PENDING`` (never acquired yet OR partial/interrupted prior wave)
-      - ``STAGE_DOCS_READY`` / ``STAGE_PRELIM_READY`` / ``STAGE4_NEEDS_INVESTIGATION``
-        that STILL has ``unacquired_public_count > 0`` or ``failed_extract_count > 0``
-        or fewer extracted docs than ``public_attachment_count``!
+    Uses the EXACT SAME unified Stage 2 queue selector (``select_stage2_queue_items``)
+    as initial acquisition so:
+      - Owner-held, non-retryable, retry-exhausted, backoff-delayed, and leased items
+        are skipped and NEVER starve eligible opportunities behind them.
+      - Pending extractions and amendments receive guaranteed bounded slices.
+      - Missing 32-hex SAM notice IDs are resolved via cache + throttled free public
+        GSA daily extract stream (0 keyed SAM API calls, no local bulk mirror).
+      - ``genuine_progress_units`` counts ONLY durable forward changes (new downloads,
+        new extractions, Stage 2 exit, new owner-action classification, or newly
+        resolved hex notice IDs) — never repeated failed retries or unchanged rows.
     """
+    now_dt = now or datetime.now(timezone.utc)
     resumable_stages = {
         STAGE_DOCS_PENDING,
         STAGE_DOCS_READY,
         STAGE_PRELIM_READY,
         STAGE4_NEEDS_INVESTIGATION,
     }
-    items = (
-        db.query(UploadBatchItem)
-        .filter(UploadBatchItem.batch_id == batch_id)
-        .filter(UploadBatchItem.stage1_result == "actionable")
-        .filter(UploadBatchItem.stage.in_(list(resumable_stages)))
-        .order_by(asc(UploadBatchItem.priority_band), desc(UploadBatchItem.priority_score))
-        .all()
-    )
 
-    to_resume_ids: list[uuid.UUID] = []
-    for it in items:
+    def _later_stage_needs_docs(it: UploadBatchItem, sess: Session) -> bool:
         if it.opportunity_id is None:
-            continue
-        if it.stage == STAGE_DOCS_PENDING:
-            to_resume_ids.append(it.id)
-            continue
-        opp = db.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one_or_none()
+            return False
+        opp = sess.query(Opportunity).filter(Opportunity.id == it.opportunity_id).one_or_none()
         if opp is None:
-            continue
-        pkg = _collect_full_package_text(db, opp)
-        if (
+            return False
+        pkg = _collect_full_package_text(sess, opp)
+        return bool(
             pkg["unacquired_public_count"] > 0
             or pkg["failed_extract_count"] > 0
             or int(it.public_attachment_count or 0) > pkg["extracted_doc_count"]
-        ):
-            to_resume_ids.append(it.id)
+        )
+
+    selected_items, queue_diag = select_stage2_queue_items(
+        db,
+        batch_id,
+        limit=int(max_items),
+        now=now_dt,
+        include_stages=resumable_stages,
+        later_stage_incomplete_fn=lambda it: _later_stage_needs_docs(it, db),
+    )
+    to_resume_ids = [it.id for it in selected_items]
+
+    # Resolve missing 32-hex SAM notice IDs via cache + throttled free GSA daily stream
+    # BEFORE external resource listing/downloads (0 keyed SAM API calls).
+    resolve_summary: dict[str, Any] = {
+        "already_had_hex": 0,
+        "resolved_from_cache": 0,
+        "resolved_from_public_extract": 0,
+        "resolved_from_keyed": 0,
+        "keyed_calls_spent": 0,
+        "still_unresolved": 0,
+        "public_extract": {"ran": False},
+    }
+    hex_resolved = 0
+    if selected_items:
+        _release_idle_txn(db, commit=commit)
+        try:
+            resolve_summary = ensure_batch_public_extract_hex_resolution(
+                db,
+                batch_id,
+                selected_items,
+                use_public_daily_extract=use_public_daily_extract,
+                now=now_dt,
+                stream_public_extract_fn=stream_public_extract_fn,
+            )
+            hex_resolved = int(resolve_summary.get("resolved_from_public_extract") or 0) + int(
+                resolve_summary.get("resolved_from_cache") or 0
+            )
+            if commit:
+                db.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Stage 2 public-extract hex resolution error for batch %s: %s", batch_id, str(exc)[:200])
+            db.rollback()
 
     processed = 0
     docs_ready = 0
     still_partial = 0
     doc_errors = 0
+    genuine_progress_units = hex_resolved
+    attachments_downloaded = 0
+    documents_newly_extracted = 0
+    agg: Counter[str] = Counter()
     work_db = db
     owns_work_db = False
 
     try:
-        for it_id in to_resume_ids[: int(max_items)]:
+        for it_id in to_resume_ids:
             attempt = 0
             while attempt < 2:
                 attempt += 1
@@ -3977,10 +4058,18 @@ def resume_incomplete_batch_attachments(
                         work_db,
                         it_live,
                         allow_ocr=True,
+                        now=now_dt,
                         list_resources_fn=list_resources_fn,
                         download_resource_fn=download_resource_fn,
                     )
                     processed += 1
+                    item_metrics = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
+                    for k, v in item_metrics.items():
+                        agg[k] += int(v or 0)
+                    attachments_downloaded += int(item_metrics.get("attachments_downloaded") or 0)
+                    documents_newly_extracted += int(item_metrics.get("documents_newly_extracted") or 0)
+                    if res.get("genuine_progress"):
+                        genuine_progress_units += 1
                     if res.get("stage") == STAGE_DOCS_READY:
                         docs_ready += 1
                     else:
@@ -4000,6 +4089,31 @@ def resume_incomplete_batch_attachments(
                     if work_db is not db:
                         owns_work_db = True
                     break
+
+        pe_meta = resolve_summary.get("public_extract") if isinstance(resolve_summary.get("public_extract"), dict) else {}
+        if processed > 0 or hex_resolved > 0 or pe_meta.get("ran"):
+            _record_batch_step2_api_usage(
+                work_db,
+                batch_id,
+                resolve_summary=resolve_summary,
+                agg=agg,
+                now_dt=now_dt,
+                mark_public_extract_streamed=bool(pe_meta.get("ran") and pe_meta.get("ok")),
+            )
+            if commit:
+                work_db.commit()
+            else:
+                work_db.flush()
+
+        # Recompute post-wave eligible queue diagnostics so idle vs stalled is exact.
+        _, post_diag = select_stage2_queue_items(
+            work_db,
+            batch_id,
+            limit=0,
+            now=now_dt,
+            include_stages=resumable_stages,
+            later_stage_incomplete_fn=lambda it: _later_stage_needs_docs(it, work_db),
+        )
     finally:
         if owns_work_db and work_db is not db:
             try:
@@ -4007,15 +4121,23 @@ def resume_incomplete_batch_attachments(
             except Exception:
                 pass
 
+    eligible_found = int(queue_diag.get("eligible_total") or 0)
+    eligible_remaining = int(post_diag.get("eligible_total") or 0)
     return {
         "ok": True,
         "batch_id": str(batch_id),
-        "incomplete_found": len(to_resume_ids),
+        "incomplete_found": eligible_found,
         "processed": processed,
+        "genuine_progress_units": genuine_progress_units,
         "docs_ready": docs_ready,
         "still_partial": still_partial,
+        "attachments_downloaded": attachments_downloaded,
+        "documents_newly_extracted": documents_newly_extracted,
+        "hex_resolved": hex_resolved,
+        "resolution": resolve_summary,
         "errors": doc_errors,
-        "remaining_after_wave": max(0, len(to_resume_ids) - processed),
+        "remaining_after_wave": eligible_remaining,
+        "queue_diag": post_diag,
     }
 
 
@@ -4027,9 +4149,12 @@ def run_automatic_batch_pipeline_cycle(
     prelim_wave_limit: int = 25,
     step4_wave_limit: int = 6,
     as_of_date: date | None = None,
+    now: datetime | None = None,
     allow_live_doc_acquisition: bool = True,
+    use_public_daily_extract: bool = True,
     allow_live_historical: bool = True,
     allow_independent_supplier_discovery: bool = True,
+    stream_public_extract_fn: Callable[[set[str]], dict[str, Any]] | None = None,
     list_resources_fn: Callable[..., dict[str, Any]] | None = None,
     download_resource_fn: Callable[..., dict[str, Any]] | None = None,
     prelim_ai_fn: Callable[..., dict[str, Any]] | None = None,
@@ -4053,6 +4178,7 @@ def run_automatic_batch_pipeline_cycle(
     the wave completes so PostgreSQL connections never linger across stages.
     """
     spend_date = as_of_date or _default_business_date()
+    now_dt = now or datetime.now(timezone.utc)
     try:
         reconcile_stale_spend_reservations(db, commit=commit)
     except Exception:
@@ -4072,13 +4198,26 @@ def run_automatic_batch_pipeline_cycle(
     _release_idle_txn(db, commit=commit)
 
     if not batch_meta:
-        return {"ok": True, "active_batches": 0, "work_done": False, "progress_units": 0, "budget_paused": False}
+        return {
+            "ok": True,
+            "active_batches": 0,
+            "work_done": False,
+            "progress_units": 0,
+            "budget_paused": False,
+            "eligible_work_pending": False,
+            "idle_reason": "no_active_batches",
+            "next_retry_at": None,
+        }
 
     results: list[dict[str, Any]] = []
     any_work = False
     total_progress_units = 0
     stage_errors: list[str] = []
     any_budget_paused = False
+    any_eligible_stage2_pending = False
+    any_eligible_ai_pending = False
+    any_backoff_delayed = False
+    earliest_next_retry_iso: str | None = None
 
     def _run_stage_with_short_session(fn: Callable[[Session], dict[str, Any]]) -> dict[str, Any]:
         if session_factory is None:
@@ -4094,7 +4233,13 @@ def run_automatic_batch_pipeline_cycle(
 
     for b_id, b_filename in batch_meta:
         # Wave A: Resume incomplete attachment acquisition (Stage 2 across waves & restarts!)
-        doc_res: dict[str, Any] = {"processed": 0, "incomplete_found": 0}
+        doc_res: dict[str, Any] = {
+            "processed": 0,
+            "genuine_progress_units": 0,
+            "incomplete_found": 0,
+            "remaining_after_wave": 0,
+            "queue_diag": {},
+        }
         if allow_live_doc_acquisition:
             try:
                 doc_res = _run_stage_with_short_session(
@@ -4102,6 +4247,9 @@ def run_automatic_batch_pipeline_cycle(
                         s,
                         _bid,
                         max_items=doc_wave_limit,
+                        now=now_dt,
+                        use_public_daily_extract=use_public_daily_extract,
+                        stream_public_extract_fn=stream_public_extract_fn,
                         list_resources_fn=list_resources_fn,
                         download_resource_fn=download_resource_fn,
                         session_factory=session_factory,
@@ -4161,22 +4309,17 @@ def run_automatic_batch_pipeline_cycle(
             stage_errors.append(f"stage4:{type(exc).__name__}:{str(exc)[:140]}")
             log.exception("Stage 4 wave error for batch %s", b_id)
 
+        # Count ONLY genuine durable forward progress — never attempted retries or unchanged records.
         doc_processed = int(doc_res.get("processed") or 0)
+        doc_genuine_progress = int(doc_res.get("genuine_progress_units") or 0)
         prelim_assessed = int(
             prelim_res.get("assessed_total")
             or prelim_res.get("assessed_ai")
             or prelim_res.get("assessed")
             or 0
         ) + int(prelim_res.get("reused_cached") or 0) + int(prelim_res.get("deterministic_owner_holds") or 0)
-        step4_transitions = (
-            int(step4_res.get("comprehensive_completed") or 0)
-            + int(step4_res.get("disqualified_count") or 0)
-            + int(step4_res.get("hold_owner_action_count") or 0)
-            + int(step4_res.get("rfq_ready_count") or 0)
-            + int(step4_res.get("needs_investigation_remaining") or 0)
-            + int(step4_res.get("deferred_dibbs_routed") or 0)
-        )
-        progress_units = doc_processed + prelim_assessed + step4_transitions
+        step4_genuine_progress = int(step4_res.get("genuine_progress_units") or 0)
+        progress_units = doc_genuine_progress + prelim_assessed + step4_genuine_progress
         total_progress_units += progress_units
         wave_work = bool(progress_units > 0)
         if wave_work:
@@ -4184,8 +4327,27 @@ def run_automatic_batch_pipeline_cycle(
 
         p_stop = str(prelim_res.get("stopped_reason") or "").lower()
         s4_stop = str(step4_res.get("stopped_reason") or "").lower()
-        if any(k in (p_stop + " " + s4_stop) for k in ("budget", "ceiling", "cap", "limit")):
+        batch_budget_paused = any(k in (p_stop + " " + s4_stop) for k in ("budget", "ceiling", "cap", "limit"))
+        if batch_budget_paused:
             any_budget_paused = True
+
+        qdiag = doc_res.get("queue_diag") if isinstance(doc_res.get("queue_diag"), dict) else {}
+        s2_remaining = int(doc_res.get("remaining_after_wave") or 0)
+        if s2_remaining > 0:
+            any_eligible_stage2_pending = True
+        if int(qdiag.get("skipped_backoff_delayed") or 0) > 0:
+            any_backoff_delayed = True
+            cand_retry = qdiag.get("earliest_next_retry_at")
+            if cand_retry and (earliest_next_retry_iso is None or str(cand_retry) < earliest_next_retry_iso):
+                earliest_next_retry_iso = str(cand_retry)
+
+        # Check whether Stage 3 or Stage 4 had eligible candidates that failed with errors
+        # for non-budget reasons (e.g. broken AI or DB error).
+        if not batch_budget_paused:
+            if int(step4_res.get("errors") or 0) > 0 and step4_genuine_progress == 0:
+                any_eligible_ai_pending = True
+            if int(prelim_res.get("errors") or 0) > 0 and prelim_assessed == 0:
+                any_eligible_ai_pending = True
 
         results.append(
             {
@@ -4195,9 +4357,14 @@ def run_automatic_batch_pipeline_cycle(
                 "stage2_docs": {
                     "incomplete_found": doc_res.get("incomplete_found", 0),
                     "processed": doc_processed,
+                    "genuine_progress_units": doc_genuine_progress,
                     "docs_ready": doc_res.get("docs_ready", 0),
+                    "attachments_downloaded": doc_res.get("attachments_downloaded", 0),
+                    "documents_newly_extracted": doc_res.get("documents_newly_extracted", 0),
+                    "hex_resolved": doc_res.get("hex_resolved", 0),
                     "errors": doc_res.get("errors", 0),
-                    "remaining_after_wave": doc_res.get("remaining_after_wave", 0),
+                    "remaining_after_wave": s2_remaining,
+                    "queue_diag": qdiag,
                 },
                 "stage3_prelim": {
                     "assessed": prelim_assessed,
@@ -4215,12 +4382,28 @@ def run_automatic_batch_pipeline_cycle(
             }
         )
 
+    eligible_work_pending = bool(any_eligible_stage2_pending or any_eligible_ai_pending)
+    budget_paused_clean = bool(any_budget_paused and not any_work and not any_eligible_stage2_pending)
+    idle_reason: str | None = None
+    if not any_work:
+        if budget_paused_clean:
+            idle_reason = "budget_paused"
+        elif eligible_work_pending:
+            idle_reason = "eligible_work_no_progress"
+        elif any_backoff_delayed:
+            idle_reason = "awaiting_retry_backoff"
+        else:
+            idle_reason = "owner_action_or_complete"
+
     return {
         "ok": len(stage_errors) == 0,
         "active_batches": len(batch_meta),
         "work_done": any_work,
         "progress_units": total_progress_units,
-        "budget_paused": any_budget_paused and not any_work,
+        "budget_paused": budget_paused_clean,
+        "eligible_work_pending": eligible_work_pending,
+        "idle_reason": idle_reason,
+        "next_retry_at": earliest_next_retry_iso if idle_reason == "awaiting_retry_backoff" else None,
         "stage_errors": stage_errors,
         "batches": results,
     }
@@ -4236,8 +4419,12 @@ def wake_batch_orchestrator(batch_id: uuid.UUID | str | None = None) -> None:
 def batch_orchestrator_status() -> dict[str, Any]:
     """Live health, forward-progress & stall telemetry of the canonical Batch Orchestrator.
 
-    Detects stalls EVEN WHEN the background thread and ``last_heartbeat`` remain alive
-    (e.g. repeating DB errors or active batches with zero forward progress).
+    Detects genuine stalls EVEN WHEN the background thread and ``last_heartbeat``
+    remain alive (e.g. repeating DB errors or eligible work making zero durable
+    progress), while cleanly distinguishing legitimate non-stall states:
+      - ``budget_paused`` (OpenAI daily/monthly cap reached)
+      - ``awaiting_retry_backoff`` (all remaining Stage 2 items in scheduled retry delay)
+      - ``owner_action_or_complete`` (all remaining items owner-held, exhausted, or done)
     """
     enabled = batch_orchestrator_enabled()
     alive = bool(_ORCH_THREAD is not None and _ORCH_THREAD.is_alive())
@@ -4263,6 +4450,12 @@ def batch_orchestrator_status() -> dict[str, Any]:
     consec_errors = int(state.get("consecutive_error_cycles") or 0)
     consec_no_prog = int(state.get("consecutive_no_progress_cycles") or 0)
     budget_paused = bool(state.get("budget_paused"))
+    idle_reason = state.get("idle_reason")
+    legitimately_idle = bool(
+        budget_paused
+        or idle_reason in {"budget_paused", "awaiting_retry_backoff", "owner_action_or_complete"}
+        or (active_batches == 0 and idle_reason == "no_active_batches")
+    )
 
     stalled = False
     stall_reason: str | None = None
@@ -4275,7 +4468,7 @@ def batch_orchestrator_status() -> dict[str, Any]:
     elif enabled and consec_errors >= 3:
         stalled = True
         stall_reason = f"consecutive_cycle_errors:{consec_errors}"
-    elif enabled and active_batches > 0 and not budget_paused:
+    elif enabled and active_batches > 0 and not legitimately_idle:
         if prog_age is not None and prog_age > prog_stall_sec:
             stalled = True
             stall_reason = f"no_forward_progress_while_heartbeat_alive:{int(prog_age)}s"
@@ -4293,6 +4486,53 @@ def batch_orchestrator_status() -> dict[str, Any]:
         "progress_age_sec": prog_age,
         **state,
     }
+
+
+def _record_orchestrator_cycle_state(summary: dict[str, Any], *, now_iso: str | None = None) -> int:
+    """Update ``_ORCH_STATE`` after one automatic cycle and return recommended sleep seconds."""
+    ts = now_iso or _utc_now().isoformat()
+    poll_sec = max(15, int(os.environ.get("M3_BATCH_ORCH_POLL_SECONDS") or "45"))
+    _ORCH_STATE["last_cycle_at"] = ts
+    _ORCH_STATE["cycles_completed"] = int(_ORCH_STATE.get("cycles_completed") or 0) + 1
+    _ORCH_STATE["last_summary"] = summary
+    active_cnt = int(summary.get("active_batches") or 0)
+    _ORCH_STATE["active_batches"] = active_cnt
+    budget_paused = bool(summary.get("budget_paused"))
+    eligible_work_pending = bool(summary.get("eligible_work_pending"))
+    idle_reason = summary.get("idle_reason")
+    _ORCH_STATE["budget_paused"] = budget_paused
+    _ORCH_STATE["eligible_work_pending"] = eligible_work_pending
+    _ORCH_STATE["idle_reason"] = idle_reason
+    _ORCH_STATE["next_retry_at"] = summary.get("next_retry_at")
+
+    stage_errs = list(summary.get("stage_errors") or [])
+    prog_units = int(summary.get("progress_units") or 0)
+    legitimately_idle = bool(
+        budget_paused
+        or idle_reason in {"budget_paused", "awaiting_retry_backoff", "owner_action_or_complete", "no_active_batches"}
+    )
+
+    if prog_units > 0:
+        _ORCH_STATE["last_progress_at"] = ts
+        _ORCH_STATE["consecutive_no_progress_cycles"] = 0
+    elif active_cnt > 0 and eligible_work_pending and not legitimately_idle:
+        _ORCH_STATE["consecutive_no_progress_cycles"] = int(_ORCH_STATE.get("consecutive_no_progress_cycles") or 0) + 1
+    else:
+        _ORCH_STATE["consecutive_no_progress_cycles"] = 0
+
+    if stage_errs:
+        _ORCH_STATE["last_error"] = "; ".join(stage_errs)[:300]
+        if prog_units == 0:
+            _ORCH_STATE["consecutive_error_cycles"] = int(_ORCH_STATE.get("consecutive_error_cycles") or 0) + 1
+        else:
+            _ORCH_STATE["consecutive_error_cycles"] = 0
+    else:
+        _ORCH_STATE["last_error"] = None
+        _ORCH_STATE["consecutive_error_cycles"] = 0
+
+    # Only fast-loop (5s) when genuine durable progress happened; sleep poll_sec
+    # when legitimately idle or waiting on retry backoff so we NEVER spin-loop.
+    return 5 if prog_units > 0 else poll_sec
 
 
 def _batch_orchestrator_loop() -> None:
@@ -4322,33 +4562,7 @@ def _batch_orchestrator_loop() -> None:
             finally:
                 db.close()
 
-            now_iso = _utc_now().isoformat()
-            _ORCH_STATE["last_cycle_at"] = now_iso
-            _ORCH_STATE["cycles_completed"] = int(_ORCH_STATE.get("cycles_completed") or 0) + 1
-            _ORCH_STATE["last_summary"] = summary
-            active_cnt = int(summary.get("active_batches") or 0)
-            _ORCH_STATE["active_batches"] = active_cnt
-            _ORCH_STATE["budget_paused"] = bool(summary.get("budget_paused"))
-
-            stage_errs = list(summary.get("stage_errors") or [])
-            prog_units = int(summary.get("progress_units") or 0)
-            if prog_units > 0:
-                _ORCH_STATE["last_progress_at"] = now_iso
-                _ORCH_STATE["consecutive_no_progress_cycles"] = 0
-            elif active_cnt > 0 and not summary.get("budget_paused"):
-                _ORCH_STATE["consecutive_no_progress_cycles"] = int(_ORCH_STATE.get("consecutive_no_progress_cycles") or 0) + 1
-            else:
-                _ORCH_STATE["consecutive_no_progress_cycles"] = 0
-
-            if stage_errs:
-                _ORCH_STATE["last_error"] = "; ".join(stage_errs)[:300]
-                if prog_units == 0:
-                    _ORCH_STATE["consecutive_error_cycles"] = int(_ORCH_STATE.get("consecutive_error_cycles") or 0) + 1
-                else:
-                    _ORCH_STATE["consecutive_error_cycles"] = 0
-            else:
-                _ORCH_STATE["last_error"] = None
-                _ORCH_STATE["consecutive_error_cycles"] = 0
+            wait_time = _record_orchestrator_cycle_state(summary)
 
             # Periodic active bids & awards change-watch (read-only metadata fingerprinting,
             # $0 OpenAI, 0 SAM API calls — never reactivates historical backlog!)
@@ -4363,8 +4577,6 @@ def _batch_orchestrator_loop() -> None:
                     last_cw_mono = now_mono
                 except Exception as cw_exc:
                     _ORCH_STATE["last_change_watch_error"] = f"{type(cw_exc).__name__}:{cw_exc}"[:200]
-
-            wait_time = 5 if summary.get("work_done") else poll_sec
         except Exception as exc:
             _ORCH_STATE["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
             _ORCH_STATE["consecutive_error_cycles"] = int(_ORCH_STATE.get("consecutive_error_cycles") or 0) + 1
