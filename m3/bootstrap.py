@@ -129,6 +129,7 @@ def _ensure_columns(engine) -> None:
         ("opportunities", "proposed_bid_value", "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS proposed_bid_value DOUBLE PRECISION"),
         ("opportunities", "financing_lane_id", "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS financing_lane_id VARCHAR(64)"),
         ("opportunities", "financing_checkpoint_status", "ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS financing_checkpoint_status VARCHAR(64)"),
+        ("research_spend_events", "batch_id", "ALTER TABLE research_spend_events ADD COLUMN IF NOT EXISTS batch_id UUID"),
     ]
     other_stmts = [
         "ALTER TABLE solicitation_packages ALTER COLUMN solicitation_number TYPE VARCHAR(255)",

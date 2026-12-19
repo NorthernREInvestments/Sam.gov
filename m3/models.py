@@ -878,6 +878,9 @@ class ResearchSpendEvent(Base):
     spend_date: Mapped[date] = mapped_column(Date, index=True)
     user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     research_run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("research_runs.id"), nullable=True)
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("upload_batches.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     objective: Mapped[str] = mapped_column(String(64), index=True)
     model: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(32), default="reserved", index=True)  # reserved|committed|released
@@ -1175,6 +1178,128 @@ class CommandCenterSession(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class UploadBatch(Base):
+    """Owner-uploaded procurement source batch (primary intake for Option B architecture)."""
+
+    __tablename__ = "upload_batches"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    source_type: Mapped[str] = mapped_column(String(64), default="sam_csv", index=True)  # sam_csv (dibbs deferred)
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    file_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    # importing | active | paused | completed | archived | shadow
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    is_shadow: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    priority_weight: Mapped[int] = mapped_column(Integer, default=100, index=True)
+    reference_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    counts_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    meta_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class UploadBatchItem(Base):
+    """Authoritative pipeline state row for one unique solicitation inside an UploadBatch.
+
+    Active orchestration queries ONLY UploadBatchItem rows joined to active UploadBatch
+    records, isolating unrelated historical Opportunity rows without deleting them.
+    """
+
+    __tablename__ = "upload_batch_items"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "external_key", name="uq_upload_batch_items_batch_extkey"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    batch_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("upload_batches.id", ondelete="CASCADE"), index=True
+    )
+    opportunity_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    external_key: Mapped[str] = mapped_column(String(255), index=True)
+    notice_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    solicitation_number: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(Text, default="")
+    buyer_name: Mapped[str] = mapped_column(String(255), default="")
+    notice_type: Mapped[str] = mapped_column(String(128), default="")
+    set_aside: Mapped[str] = mapped_column(String(255), default="")
+    naics: Mapped[str] = mapped_column(String(255), default="")
+    psc: Mapped[str] = mapped_column(String(255), default="")
+    pop_country: Mapped[str] = mapped_column(String(64), default="")
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    public_attachment_count: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Import & dedup disposition: new | amended | unchanged_reused | award_intel | missing_key
+    import_disposition: Mapped[str] = mapped_column(String(48), default="new", index=True)
+    # Authoritative progressive stage:
+    # stage0_imported | stage1_excluded | stage1_screened | stage2_docs_pending |
+    # stage2_docs_ready | stage3_prelim_ready | stage4_deep_research |
+    # stage5_qualified | rejected_confirmed
+    stage: Mapped[str] = mapped_column(String(48), default="stage0_imported", index=True)
+    stage1_result: Mapped[str] = mapped_column(String(48), default="pending", index=True)
+    stage1_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Auto-investigable missing evidence vs. genuine owner-action hold:
+    # none | needs_m3_investigation | hold_owner_action
+    hold_kind: Mapped[str] = mapped_column(String(48), default="none", index=True)
+    hold_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Transparent non-destructive ranking signals (never unsupported rejection)
+    priority_band: Mapped[int] = mapped_column(Integer, default=2, index=True)  # 1=high, 2=std/ambig, 3=lower
+    priority_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    priority_signals_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+    # Cross-batch evidence reuse & amendment delta tracking
+    existing_evidence_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    amendment_changes_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    row_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    duplicate_rows_collapsed: Mapped[int] = mapped_column(Integer, default=0)
+    row_payload_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+    # Genuine forward research progression timestamp (distinct from status reconciliation)
+    last_progressed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PreliminaryAssessment(Base):
+    """Structured Stage 3 Preliminary AI Qualification record (provisioned for Step 3).
+
+    Never substitutes for comprehensive Phase 2 dual-pass verification or final bid qualification.
+    """
+
+    __tablename__ = "preliminary_assessments"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    batch_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("upload_batch_items.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    opportunity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id", ondelete="CASCADE"), index=True
+    )
+    doc_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    prompt_version: Mapped[str] = mapped_column(String(64), default="")
+    model: Mapped[str] = mapped_column(String(64), default="")
+    # HIGH_PRIORITY | MEDIUM_PRIORITY | LOW_PRIORITY | HOLD_MISSING_EVIDENCE | REJECT_CONFIRMED_DISQUALIFIER
+    tier: Mapped[str] = mapped_column(String(48), index=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    payload_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    spend_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("research_spend_events.id", ondelete="SET NULL"), nullable=True
+    )
+    complete_doc_review: Mapped[bool] = mapped_column(Boolean, default=False)
+    final_qualification: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 # Fix forward refs for relationship typing under from __future__ annotations
