@@ -483,7 +483,9 @@ def collect_prior_award_winners(*blobs: Any) -> list[str]:
             n = str(
                 a.get("awardee")
                 or a.get("winning_contractor")
+                or a.get("recipient_name")
                 or a.get("Recipient Name")
+                or a.get("vendor")
                 or (a.get("comparison") or {}).get("winning_contractor")
                 or ""
             ).strip()

@@ -60,6 +60,7 @@ from m3.policy.owner_rules import (
     OPENAI_MONTHLY_CEILING_USD,
     OPENAI_PREFERRED_DAILY_USD,
     SAM_KEYED_DAILY_LIMIT,
+    classify_piee_reference,
 )
 from m3.research import documents as doc_extract
 from m3.research import notice_resolve
@@ -96,7 +97,9 @@ _AMEND_VER_RE = re.compile(
     r"[\s#._-]*([A-Z]?\d{1,4})(?![A-Za-z0-9])|(?<![A-Za-z0-9])([AP]\d{4})(?![A-Za-z0-9]))"
 )
 
-# Genuine access-restriction signals -> hold_owner_action (NEVER auto-retried).
+# Genuine access-restriction signals (non-PIEE) -> hold_owner_action (NEVER auto-retried).
+# PIEE references are evaluated via classify_piee_reference() to separate genuinely
+# mandatory PIEE restrictions from informational/invoicing (WAWF) PIEE links.
 _OWNER_ACCESS_RESTRICTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "jcp_dd2345_export_controlled",
@@ -107,10 +110,6 @@ _OWNER_ACCESS_RESTRICTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "piee_login_required",
-        re.compile(r"(?i)(?:piee\.eb\.mil|(?<![A-Za-z0-9])piee[\s_-]+(?:login|portal|account|access)|(?<![A-Za-z0-9])wawf(?![A-Za-z0-9]))"),
-    ),
-    (
         "controlled_sam_access_required",
         re.compile(
             r"(?i)(?:explicit[\s_-]+access|request[\s_-]+access|controlled[\s_-]+unclassified|"
@@ -119,6 +118,8 @@ _OWNER_ACCESS_RESTRICTED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+_DIBBS_LINK_RE = re.compile(r"(?i)dibbs\.bsm\.dla\.mil")
 
 _PROCESSED_OR_LATER_STAGES = {
     STAGE_DOCS_READY,
@@ -222,6 +223,7 @@ def classify_resource_access(
     *,
     status_code: int | None = None,
     error_text: str | None = None,
+    has_public_solicitation_docs: bool = False,
 ) -> dict[str, Any]:
     """Distinguish genuine access restrictions from resolvable/transient failures.
 
@@ -293,16 +295,42 @@ def classify_resource_access(
                 "reason": reason_code,
             }
 
-    # External informational links (non-file URLs on SAM v3) are not downloadable SAM file blobs.
-    res_type = str(meta.get("type") or "").strip().lower()
-    if res_type == "link":
+    # Distinguish genuinely mandatory PIEE restrictions from informational PIEE/WAWF links.
+    piee_cls = classify_piee_reference(
+        text_blob,
+        has_public_solicitation_docs=has_public_solicitation_docs,
+    )
+    if piee_cls["mentioned"]:
+        if piee_cls["mandatory"]:
+            return {
+                "accessible": False,
+                "genuine_restriction": True,
+                "hold_kind": HOLD_KIND_OWNER_ACTION,
+                "retryable": False,
+                "reason": piee_cls["reason"],
+            }
         return {
             "accessible": False,
             "genuine_restriction": False,
             "external_link": True,
+            "informational_piee": True,
+            "hold_kind": HOLD_KIND_NONE,
+            "retryable": False,
+            "reason": piee_cls["reason"],
+        }
+
+    # External links (non-file URLs on SAM v3) are not downloadable SAM file blobs.
+    res_type = str(meta.get("type") or "").strip().lower()
+    if res_type == "link":
+        is_dibbs = bool(_DIBBS_LINK_RE.search(text_blob))
+        return {
+            "accessible": False,
+            "genuine_restriction": False,
+            "external_link": True,
+            "deferred_dibbs": is_dibbs,
             "hold_kind": HOLD_KIND_NEEDS_M3_INVESTIGATION,
             "retryable": False,
-            "reason": "external_link_not_sam_file",
+            "reason": "external_link_dibbs_deferred" if is_dibbs else "external_link_not_sam_file",
         }
 
     if status_code == 404:
@@ -1183,6 +1211,18 @@ def acquire_documents_for_batch_item(
             metrics["attachments_identified"] = len(resources)
             dfn = download_resource_fn or sam_documents.download_resource_file
 
+            # Detect whether this notice also carries public downloadable SAM files
+            # so informational PIEE/WAWF links alongside public PDFs do not trigger owner holds.
+            has_public_file_resources = any(
+                str(res.get("type") or "").strip().lower() != "link"
+                and str(res.get("accessLevel") or res.get("access_level") or "public").strip().lower()
+                in {"", "public", "unrestricted", "open"}
+                and str(res.get("explicitAccess") or "").strip().lower() not in {"1", "true", "yes"}
+                and str(res.get("exportControlled") or "").strip().lower() not in {"1", "true", "yes"}
+                for res in resources
+                if isinstance(res, dict)
+            )
+
             for r in resources:
                 if not isinstance(r, dict):
                     continue
@@ -1213,8 +1253,11 @@ def acquire_documents_for_batch_item(
                             db.add(existing_pdoc)
                         continue
 
-                # Pre-download classification: catch JCP / DD 2345 / PIEE / controlled / external links immediately.
-                pre_cls = classify_resource_access(r)
+                # Pre-download classification: catch JCP / DD 2345 / mandatory PIEE / controlled / external links immediately.
+                pre_cls = classify_resource_access(
+                    r,
+                    has_public_solicitation_docs=has_public_file_resources,
+                )
                 if not pre_cls["accessible"]:
                     pdoc = existing_pdoc or PackageDocument(
                         package_id=pkg.id,

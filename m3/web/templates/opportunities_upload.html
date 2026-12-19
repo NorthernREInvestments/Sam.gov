@@ -90,6 +90,27 @@
     </dd>
   </dl>
   {% endif %}
+  {% if latest_step4_visibility and latest_step4_visibility.ok and latest_step4_visibility.comprehensive_research_completed > 0 %}
+  <h3 style="margin-top:1rem">Step 4 — Comprehensive Research &amp; Verified RFQ Drafts</h3>
+  <dl class="kv">
+    <dt>Research &amp; Qualification</dt>
+    <dd>
+      Comprehensive completed: <strong>{{ latest_step4_visibility.comprehensive_research_completed }}</strong> ·
+      Qualified commercial: <strong>{{ latest_step4_visibility.qualified_commercial_count }}</strong> ·
+      RFQ-ready: <strong>{{ latest_step4_visibility.rfq_ready_count }}</strong>
+    </dd>
+    <dt>Suppliers &amp; Draft RFQs</dt>
+    <dd>
+      Verified supplier matches: <strong>{{ latest_step4_visibility.verified_supplier_matches_total }}</strong> ·
+      Draft RFQ packets: <strong>{{ latest_step4_visibility.rfq_packets_prepared_total }}</strong> ({{ latest_step4_visibility.complete_rfq_packets_total }} complete · <em>auto-send disabled</em>)
+    </dd>
+    <dt>Pricing evidence</dt>
+    <dd>
+      Historical awards: {{ latest_step4_visibility.pricing_evidence.opportunities_with_historical_awards }} ·
+      Commercial benchmarks: {{ latest_step4_visibility.pricing_evidence.opportunities_with_commercial_benchmarks }}
+    </dd>
+  </dl>
+  {% endif %}
 </section>
 {% endif %}
 

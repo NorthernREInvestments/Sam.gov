@@ -850,6 +850,11 @@ def opportunities_upload(
     latest_prelim_visibility = (
         batch_preliminary_visibility(db, recent_batches[0].id) if recent_batches else None
     )
+    from m3.research.batch_comprehensive import batch_step4_visibility
+
+    latest_step4_visibility = (
+        batch_step4_visibility(db, recent_batches[0].id) if recent_batches else None
+    )
     return TEMPLATES.TemplateResponse(
         "opportunities_upload.html",
         _ctx(
@@ -863,6 +868,7 @@ def opportunities_upload(
             recent_batches=recent_batches,
             latest_batch_visibility=latest_batch_visibility,
             latest_prelim_visibility=latest_prelim_visibility,
+            latest_step4_visibility=latest_step4_visibility,
         ),
     )
 
@@ -994,6 +1000,51 @@ def ops_batch_qualify_prelim(
         bid,
         max_items=max(1, min(int(max_items or 50), 500)),
         include_pending_docs=bool(include_pending_docs),
+        respect_preferred_cap=True,
+        commit=True,
+    )
+    return JSONResponse(res, status_code=200 if res.get("ok") else 404)
+
+
+@app.get("/ops/batches/{batch_id}/step4")
+def ops_batch_step4_visibility(
+    batch_id: str,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not has_perm(user.role, user.extra_permissions, "opportunities.read"):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.batch_comprehensive import batch_step4_visibility
+
+    try:
+        bid = uuid.UUID(batch_id)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid_batch_id"}, status_code=400)
+    vis = batch_step4_visibility(db, bid)
+    return JSONResponse(vis, status_code=200 if vis.get("ok") else 404)
+
+
+@app.post("/ops/batches/{batch_id}/run-step4")
+def ops_batch_run_step4(
+    batch_id: str,
+    max_items: int = Form(15),
+    include_investigations: bool = Form(True),
+    db: Session = Depends(get_db),
+    user: User | None = Depends(current_user),
+):
+    if not user or not is_primary_owner(user):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    from m3.research.batch_comprehensive import run_batch_step4_orchestrator
+
+    try:
+        bid = uuid.UUID(batch_id)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "invalid_batch_id"}, status_code=400)
+    res = run_batch_step4_orchestrator(
+        db,
+        bid,
+        max_items=max(1, min(int(max_items or 15), 100)),
+        include_investigations=bool(include_investigations),
         respect_preferred_cap=True,
         commit=True,
     )

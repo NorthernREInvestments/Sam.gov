@@ -64,7 +64,9 @@ from m3.policy.owner_rules import (
     SAM_KEYED_DAILY_LIMIT,
     _default_business_date,
     calendar_days_remaining,
+    classify_piee_reference,
     classify_set_aside,
+    is_tangible_food_or_medical_product,
 )
 from m3.research import documents as doc_extract
 from m3.research.batch_intake import (
@@ -105,7 +107,7 @@ VALID_CONFIRMED_DISQUALIFIERS = {
     "expired_or_under_4_calendar_days",
 }
 
-PROMPT_VERSION = "step3_prelim_v3_20261218"
+PROMPT_VERSION = "step3_prelim_v4_20261218"
 DEFAULT_PRELIM_MODEL = "gpt-4o-mini"
 
 # Exact token pricing (USD per 1M tokens) for OpenAI spend accounting.
@@ -156,11 +158,11 @@ CRITICAL CLASSIFICATION RULES:
 - Classify into EXACTLY ONE of:
   - HIGH_PRIORITY (score 80-100): Clear commercial physical product(s) M3 can resell (industrial equipment, hydraulic machinery, jacks, cameras, valves, pumps, hardware, electronics, tactical comms, instruments, tools, drums/packaging, supplies), firm quantities stated in metadata or attachments, strong profit potential (>= $3,000 plausible), no confirmed disqualifier or owner-action blocker.
   - MEDIUM_PRIORITY (score 55-79): Plausible commercial physical product supply opportunity (industrial parts, rebuild kits, wire, racks, benches, controllers, relays, printers, sheeting, assemblies) with good commercial fit, moderate dollar potential, or minor part/quantity/delivery details to verify in deeper research.
-  - LOW_PRIORITY (score 20-54): Physical goods with weak commercial reseller fit for M3 — e.g., perishable food/dairy/bread/meat menus, radiopharmaceuticals/controlled drugs, very low-dollar single-item micro-buys unlikely to approach $3,000 profit, or heavy commodity/cold-chain friction — NOT definitively disqualified, just lower priority.
+  - LOW_PRIORITY (score 20-54): Physical goods with weaker reseller fit for M3 — e.g., perishable food/dairy/bread/meat menus, radiopharmaceuticals/controlled drugs, very low-dollar micro-buys unlikely to approach $3,000 profit, or heavy cold-chain/perishable friction. IMPORTANT: Food, grocery, bakery, dairy, meat, medical supplies, and pharmaceutical products ARE PHYSICAL PRODUCTS, NOT services or construction — NEVER reject them as "confirmed_pure_service_or_construction_not_product"!
   - NEEDS_M3_INVESTIGATION (score 25-75): Missing attachments when scope is genuinely unknown, unreadable/scanned PDFs, unclear IDIQ vs firm guaranteed quantity where no firm quantity is shown, or genuinely ambiguous product vs service mix. MISSING INFORMATION MUST TRIGGER NEEDS_M3_INVESTIGATION, NEVER REJECT.
-  - HOLD_OWNER_ACTION (score 0-85): Genuine access restriction (PIEE-only login, JCP/DD 2345, export-controlled TDP, explicit controlled SAM access) or verified mandatory PIEE/JCP requirement needing owner action.
-  - REJECT_CONFIRMED_DISQUALIFIER (score 0-10): ONLY when an objective disqualifier is EXPLICITLY CONFIRMED in the provided text. When choosing this tier, you MUST set "confirmed_disqualifier" to ONE of these EXACT strings:
-    - "confirmed_pure_service_or_construction_not_product" (strictly pure labor, maintenance/repair/testing/calibration service, janitorial, software/IT staffing, construction, training with NO commercial physical product resale — NEVER use this for food/medical/physical goods!)
+  - HOLD_OWNER_ACTION (score 0-85): Genuine access restriction (mandatory PIEE-only solicitation login/submission, JCP/DD 2345, export-controlled TDP, explicit controlled SAM access). Informational PIEE/WAWF invoicing references (FAR/DFARS 252.232-7006) are NOT mandatory PIEE submission blockers!
+  - REJECT_CONFIRMED_DISQUALIFIER (score 0-10): ONLY when an owner-approved objective disqualifier is EXPLICITLY CONFIRMED in the provided text. When choosing this tier, you MUST set "confirmed_disqualifier" to ONE of these EXACT strings:
+    - "confirmed_pure_service_or_construction_not_product" (strictly pure labor, maintenance/repair/testing/calibration service, janitorial, software/IT staffing, construction, training with NO commercial physical product resale — NEVER use this for food, dairy, bread, meat, medical supplies, devices, or pharmaceuticals!)
     - "verified_mandatory_origin_inspection" (Government Source Inspection at Origin verified in context)
     - "verified_mandatory_fat" (mandatory First Article Testing verified in context)
     - "verified_prohibited_dealer_license" (prohibited special dealer license verified in context)
@@ -589,7 +591,8 @@ def validate_and_enforce_owner_rules(
                 clean_unresolved.append("Owner action required: confirm PIEE portal registration/access.")
 
     # Critical guardrail: NEVER reject without a confirmed valid disqualifier + evidence,
-    # and NEVER allow false set-aside rejection on Small Business or Unrestricted notices!
+    # NEVER allow false set-aside rejection on Small Business or Unrestricted notices,
+    # and NEVER misclassify tangible food or medical products as pure services/construction!
     if tier == TIER_REJECT_CONFIRMED_DISQUALIFIER:
         sa_info = classify_set_aside(meta.get("set_aside"))
         if disq == "confirmed_unheld_restricted_set_aside_only" and sa_info.get("category") in {
@@ -601,6 +604,28 @@ def validate_and_enforce_owner_rules(
                 "AI falsely flagged an eligible Small Business/Unrestricted set-aside — routed to M3 investigation."
             )
             disq = None
+        elif disq == "confirmed_pure_service_or_construction_not_product" and is_tangible_food_or_medical_product(
+            meta.get("title"),
+            meta.get("description_excerpt"),
+            str(p.get("rationale") or ""),
+        ):
+            # Food and medical products are physical goods — NOT services or construction.
+            # Apply only owner-approved disqualification rules; route weak-fit food/medical goods to LOW_PRIORITY.
+            tier = TIER_LOW_PRIORITY
+            disq = None
+            rule_checks["is_commercial_product"] = "yes"
+            p["commercial_promise_score"] = max(int(p.get("commercial_promise_score") or 0), 25)
+            clean_evidence.append(
+                {
+                    "source": "policy_guardrail",
+                    "fact": "Physical food/medical goods are NOT services or construction — reclassified to LOW_PRIORITY under owner rules.",
+                    "rule_ref": "scope",
+                }
+            )
+            if not clean_unresolved:
+                clean_unresolved.append(
+                    "Verify whether specialized food/medical licensing, cold-chain, or reseller fit is commercially viable for M3."
+                )
         elif disq not in VALID_CONFIRMED_DISQUALIFIERS or not clean_evidence:
             tier = TIER_NEEDS_M3_INVESTIGATION
             clean_unresolved.append(

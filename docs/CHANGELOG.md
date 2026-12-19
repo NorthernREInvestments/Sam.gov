@@ -2,6 +2,19 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-18 — Option B Step 4: Comprehensive Research, Consolidated Qualification, Supplier Matching & Draft RFQs (local, not deployed)
+
+- **Step 3 local checkpoint committed (`1d017db`)** prior to Step 4 work (no push, no Railway deploy).
+- **Consolidated 3-stage commercial qualification & Step 3 classification/PIEE fixes (`m3/policy/owner_rules.py`, `m3/research/batch_documents.py`, `m3/research/batch_preliminary.py`)**:
+  - Single authoritative `evaluate_commercial_qualification()` distinguishing `PRELIMINARY_QUALIFICATION`, `RFQ_READINESS` (firm supplier quote not required; explicit pricing advisory when no prior product benchmark exists), and `FINAL_BID_READINESS` (firm quote + `>= $3,000` pre-tax profit + `$0` owner cash; no hard 20% gross margin rule).
+  - Fixed food & medical physical goods misclassification (`PROMPT_VERSION="step3_prelim_v4_20261218"` + deterministic guardrail: food/dairy/bread/meat/medical products are tangible goods routed to `LOW_PRIORITY`, never rejected as services/construction).
+  - Distinguished mandatory PIEE login/submission holds (`piee_login_required`) from informational PIEE/WAWF invoicing references (`informational_piee_or_wawf_reference`, `informational_piee_link_public_docs_available`) and tagged deferred DLA/DIBBS links (`external_link_dibbs_deferred`).
+- **Single-writer Step 4 batch orchestrator (`m3/research/batch_comprehensive.py`, `m3/research/historical_comparison_policy.py`)**:
+  - Connects validated Step 2/3, Phase 2 cached extraction, USAspending multi-angle historical research (separating exact/comparable product awards from `GENERAL_MARKET_CONTEXT_ONLY`), commercial benchmarks, M3 supplier matching (excluding prior award winners & sanitizing non-contact placeholders), preliminary profitability, and non-sending draft RFQ packets (`status="rfq_draft_not_sent"`, `auto_send_disabled=True`, targeting `>= 2` suppliers with zero fabrication).
+  - Routes `HIGH_PRIORITY`/`MEDIUM_PRIORITY` into 9-stage comprehensive research, routes `NEEDS_M3_INVESTIGATION` into targeted gap resolution, parks deferred DIBBS at `$0`, performs live `< 4` calendar-day deadline rechecks before spending, reuses completed research at `$0`, and enforces shared OpenAI (`$1.50` / `$2.00` / `$60.00`) and keyed SAM (`100`/day) budgets.
+- **Endpoints & UI (`app.py`, `opportunities_upload.html`)**: added `GET /ops/batches/{batch_id}/step4`, `POST /ops/batches/{batch_id}/run-step4`, and Step 4 visibility metrics on `/opportunities/upload` (zero new schedulers/workers).
+- **Validation**: read-only Linux OCR verified on Railway (`Linux 6.18.5+deb13-cloud-amd64`, `tesseract 5.5.0`, `ocr_method="ocr_fallback"`, 98/98 chars extracted verbatim); `37/37` tests pass on SQLite and `12/12` Step 2–4 tests pass on isolated PostgreSQL 17.9; full 2,084-row `12-17-26.csv` isolated PostgreSQL 17.9 validation completed `220` public attachment downloads (`197` extracted), `46` comprehensive reviews, `26` qualified commercial opportunities, `20` RFQ-ready opportunities (`112` verified supplier matches, `111` draft-only RFQ packets, `65` complete packets, `0` emails sent), `20` opportunities with live USAspending historical awards (`3` exact MPN matches), for `$0.1105` total OpenAI spend and `0/100` keyed SAM calls.
+
 ## 2026-12-18 — Option B Step 3: Preliminary AI Qualification & Progressive Prioritization (local, not deployed)
 
 - **Step 2 local checkpoint committed (`9212800`)** prior to Step 3 work (no push, no Railway deploy).

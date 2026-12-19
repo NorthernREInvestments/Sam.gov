@@ -485,14 +485,14 @@ def test_step3_daily_and_monthly_budget_caps_and_cross_day_resumption(tmp_path, 
         intake = ingest_upload_batch(db, csv_path, reference_date=date(2026, 12, 18), commit=True)
         batch_id = uuid.UUID(intake["batch_id"])
 
-        # Seed $1.4993 already spent on Day 1 (2026-12-18) so only 1 item fits under $1.50 preferred!
+        # Seed $1.4991 already spent on Day 1 (2026-12-18) so only 1 item fits under $1.50 preferred!
         db.add(
             ResearchSpendEvent(
                 spend_date=date(2026, 12, 18),
                 objective="prior_day1_work",
                 model="gpt-4o-mini",
                 status="committed",
-                estimated_cost_usd=1.4993,
+                estimated_cost_usd=1.4991,
             )
         )
         db.commit()
