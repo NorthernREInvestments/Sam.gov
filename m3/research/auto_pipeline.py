@@ -1542,12 +1542,23 @@ _NOT_BIDDABLE_PRODUCT_RE = re.compile(
     r"custom\s+(?:printing|print|binding)|printing\s+and\s+binding|"
     r"pre-?production\s+proof|electronic\s+proofs|physical\s+samples|"
     r"embroidery|custom\s+patches|measure\s+and\s+fit|fitting\s+within|"
-    # Aerospace OEM / first-article manufacturing — not reseller-shaped.
-    r"first\s+article(?:\s+test|\s+contractor)?|fat\s+report|"
+    # Aerospace OEM custom component — not reseller-shaped.
     r"bearing\s+carbon\s+seal|end\s+item\s+f100"
     # No trailing \b — patterns ending in ':' otherwise never match.
     r")"
 )
+
+
+# First Article Testing (FAT) is a distinct M3 business-rule disqualifier — never
+# mislabel it as a generic service-shape hit (Wave S1).
+_FIRST_ARTICLE_TEST_RE = re.compile(
+    r"(?i)\b(?:first\s+article(?:\s+test(?:ing)?|\s+contractor)?|fat\s+report)\b"
+)
+
+
+def first_article_test_hit(text: str) -> bool:
+    """True when text indicates mandatory First Article Testing / FAT report."""
+    return bool(_FIRST_ARTICLE_TEST_RE.search(text or ""))
 
 
 # "Parts Kit, Valve, Overhaul" / "Engine Overhaul Parts" are spare-part buys, not overhaul work.
@@ -1817,6 +1828,8 @@ def _title_non_product_blocker(opp: Opportunity) -> str | None:
         "",
     }:
         return f"title_requirement_{cls}"
+    if first_article_test_hit(blob):
+        return "title_requirement_first_article_testing"
     if service_shape_hit(blob, str(opp.title or "")):
         return "title_requirement_service_shape"
     return None
@@ -4737,6 +4750,8 @@ def scrub_funnel_non_product_duals(
 
     scanned = 0
     released = 0
+    skipped_active_dual = 0
+    skipped_claimed = 0
     samples: list[dict[str, Any]] = []
     cap = int(limit) if limit is not None and int(limit) > 0 else None
     rows = (
@@ -4757,56 +4772,73 @@ def scrub_funnel_non_product_duals(
             if ACTION_DUAL_PASS not in outstanding and na != ACTION_DUAL_PASS:
                 continue
         scanned += 1
-        title_block = _title_non_product_blocker(opp)
-        scope_blocks = _scope_and_license_blockers(opp)
-        if not title_block and not scope_blocks:
+        # Wave S1 guard: never scrub/eliminate an opportunity while dual-pass
+        # segments are still running or while another worker owns its lease.
+        if _dual_pass_in_progress(raw):
+            skipped_active_dual += 1
             continue
-        raw = dict(raw)
-        raw["funnel_eliminated"] = True
-        raw["worth_reviewing_commercial"] = False
-        raw["worth_reviewing_blockers"] = list(
-            dict.fromkeys(
-                list(raw.get("worth_reviewing_blockers") or [])
-                + ([title_block] if title_block else [])
-                + list(scope_blocks)
-            )
-        )
-        dc = dict(raw.get("doc_capture") or {}) if isinstance(raw.get("doc_capture"), dict) else {}
-        dc["status"] = "skipped_not_product_or_out_of_scope"
-        dc["at"] = _utc()
-        raw["doc_capture"] = dc
-        state = dict(pipe)
-        state["next_action"] = ACTION_DONE
-        state["outstanding"] = []
-        completed = list(state.get("completed") or [])
-        if ACTION_DONE not in completed:
-            completed.append(ACTION_DONE)
-        state["completed"] = completed
-        raw[PIPELINE_KEY] = state
-        opp.raw_evidence = raw
+        opp_key = str(getattr(opp, "id", "") or "")
+        if opp_key and not claim_opportunity_work(
+            opp_key, lane="scrub_non_product", ttl_sec=60.0
+        ):
+            skipped_claimed += 1
+            continue
         try:
-            flag_modified(opp, "raw_evidence")
-        except Exception:
-            pass
-        release_from_funnel(opp, reason="hard_eliminated_non_product")
-        db.add(opp)
-        released += 1
-        if len(samples) < 15:
-            samples.append(
-                {
-                    "sol": opp.solicitation_number,
-                    "title": (opp.title or "")[:80],
-                    "block": title_block or (scope_blocks[0] if scope_blocks else None),
-                }
+            title_block = _title_non_product_blocker(opp)
+            scope_blocks = _scope_and_license_blockers(opp)
+            if not title_block and not scope_blocks:
+                continue
+            raw = dict(raw)
+            raw["funnel_eliminated"] = True
+            raw["worth_reviewing_commercial"] = False
+            raw["worth_reviewing_blockers"] = list(
+                dict.fromkeys(
+                    list(raw.get("worth_reviewing_blockers") or [])
+                    + ([title_block] if title_block else [])
+                    + list(scope_blocks)
+                )
             )
-        if cap is not None and released >= cap:
-            break
+            dc = dict(raw.get("doc_capture") or {}) if isinstance(raw.get("doc_capture"), dict) else {}
+            dc["status"] = "skipped_not_product_or_out_of_scope"
+            dc["at"] = _utc()
+            raw["doc_capture"] = dc
+            state = dict(pipe)
+            state["next_action"] = ACTION_DONE
+            state["outstanding"] = []
+            completed = list(state.get("completed") or [])
+            if ACTION_DONE not in completed:
+                completed.append(ACTION_DONE)
+            state["completed"] = completed
+            raw[PIPELINE_KEY] = state
+            opp.raw_evidence = raw
+            try:
+                flag_modified(opp, "raw_evidence")
+            except Exception:
+                pass
+            release_from_funnel(opp, reason="hard_eliminated_non_product")
+            db.add(opp)
+            released += 1
+            if len(samples) < 15:
+                samples.append(
+                    {
+                        "sol": opp.solicitation_number,
+                        "title": (opp.title or "")[:80],
+                        "block": title_block or (scope_blocks[0] if scope_blocks else None),
+                    }
+                )
+            if cap is not None and released >= cap:
+                break
+        finally:
+            if opp_key:
+                release_opportunity_work(opp_key)
     if commit and released:
         db.commit()
     return {
         "ok": True,
         "scanned": scanned,
         "released": released,
+        "skipped_active_dual": skipped_active_dual,
+        "skipped_claimed": skipped_claimed,
         "samples": samples,
         "note": "Non-product funnel duals hard-eliminated.",
     }
@@ -5757,6 +5789,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
 
     matches = match_suppliers_for_opportunity(db, opp, limit=20)
     raw = _raw(opp)
+    prior_winner_exclusions: dict[str, Any] | None = None
     # Prior award winners are competitive intel only — never outreach / quote targets.
     try:
         from m3.research.historical_comparison_policy import (
@@ -5775,7 +5808,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         )
         filtered = filter_suppliers_excluding_prior_winners(matches, winners)
         matches = [m for m in (filtered.get("suppliers") or []) if isinstance(m, dict)]
-        raw["_supplier_prior_winner_exclusions"] = {
+        prior_winner_exclusions = {
             "excluded": filtered.get("excluded") or [],
             "excluded_count": int(filtered.get("excluded_count") or 0),
             "policy": filtered.get("policy"),
@@ -5845,6 +5878,10 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         if stem.upper() not in {m.upper() for m in mpn_candidates}:
             mpn_candidates.append(stem)
     mpn_candidates = mpn_candidates[:8]
+    # Release the step's DB transaction before any HTTP wait. A checked-out
+    # session across TD SYNNEX / site HTTP calls drained the per-process pool
+    # (QueuePool timeouts on 2026-12-18 05:11Z). Later reads re-check-out briefly.
+    _release_db_txn_before_io(db)
     if mpn_candidates:
         from m3.research.supplier_api import (
             credentials_from_supplier,
@@ -5953,14 +5990,21 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
     site_suppliers = deduped_sites[:8]
 
     def _catalog_lookup(part: str) -> list[Any]:
+        from m3.db import SessionLocal as _CatalogSessionLocal
         from m3.models import CatalogProduct as CP
 
-        return (
-            db.query(CP)
-            .filter(CP.mpn.ilike(str(part)))
-            .limit(8)
-            .all()
-        )
+        # Short-lived session: never pin the step's connection across HTTP waits.
+        # CatalogProduct rows are scalar columns only, so detaching is safe.
+        cdb = _CatalogSessionLocal()
+        try:
+            return (
+                cdb.query(CP)
+                .filter(CP.mpn.ilike(str(part)))
+                .limit(8)
+                .all()
+            )
+        finally:
+            cdb.close()
 
     def _api_lookup(supplier: Any, part: str) -> dict[str, Any]:
         from m3.research.supplier_api import (
@@ -5990,6 +6034,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         return _live_fetch_text(url, timeout=8.0)
 
     site_result: dict[str, Any] = {}
+    _release_db_txn_before_io(db)
     try:
         site_result = search_suppliers_for_lines(
             lines=line_items[:4],
@@ -6045,14 +6090,17 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
 
     if priced:
         outcome = USABLE_EVIDENCE
-    elif site_result.get("error") and not matches:
+    elif site_result.get("error"):
+        # Wave S1: an external site-search failure without pricing is an honest
+        # TECH_FAILURE even when local catalog matches exist — do not falsely
+        # retire ACTION_SUPPLIER as complete.
         outcome = TECH_FAILURE
     elif identified_only or matches or catalog_matches or online_sources:
         outcome = PARTIAL  # supplier ID without price ≠ completed pricing research
     else:
         outcome = SEARCH_NO_RESULTS
 
-    raw["supplier_research"] = stamp(
+    sr_payload = stamp(
         {
             "match_count": len(matches),
             "matches": [
@@ -6101,6 +6149,7 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         merge_cached_into_hits,
         persist_benchmark_hit,
     )
+    from m3.research.raw_evidence import merge_raw_evidence_keys
 
     commercial = list(dual.get("commercial_prices") or []) if isinstance(dual, dict) else []
     mpns_seen: list[str] = []
@@ -6169,24 +6218,27 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         channels_tried.append("public_distributor_pricing")
     if online_sources:
         channels_tried.append("public_manufacturer_website")
-    stamp = commercial_research_stamp(
+    cmp_stamp = commercial_research_stamp(
         attempted=True,
         prices_found=prices_found,
         channels_tried=channels_tried,
     )
-    raw["commercial_market_pricing"] = stamp
-    if commercial:
-        dual = dict(dual or {})
-        dual["commercial_prices"] = commercial[:30]
-        raw["dual_pass"] = dual
     # Refresh supplier_research note when exhausted without prices — not a reject.
-    sr = dict(raw.get("supplier_research") or {}) if isinstance(raw.get("supplier_research"), dict) else {}
-    sr["commercial_market_pricing"] = stamp
-    if stamp.get("commercial_pricing_unavailable"):
-        sr["limitation"] = stamp.get("limitation")
+    sr = dict(sr_payload) if isinstance(sr_payload, dict) else {}
+    sr["commercial_market_pricing"] = cmp_stamp
+    if cmp_stamp.get("commercial_pricing_unavailable"):
+        sr["limitation"] = cmp_stamp.get("limitation")
         sr["do_not_auto_reject_when_unavailable"] = True
-    raw["supplier_research"] = sr
-    opp.raw_evidence = raw
+    # Wave S1: refresh from DB and merge ONLY supplier/pricing keys so concurrent
+    # dual_pass segment writes performed during our HTTP I/O are never clobbered.
+    top_updates: dict[str, Any] = {
+        "supplier_research": sr,
+        "commercial_market_pricing": cmp_stamp,
+    }
+    if prior_winner_exclusions is not None:
+        top_updates["_supplier_prior_winner_exclusions"] = prior_winner_exclusions
+    nested = {"dual_pass": {"commercial_prices": commercial[:30]}} if commercial else None
+    merge_raw_evidence_keys(db, opp, top_updates, nested_merges=nested, refresh=True)
     return {
         "ok": outcome != TECH_FAILURE,
         "action": ACTION_SUPPLIER,
@@ -6198,10 +6250,13 @@ def _step_supplier(db: Session, opp: Opportunity) -> dict[str, Any]:
         "api_price_ok_count": api_ok,
         "public_prices_obtained": prices_found,
         "benchmark_only": True,
-        "commercial_pricing_unavailable": stamp.get("commercial_pricing_unavailable"),
+        "commercial_pricing_unavailable": cmp_stamp.get("commercial_pricing_unavailable"),
         "research_outcome": outcome,
-        "mark_complete": mark_complete_for_outcome(outcome)
-        or outcome in {PARTIAL, SEARCH_NO_RESULTS, USABLE_EVIDENCE},
+        "mark_complete": outcome != TECH_FAILURE
+        and (
+            mark_complete_for_outcome(outcome)
+            or outcome in {PARTIAL, SEARCH_NO_RESULTS, USABLE_EVIDENCE}
+        ),
     }
 
 
@@ -8068,6 +8123,12 @@ def bulk_isolate_blocked_doc_capacity(
     }
 
 
+def _dual_pass_in_progress(raw: dict[str, Any]) -> bool:
+    """True while a dual-pass run is partway through its segments."""
+    dp = raw.get("dual_pass") if isinstance(raw.get("dual_pass"), dict) else {}
+    return dp.get("in_progress") is True or str(dp.get("in_progress") or "").lower() == "true"
+
+
 def bulk_repair_incorrect_idle(
     db: Session, *, limit: int = 2000
 ) -> dict[str, Any]:
@@ -8100,11 +8161,17 @@ def bulk_repair_incorrect_idle(
     eliminated = 0
     blocked = 0
     advanced = 0
+    skipped_active_dual = 0
+    skipped_claimed = 0
     by_action: dict[str, int] = {}
     for opp in rows:
         if repaired >= max(1, int(limit)):
             break
         scanned += 1
+        # Commit in chunks so one repair never holds a single transaction over
+        # the whole candidate set (1,283-row commit observed 2026-12-18 05:11Z).
+        if scanned % 50 == 0:
+            db.commit()
         raw = _raw(opp)
         rs = str(raw.get("research_status") or "")
         if rs in {
@@ -8114,169 +8181,187 @@ def bulk_repair_incorrect_idle(
             RESEARCH_STATUS_COMPLETE,
         }:
             continue
-        if raw.get("funnel_eliminated"):
-            # Ensure stamp matches flag.
-            if rs != RESEARCH_STATUS_ELIMINATED:
-                _stamp_research_status(
-                    opp, RESEARCH_STATUS_ELIMINATED, reason="funnel_eliminated_reconcile"
-                )
-                repaired += 1
-                eliminated += 1
-                db.add(opp)
+        opp_key = str(getattr(opp, "id", "") or "")
+        if opp_key and not claim_opportunity_work(
+            opp_key, lane="bulk_repair_idle", ttl_sec=60.0
+        ):
+            skipped_claimed += 1
             continue
-        if _is_research_complete(opp):
-            _stamp_research_status(
-                opp,
-                RESEARCH_STATUS_COMPLETE,
-                reason="idle_reconcile_genuine_full_package",
-            )
-            repaired += 1
-            by_action["research_complete"] = by_action.get("research_complete", 0) + 1
-            try:
-                flag_modified(opp, "raw_evidence")
-            except Exception:
-                pass
-            db.add(opp)
-            continue
-
-        dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
-        st = str(dc.get("status") or "")
-        if st == "skipped_not_product_or_out_of_scope":
-            raw["funnel_eliminated"] = True
-            opp.raw_evidence = raw
-            _stamp_research_status(
-                opp,
-                RESEARCH_STATUS_ELIMINATED,
-                reason="skipped_not_product_or_out_of_scope",
-                extra={"doc_status": st},
-            )
-            try:
-                from m3.research.funnel_cohort import release_from_funnel
-
-                release_from_funnel(opp, reason="idle_repair_non_product")
-            except Exception:
-                pass
-            state = pipeline_state(opp)
-            state["next_action"] = ACTION_DONE
-            save_pipeline_state(opp, state)
-            repaired += 1
-            eliminated += 1
-            try:
-                flag_modified(opp, "raw_evidence")
-            except Exception:
-                pass
-            db.add(opp)
-            continue
-
-        if st in {
-            "researched_no_firm_product_qty",
-            "researched_no_attachments",
-            "researched_no_extractable_text",
-        } or (_no_analyzable_local_package(raw) and st.startswith("researched")):
-            _stamp_research_status(
-                opp,
-                RESEARCH_STATUS_BLOCKED_DOCUMENTS,
-                reason=f"idle_repair_no_analyzable_or_qty:{st}"[:200],
-                extra={"doc_status": st or None},
-            )
-            state = pipeline_state(opp)
-            # Keep outstanding research blocked — not abandoned mid-ladder without label.
-            nxt = decide_next_action(opp)
-            if nxt == ACTION_DONE:
-                state["next_action"] = ACTION_DONE
-            else:
-                state["next_action"] = nxt
-                advanced += 1
-            save_pipeline_state(opp, state)
-            repaired += 1
-            blocked += 1
-            by_action[str(state.get("next_action"))] = (
-                by_action.get(str(state.get("next_action")), 0) + 1
-            )
-            try:
-                flag_modified(opp, "raw_evidence")
-            except Exception:
-                pass
-            db.add(opp)
-            continue
-
-        # Generic: re-decide onto onward path; never leave unlabeled incomplete idle.
-        # Uninitialized rows (auto_pipeline is None): apply evidence-based
-        # scope/title screening before enqueuing legitimate products.
-        if not isinstance(raw.get("auto_pipeline"), dict):
-            title_block = _title_non_product_blocker(opp)
-            scope_blocks = _scope_and_license_blockers(opp)
-            if title_block or scope_blocks:
-                raw["funnel_eliminated"] = True
-                raw["worth_reviewing_commercial"] = False
-                raw["worth_reviewing_blockers"] = list(
-                    dict.fromkeys(
-                        list(raw.get("worth_reviewing_blockers") or [])
-                        + ([title_block] if title_block else [])
-                        + list(scope_blocks)
+        try:
+            if raw.get("funnel_eliminated"):
+                # Guard: never eliminate while a dual-pass is still running its
+                # segments (SPRDL1-27-R-A100 was eliminated mid-analysis 2026-12-18).
+                if _dual_pass_in_progress(raw):
+                    skipped_active_dual += 1
+                    continue
+                # Ensure stamp matches flag.
+                if rs != RESEARCH_STATUS_ELIMINATED:
+                    _stamp_research_status(
+                        opp, RESEARCH_STATUS_ELIMINATED, reason="funnel_eliminated_reconcile"
                     )
-                )
-                dc_u = dict(raw.get("doc_capture") or {}) if isinstance(raw.get("doc_capture"), dict) else {}
-                dc_u["status"] = "skipped_not_product_or_out_of_scope"
-                dc_u["at"] = _utc()
-                raw["doc_capture"] = dc_u
-                opp.raw_evidence = raw
+                    repaired += 1
+                    eliminated += 1
+                    db.add(opp)
+                continue
+            if _is_research_complete(opp):
                 _stamp_research_status(
                     opp,
-                    RESEARCH_STATUS_ELIMINATED,
-                    reason=title_block or ",".join(scope_blocks),
+                    RESEARCH_STATUS_COMPLETE,
+                    reason="idle_reconcile_genuine_full_package",
                 )
                 repaired += 1
-                eliminated += 1
-                by_action["eliminated"] = by_action.get("eliminated", 0) + 1
+                by_action["research_complete"] = by_action.get("research_complete", 0) + 1
                 try:
                     flag_modified(opp, "raw_evidence")
                 except Exception:
                     pass
                 db.add(opp)
                 continue
-            enqueue_auto_pipeline(opp, reason="uninitialized_pipeline_admit")
+
+            dc = raw.get("doc_capture") if isinstance(raw.get("doc_capture"), dict) else {}
+            st = str(dc.get("status") or "")
+            if st == "skipped_not_product_or_out_of_scope":
+                if _dual_pass_in_progress(raw):
+                    skipped_active_dual += 1
+                    continue
+                raw["funnel_eliminated"] = True
+                opp.raw_evidence = raw
+                _stamp_research_status(
+                    opp,
+                    RESEARCH_STATUS_ELIMINATED,
+                    reason="skipped_not_product_or_out_of_scope",
+                    extra={"doc_status": st},
+                )
+                try:
+                    from m3.research.funnel_cohort import release_from_funnel
+
+                    release_from_funnel(opp, reason="idle_repair_non_product")
+                except Exception:
+                    pass
+                state = pipeline_state(opp)
+                state["next_action"] = ACTION_DONE
+                save_pipeline_state(opp, state)
+                repaired += 1
+                eliminated += 1
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(opp)
+                continue
+
+            if st in {
+                "researched_no_firm_product_qty",
+                "researched_no_attachments",
+                "researched_no_extractable_text",
+            } or (_no_analyzable_local_package(raw) and st.startswith("researched")):
+                _stamp_research_status(
+                    opp,
+                    RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                    reason=f"idle_repair_no_analyzable_or_qty:{st}"[:200],
+                    extra={"doc_status": st or None},
+                )
+                state = pipeline_state(opp)
+                # Keep outstanding research blocked — not abandoned mid-ladder without label.
+                nxt = decide_next_action(opp)
+                if nxt == ACTION_DONE:
+                    state["next_action"] = ACTION_DONE
+                else:
+                    state["next_action"] = nxt
+                    advanced += 1
+                save_pipeline_state(opp, state)
+                repaired += 1
+                blocked += 1
+                by_action[str(state.get("next_action"))] = (
+                    by_action.get(str(state.get("next_action")), 0) + 1
+                )
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(opp)
+                continue
+
+            # Generic: re-decide onto onward path; never leave unlabeled incomplete idle.
+            # Uninitialized rows (auto_pipeline is None): apply evidence-based
+            # scope/title screening before enqueuing legitimate products.
+            if not isinstance(raw.get("auto_pipeline"), dict):
+                title_block = _title_non_product_blocker(opp)
+                scope_blocks = _scope_and_license_blockers(opp)
+                if title_block or scope_blocks:
+                    raw["funnel_eliminated"] = True
+                    raw["worth_reviewing_commercial"] = False
+                    raw["worth_reviewing_blockers"] = list(
+                        dict.fromkeys(
+                            list(raw.get("worth_reviewing_blockers") or [])
+                            + ([title_block] if title_block else [])
+                            + list(scope_blocks)
+                        )
+                    )
+                    dc_u = dict(raw.get("doc_capture") or {}) if isinstance(raw.get("doc_capture"), dict) else {}
+                    dc_u["status"] = "skipped_not_product_or_out_of_scope"
+                    dc_u["at"] = _utc()
+                    raw["doc_capture"] = dc_u
+                    opp.raw_evidence = raw
+                    _stamp_research_status(
+                        opp,
+                        RESEARCH_STATUS_ELIMINATED,
+                        reason=title_block or ",".join(scope_blocks),
+                    )
+                    repaired += 1
+                    eliminated += 1
+                    by_action["eliminated"] = by_action.get("eliminated", 0) + 1
+                    try:
+                        flag_modified(opp, "raw_evidence")
+                    except Exception:
+                        pass
+                    db.add(opp)
+                    continue
+                enqueue_auto_pipeline(opp, reason="uninitialized_pipeline_admit")
+                state = pipeline_state(opp)
+                nxt = str(state.get("next_action") or ACTION_DOC_CAPTURE)
+                if nxt != ACTION_DONE:
+                    advanced += 1
+                repaired += 1
+                by_action[nxt] = by_action.get(nxt, 0) + 1
+                try:
+                    flag_modified(opp, "raw_evidence")
+                except Exception:
+                    pass
+                db.add(opp)
+                continue
+
+            nxt = decide_next_action(opp)
+            if nxt == ACTION_DONE:
+                if _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw):
+                    nxt = _continue_when_pricing_exhausted(opp)
+                elif not _dual_package_fully_covered(raw) and not _no_analyzable_local_package(raw):
+                    nxt = ACTION_DUAL_PASS
+                    _stamp_research_status(
+                        opp, RESEARCH_STATUS_PENDING, reason="idle_repair_awaiting_dual"
+                    )
+                else:
+                    _stamp_research_status(
+                        opp,
+                        RESEARCH_STATUS_BLOCKED_DOCUMENTS,
+                        reason="idle_repair_explicit_block_incomplete",
+                    )
+                    nxt = ACTION_DONE
             state = pipeline_state(opp)
-            nxt = str(state.get("next_action") or ACTION_DOC_CAPTURE)
             if nxt != ACTION_DONE:
                 advanced += 1
+            state["next_action"] = nxt
+            save_pipeline_state(opp, state)
             repaired += 1
-            by_action[nxt] = by_action.get(nxt, 0) + 1
+            by_action[str(nxt)] = by_action.get(str(nxt), 0) + 1
             try:
                 flag_modified(opp, "raw_evidence")
             except Exception:
                 pass
             db.add(opp)
-            continue
-
-        nxt = decide_next_action(opp)
-        if nxt == ACTION_DONE:
-            if _pricing_requeue_exhausted(raw) or _hist_barren_no_new_channel(raw):
-                nxt = _continue_when_pricing_exhausted(opp)
-            elif not _dual_package_fully_covered(raw) and not _no_analyzable_local_package(raw):
-                nxt = ACTION_DUAL_PASS
-                _stamp_research_status(
-                    opp, RESEARCH_STATUS_PENDING, reason="idle_repair_awaiting_dual"
-                )
-            else:
-                _stamp_research_status(
-                    opp,
-                    RESEARCH_STATUS_BLOCKED_DOCUMENTS,
-                    reason="idle_repair_explicit_block_incomplete",
-                )
-                nxt = ACTION_DONE
-        state = pipeline_state(opp)
-        if nxt != ACTION_DONE:
-            advanced += 1
-        state["next_action"] = nxt
-        save_pipeline_state(opp, state)
-        repaired += 1
-        by_action[str(nxt)] = by_action.get(str(nxt), 0) + 1
-        try:
-            flag_modified(opp, "raw_evidence")
-        except Exception:
-            pass
-        db.add(opp)
+        finally:
+            if opp_key:
+                release_opportunity_work(opp_key)
 
     if repaired:
         db.commit()
@@ -8288,6 +8373,8 @@ def bulk_repair_incorrect_idle(
         "blocked": blocked,
         "advanced": advanced,
         "by_action": by_action,
+        "skipped_active_dual": skipped_active_dual,
+        "skipped_claimed": skipped_claimed,
     }
 
 
@@ -8474,6 +8561,21 @@ def sam_files_worker_count(requested: int | None = None) -> int:
     if requested is None:
         return max(1, min(cap, doc_capture_worker_count()))
     return max(1, min(SAM_FILES_HARD_MAX_WORKERS, int(requested)))
+
+
+def free_step_worker_cap() -> int:
+    """Max parallel free commercial steps (each holds one DB session in a thread).
+
+    ``M3_FREE_STEP_WORKERS``: default 8, clamped to 1..16. Sized so free steps +
+    document capture + extraction + drain + UI stay under the per-process pool
+    (``M3_DB_POOL_SIZE`` + ``M3_DB_MAX_OVERFLOW``).
+    """
+    raw = (os.getenv("M3_FREE_STEP_WORKERS") or "8").strip()
+    try:
+        n = int(float(raw))
+    except ValueError:
+        n = 8
+    return max(1, min(16, n))
 
 
 def doc_capture_worker_count() -> int:
@@ -10825,9 +10927,9 @@ def run_parallel_free_research_batch(
     from m3.db import SessionLocal
 
     workers = (
-        min(24, doc_capture_worker_count())
+        min(free_step_worker_cap(), doc_capture_worker_count())
         if max_workers is None
-        else max(1, min(64, int(max_workers)))
+        else max(1, min(free_step_worker_cap(), int(max_workers)))
     )
     free_actions = {
         ACTION_VALUE,
@@ -12676,6 +12778,25 @@ def advance_one(
         raw["case"] = raw_case
         opp.raw_evidence = raw
 
+    # Wave S1: terminal eliminated rows must stop immediately — never burn free
+    # supplier/historical steps on disqualified opportunities (e.g. A100/A099).
+    if (
+        str(raw.get("research_status") or "") == RESEARCH_STATUS_ELIMINATED
+        or bool(raw.get("funnel_eliminated"))
+    ):
+        state = pipeline_state(opp)
+        if state.get("next_action") != ACTION_DONE:
+            state["next_action"] = ACTION_DONE
+            save_pipeline_state(opp, state)
+            db.add(opp)
+        return {
+            "ok": True,
+            "opportunity_id": str(getattr(opp, "id", "")),
+            "action": ACTION_DONE,
+            "advanced": False,
+            "skipped": "eliminated_terminal",
+        }
+
     from m3.research.disposition import title_screen_allows_paid
 
     if not title_screen_allows_paid(raw):
@@ -12982,6 +13103,16 @@ def advance_one(
             completed = [c for c in (state.get("completed") or []) if c != action]
             state["completed"] = completed
             state["outstanding"] = list(set(state.get("outstanding") or []) | {action})
+        # Wave S1: clear stale last_error once the failing step (or any completed
+        # step) subsequently succeeds cleanly so completed rows do not keep stale
+        # error banners forever.
+        if result.get("ok", True) and not result.get("error"):
+            stale_err = str(state.get("last_error") or "")
+            if stale_err:
+                err_prefix = stale_err.split(":", 1)[0].strip()
+                done_steps = set(state.get("completed") or [])
+                if err_prefix == str(action or "") or err_prefix in done_steps:
+                    state.pop("last_error", None)
         if action == ACTION_DUAL_PASS and result.get("mark_complete", True):
             # Final gate: docs downloaded + OpenAI-read + historical searched
             # + commercial promise → only now may Worth Reviewing be set.

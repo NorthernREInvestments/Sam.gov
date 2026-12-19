@@ -2,6 +2,14 @@
 
 Concise running log of material product changes. Prefer updating this file over creating numbered build reports.
 
+## 2026-12-18 — Wave S1 runtime & concurrency hygiene + pool/repair safety (local, not deployed)
+
+- Canonical scheduler & unified watchdog (`m3/research/scheduler.py`): routes startup through `start_active_schedulers()`, enforces NextBid emergency stop, skips duplicate standalone `auto-pipeline-drain` when `parallel_lanes` is enabled, removes duplicate scheduler boots from `parallel_lanes._funnel_loop`, and merges `drain_watchdog` + `parallel_lanes_watchdog` into one `m3-runtime-watchdog`.
+- Atomic key-scoped JSONB merge (`m3/research/raw_evidence.py`): `merge_raw_evidence_keys()` refreshes before updating scoped keys so `_step_supplier` never clobbers concurrent `dual_pass` segment writes after HTTP I/O; includes owner-gated dry-run-by-default `apply_owner_wave_s1_record_cleanup()` for `SPRDL1-27-R-A100` disqualification documentation and clearing stale `supplier_research:` `last_error` on completed rows.
+- Pool & repair safety (`m3/research/auto_pipeline.py`): release DB transaction before external HTTP in `_step_supplier`; short-lived catalog sessions; cap free-step workers via `M3_FREE_STEP_WORKERS` (default 8, clamp 1..16); 50-row chunked commits + `_dual_pass_in_progress` and `claim_opportunity_work` guards in `bulk_repair_incorrect_idle` and `scrub_funnel_non_product_duals`; halt `advance_one` immediately on `eliminated`/`funnel_eliminated` rows; mark external site errors without pricing as `TECH_FAILURE` (`mark_complete=False`); clear stale `last_error` on step success; label FAT accurately as `title_requirement_first_article_testing`.
+- Released two stale Dec 14 reservations ($0.015) with audit file `/data/backups/phase2_pre_deploy_20261218/orphan_reservation_release_20261218.json`.
+- Tests: `tests/test_wave_s1_runtime_hygiene.py` (11 pass) + `tests/test_pool_repair_guards.py` (9 pass) — 20/20 pass.
+
 ## 2026-12-15 — Acceptance repair-e (stop funnel hist bounce)
 
 - Root cause of sticky exhausted hist: `funnel_cohort.reopen_incomplete_member` stripped hist on idle and forced `next_action=historical_pricing` even when requeues were exhausted / research_status blocked.

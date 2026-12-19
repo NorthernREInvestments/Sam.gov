@@ -322,6 +322,13 @@ def run_with_timeout(
 def start_watchdog_thread() -> bool:
     """Background poller — recovers silent drains even if the worker thread is wedged."""
     global _watchdog_started
+    try:
+        from m3.research.scheduler import unified_watchdog_active
+
+        if unified_watchdog_active():
+            return False
+    except Exception:
+        pass
     with _lock:
         if _watchdog_started:
             return False

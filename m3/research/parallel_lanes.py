@@ -353,18 +353,11 @@ def openai_process_main() -> None:
 
 
 def _funnel_loop(stop: threading.Event) -> None:
-    from m3.research.nextbid_schedule import (
-        run_auto_pipeline_drain,
-        start_auto_pipeline_scheduler,
-        start_nextbid_scheduler,
-    )
+    from m3.research.scheduler import run_auto_pipeline_drain
 
-    try:
-        start_nextbid_scheduler()
-        start_auto_pipeline_scheduler()
-    except Exception as exc:
-        _log(f"funnel_sched_start_err {type(exc).__name__}:{exc}"[:200])
-
+    # Wave S1: Do NOT start nextbid_scheduler or standalone auto-pipeline-drain
+    # from inside _funnel_loop. Startup boot owns scheduler gating (including
+    # NextBid emergency stop), and this loop already owns run_auto_pipeline_drain.
     n = 0
     fail_streak = 0
     while not stop.is_set():
@@ -1030,6 +1023,13 @@ _watchdog_started = False
 def start_parallel_lanes_watchdog() -> bool:
     """Outer watchdog thread: every 60s ensure lanes are alive (survives supervisor death)."""
     global _watchdog_started
+    try:
+        from m3.research.scheduler import unified_watchdog_active
+
+        if unified_watchdog_active():
+            return False
+    except Exception:
+        pass
     with _lock:
         if _watchdog_started:
             return False

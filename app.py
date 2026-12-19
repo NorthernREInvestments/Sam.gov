@@ -333,64 +333,9 @@ def _startup() -> None:
         except Exception as exc:
             print(f"startup discovery resume skipped: {type(exc).__name__}:{exc}", flush=True)
         try:
-            from m3.research.nextbid_killswitch import engage_emergency_stop, emergency_stop_status
-            from m3.research.nextbid_schedule import (
-                pause_scheduler,
-                start_auto_pipeline_scheduler,
-                start_free_source_daily_scheduler,
-                start_nextbid_scheduler,
-                start_production_quality_audit_scheduler,
-                start_sam_daily_scheduler,
-            )
+            from m3.research.scheduler import start_active_schedulers
 
-            settings = get_settings()
-            if settings.nextbid_emergency_stop or not settings.nextbid_enabled:
-                engage_emergency_stop(reason="startup_emergency_stop_or_disabled")
-                pause_scheduler(reason="startup_emergency_stop_or_disabled")
-            elif emergency_stop_status().get("metered_calls_allowed"):
-                start_nextbid_scheduler()
-            else:
-                pause_scheduler(reason="killswitch_engaged")
-            start_free_source_daily_scheduler()
-            start_sam_daily_scheduler()
-            started_drain = start_auto_pipeline_scheduler()
-            started_audit = start_production_quality_audit_scheduler()
-            print(
-                f"startup auto_pipeline_scheduler started={started_drain} "
-                f"quality_audit={started_audit}",
-                flush=True,
-            )
-            # Supervised classify/funnel/NextBid/PDF lanes — in-process so a
-            # Railway recycle cannot orphan a detached overnight PID (2026-12-08).
-            # Outer watchdog restarts them if the heartbeat goes stale (never sit idle).
-            try:
-                from m3.research.parallel_lanes import (
-                    start_parallel_lanes,
-                    start_parallel_lanes_watchdog,
-                )
-
-                started_lanes = start_parallel_lanes()
-                started_wd = start_parallel_lanes_watchdog()
-                print(
-                    f"startup parallel_lanes started={started_lanes} watchdog={started_wd}",
-                    flush=True,
-                )
-            except Exception as lane_exc:
-                print(
-                    f"startup parallel_lanes failed: {type(lane_exc).__name__}:{lane_exc}",
-                    flush=True,
-                )
-            # Sheet import worker — finishes queued uploads even if the browser is gone.
-            try:
-                from m3.research.sam_sheet import start_sheet_import_worker
-
-                started_sheet = start_sheet_import_worker()
-                print(f"startup sheet_import_worker started={started_sheet}", flush=True)
-            except Exception as sheet_exc:
-                print(
-                    f"startup sheet_import_worker failed: {type(sheet_exc).__name__}:{sheet_exc}",
-                    flush=True,
-                )
+            start_active_schedulers()
         except Exception as exc:
             print(f"startup scheduler init failed: {type(exc).__name__}:{exc}", flush=True)
 
